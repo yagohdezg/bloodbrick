@@ -15,4 +15,5 @@ Speaking works on your own computer. The first time it downloads a 190 MB file.
 
 Everything else works without internet.
 
-The checks and prices help to design. They do not replace an architect, and the structure is not checked yet.
+The checks, the structure and the prices help to design. They do not replace an architect or a structural engineer,
+who have to calculate and sign the real project.

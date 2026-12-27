@@ -1,0 +1,113 @@
+/// Cross sections of beams and columns. Millimeters inside; the names are what a workshop would understand.
+namespace bloodbrick
+
+/// Steel I sections, EN 10365: height, width, web, flange and root radius.
+priv const IPE: [[f64; 5]; 17] = [
+    [100.0, 55.0, 4.1, 5.7, 7.0], [120.0, 64.0, 4.4, 6.3, 7.0], [140.0, 73.0, 4.7, 6.9, 7.0], [160.0, 82.0, 5.0, 7.4, 9.0], [180.0, 91.0, 5.3, 8.0, 9.0],
+    [200.0, 100.0, 5.6, 8.5, 12.0], [220.0, 110.0, 5.9, 9.2, 12.0], [240.0, 120.0, 6.2, 9.8, 15.0], [270.0, 135.0, 6.6, 10.2, 15.0], [300.0, 150.0, 7.1, 10.7, 15.0],
+    [330.0, 160.0, 7.5, 11.5, 18.0], [360.0, 170.0, 8.0, 12.7, 18.0], [400.0, 180.0, 8.6, 13.5, 21.0], [450.0, 190.0, 9.4, 14.6, 21.0],
+    [500.0, 200.0, 10.2, 16.0, 21.0], [550.0, 210.0, 11.1, 17.2, 24.0], [600.0, 220.0, 12.0, 19.0, 24.0],
+]
+priv const HEB: [[f64; 5]; 11] = [
+    [100.0, 100.0, 6.0, 10.0, 12.0], [120.0, 120.0, 6.5, 11.0, 12.0], [140.0, 140.0, 7.0, 12.0, 12.0], [160.0, 160.0, 8.0, 13.0, 15.0], [180.0, 180.0, 8.5, 14.0, 15.0],
+    [200.0, 200.0, 9.0, 15.0, 18.0], [220.0, 220.0, 9.5, 16.0, 18.0], [240.0, 240.0, 10.0, 17.0, 21.0], [260.0, 260.0, 10.0, 17.5, 24.0], [280.0, 280.0, 10.5, 18.0, 24.0], [300.0, 300.0, 11.0, 19.0, 27.0],
+]
+
+@derive(Copy, Eq) pub enum Stuff { Steel, Timber, Concrete }
+
+@derive(Copy)
+pub struct Section {
+    pub stuff: Stuff
+    pub b: f64
+    pub h: f64
+    /// Area, inertia and plastic modulus for bending in the strong direction, and inertia in the weak one. mm.
+    pub a: f64
+    pub iy: f64
+    pub w: f64
+    pub iz: f64
+    /// Area that resists shear.
+    pub av: f64
+    /// Modulus of elasticity, N/mm².
+    pub e: f64
+    /// Weight of one meter, kN.
+    pub g: f64
+    /// Design strength of the steel, N/mm²: S275, less if the flanges are over 16 mm. DB SE-A, table 4.1.
+    pub fyd: f64 = 0.0
+    pub grade: Grade
+}
+
+/// Strengths of timber, N/mm². DB SE-M, tables E.1 (as amended in 2009) and E.3.
+@derive(Copy)
+pub struct Grade { pub fm: f64 = 0.0, pub fc: f64 = 0.0, pub fv: f64 = 0.0, pub e05: f64 = 0.0, pub gamma: f64 = 1.3, pub glued: bool = false }
+
+priv fn rolled(p: [f64; 5]) -> Section {
+    let h = p[0]
+    let b = p[1]
+    let tw = p[2]
+    let tf = p[3]
+    let r = p[4]
+    let web = h - 2.0 * tf
+    // Four fillets: the square of side r less a quarter of circle.
+    let fa = (1.0 - std.f64.PI / 4.0) * r * r
+    let from_corner = r * (10.0 - 3.0 * std.f64.PI) / (12.0 - 3.0 * std.f64.PI)
+    let yf = web / 2.0 - from_corner
+    let zf = tw / 2.0 + from_corner
+    let a = 2.0 * b * tf + web * tw + 4.0 * fa
+    let iy = (b * h * h * h - (b - tw) * web * web * web) / 12.0 + 4.0 * fa * yf * yf
+    let iz = 2.0 * tf * b * b * b / 12.0 + web * tw * tw * tw / 12.0 + 4.0 * fa * zf * zf
+    let w = b * tf * (h - tf) + tw * web * web / 4.0 + 4.0 * fa * yf
+    Section { stuff: .Steel, b, h, a, iy, w, iz, av: a - 2.0 * b * tf + (tw + 2.0 * r) * tf, e: 210000.0, g: a * 78.5 / 1000000.0, fyd: (if tf > 16.0 { 265.0 } else { 275.0 }) / 1.05, grade: Grade {} }
+}
+
+priv fn rectangle(stuff: Stuff, b: f64, h: f64, e: f64, density: f64, grade: Grade) -> Section {
+    Section { stuff, b, h, a: b * h, iy: b * h * h * h / 12.0, w: b * h * h / 6.0, iz: h * b * b * b / 12.0, av: b * h, e, g: b * h * density / 1000000.0, grade }
+}
+
+priv fn timber(name: str) -> Option<(Grade, f64)> {
+    match name {
+        "C24" => .Some((Grade { fm: 24.0, fc: 22.0, fv: 4.0, e05: 7400.0 }, 11000.0)),
+        "GL24h" => .Some((Grade { fm: 24.0, fc: 24.0, fv: 2.7, e05: 9400.0, gamma: 1.25, glued: true }, 11600.0)),
+        "GL28h" => .Some((Grade { fm: 28.0, fc: 26.5, fv: 3.2, e05: 10200.0, gamma: 1.25, glued: true }, 12600.0)),
+        _ => .None,
+    }
+}
+
+/// `IPE 240`, `HEB 160`, `C24 100x200`, `GL24h 140x320` or `RC 300x400` (width × height).
+pub fn section(name: str) -> Option<Section> {
+    let w = std.text.split(name.trim(), " ")
+    if w.len() != 2 { return .None }
+    if w[0] == "IPE" || w[0] == "HEB" {
+        let h = std.num.parse_u64(w[1]) ?? 0
+        if w[0] == "IPE" { for p in IPE { if p[0] == h.to_f64() { return .Some(rolled(p)) } } } else { for p in HEB { if p[0] == h.to_f64() { return .Some(rolled(p)) } } }
+        return .None
+    }
+    let d = std.text.split(w[1], "x")
+    if d.len() != 2 { return .None }
+    let b = (std.num.parse_u64(d[0]) ?? 0).to_f64()
+    let h = (std.num.parse_u64(d[1]) ?? 0).to_f64()
+    if b < 60.0 || h < 60.0 || b > 1000.0 || h > 1500.0 { return .None }
+    if w[0] == "RC" { return if b < 200.0 || h < 200.0 { .None } else { .Some(rectangle(.Concrete, b, h, 31000.0, 25.0, Grade {})) } }
+    if timber(w[0]) is .Some(t) { return .Some(rectangle(.Timber, b, h, t.1, 5.0, t.0)) }
+    .None
+}
+
+/// Sections of the same kind from lightest to heaviest, to choose the smallest that works.
+pub fn family(name: str, column: bool) -> Vec<str> {
+    let v: Vec<str> = []
+    let kind = std.text.split(name.trim(), " ")[0]
+    match kind {
+        "IPE" => for p in IPE { v.push("IPE ${p[0].to_u64()}") },
+        "HEB" => for p in HEB { v.push("HEB ${p[0].to_u64()}") },
+        "RC" => if column {
+            for h in [250u64, 300, 350, 400, 450, 500] { v.push("RC ${h}x$h") }
+        } else {
+            for h in [300u64, 350, 400, 450, 500, 600, 700] { v.push("RC 300x$h") }
+        },
+        _ => if column {
+            for h in [100u64, 120, 140, 160, 180, 200, 240, 280] { v.push("$kind ${h}x$h") }
+        } else {
+            for q in [(80u64, 160u64), (100, 200), (120, 240), (140, 280), (140, 320), (160, 360), (160, 400), (180, 440), (200, 480), (200, 560), (220, 640), (240, 720)] { v.push("$kind ${q.0}x${q.1}") }
+        },
+    }
+    v
+}

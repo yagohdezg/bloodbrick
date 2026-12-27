@@ -32,6 +32,31 @@ pub struct ViewArgs {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+struct StructureArgs { action: str = "report", material: str = "concrete", load: f64 = 1.0, without: str = "", id: str = "" }
+
+/// One piece, short: the checks are in the report of that piece.
+@derive(std.Json)
+struct Piece { kind: str, id: str, level: str, section: str, percent: i64, governs: str, @std.Json(omit_empty) note: str = "" }
+
+@derive(std.Json)
+struct ShortReport { pieces: Vec<Piece>, pads: u64, largest_pad: f64, balance: Balance, live_load_reserve: f64, weakest: str, assumed: Vec<str>, not_checked: Vec<str>, errors: u64 }
+
+priv fn short(t: Workspace, f: Skeleton) -> ShortReport {
+    let r = f.report
+    let pieces: Vec<Piece> = []
+    for m in r.members { pieces.push(Piece { kind: m.kind.clone(), id: m.id.clone(), level: m.level.clone(), section: m.section.clone(), percent: (m.used * 100.0).round().to_i64(), governs: m.governs.clone(), note: m.note.clone() }) }
+    let pads: u64 = 0
+    let largest: f64 = 0.0
+    for q in r.foundations {
+        if q.kind != "pad" { continue }
+        pads += 1
+        largest = largest.max(q.size)
+    }
+    ShortReport { pieces, pads, largest_pad: largest, balance: r.balance.clone(), live_load_reserve: (r.reserve * 100.0).round() / 100.0, weakest: r.weakest.clone(), assumed: r.assumed.clone(), not_checked: r.not_checked.clone(), errors: t.report.errors() }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 struct NoArgs {}
 
 @derive(std.Json)
@@ -53,12 +78,13 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("open", "Open a file", "Opens a house saved in the working folder (.json).", FILE_SCHEMA, false)?,
         tool("save", "Save", "Saves the open house in the working folder (.json).", FILE_SCHEMA, false)?,
         tool("read", "Read the house", "Returns the JSON of the open house, or of just one level.", r#"{"type":"object","properties":{"level":{"type":"string"}},"additionalProperties":false}"#, true)?,
-        tool("edit", "Edit", "Applies a batch of changes: all or none. Returns the findings that appear and the ones that are resolved.", r#"{"type":"object","properties":{"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["set","remove","move","stretch"],"description":"set creates, or modifies only the fields present in data; stretch moves one wall of a room"},"type":{"enum":["house","level","room","opening","furniture","roof_plane","stair","platform","terrace","obstacle"]},"level":{"type":"string","description":"Level of the room, opening, furniture or roof plane"},"id":{"type":"string"},"data":{"type":"object","description":"Fields to set; null deletes one"},"dx":{"type":"number"},"dy":{"type":"number"},"side":{"enum":["N","S","E","W"],"description":"For stretch: which wall of the room"},"by":{"type":"number","description":"For stretch: meters outwards, negative inwards"}},"required":["op","type"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"#, false)?,
+        tool("edit", "Edit", "Applies a batch of changes: all or none. Returns the findings that appear and the ones that are resolved.", r#"{"type":"object","properties":{"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["set","remove","move","stretch"],"description":"set creates, or modifies only the fields present in data; stretch moves one wall of a room"},"type":{"enum":["house","level","room","opening","furniture","roof_plane","stair","platform","terrace","obstacle","beam","column","bearing_wall"]},"level":{"type":"string","description":"Level of the room, opening, furniture or roof plane"},"id":{"type":"string"},"data":{"type":"object","description":"Fields to set; null deletes one"},"dx":{"type":"number"},"dy":{"type":"number"},"side":{"enum":["N","S","E","W"],"description":"For stretch: which wall of the room"},"by":{"type":"number","description":"For stretch: meters outwards, negative inwards"}},"required":["op","type"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"#, false)?,
         tool("undo", "Undo", "Goes back to the house before the last edit.", NO_ARGS, false)?,
         tool("check", "Check", "Every error and warning, with the measured value, the limit and how to fix it, and the meters walked from the street to each room.", NO_ARGS, true)?,
         tool("measure", "Measure", "Areas per room and level, facade, windows, roof and earthworks.", NO_ARGS, true)?,
         tool("budget", "Budget", "Itemized price, with VAT, fees and taxes. Estimate with Spanish prices for 2026, which can be changed.", NO_ARGS, true)?,
-        tool("view", "View", "PNG image. plan: with coordinates, ids and numbered findings. plot: the house on its plot, with boundaries, setback and ground heights, in plot axes. exterior: the whole house. cutaway: one level opened from above. interior: at eye level, looking from `from` to `to` in house axes.", r#"{"type":"object","properties":{"view":{"enum":["plan","plot","exterior","cutaway","interior"]},"level":{"type":"string","description":"The first one by default"},"rotation":{"type":"number","description":"Where exterior and cutaway are seen from: 0 south, 90 east, 180 north, 270 west"},"elevation":{"type":"number","description":"Degrees above the horizon"},"from":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"to":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"width":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"}},"additionalProperties":false}"#, true)?,
+        tool("structure", "Structure", "Beams, columns, bearing walls and footings, checked against the Spanish rules (DB SE, Código Estructural). `report` says how hard each piece works. `propose` designs a frame from nothing in steel, timber or concrete and replaces the current beams and columns. `resize` picks the smallest sections that work without moving anything. `test` multiplies use and snow by `load`, or takes away the piece `without`, and says what fails; it changes nothing.", r#"{"type":"object","properties":{"action":{"enum":["report","propose","resize","test"]},"material":{"enum":["steel","timber","concrete"]},"load":{"type":"number","minimum":0,"maximum":20},"without":{"type":"string","description":"Id of a beam or column"},"id":{"type":"string","description":"For report: every check of one piece"}},"additionalProperties":false}"#, false)?,
+        tool("view", "View", "PNG image. plan: with coordinates, ids and numbered findings. plot: the house on its plot, with boundaries, setback and ground heights, in plot axes. exterior: the whole house. cutaway: one level opened from above. interior: at eye level, looking from `from` to `to` in house axes. structure: beams and columns in 3D by how hard they work, green, amber or red. structure_plan: the same over the plan of a level, with ids and sections.", r#"{"type":"object","properties":{"view":{"enum":["plan","plot","exterior","cutaway","interior","structure","structure_plan"]},"level":{"type":"string","description":"The first one by default"},"rotation":{"type":"number","description":"Where exterior and cutaway are seen from: 0 south, 90 east, 180 north, 270 west"},"elevation":{"type":"number","description":"Degrees above the horizon"},"from":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"to":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"width":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"}},"additionalProperties":false}"#, true)?,
         tool("export", "Export 3D", "Writes the 3D model (.glb) to the working folder, for Blender or a web viewer.", FILE_SCHEMA, false)?,
     ])?
 }
@@ -85,6 +111,10 @@ pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
         "plan" => plan(t.c, k, t.report.findings, p.ids, p.width),
         "exterior" => render(mesh(t.c, Scene {}), orbit_camera(t.c, .None, p.rotation, p.elevation, aspect), p.width, height),
         "cutaway" => render(mesh(t.c, Scene { level: .Some(k), terrain: false }), orbit_camera(t.c, .Some(k), p.rotation, p.elevation.max(20.0), aspect), p.width, height),
+        "structure" | "structure_plan" => {
+            let .Some(f) = t.report.frame else { fail Invalid { message: "the house has no structure yet: use `structure` with `propose`" } }
+            if p.view == "structure_plan" { frame_plan(t.c, k, t.report.findings, f.report.members, p.width) } else { render(frame_mesh(t.c, f, f.report.members, ""), orbit_camera(t.c, .None, p.rotation, p.elevation, aspect), p.width, height) }
+        }
         "interior" => {
             if p.from.len() != 2 || p.to.len() != 2 { fail Invalid { message: "the interior view needs `from` and `to`, two points [x, y] in house axes" } }
             let dx = p.to[0] - p.from[0]
@@ -94,7 +124,7 @@ pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
             let eye = v3(p.from[0], p.from[1], z)
             render(mesh(t.c, Scene {}), Camera { eye, target: v3(p.to[0], p.to[1], z - 0.2), field: 62.0, interior: true }, p.width, height)
         }
-        _ => fail Invalid { message: "unknown view \"${p.view}\": use plan, plot, exterior, cutaway or interior" },
+        _ => fail Invalid { message: "unknown view \"${p.view}\": use plan, plot, exterior, cutaway, interior, structure or structure_plan" },
     }
 }
 
@@ -188,6 +218,32 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
             let _: NoArgs = parse(data)?
             structured(t.report.estimate.rounded())?
         }
+        "structure" => {
+            let p: StructureArgs = parse(data)?
+            if p.action == "propose" || p.action == "resize" {
+                let house = t.house.clone()
+                let now = house.structure ?? Structure {}
+                house.structure = .Some(if p.action == "propose" { propose(t.c, now, p.material)? } else { resize(t.c, now) })
+                let _ = t.adopt(house)?
+            }
+            let .Some(f) = t.report.frame else { fail Invalid { message: "the house has no structure yet: use `structure` with `propose`" } }
+            match p.action {
+                "test" => {
+                    if p.load < 0.0 || p.load > 20.0 { fail Invalid { message: "`load` goes from 0 to 20" } }
+                    let .Some(s) = t.house.structure else { fail Invalid { message: "the house has no structure yet" } }
+                    let w = what_if(t.c, s, p.load, p.without)
+                    mcp.Tool.Result.text("${w.said}${if w.failing.len() > 0 { "\n- " } else { "" }}${std.text.join(w.failing, "\n- ")}")
+                }
+                "report" | "propose" | "resize" => {
+                    if !p.id.is_empty() {
+                        for m in f.report.members { if m.id == p.id { return structured(m)? } }
+                        fail Invalid { message: "there is no piece \"${p.id}\"" }
+                    }
+                    structured(short(t, f))?
+                }
+                _ => fail Invalid { message: "unknown action \"${p.action}\": use report, propose, resize or test" },
+            }
+        }
         "view" => {
             let p: ViewArgs = parse(data)?
             let b = png(view(t, p)?)?
@@ -206,7 +262,7 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
 }
 
 pub fn serve(folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
-    let conf = mcp.Session.Config.new("bloodbrick", "0.5.0")
+    let conf = mcp.Session.Config.new("bloodbrick", "0.6.0")
     conf.instructions = .Some("Design houses with checked geometry. Start with `guide`. Edit in batches with `edit`, look at the result with `view` and do not finish until `check` gives 0 errors.")
     let s = mcp.Session.new(move conf, mcp_catalog()?)?
     let r = mcp.stdio.Runner.new()

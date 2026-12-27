@@ -2,7 +2,7 @@
 namespace bloodbrick_app
 
 @derive(Copy, Eq)
-priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool }
+priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool, tests: u64 }
 
 /// How long the view has to stay still before it is drawn in full quality.
 priv const SETTLE_NS: u64 = 180000000
@@ -15,12 +15,12 @@ pub struct Picture {
     /// Drawn quickly while the view moves: it still has to be drawn well.
     pub rough: bool = false
     stage: Option<bloodbrick.Stage> = .None
-    staged: Option<(u64, Mode, u64)> = .None
+    staged: Option<(u64, Mode, u64, u64)> = .None
 }
 
 /// Draws it again if needed, and says whether it did. `scale` is pixels per point.
 pub fn Picture.update(mut p: Picture, s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost } {
-    let flat = s.mode == .Plan || s.mode == .Plot
+    let flat = s.is_flat()
     let now = std.perf.now_ns()
     if p.view is .Some(x) && (x.0 != s.rotation || x.1 != s.elevation || x.2 != s.zoom) { p.moved_ns = now }
     p.view = .Some((s.rotation, s.elevation, s.zoom))
@@ -31,19 +31,23 @@ pub fn Picture.update(mut p: Picture, s: State, mut sh: ui.Window, scale: f64) -
     let w = (f.w * scale * q).round().max(64.0).to_u64()
     let h = (f.h * scale * q).round().max(64.0).to_u64()
     let turn = if flat { 0.0 } else { 1.0 }
-    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast }
+    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests }
     if p.shot is .Some(x) && x == want { return false }
     p.shot = .Some(want)
     let i = match s.mode {
         .Plan => bloodbrick.plan(s.ws.c, s.level, s.ws.report.findings, true, w),
         .Plot => bloodbrick.site_plan(s.ws.c, w),
+        .Frame if s.flat => bloodbrick.frame_plan(s.ws.c, s.level, [], s.members(), w),
         _ => {
             let cut = s.mode == .Cutaway
-            let key = (s.rev, s.mode, if cut { s.level } else { 0 })
-            let ready = p.staged is .Some(x) && x.0 == key.0 && x.1 == key.1 && x.2 == key.2
+            let key = (s.rev, s.mode, if cut { s.level } else { 0 }, s.tests)
+            let ready = p.staged is .Some(x) && x.0 == key.0 && x.1 == key.1 && x.2 == key.2 && x.3 == key.3
             if !ready {
                 let e = if cut { bloodbrick.Scene { level: .Some(s.level), terrain: false } } else { bloodbrick.Scene {} }
-                p.stage = .Some(bloodbrick.Stage.new(bloodbrick.mesh(s.ws.c, e)))
+                p.stage = .Some(bloodbrick.Stage.new(match s.ws.report.frame {
+                    .Some(f) if s.mode == .Frame => bloodbrick.frame_mesh(s.ws.c, f, s.members(), s.without),
+                    _ => bloodbrick.mesh(s.ws.c, e),
+                }))
                 p.staged = .Some(key)
             }
             let aspect = w.to_f64() / h.to_f64()

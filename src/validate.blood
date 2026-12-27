@@ -1,7 +1,7 @@
 /// Errors that prevent the house from being compiled. All are returned together so that they can be fixed at once.
 namespace bloodbrick
 
-priv fn includes(xs: [str], x: str) -> bool {
+pub fn includes(xs: [str], x: str) -> bool {
     for q in xs {
         if q == x { return true }
     }
@@ -44,10 +44,15 @@ pub fn number(mut c: House) {
     for e in mut c.stairs { if e.id.is_empty() { e.id = clear(mut used, "stair") } }
     for p in mut c.platforms { if p.id.is_empty() { p.id = clear(mut used, "platform") } }
     for t in mut c.terraces { if t.id.is_empty() { t.id = clear(mut used, "terrace") } }
+    if c.structure is .Some(s) {
+        let q = s.clone()
+        number_structure(mut q)
+        c.structure = .Some(q)
+    }
     for o in mut c.obstacles { if o.id.is_empty() { o.id = clear(mut used, "obstacle") } }
 }
 
-priv fn clear(mut used: Vec<str>, root: str) -> str {
+pub fn clear(mut used: Vec<str>, root: str) -> str {
     let k: u64 = 1
     loop {
         let id = "$root$k"
@@ -108,8 +113,46 @@ pub fn validate(c: House) -> Vec<str> {
         site_ids.push(p.id.clone())
         check_rect(p.r, "obstacle ${p.id}", mut bad)
     }
+    if c.structure is .Some(s) { validate_structure(s, ids, mut bad) }
     check_ids(site_ids, "stairs, platforms, terraces and obstacles", mut bad)
     bad
+}
+
+priv fn validate_structure(s: Structure, levels: [str], mut bad: Vec<str>) {
+    let ids: Vec<str> = []
+    for b in s.beams {
+        let d = "beam ${b.id}"
+        ids.push(b.id.clone())
+        if !includes(levels, b.level) { bad.push("$d: there is no level \"${b.level}\"") }
+        check_line(b.a, b.b, d, mut bad)
+        if section(b.section) is .None { bad.push("$d: unknown section \"${b.section}\": use IPE 240, HEB 160, C24 100x200, GL24h 140x320 or RC 300x400") }
+    }
+    for b in s.columns {
+        let d = "column ${b.id}"
+        ids.push(b.id.clone())
+        if !includes(levels, b.level) { bad.push("$d: there is no level \"${b.level}\"") }
+        if b.at.len() != 2 { bad.push("$d: `at` is a point [x, y]") }
+        if section(b.section) is .None { bad.push("$d: unknown section \"${b.section}\": use HEB 160, IPE 240, C24 150x150, GL24h 160x160 or RC 300x300") }
+    }
+    for b in s.walls {
+        let d = "bearing wall ${b.id}"
+        ids.push(b.id.clone())
+        if !includes(levels, b.level) { bad.push("$d: there is no level \"${b.level}\"") }
+        check_line(b.a, b.b, d, mut bad)
+        if b.thickness < 0.09 || b.thickness > 1.0 { bad.push("$d: the thickness is in meters, from 0.09 to 1") }
+    }
+    check_ids(ids, "structure", mut bad)
+    if s.slab < 0.0 || s.finish < 0.0 || s.partitions < 0.0 || s.roof < 0.0 || s.flat_roof < 0.0 || s.soil < 0.0 || (s.snow ?? 0.0) < 0.0 || s.altitude < 0.0 { bad.push("structure: the loads cannot be negative") }
+    if s.leaf < 0.09 || s.masonry <= 0.0 || s.max_span < 1.0 || s.max_span > 12.0 { bad.push("structure: leaf is 0.09 or more, masonry is greater than zero and max_span goes from 1 to 12") }
+    if s.snow_zone > 7 { bad.push("structure: snow_zone goes from 1 to 7, or 0 if unknown") }
+}
+
+priv fn check_line(a: [f64], b: [f64], d: str, mut bad: Vec<str>) {
+    if a.len() != 2 || b.len() != 2 { bad.push("$d: `a` and `b` are points [x, y]"); return }
+    let dx = (a[0] - b[0]).abs()
+    let dy = (a[1] - b[1]).abs()
+    if dx > 0.001 && dy > 0.001 { bad.push("$d: it has to run along x or along y") }
+    if dx + dy < 0.3 { bad.push("$d: it is shorter than 30 cm") }
 }
 
 priv fn validate_stair(e: Stair, levels: [str], mut bad: Vec<str>) {

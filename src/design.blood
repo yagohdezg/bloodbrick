@@ -1,0 +1,487 @@
+/// Checks each piece of the structure against the Spanish rules, and says how much of its strength is used.
+/// Loads and combinations: DB SE and SE-AE. Steel: DB SE-A. Timber: DB SE-M with the 2009 changes. Masonry: DB SE-F.
+/// Concrete: Código Estructural, annex 19. Everything in kN and m, except sections and strengths, in N and mm.
+namespace bloodbrick
+
+@derive(std.Json)
+pub struct Check { pub name: str, pub value: f64, pub limit: f64, pub unit: str, pub used: f64, pub rule: str }
+
+@derive(std.Json)
+pub struct Member {
+    pub kind: str
+    pub id: str
+    pub level: str
+    pub section: str
+    /// Part of the capacity that is used: over 1, it does not work. The first is of strength alone, the second also counts deflection.
+    pub strength: f64
+    pub used: f64
+    pub governs: str
+    pub checks: Vec<Check>
+    pub note: str = ""
+    pub at: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct Foundation { pub kind: str, pub x: f64, pub y: f64, pub load: f64, pub size: f64 }
+
+@derive(std.Json)
+pub struct Balance {
+    /// Total weight put on the house, from areas and volumes, and what reaches the ground, kN.
+    pub applied: f64
+    pub arrived: f64
+    /// Greatest difference, counting also where the load arrives, as a share of the total.
+    pub error: f64
+    /// Greatest difference between the two ways of solving the beams, as a share of their load.
+    pub beams: f64
+    pub ok: bool
+}
+
+@derive(std.Json)
+pub struct StructureReport {
+    pub members: Vec<Member>
+    pub foundations: Vec<Foundation>
+    pub balance: Balance
+    /// How much the use and snow loads can be multiplied before something fails, and what fails first.
+    pub reserve: f64
+    pub weakest: str
+    pub assumed: Vec<str>
+    pub not_checked: Vec<str>
+}
+
+/// A situation to test: `live` multiplies use and snow; `accident` uses the reduced loads allowed when a piece is lost.
+@derive(Copy)
+pub struct Case { pub live: f64 = 1.0, pub accident: bool = false }
+
+priv const FCD: f64 = 16.667
+priv const FCK: f64 = 25.0
+priv const FYD_BAR: f64 = 434.8
+
+/// The worst design value of an effect, combining permanent, use and snow loads. DB SE, tables 4.1 and 4.2.
+priv fn ultimate(v: [f64; 4], q: Case) -> f64 {
+    let g = v[0] + v[1]
+    let u = v[2] * q.live
+    let s = v[3] * q.live
+    if q.accident { return (g + 0.5 * u + 0.2 * s).abs().max(g.abs()) }
+    let hi = g * (if g > 0.0 { 1.35 } else { 0.8 }) + (1.5 * u.max(0.0) + 0.75 * s.max(0.0)).max(1.05 * u.max(0.0) + 1.5 * s.max(0.0))
+    let lo = g * (if g < 0.0 { 1.35 } else { 0.8 }) + (1.5 * u.min(0.0) + 0.75 * s.min(0.0)).min(1.05 * u.min(0.0) + 1.5 * s.min(0.0))
+    hi.abs().max(lo.abs())
+}
+
+/// Timber is weaker under long loads: the design value of each combination is divided by its factor. DB SE-M, table 2.4.
+priv fn lasting(v: [f64; 4], q: Case) -> f64 {
+    if q.accident { return ultimate(v, q) / 1.1 }
+    let long = ultimate(four(v[0], v[1], 0.0, 0.0), q) / 0.6
+    let medium = ultimate(four(v[0], v[1], v[2], 0.0), q) / 0.8
+    long.max(medium).max(ultimate(v, q) / 0.9)
+}
+
+priv fn check_of(name: str, value: f64, limit: f64, unit: str, rule: str) -> Check {
+    Check { name: name.clone(), value, limit, unit: unit.clone(), used: if limit > 0.0 { value / limit } else { 99.0 }, rule: rule.clone() }
+}
+
+priv fn member(kind: str, id: str, level: str, section: str, x: f64, y: f64, move checks: Vec<Check>, move note: str) -> Member {
+    let strength: f64 = 0.0
+    let used: f64 = 0.0
+    let governs = ""
+    for k in checks {
+        if k.unit != "mm" && k.name != "slenderness" { strength = strength.max(k.used) }
+        if k.used > used {
+            used = k.used
+            governs = k.name.clone()
+        }
+    }
+    Member { kind: kind.clone(), id: id.clone(), level: level.clone(), section: section.clone(), strength, used, governs, checks, note, at: [x, y] }
+}
+
+/// Concrete beam in bending: the share of the greatest moment it can take with ductile failure, and the steel it needs (mm²).
+pub fn concrete_bending(m: f64, b: f64, h: f64) -> (f64, f64) {
+    let d = h - 50.0
+    let mu = m * 1000000.0 / (b * d * d * FCD)
+    // Neutral axis at 0.45 d.
+    let limit = 0.8 * 0.45 * (1.0 - 0.4 * 0.45)
+    let w = 1.0 - (1.0 - 2.0 * mu.min(0.499)).sqrt()
+    // At least what takes the moment that cracks the section.
+    let least = 2.565 * b * h * h / 6.0 / (0.9 * d * FYD_BAR)
+    (mu / limit, (w * b * d * FCD / FYD_BAR).max(least))
+}
+
+/// Greatest length over effective depth that needs no deflection calculation. Expressions 7.16.
+pub fn slenderness_limit(k: f64, steel: f64, b: f64, d: f64) -> f64 {
+    let p = (steel / (b * d)).max(0.0005)
+    let p0 = 0.001 * FCK.sqrt()
+    if p <= p0 { k * (11.0 + 1.5 * FCK.sqrt() * p0 / p + 3.2 * FCK.sqrt() * (p0 / p - 1.0) * (p0 / p - 1.0).sqrt()) } else { k * (11.0 + 1.5 * FCK.sqrt() * p0 / p) }
+}
+
+/// Moment a square or rectangular concrete column resists with the axial load `n` (kN) and total steel `a` (mm²).
+pub fn concrete_column(n: f64, b: f64, h: f64, a: f64) -> f64 {
+    let d = h - 50.0
+    let d1 = 50.0
+    let lo = 1.0
+    let hi = 4.0 * h
+    let m: f64 = 0.0
+    for _ in 0..60u64 {
+        let x = (lo + hi) / 2.0
+        let depth = (0.8 * x).min(h)
+        let c = depth * b * FCD
+        let s1 = (0.0035 * (x - d1) / x * 200000.0).max(-FYD_BAR).min(400.0)
+        let s2 = (0.0035 * (d - x) / x * 200000.0).max(-400.0).min(FYD_BAR)
+        let force = c + a / 2.0 * s1 - a / 2.0 * s2
+        m = c * (h / 2.0 - depth / 2.0) + a / 2.0 * s1 * (h / 2.0 - d1) + a / 2.0 * s2 * (d - h / 2.0)
+        if force > n * 1000.0 { hi = x } else { lo = x }
+    }
+    if n * 1000.0 > b * h * FCD + a * 400.0 { 0.0 } else { m / 1000000.0 }
+}
+
+/// Bars that give at least `a` mm², from 12 to 25 mm.
+pub fn bars(a: f64, fewest: u64) -> str {
+    let best = ""
+    let least = 1000000.0
+    for d in [12u64, 16, 20, 25] {
+        let one = std.f64.PI * d.to_f64() * d.to_f64() / 4.0
+        let n = (a / one - 0.01).ceil().max(fewest.to_f64())
+        // Columns have the same bars on both faces.
+        if fewest == 4 && n % 2.0 != 0.0 { n += 1.0 }
+        if n > 8.0 { continue }
+        if n * one < least {
+            least = n * one
+            best = "${n.to_u64()} Ø$d"
+        }
+    }
+    best
+}
+
+/// The four cases of a beam solved once.
+pub struct Solved { pub cases: Vec<Option<Beamed>>, pub at: Vec<f64>, pub agree: f64 }
+
+pub fn solve_path(p: BeamPath) -> Option<Solved> {
+    let length = p.line.hi - p.line.lo
+    let .Some(sec) = section(p.section) else { return .None }
+    // A push of nothing at every place, so that the four cases share their stations.
+    let cases: Vec<Option<Beamed>> = []
+    let agree: f64 = 0.0
+    let at: Vec<f64> = []
+    for q in 0..4u64 {
+        let ps: Vec<Push> = []
+        for h in p.loads { ps.push(Push { s: h.s, p: h.v[q] }) }
+        let w = if q == 0 { sec.g } else { 0.0 }
+        let r = beam(length, p.supports, ps, w)
+        let .Some(x) = r else { return .None }
+        if reactions_by_forces(length, p.supports, ps, w) is .Some(z) {
+            let total = w * length
+            for h in ps { total += h.p.abs() }
+            for i in 0..z.len() { if total > 0.0 { agree = agree.max((z[i] - x.reactions[i]).abs() / total) } }
+        } else { return .None }
+        at = x.at.clone()
+        cases.push(.Some(x))
+    }
+    .Some(Solved { cases, at, agree })
+}
+
+priv fn pick4(s: Solved, i: u64, what: u8) -> [f64; 4] {
+    let v = four(0.0, 0.0, 0.0, 0.0)
+    for q in 0..4u64 { if s.cases[q] is .Some(x) { v[q] = match what { 0 => x.moment[i], 1 => x.shear[i], _ => x.sag[i] } } }
+    v
+}
+
+pub fn design_beam(p: BeamPath, level: str, q: Case) -> Option<(Member, f64)> {
+    let .Some(sec) = section(p.section) else { return .None }
+    let .Some(s) = solve_path(p) else { return .None }
+    let m: f64 = 0.0
+    let v: f64 = 0.0
+    for i in 0..s.at.len() {
+        let mi = pick4(s, i, 0)
+        let vi = pick4(s, i, 1)
+        m = m.max(if sec.stuff == .Timber { lasting(mi, q) } else { ultimate(mi, q) })
+        v = v.max(if sec.stuff == .Timber { lasting(vi, q) } else { ultimate(vi, q) })
+    }
+    let checks: Vec<Check> = []
+    let note = ""
+    // Each span with its length: between supports, or twice an overhang.
+    let spans: Vec<(f64, f64, f64)> = []
+    let length = p.line.hi - p.line.lo
+    let n = p.supports.len()
+    for i in 1..n { spans.push((p.supports[i - 1], p.supports[i], p.supports[i] - p.supports[i - 1])) }
+    if p.supports[0] > 0.2 { spans.push((0.0, p.supports[0], 2.0 * p.supports[0])) }
+    if length - p.supports[n - 1] > 0.2 { spans.push((p.supports[n - 1], length, 2.0 * (length - p.supports[n - 1]))) }
+    match sec.stuff {
+        .Steel => {
+            let vr = sec.av * sec.fyd / 1.7320508 / 1000.0
+            let rho = if v > vr / 2.0 { ((2.0 * v / vr - 1.0) * (2.0 * v / vr - 1.0)).min(0.8) } else { 0.0 }
+            checks.push(check_of("bending", m, sec.w * sec.fyd / 1000000.0 * (1.0 - rho), "kNm", "DB SE-A 6.2.6"))
+            checks.push(check_of("shear", v, vr, "kN", "DB SE-A 6.2.4"))
+        }
+        .Timber => {
+            checks.push(check_of("bending", m * 1000000.0 / sec.w, sec.grade.fm / sec.grade.gamma, "N/mm²", "DB SE-M 6.1.6"))
+            checks.push(check_of("shear", 1.5 * v * 1000.0 / (0.67 * sec.a), sec.grade.fv / sec.grade.gamma, "N/mm²", "DB SE-M 6.1.8"))
+        }
+        .Concrete => {
+            let bend = concrete_bending(m, sec.b, sec.h)
+            let d = sec.h - 50.0
+            checks.push(check_of("bending", m, m / bend.0.max(0.000001), "kNm", "Código Estructural A19 6.1"))
+            checks.push(check_of("shear", v, sec.b * 0.9 * d * 0.6 * FCD / 2.0 / 1000.0, "kN", "Código Estructural A19 6.2.3"))
+            for i in 0..spans.len() {
+                let over = i >= n - 1
+                let k = if over { 0.4 } else if n == 2 { 1.0 } else if i == 0 || i == n - 2 { 1.3 } else { 1.5 }
+                let l = if over { spans[i].2 / 2.0 } else { spans[i].2 }
+                checks.push(check_of("slenderness", l * 1000.0 / d, slenderness_limit(k, bend.1, sec.b, d) * (if l > 7.0 { 7.0 / l } else { 1.0 }), "", "Código Estructural A19 7.4.2"))
+            }
+            let links = v * 1000.0 / (0.9 * d * FYD_BAR)
+            // Two legs of 8 mm.
+            let gap = (100.5 / links.max(0.0001)).min(0.75 * d).min(300.0)
+            note = "Main bars ${bars(bend.1, 2)}, links Ø8 every ${((gap / 25.0).floor() * 2.5).to_u64()} cm"
+        }
+    }
+    if sec.stuff != .Concrete && !q.accident {
+        // kN·m³ over EI in kN·m² gives meters.
+        let ei = sec.e * sec.iy / 1000000000.0
+        let creep = if sec.stuff == .Timber { 0.6 } else { 0.0 }
+        let worst: [f64; 3] = [0.0, 0.0, 0.0]
+        let limit: [f64; 3] = [1.0, 1.0, 1.0]
+        let ks: [f64; 3] = [400.0, 350.0, 300.0]
+        for a in spans {
+            for i in 0..s.at.len() {
+                if s.at[i] < a.0 || s.at[i] > a.1 { continue }
+                let u = pick4(s, i, 2)
+                let steady = u[0] + u[1] + 0.3 * u[2]
+                // After the partitions are up; under use alone; and for good.
+                let now: [f64; 3] = [(u[1] + (u[2] + 0.5 * u[3]).max(0.7 * u[2] + u[3]) * q.live + creep * steady).abs(), (u[2] * q.live).abs().max((u[3] * q.live).abs()), (steady * (1.0 + creep)).abs()]
+                for j in 0..3 {
+                    let mm = now[j] / ei * 1000.0
+                    let most = a.2 * 1000.0 / ks[j]
+                    if mm / most > worst[j] / limit[j] {
+                        worst[j] = mm
+                        limit[j] = most
+                    }
+                }
+            }
+        }
+        let names: [str; 3] = ["deflection that can crack partitions", "deflection felt in use", "visible deflection"]
+        for j in 0..3 { checks.push(check_of(names[j], worst[j], limit[j], "mm", "DB SE 4.3.3.1")) }
+    }
+    let mid = if p.line.x { (p.line.pos, (p.line.lo + p.line.hi) / 2.0) } else { ((p.line.lo + p.line.hi) / 2.0, p.line.pos) }
+    .Some((member("beam", p.id, level, p.section, mid.0, mid.1, checks, note), s.agree))
+}
+
+/// Buckling factor of a steel column. DB SE-A, expressions 6.18 to 6.20.
+pub fn steel_buckling(sec: Section, length: f64, weak: bool) -> f64 {
+    let i = if weak { sec.iz } else { sec.iy }
+    let critical = std.f64.PI * std.f64.PI * sec.e * i / (length * 1000.0 * length * 1000.0)
+    let l = (sec.a * sec.fyd * 1.05 / critical).sqrt()
+    if l <= 0.2 { return 1.0 }
+    let slim = sec.h / sec.b > 1.2
+    let alpha = if weak { if slim { 0.34 } else { 0.49 } } else { if slim { 0.21 } else { 0.34 } }
+    let f = 0.5 * (1.0 + alpha * (l - 0.2) + l * l)
+    (1.0 / (f + (f * f - l * l).sqrt())).min(1.0)
+}
+
+/// The same for timber. DB SE-M, expressions 6.30 to 6.37.
+pub fn timber_buckling(sec: Section, length: f64) -> f64 {
+    let side = sec.b.min(sec.h)
+    let slender = length * 1000.0 / (side / 3.4641016)
+    let l = slender / std.f64.PI * (sec.grade.fc / sec.grade.e05).sqrt()
+    if l <= 0.3 { return 1.0 }
+    let k = 0.5 * (1.0 + (if sec.grade.glued { 0.1 } else { 0.2 }) * (l - 0.3) + l * l)
+    (1.0 / (k + (k * k - l * l).sqrt())).min(1.0)
+}
+
+/// Loads never arrive exactly at the center: 3 cm, or a thirtieth of the depth.
+priv fn offset(sec: Section) -> f64 { (sec.h / 30.0).max(30.0) / 1000.0 }
+
+pub fn design_column(p: ColumnPath, level: str, q: Case) -> Option<Member> {
+    let .Some(sec) = section(p.section) else { return .None }
+    let n = if sec.stuff == .Timber { lasting(p.n, q) } else { ultimate(p.n, q) }
+    let e = offset(sec)
+    let checks: Vec<Check> = []
+    let note = ""
+    match sec.stuff {
+        .Steel => {
+            let x = steel_buckling(sec, p.height, true).min(steel_buckling(sec, p.height, false))
+            // Axial load and the moment of its offset, added on the safe side.
+            let full = x * sec.a * sec.fyd / 1000.0
+            let bend = sec.iz * 2.0 / sec.b * sec.fyd / 1000000.0
+            checks.push(check_of("compression with buckling", n, full / (1.0 + full * e / bend), "kN", "DB SE-A 6.3.2"))
+        }
+        .Timber => {
+            let x = timber_buckling(sec, p.height)
+            let full = x * sec.a * sec.grade.fc / sec.grade.gamma / 1000.0
+            let bend = sec.w * sec.grade.fm / sec.grade.gamma / 1000000.0
+            checks.push(check_of("compression with buckling", n, full / (1.0 + full * e / bend), "kN", "DB SE-M 6.3.2"))
+        }
+        .Concrete => {
+            let d = sec.h - 50.0
+            let slender = p.height * 1000.0 / (sec.b.min(sec.h) / 3.4641016)
+            // Second order by nominal curvature, with creep factor 2. Expressions 5.31 to 5.37, on the safe side with Kr = 1.
+            let creep = (1.0 + (0.35 + FCK / 200.0 - slender / 150.0) * 2.0).max(1.0)
+            let curve = creep * FYD_BAR / 200000.0 / (0.45 * d)
+            let e2 = curve * p.height * p.height * 1000000.0 / 10.0 / 1000.0
+            let m = n * (e.max(0.02) + p.height / 400.0 + e2)
+            let ac = sec.b * sec.h
+            let least = (0.1 * n * 1000.0 / FYD_BAR).max(4.0 * 113.1)
+            let steel = least
+            while steel < 0.03 * ac && concrete_column(n, sec.b, sec.h, steel) < m { steel += 50.0 }
+            let most = concrete_column(n, sec.b, sec.h, 0.03 * ac)
+            checks.push(check_of("compression with bending", m, most, "kNm", "Código Estructural A19 5.8.8 and 6.1"))
+            checks.push(check_of("compression", n, (ac * FCD + 0.03 * ac * 400.0) / 1000.0, "kN", "Código Estructural A19 6.1"))
+            note = "Bars ${bars(steel, 4)}, links Ø6 every 15 cm"
+        }
+    }
+    .Some(member("column", p.id, level, p.section, p.x, p.y, checks, note))
+}
+
+/// The lightest steel section that works over an opening.
+priv fn design_lintel(p: LintelPath, level: str, q: Case, x: f64, y: f64) -> Member {
+    let last: Option<Member> = .None
+    for name in family("IPE 100", false) {
+        let b = BeamPath { id: p.id.clone(), level: p.level, line: Line { x: false, pos: y, lo: 0.0, hi: p.span, t: 0.0 }, section: name.clone(), supports: [0.0, p.span], loads: p.loads.clone() }
+        if design_beam(b, level, Case { accident: q.accident }) is .Some(r) {
+            let m = r.0
+            m.kind = "lintel"
+            m.at = [x, y]
+            m.note = "Smallest steel section that works. Other lintels are possible."
+            let ok = m.used <= 1.0
+            last = .Some(m)
+            if ok { break }
+        }
+    }
+    let .Some(m) = last else { return member("lintel", p.id, level, "", x, y, [], "") }
+    // Its reserve is found with the section already chosen.
+    if q.live != 1.0 {
+        let b = BeamPath { id: p.id.clone(), level: p.level, line: Line { x: false, pos: y, lo: 0.0, hi: p.span, t: 0.0 }, section: m.section.clone(), supports: [0.0, p.span], loads: p.loads.clone() }
+        if design_beam(b, level, q) is .Some(r) {
+            let z = r.0
+            z.kind = "lintel"
+            z.at = [x, y]
+            return z
+        }
+    }
+    m
+}
+
+/// Share of its strength that a meter of masonry uses. Half of the strength is set aside for slenderness and off-center loads.
+pub fn wall_use(s: Structure, w: WallPath, q: Case) -> f64 { ultimate(w.n, q) / wall_strength(s, w) }
+priv fn wall_strength(s: Structure, w: WallPath) -> f64 { w.t * w.solid * 1000.0 * s.masonry / 2.5 * 0.5 }
+
+/// All the pieces under one situation, with the disagreement between the two beam methods.
+pub fn design(c: Compiled, s: Structure, t: Paths, q: Case) -> (Vec<Member>, f64) {
+    let v: Vec<Member> = []
+    let agree: f64 = 0.0
+    for b in t.beams {
+        if design_beam(b, c.levels[b.level].n.id, q) is .Some(r) {
+            v.push(r.0)
+            agree = agree.max(r.1)
+        }
+    }
+    for p in t.columns { if design_column(p, c.levels[p.level].n.id, q) is .Some(m) { v.push(m) } }
+    for l in t.lintels {
+        for h in c.levels[l.level].openings { if h.id == l.id { v.push(design_lintel(l, c.levels[l.level].n.id, q, h.r.cx(), h.r.cy())) } }
+    }
+    // Of each level's masonry, the meter that suffers most.
+    for k in 0..c.levels.len() {
+        let worst: Option<Member> = .None
+        for w in t.walls {
+            if w.level != k { continue }
+            let n = ultimate(w.n, q)
+            let r = wall_strength(s, w)
+            let checks: Vec<Check> = [check_of("compression", n, r, "kN in 1 m", "DB SE-F 5.2"), check_of("slenderness", w.height / w.t, 27.0, "", "DB SE-F 5.2.4")]
+            let m = member("wall", "masonry", c.levels[k].n.id, "${(w.t * 100.0).round().to_u64()} cm", w.x, w.y, checks, "")
+            let more = match worst { .Some(o) => m.used > o.used, .None => true }
+            if more { worst = .Some(m) }
+        }
+        if worst is .Some(m) { v.push(m) }
+    }
+    (v, agree)
+}
+
+priv fn soil_of(s: Structure) -> f64 { if s.soil > 0.0 { s.soil } else { 150.0 } }
+
+priv fn foundations(s: Structure, t: Paths) -> Vec<Foundation> {
+    let v: Vec<Foundation> = []
+    let q = soil_of(s)
+    let used: Vec<bool> = Vec.filled(t.ground.len(), false)
+    for i in 0..t.ground.len() {
+        let g = t.ground[i]
+        if !g.column { continue }
+        used[i] = true
+        let n = g.v[0] + g.v[1] + g.v[2] + g.v[3]
+        // A tenth more for the weight of the footing itself.
+        v.push(Foundation { kind: "pad", x: g.x, y: g.y, load: n, size: ((n * 1.1 / q).sqrt() * 10.0).ceil().max(6.0) / 10.0 })
+    }
+    // Strips: the load of each meter of wall, by the square it falls in.
+    let bins: Vec<(i64, i64, f64, f64, f64)> = []
+    for i in 0..t.ground.len() {
+        if used[i] { continue }
+        let g = t.ground[i]
+        let n = g.v[0] + g.v[1] + g.v[2] + g.v[3]
+        let a = g.x.floor().to_i64()
+        let b = g.y.floor().to_i64()
+        let found = false
+        for j in 0..bins.len() {
+            if bins[j].0 == a && bins[j].1 == b {
+                bins[j] = (a, b, bins[j].2 + n, bins[j].3 + n * g.x, bins[j].4 + n * g.y)
+                found = true
+                break
+            }
+        }
+        if !found { bins.push((a, b, n, n * g.x, n * g.y)) }
+    }
+    for b in bins { if b.2 > 0.5 { v.push(Foundation { kind: "strip", x: b.3 / b.2, y: b.4 / b.2, load: b.2, size: (b.2 * 1.1 / q * 10.0).ceil().max(4.0) / 10.0 }) } }
+    v
+}
+
+pub fn structure_report(c: Compiled, s: Structure, t: Paths) -> StructureReport {
+    let (members, agree) = design(c, s, t, Case {})
+    let total = t.applied[0] + t.applied[1] + t.applied[2] + t.applied[3]
+    let arrived = t.arrived[0] + t.arrived[1] + t.arrived[2] + t.arrived[3]
+    let error: f64 = 0.0
+    for i in 0..4u64 { error = error.max((t.applied[i] - t.arrived[i]).abs() / total.max(1.0)) }
+    // Where it arrives, measured over 10 m so that it reads as a share of the weight.
+    error = error.max((t.turn.0 - t.arrived_turn.0).abs() / total.max(1.0) / 10.0).max((t.turn.1 - t.arrived_turn.1).abs() / total.max(1.0) / 10.0)
+    let (reserve, weakest) = reserve_of(c, s, t, members)
+    let assumed: Vec<str> = ["Steel S275, concrete C25/30 with B500S bars, timber indoors (service class 1).", "Slabs work in one direction and hold the top of the beams sideways.", "The bracing against wind and earthquakes keeps the columns from swaying.", "Pitched roofs weigh like slabs seen from above and do not push outwards: the ridge is held or tied."]
+    if s.soil <= 0.0 { assumed.push("The ground takes 150 kN/m² until there is a geotechnical study, which is mandatory.") }
+    if s.snow is .None && s.snow_zone == 0 { assumed.push("Snow of 1 kN/m². Give the altitude and winter zone to refine it.") }
+    StructureReport {
+        members, foundations: foundations(s, t), balance: Balance { applied: total, arrived, error, beams: agree, ok: error < 0.005 && agree < 0.0001 && (total - arrived).abs() <= total * 0.005 },
+        reserve, weakest, assumed,
+        not_checked: ["Wind and earthquakes.", "Joints between pieces, anchors and base plates.", "Reinforcement of slabs, foundations and stairs, and punching.", "Settlement of the ground and retaining walls.", "Fire resistance.", "Openings in slabs: they are loaded as if the slab were whole."],
+    }
+}
+
+/// Stress test: finds by halving how far use and snow can grow until the first piece fails by strength.
+priv fn reserve_of(c: Compiled, s: Structure, t: Paths, now: [Member]) -> (f64, str) {
+    let first: f64 = 100.0
+    let who = ""
+    let top = design(c, s, t, Case { live: 2.0 }).0
+    for i in 0..now.len() {
+        // Below failure everything grows in a straight line or a bit faster, so two points give a safe first guess.
+        let a = now[i].strength
+        if a >= 1.0 {
+            if a > 1.0 && first > 0.0 { who = "${now[i].kind} ${now[i].id} (${now[i].level})" }
+            first = 0.0
+            continue
+        }
+        if i >= top.len() { continue }
+        let slope = top[i].strength - a
+        let guess = if slope > 0.0001 { 1.0 + (1.0 - a) / slope } else { 100.0 }
+        if guess < first {
+            first = guess
+            who = "${now[i].kind} ${now[i].id} (${now[i].level})"
+        }
+    }
+    (first, who)
+}
+
+@derive(std.Json)
+pub struct WhatIf { pub live: f64, pub without: str, pub members: Vec<Member>, pub failing: Vec<str>, pub said: str }
+
+/// Repeats the design with more load or without a piece.
+pub fn what_if(c: Compiled, s: Structure, live: f64, without: str) -> WhatIf {
+    let t = trace(c, s, without)
+    let r = design(c, s, t, Case { live, accident: !without.is_empty() })
+    let failing: Vec<str> = []
+    for b in t.broken { if b.0 == "beam_without_support" || b.0 == "beam_in_a_ring" { failing.push("beam ${b.2} (${c.levels[b.1].n.id}) falls") } }
+    for p in t.slabs { if p.lost > 0.0 { failing.push("a slab over ${c.levels[p.level].n.id} loses its support") } else if !without.is_empty() && p.span > s.max_span * 1.3 { failing.push("a slab over ${c.levels[p.level].n.id} has to span ${dec(p.span)} m") } }
+    for m in r.0 { if m.strength > 1.0 { failing.push("${m.kind} ${m.id} (${m.level}) at ${(m.strength * 100.0).round().to_i64()}%") } }
+    let said = if failing.len() == 0 { "Nothing fails." } else { "${failing.len()} pieces fail." }
+    WhatIf { live, without: without.clone(), members: r.0, failing, said }
+}

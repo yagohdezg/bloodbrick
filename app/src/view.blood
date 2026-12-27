@@ -51,7 +51,7 @@ pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
                 stage(mut v, s, p)
                 v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: bar }) { mut v => ask(mut v, s, k) }
             }
-            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else { panel(mut v, s, k) } }
+            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else if s.mode == .Frame { structure(mut v, s, k) } else { panel(mut v, s, k) } }
         }
     }
 }
@@ -81,17 +81,17 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
     button(mut v, "undo", "Undo", .Ghost, !s.ws.can_undo(), .Undo)
     button(mut v, "redo", "Redo", .Ghost, !s.ws.can_redo(), .Redo)
     v.space()
-    if s.mode == .Plan || s.mode == .Cutaway {
+    if s.mode == .Plan || s.mode == .Cutaway || (s.mode == .Frame && s.flat) {
         let names: Vec<str> = []
         for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
         if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, 92.0 * names.len().to_f32(), T) { i => .Level(i) } }
     }
-    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3 }
-    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot"], at, 320.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, _ => .Plot }) }
+    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4 }
+    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure"], at, 420.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, _ => .Frame }) }
 }
 
 priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
-    let flat = s.mode == .Plan || s.mode == .Plot
+    let flat = s.is_flat()
     let f = s.fit()
     let (w, h) = (s.area.x.to_f32(), s.area.y.to_f32())
     let back = v.style(ui.Style { bg: .Some(if flat { c(0xffffff) } else { c(0xe9edf1) }), clip_children: true })
@@ -255,9 +255,79 @@ priv fn details(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
+priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.text("title", "Structure", k.title)
+    let .Some(f) = s.ws.report.frame else {
+        v.text_box("none", "This house has no structure yet. Bloodbrick can lay out beams, columns and footings, hide them in the walls when possible, and choose the smallest sections that meet the rules.", .Fill, .Hug, k.soft)
+        materials(mut v)
+        return
+    }
+    let r = f.report
+    let failing: u64 = 0
+    for m in s.members() { if m.used > 1.0 { failing += 1 } }
+    v.col("sum", ui.Box { gap: 3.0 }) { mut v =>
+        v.text("state", if failing == 0 { "Every piece works" } else { "$failing pieces do not work" }, if failing == 0 { k.big } else { k.red })
+        if r.reserve > 0.0 { v.text_box("reserve", "Use and snow can grow ${bloodbrick.dec(r.reserve)} times before the first piece fails: ${r.weakest}.", .Fill, .Hug, k.soft) }
+        v.text_box("balance", if r.balance.ok { "Balance: ${thousands(r.balance.applied)} kN of house, ${thousands(r.balance.arrived)} kN reach the ground." } else { "The loads do not add up. Do not trust these results." }, .Fill, .Hug, if r.balance.ok { k.small } else { k.red })
+    }
+    ui.kit.segments(mut v, "how", ["3D", "Plan"], if s.flat { 1 } else { 0 }, SIDE - 32.0, T) { i => .Flat(i == 1) }
+    v.scroll("page", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        v.text("test", "Stress test", k.strong)
+        v.row("live", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("t", "Use and snow × ${bloodbrick.dec(s.live)}", .Fill, .Hug, k.soft)
+            button(mut v, "less", "−", .Secondary, s.live <= 0.0, .Live(-0.25))
+            button(mut v, "more", "+", .Secondary, false, .Live(0.25))
+        }
+        if s.trial is .Some(t) {
+            if !t.without.is_empty() { v.text_box("gone", "Without ${t.without}, with the reduced loads of an accident.", .Fill, .Hug, k.soft) }
+            v.text_box("said", t.said, .Fill, .Hug, if t.failing.len() > 0 { k.red } else { k.ink })
+            for i in 0..t.failing.len() { if i < 6 { v.text_box("f$i", "· ${t.failing[i]}", .Fill, .Hug, k.small) } }
+            button(mut v, "end", "Back to normal", .Secondary, false, .EndTest)
+        }
+        v.text("pieces", "Pieces", k.strong)
+        let v0 = s.members()
+        for i in 0..v0.len() { piece(mut v, s, k, i, v0[i]) }
+        v.text("change", "Design it again", k.strong)
+        materials(mut v)
+        button(mut v, "resize", "Adjust the sections only", .Secondary, false, .Resize)
+        v.text("assumed", "Assumed", k.strong)
+        for t in r.assumed { v.label_styled(t, k.small) }
+        v.text("missing", "Not checked", k.strong)
+        for t in r.not_checked { v.label_styled(t, k.small) }
+    }
+}
+
+priv fn materials(mut v: ui.View<Msg>) {
+    v.row("materials", ui.Box { gap: 6.0 }) { mut v =>
+        button(mut v, "steel", "Steel", .Secondary, false, .Propose(0))
+        button(mut v, "timber", "Timber", .Secondary, false, .Propose(1))
+        button(mut v, "concrete", "Concrete", .Secondary, false, .Propose(2))
+    }
+}
+
+priv fn piece(mut v: ui.View<Msg>, s: State, k: Look, i: u64, m: bloodbrick.Member) {
+    let open = s.piece == .Some(i)
+    let card = v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0), radius: 8.0, bg: .Some(if open { c(0xeaf1fd) } else { c(0xf7f8fa) }), hover_bg: .Some(c(0xeef1f5)) })
+    let tone = if m.used > 1.0 { c(0xce342c) } else if m.used > 0.8 { c(0xe8a430) } else { c(0x4a9e68) }
+    v.col_ix(i, ui.Box { gap: 4.0, style: card }) { mut v =>
+        v.on_click(.Piece(i))
+        v.row("a", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.rect("tone", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { radius: 4.0, bg: .Some(tone) }) })
+            v.text_box("id", "${m.id} · ${m.section}", .Fill, .Hug, k.ink)
+            v.text("p", "${(m.used * 100.0).round().to_i64()}%", k.strong)
+        }
+        if open {
+            v.text_box("where", "${m.kind} in ${m.level}", .Fill, .Hug, k.small)
+            for q in m.checks { v.label_styled("${q.name}: ${bloodbrick.dec(q.value)} of ${bloodbrick.dec(q.limit)} ${q.unit} · ${q.rule}", if q.used > 1.0 { k.red } else { k.small }) }
+            if !m.note.is_empty() { v.label_styled(m.note, k.small) }
+        }
+    }
+    if open && s.without.is_empty() && (m.kind == "beam" || m.kind == "column") { button(mut v, "away$i", "What if it is lost?", .Secondary, false, .TakeAway) }
+}
+
 priv fn problems(mut v: ui.View<Msg>, s: State, k: Look) {
     let card = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 8.0, bg: .Some(c(0xf7f8fa)), hover_bg: .Some(c(0xeef1f5)), border_w: 1.0, border: .Some(c(0xe3e5e9)) })
-    if s.ws.report.findings.len() == 0 { v.text_box("ok", "Everything that is checked is fine. The structure is not checked yet.", .Fill, .Hug, k.soft) }
+    if s.ws.report.findings.len() == 0 { v.text_box("ok", "Everything that is checked is fine. The structure is only checked if the house has one: see Structure.", .Fill, .Hug, k.soft) }
     for i in 0..s.ws.report.findings.len() {
         let h = s.ws.report.findings[i]
         v.col_ix(i, ui.Box { gap: 4.0, style: card }) { mut v =>

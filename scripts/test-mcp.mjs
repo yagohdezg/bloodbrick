@@ -16,7 +16,7 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'view', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'structure', 'view', 'export'])
   assert.match((await use('guide')).content[0].text, /# Bloodbrick/)
   let r = await use('check'); assert.ok(r.isError); assert.match(r.content[0].text, /create/)
   r = await use('create', { example: true }); assert.equal(r.structuredContent.errors, 0)
@@ -25,6 +25,14 @@ try {
   assert.ok(r.structuredContent.introduced.some(h => h.code === 'unreachable' && h.fix))
   r = await use('edit', { changes: [{ op: 'set', type: 'furniture', id: 'sofa', data: { width: 3 } }] }); assert.ok(r.isError); assert.match(r.content[0].text, /Change 1 of 1.*width/s)
   r = await use('undo'); assert.equal(r.structuredContent.errors, 0)
+  // Structure: none at first, then designed, tested and seen.
+  assert.ok((await use('structure')).isError)
+  r = await use('structure', { action: 'propose', material: 'concrete' })
+  assert.ok(r.structuredContent.balance.ok && r.structuredContent.errors === 0 && r.structuredContent.pieces.length > 5)
+  r = await use('structure', { action: 'test', load: 10 }); assert.match(r.content[0].text, /pieces fail/)
+  r = await use('structure', { id: 'beam1' }); assert.ok(r.structuredContent.checks.length > 1)
+  for (const view of ['structure', 'structure_plan']) assert.equal((await use('view', { view, width: 600 })).content[0].mimeType, 'image/png')
+  await use('undo')
   for (const a of [{}, { view: 'exterior', rotation: 30, elevation: 40 }, { view: 'cutaway' }, { view: 'plot' }, { view: 'interior', from: [5.5, 1], to: [1, 6] }]) {
     r = await use('view', { ...a, width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
     assert.equal(Buffer.from(r.content[0].data, 'base64').subarray(1, 4).toString(), 'PNG')

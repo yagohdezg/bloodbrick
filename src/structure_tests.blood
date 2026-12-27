@@ -1,0 +1,196 @@
+namespace bloodbrick
+
+/// `a` within `share` of the expected value.
+priv fn near(a: f64, b: f64, share: f64) -> bool { (a - b).abs() <= b.abs() * share + 0.0000001 }
+
+priv fn worst_of(v: [f64]) -> f64 {
+    let m = 0.0
+    for x in v { m = m.max(x.abs()) }
+    m
+}
+
+test "steel sections match the published tables" {
+    // Area cm², Iy cm⁴, plastic modulus cm³, Iz cm⁴. ArcelorMittal catalogue.
+    let known: [(str, f64, f64, f64, f64); 5] = [("IPE 200", 28.5, 1943.0, 220.6, 142.4), ("IPE 300", 53.8, 8356.0, 628.4, 603.8), ("IPE 450", 98.8, 33740.0, 1702.0, 1676.0), ("HEB 160", 54.3, 2492.0, 354.0, 889.2), ("HEB 200", 78.1, 5696.0, 642.5, 2003.0)]
+    for k in known {
+        let .Some(s) = section(k.0) else { assert false; return }
+        assert near(s.a / 100.0, k.1, 0.003) && near(s.iy / 10000.0, k.2, 0.003) && near(s.w / 1000.0, k.3, 0.003) && near(s.iz / 10000.0, k.4, 0.003)
+    }
+    assert section("IPE 205") is .None && section("RC 100x100") is .None && section("steel") is .None && section("GL24h 140x320") is .Some(_)
+}
+
+test "beams with a known solution" {
+    // One span, uniform load: qL²/8 and 5qL⁴/384.
+    let .Some(a) = beam(6.0, [0.0, 6.0], [], 10.0) else { assert false; return }
+    assert near(a.reactions[0], 30.0, 0.000001) && near(worst_of(a.moment), 45.0, 0.000001) && near(worst_of(a.sag), 5.0 * 10.0 * 1296.0 / 384.0, 0.00001)
+    // Load in the middle: PL/4 and PL³/48.
+    let .Some(b) = beam(4.0, [0.0, 4.0], [Push { s: 2.0, p: 12.0 }], 0.0) else { assert false; return }
+    assert near(worst_of(b.moment), 12.0, 0.000001) && near(worst_of(b.sag), 12.0 * 64.0 / 48.0, 0.000001) && near(worst_of(b.shear), 6.0, 0.000001)
+    // Two equal spans: 3/8, 10/8, 3/8, qL²/8 over the support and qL⁴/184.6 in the span.
+    let .Some(c) = beam(10.0, [0.0, 5.0, 10.0], [], 8.0) else { assert false; return }
+    assert near(c.reactions[0], 15.0, 0.000001) && near(c.reactions[1], 50.0, 0.000001) && near(worst_of(c.moment), 25.0, 0.000001) && near(worst_of(c.sag), 8.0 * 625.0 / 184.6, 0.004)
+    // Three equal spans: 0.4 and 1.1.
+    let .Some(d) = beam(12.0, [0.0, 4.0, 8.0, 12.0], [], 5.0) else { assert false; return }
+    assert near(d.reactions[0], 8.0, 0.000001) && near(d.reactions[1], 22.0, 0.000001)
+    // Overhang with a load at its tip: the far support pulls down.
+    let .Some(e) = beam(5.0, [0.0, 4.0], [Push { s: 5.0, p: 8.0 }], 0.0) else { assert false; return }
+    assert near(e.reactions[0], -2.0, 0.000001) && near(e.reactions[1], 10.0, 0.000001) && near(worst_of(e.moment), 8.0, 0.000001)
+    assert beam(4.0, [2.0], [], 1.0) is .None
+}
+
+test "both ways of solving a beam agree, whatever the beam" (seed: u64, mut random: std.Tape) {
+    let length = 3.0 + random.pick(120).to_f64() / 10.0
+    let n = 2 + random.pick(4)
+    let supports: Vec<f64> = []
+    let over = random.pick(8).to_f64() / 10.0
+    for i in 0..n { supports.push(over + (length - over) * i.to_f64() / (n - 1).to_f64() * (if i > 0 && i + 1 < n { 0.85 + random.pick(20).to_f64() / 100.0 } else { 1.0 })) }
+    let loads: Vec<Push> = []
+    for _ in 0..random.pick(9) { loads.push(Push { s: length * random.pick(101).to_f64() / 100.0, p: random.pick(900).to_f64() / 10.0 }) }
+    let w = random.pick(300).to_f64() / 10.0
+    let .Some(a) = beam(length, supports, loads, w) else { assert false; return }
+    let .Some(b) = reactions_by_forces(length, supports, loads, w) else { assert false; return }
+    let total = w * length
+    for q in loads { total += q.p }
+    let sum = 0.0
+    for i in 0..n {
+        assert (a.reactions[i] - b[i]).abs() < 0.0001 * (total + 1.0)
+        sum += a.reactions[i]
+    }
+    assert (sum - total).abs() < 0.00001 * (total + 1.0)
+    // Nothing is left over at the far end.
+    assert a.moment[a.moment.len() - 1].abs() < 0.0001 * (total * length + 1.0)
+}
+
+/// A flat box of 10 × 6 m without openings, whose numbers can be done by hand.
+priv const BOX: str = r#"{"name":"box","plot":{"outline":[[0,0],[30,0],[30,30],[0,30]]},"site":{"x":10,"y":10},"start":[1,1],
+  "levels":[{"id":"g","z":0.2,"height":2.6,"outline":[[0,0,10,6]],"rooms":[{"id":"a","r":[0.3,0.3,9.7,5.7],"use":"living"}]}],
+  "structure":{"slab":4,"flat_roof":2,"snow":1,"facades":false,
+    "beams":[{"id":"b1","level":"g","a":[0.15,0],"b":[0.15,6],"section":"IPE 360"},{"id":"b2","level":"g","a":[5,0],"b":[5,6],"section":"IPE 360"},{"id":"b3","level":"g","a":[9.85,0],"b":[9.85,6],"section":"IPE 360"}],
+    "columns":[{"id":"c1","level":"g","at":[0.15,0],"section":"HEB 140"},{"id":"c2","level":"g","at":[0.15,6],"section":"HEB 140"},{"id":"c3","level":"g","at":[5,0],"section":"HEB 140"},{"id":"c4","level":"g","at":[5,6],"section":"HEB 140"},{"id":"c5","level":"g","at":[9.85,0],"section":"HEB 140"},{"id":"c6","level":"g","at":[9.85,6],"section":"HEB 140"}]}}"#
+
+priv fn load(text: str) -> (Compiled, Structure) fails { Invalid, std.json.Bad } {
+    let t = Workspace.open(std.json.decode<House>(text)?)?
+    let .Some(s) = t.house.structure else { fail Invalid { message: "no structure" } }
+    (t.c, s)
+}
+
+priv fn piece(r: StructureReport, id: str) -> Member fails { Invalid } {
+    for m in r.members { if m.id == id { return m.clone() } }
+    fail Invalid { message: "no piece $id" }
+}
+
+priv fn value(m: Member, name: str) -> f64 {
+    for k in m.checks { if k.name == name { return k.value } }
+    -1.0
+}
+
+test "a frame done by hand" {
+    let (c, s) = load(BOX)?
+    let t = trace(c, s, "")
+    assert t.broken.len() == 0 && t.slabs.len() == 1 && t.slabs[0].x && near(t.slabs[0].span, 4.85, 0.000001)
+    let r = structure_report(c, s, t)
+    // The exterior walls only weigh: 32 m around, 2.6 m high, 7 kN/m in 3 m.
+    let walls = 32.0 * 2.6 * 7.0 / 3.0
+    // 60 m² × (4 + 2 + 1), 18 m of IPE 360 and 6 × 2.95 m of HEB 140.
+    let steel = 18.0 * 0.5709 + 6.0 * 2.95 * 0.3372
+    assert near(r.balance.applied, 420.0 + steel + walls, 0.0005) && r.balance.ok
+    // The middle beam takes 4.85 m: 1.35 × (4 + 2) × 4.85 + 1.35 × 0.571 + 1.5 × 1 × 4.85 kN/m on 6 m.
+    let q = 1.35 * (6.0 * 4.85 + 0.5709) + 1.5 * 4.85
+    let b = piece(r, "b2")?
+    assert near(value(b, "bending"), q * 36.0 / 8.0, 0.002) && near(value(b, "shear"), q * 3.0, 0.03)
+    assert near(value(piece(r, "c3")?, "compression with buckling"), q * 3.0 + 1.35 * 2.95 * 0.3372, 0.002)
+    // After partitions, the finishes and snow: 5 q L⁴ / 384 EI.
+    assert near(value(b, "deflection that can crack partitions"), 5.0 * 3.0 * 4.85 * 1296.0 / 384.0 / (210000.0 * 16270.0 / 100000.0) * 1000.0, 0.005)
+    // The ground gets the same as the columns, at their place.
+    let pads: u64 = 0
+    for q in r.foundations { if q.kind == "pad" { pads += 1 } }
+    assert pads == 6
+}
+
+test "taking a column away is noticed" {
+    let (c, s) = load(BOX)?
+    let w = what_if(c, s, 1.0, "c3")
+    assert w.failing.len() > 0 && w.failing[0].contains("b2")
+    assert what_if(c, s, 1.0, "").failing.len() == 0
+}
+
+test "the reserve is where the first piece reaches its limit" {
+    let (c, s) = load(BOX)?
+    let r = structure_report(c, s, trace(c, s, ""))
+    assert r.reserve > 1.0
+    let worst: f64 = 0.0
+    for m in what_if(c, s, r.reserve, "").members { worst = worst.max(m.strength) }
+    assert near(worst, 1.0, 0.01)
+}
+
+test "the example house, with bearing walls, loses no load on the way" {
+    let t = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let s = Structure {}
+    let r = structure_report(t.c, s, trace(t.c, s, ""))
+    assert r.balance.ok && r.balance.error < 0.0000001 && r.balance.applied > 1000.0
+    // It is 8.5 m deep and has no inner support: the slab span is too long.
+    assert trace(t.c, s, "").slabs[0].span > 7.0
+}
+
+test "concrete against worked values" {
+    // 30 × 50, 150 kNm: mu = 150e6 / (300 · 450² · 16.67) = 0.1481, w = 0.1611, As = 834 mm².
+    let r = concrete_bending(150.0, 300.0, 500.0)
+    assert near(r.1, 834.0, 0.003) && near(r.0, 0.1481 / 0.2952, 0.002)
+    // Without axial load, a column section with 2 × 942 mm² takes about As · fyd · (d - d').
+    assert near(concrete_column(0.0, 300.0, 300.0, 1885.0), 942.5 * 434.8 * 200.0 / 1000000.0, 0.08)
+    // More steel, more moment; and too much axial load, none.
+    assert concrete_column(500.0, 300.0, 300.0, 2500.0) > concrete_column(500.0, 300.0, 300.0, 1000.0) && concrete_column(3000.0, 300.0, 300.0, 1000.0) == 0.0
+    // Table A19.7.4: 20 for 0.5% of steel and 14 for 1.5% with fck 30; with 25 they are a bit lower.
+    assert near(slenderness_limit(1.0, 675.0, 300.0, 450.0), 18.5, 0.02) && near(slenderness_limit(1.0, 2025.0, 300.0, 450.0), 13.5, 0.02)
+}
+
+test "buckling against the table of the rules" {
+    // DB SE-A, table 6.3: slenderness 1.0 gives 0.60 with curve b and 0.54 with curve c.
+    let .Some(h) = section("HEB 160") else { assert false; return }
+    let one = std.f64.PI * (h.e * h.iz / (h.a * 275.0)).sqrt() / 1000.0
+    assert near(steel_buckling(h, one, true), 0.54, 0.01)
+    let .Some(i) = section("IPE 300") else { assert false; return }
+    let two = std.f64.PI * (i.e * i.iz / (i.a * 275.0)).sqrt() / 1000.0
+    assert near(steel_buckling(i, two, true), 0.60, 0.01)
+}
+
+test "snow by altitude" {
+    assert near(ground_snow(Structure { altitude: 650.0, snow_zone: 4 }), 0.55, 0.000001) && ground_snow(Structure {}) == 1.0 && ground_snow(Structure { snow: .Some(0.6) }) == 0.6
+}
+
+test "a proposal that works, in the three materials" {
+    let t = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    for k in ["steel", "timber", "concrete"] {
+        let s = propose(t.c, Structure {}, k)?
+        let p = trace(t.c, s, "")
+        assert p.broken.len() == 0 && s.beams.len() > 0 && p.slabs[0].span <= 5.5
+        let r = structure_report(t.c, s, p)
+        assert r.balance.ok
+        for m in r.members { assert m.used <= 1.0 }
+        // No column in a doorway or a window.
+        for q in s.columns { for h in t.c.levels[0].openings { assert !h.r.touches(q.at[0], q.at[1]) } }
+    }
+}
+
+test "the structure through edits and findings" {
+    let t = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let h = t.house.clone()
+    h.structure = .Some(propose(t.c, Structure {}, "steel")?)
+    assert t.adopt(h)?.errors == 0
+    let codes: [(str, str); 5] = [
+        (r#"[{"op":"set","type":"beam","id":"beam5","data":{"section":"IPE 100"}}]"#, "structure_overload"),
+        (r#"[{"op":"remove","type":"beam","id":"beam5"}]"#, "structure_slab_span"),
+        (r#"[{"op":"remove","type":"beam","id":"beam2"}]"#, "structure_slab_span"),
+        (r#"[{"op":"set","type":"column","id":"extra","data":{"level":"house","at":[7.7,0.15],"section":"HEB 100"}}]"#, "structure_column_in_opening"),
+        (r#"[{"op":"set","type":"beam","id":"alone","data":{"level":"house","a":[2,2],"b":[2,4],"section":"IPE 200"}}]"#, "structure_no_support"),
+    ]
+    for q in codes {
+        let r = t.edit(std.json.decode<Vec<Change>>(q.0)?)?
+        let found = false
+        for f in r.introduced { if f.code == q.1 { found = true } }
+        assert "${q.1} $found" == "${q.1} true"
+        let _ = t.undo()?
+    }
+    let bad: Option<Summary> = try { .Some(t.edit(std.json.decode<Vec<Change>>(r#"[{"op":"set","type":"beam","id":"x","data":{"level":"house","a":[0,0],"b":[3,4],"section":"IPE 200"}}]"#)?)?) } catch { _ => .None }
+    assert bad is .None
+}

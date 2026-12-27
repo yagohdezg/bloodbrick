@@ -1,7 +1,7 @@
 /// What the window knows, and what each action does to it. No drawing, files or processes here.
 namespace bloodbrick_app
 
-@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot }
+@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame }
 @derive(Copy, Eq) pub enum Tab { Details, Problems, Price }
 @derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
 
@@ -46,6 +46,14 @@ pub enum Msg {
     Stop
     Keep
     Talk
+    /// Structure: see it over the plan, design it, change its sections, and test it.
+    Flat(bool)
+    Propose(u64)
+    Resize
+    Live(f64)
+    Piece(u64)
+    TakeAway
+    EndTest
     Quit
 }
 
@@ -84,6 +92,16 @@ pub struct State {
     pub ear: Ear = .Off
     /// The person was told that the voice needs a download.
     pub warned: bool = false
+    /// The structure is shown over the plan instead of in 3D.
+    pub flat: bool = false
+    /// Piece of the structure whose checks are shown, by its place in the list.
+    pub piece: Option<u64> = .None
+    /// Stress test: how much use and snow are multiplied, the piece taken away, and what happens.
+    pub live: f64 = 1.0
+    pub without: str = ""
+    pub trial: Option<bloodbrick.WhatIf> = .None
+    /// Grows with every test, to draw it again.
+    pub tests: u64 = 0
     /// Grows with every change to the house.
     pub rev: u64 = 0
     /// Version it had when it was opened.
@@ -95,6 +113,33 @@ pub struct State {
 /// Where the plan is drawn inside the area: its corner and size in points, and the scale from meters to points.
 @derive(Copy)
 pub struct Fit { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub s: bloodbrick.Scale }
+
+/// The image is a plan, not a 3D view.
+pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || (s.mode == .Frame && s.flat) }
+
+/// The pieces of the structure, as they are or as the test leaves them.
+pub fn State.members(s: State) -> Vec<bloodbrick.Member> {
+    if s.trial is .Some(t) { return t.members.clone() }
+    if s.ws.report.frame is .Some(f) { f.report.members.clone() } else { [] }
+}
+
+priv fn State.run_test(mut s: State) {
+    s.tests += 1
+    s.piece = .None
+    if s.live == 1.0 && s.without.is_empty() { s.trial = .None; return }
+    let t: Option<bloodbrick.WhatIf> = if s.ws.house.structure is .Some(q) { .Some(bloodbrick.what_if(s.ws.c, q, s.live, s.without)) } else { .None }
+    s.trial = t
+}
+
+priv fn State.reframe(mut s: State, material: str) {
+    let house = s.ws.house.clone()
+    let now = match house.structure { .Some(x) => x.clone(), .None => bloodbrick.Structure {} }
+    let r: Option<bloodbrick.Summary> = try {
+        house.structure = .Some(if material.is_empty() { bloodbrick.resize(s.ws.c, now) } else { bloodbrick.propose(s.ws.c, now, material)? })
+        .Some(s.ws.adopt(house)?)
+    } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) { s.changed(q, if material.is_empty() { "Sections adjusted" } else { "Structure designed in $material" }) }
+}
 
 pub fn State.fit(s: State) -> Fit {
     let g = if s.mode == .Plot { bloodbrick.plot_bounds(s.ws.house.plot).grow(1.6) } else { bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings) }
@@ -201,6 +246,10 @@ pub fn thousands(x: f64) -> str {
 pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     s.rev += 1
     s.dirty = true
+    s.live = 1.0
+    s.without = ""
+    s.trial = .None
+    s.piece = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.shape().len() == 0 { s.pick = .None }
     let t = what.clone()
@@ -220,6 +269,10 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.review = false
     s.rev += 1
     s.opened = s.rev
+    s.live = 1.0
+    s.without = ""
+    s.trial = .None
+    s.piece = .None
     s.say("", false)
 }
 
@@ -326,7 +379,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     s.tab = if s.pick is .Some(_) { .Details } else { s.tab }
                     s.grab = if s.pick is .Some(p) && p.kind != .Room { .Move } else { .None }
                 }
-            } else if s.mode != .Plot { s.grab = .Orbit }
+            } else if !s.is_flat() { s.grab = .Orbit }
         }
         .Drag { x, y } => {
             let p = Spot { x: x.to_f64(), y: y.to_f64() }
@@ -390,6 +443,26 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Keep => {
             s.review = false
             s.reply = ""
+        }
+        .Flat(x) => s.flat = x
+        .Propose(i) => s.reframe(match i { 0 => "steel", 1 => "timber", _ => "concrete" })
+        .Resize => s.reframe("")
+        .Live(d) => {
+            s.live = ((s.live + d) * 4.0).round().max(0.0).min(80.0) / 4.0
+            s.run_test()
+        }
+        .Piece(i) => s.piece = if s.piece == .Some(i) { .None } else { .Some(i) }
+        .TakeAway => if s.piece is .Some(i) {
+            let v = s.members()
+            if i < v.len() {
+                s.without = v[i].id.clone()
+                s.run_test()
+            }
+        }
+        .EndTest => {
+            s.live = 1.0
+            s.without = ""
+            s.run_test()
         }
         .Talk => s.job = .Some(if s.ear == .Off || s.ear == .Listen { .Talk } else { .Hush })
         .Quit => cmds.quit()

@@ -1,0 +1,410 @@
+/// Lays out beams and columns for a house, and chooses the smallest sections that work.
+/// Beams go where they shorten the slabs, better inside a partition. Columns go inside walls when they can, and never in a doorway.
+namespace bloodbrick
+
+/// Longest beam between columns, before looking for another one. Timber bends and shears sooner.
+priv fn reach(section: str) -> f64 { if section.starts_with("GL") || section.starts_with("C") { 4.2 } else { 6.0 } }
+
+priv fn beam_of(l: Line, level: str, section: str) -> Beam {
+    if l.x { Beam { level: level.clone(), a: [l.pos, l.lo], b: [l.pos, l.hi], section: section.clone() } } else { Beam { level: level.clone(), a: [l.lo, l.pos], b: [l.hi, l.pos], section: section.clone() } }
+}
+
+/// How bad it is to have a column at (x, y) of level `k`. Over 50, it cannot be.
+priv fn nuisance(c: Compiled, k: u64, x: f64, y: f64) -> f64 {
+    let n = c.levels[k]
+    for h in n.openings { if h.r.grow(0.12).touches(x, y) { return 100.0 } }
+    for o in c.house.obstacles { if o.r.grow(0.15).touches(x, y) && o.z0 < n.n.z + 0.3 { return 0.0 } }
+    let .Some(i) = room_at(n.n, x, y) else { return if in_any(n.footings, x, y) { 0.0 } else { 4.0 } }
+    let e = n.n.rooms[i]
+    if e.void || e.use == "stair" { return 60.0 }
+    for s in c.house.stairs { for f in s.flights { if f.r.grow(0.15).touches(x, y) { return 60.0 } } }
+    let bad: f64 = 3.0
+    if e.use == "hallway" { for r in e.r.rs { if r.touches(x, y) && r.width().min(r.depth()) < 1.7 { return 60.0 } } }
+    for r in e.r.rs { if x - r.x0 < 0.2 || r.x1 - x < 0.2 || y - r.y0 < 0.2 || r.y1 - y < 0.2 { bad = bad.min(1.0) } }
+    for h in n.openings {
+        if !is_passable(h.type) { continue }
+        let z = if h.horizontal { rect(h.r.x0, h.r.y0 - 0.9, h.r.x1, h.r.y1 + 0.9) } else { rect(h.r.x0 - 0.9, h.r.y0, h.r.x1 + 0.9, h.r.y1) }
+        if z.touches(x, y) { return 60.0 }
+    }
+    for m in n.n.furniture { if catalog(m.t) is .Some(f) && !f.loose && m.r().touches(x, y) { bad += 2.0 } }
+    if e.use == "porch" { bad = bad.min(0.5) }
+    bad
+}
+
+/// A beam of level `k` passes under (x, y): a column can start there.
+priv fn beam_under(c: Compiled, beams: [Beam], k: u64, x: f64, y: f64) -> bool {
+    for b in beams {
+        let l = beam_line(b)
+        if b.level == c.levels[k].n.id && l.off(x, y) < 0.06 && l.covers(l.along(x, y), 0.01) { return true }
+    }
+    false
+}
+
+/// The same, counting every level it has to cross on its way to the ground. Over a window, it can stop on the beam.
+priv fn nuisance_down(c: Compiled, beams: [Beam], k: u64, x: f64, y: f64) -> f64 {
+    let t = nuisance(c, k, x, y)
+    let z = c.levels[k].n.z
+    for _ in 0..c.levels.len() {
+        let .Some(j) = level_under(c, x, y, z) else { break }
+        let u = nuisance(c, j, x, y)
+        if u >= 50.0 && beam_under(c, beams, j, x, y) { return t + 2.0 }
+        t += u
+        z = c.levels[j].n.z
+    }
+    t
+}
+
+/// Another beam passes at the end of this one, across it: it can rest there without a column.
+priv fn held_by_beam(c: Compiled, beams: [Beam], k: u64, l: Line, end: f64) -> bool {
+    let at = l.spot(end)
+    for b in beams {
+        let q = beam_line(b)
+        if b.level == c.levels[k].n.id && q.x != l.x && q.off(at.0, at.1) < 0.2 && q.covers(q.along(at.0, at.1), -0.3) { return true }
+    }
+    false
+}
+
+/// Where the columns of a beam go. If the openings leave no room, the spans grow little by little.
+priv fn stand(c: Compiled, beams: [Beam], k: u64, l: Line, have: [Column], limit: f64) -> Vec<f64> {
+    for more in [1.0f64, 1.25, 1.5] { if stand_within(c, beams, k, l, have, limit * more, false) is .Some(v) { return v } }
+    stand_within(c, beams, k, l, have, limit, true) ?? [l.lo, l.hi]
+}
+
+/// The least trouble with no span over the limit. `anywhere` lets columns stand in openings, when there is no other way.
+priv fn stand_within(c: Compiled, beams: [Beam], k: u64, l: Line, have: [Column], limit: f64, anywhere: bool) -> Option<Vec<f64>> {
+    let n = ((l.hi - l.lo) / 0.1).ceil().max(1.0).to_u64()
+    let step = (l.hi - l.lo) / n.to_f64()
+    let never: f64 = 100000.0
+    let cost: Vec<f64> = []
+    let prev: Vec<u64> = []
+    let bare: Vec<bool> = []
+    for i in 0..=n {
+        let p = l.lo + step * i.to_f64()
+        let s = l.spot(p)
+        let here = nuisance_down(c, beams, k, s.0, s.1) + 0.6
+        if here < 50.0 {
+            for q in have {
+                if q.level == c.levels[k].n.id && l.off(q.at[0], q.at[1]) < 0.2 && (l.along(q.at[0], q.at[1]) - p).abs() < 0.06 { here = 0.0 } else if (q.at[0] - s.0).abs() + (q.at[1] - s.1).abs() < 0.06 { here = here.min(0.05) }
+            }
+        } else if !anywhere { here = never }
+        // An end on another beam needs no column, though a column is better if it is no trouble.
+        let rests = (i == 0 || i == n) && here > 2.0 && held_by_beam(c, beams, k, l, p)
+        if rests { here = 2.0 }
+        bare.push(rests)
+        // The first column can also stand a little inwards.
+        let best = if i == 0 { 0.0 } else { never }
+        let from = i
+        let tip = i.to_f64() * step
+        if i > 0 && tip <= 1.2 { best = tip * 8.0 }
+        for j in 0..i {
+            let gap = (i - j).to_f64() * step
+            if gap > limit + 0.001 || gap < 0.5 { continue }
+            // Uneven spans are a little worse.
+            let t = cost[j] + gap * gap / limit / 20.0
+            if t < best {
+                best = t
+                from = j
+            }
+        }
+        cost.push(best + here)
+        prev.push(from)
+    }
+    let end = n
+    for i in 0..=n { if (n - i).to_f64() * step <= 1.2 && cost[i] + (n - i).to_f64() * step * 8.0 < cost[end] + (n - end).to_f64() * step * 8.0 { end = i } }
+    if cost[end] >= never { return .None }
+    let v: Vec<f64> = []
+    let i = end
+    for _ in 0..=n {
+        if !bare[i] { v.push(l.lo + step * i.to_f64()) }
+        if prev[i] == i { break }
+        i = prev[i]
+    }
+    .Some(v)
+}
+
+/// The stretch of the level that a line at `pos` crosses, around `c`.
+priv fn chord(rs: [Rect], x: bool, pos: f64, c: f64) -> Option<(f64, f64)> {
+    let v: Vec<(f64, f64)> = []
+    for r in rs { if x { if pos >= r.x0 && pos <= r.x1 { v.push((r.y0, r.y1)) } } else { if pos >= r.y0 && pos <= r.y1 { v.push((r.x0, r.x1)) } } }
+    v.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let i: u64 = 0
+    while i < v.len() {
+        let a = v[i].0
+        let b = v[i].1
+        i += 1
+        while i < v.len() && v[i].0 < b + 0.01 {
+            b = b.max(v[i].1)
+            i += 1
+        }
+        if c >= a - 0.5 && c <= b + 0.5 { return .Some((a + 0.15, b - 0.15)) }
+    }
+    .None
+}
+
+/// Part of a line that runs inside walls, where the beam is hidden.
+priv fn hidden_share(n: BuiltLevel, l: Line) -> f64 {
+    let k: u64 = 0
+    let m = ((l.hi - l.lo) / 0.2).ceil().max(1.0).to_u64()
+    for i in 0..m {
+        let s = l.spot(l.lo + (l.hi - l.lo) * (i.to_f64() + 0.5) / m.to_f64())
+        if in_any(n.footings, s.0, s.1) && room_at(n.n, s.0, s.1) is .None { k += 1 }
+    }
+    k.to_f64() / m.to_f64()
+}
+
+/// Beams that let the ceiling of level `k` span one way, and how good the result is (less is better).
+priv fn lay(c: Compiled, s: Structure, k: u64, ds: [Deck], sups0: [Line], along_x: bool, below: [Beam], far: f64) -> (Vec<Line>, f64) {
+    let n = c.levels[k]
+    let out: Vec<Line> = []
+    let sups: Vec<Line> = []
+    for l in sups0 { sups.push(l) }
+    // The covered area without its eaves.
+    let base: Vec<Rect> = []
+    for d in ds { for r in subtract([d.r], n.footings) { if r.width() > 1.0 && r.depth() > 1.0 { base.push(r) } } }
+    for d in ds { for r in n.footings { if meet(d.r, r) is .Some(q) { base.push(q) } } }
+    let none: Vec<Load> = []
+    let before: f64 = 1000000.0
+    for _ in 0..12u64 {
+        let p = spread(ds, none, sups, along_x).1
+        if strain(p, s) <= 1.0 { break }
+        // The last beam did not help: this way does not work.
+        if out.len() > 3 && strain(p, s) >= before { return (out, 1000.0) }
+        before = strain(p, s)
+        let across = if along_x { p.at.0 } else { p.at.1 }
+        let c0 = if along_x { p.at.1 } else { p.at.0 }
+        // The strip that suffers most, and what holds it now.
+        // It may be out in the eave: the nearest strip under cover.
+        let found = chord(base, !along_x, c0, across)
+        for q in [0.2f64, 0.4, 0.7] {
+            for w in [q, -q] {
+                if found is .None && chord(base, !along_x, c0 + w, across) is .Some(z) {
+                    found = .Some(z)
+                    c0 += w
+                }
+            }
+        }
+        let .Some(ch) = found else { return (out, 1000.0) }
+        let held: Vec<f64> = []
+        for l in sups { if l.x == along_x && l.covers(c0, 0.0) && l.pos > ch.0 - 0.3 && l.pos < ch.1 + 0.3 { held.push(l.pos) } }
+        let xs = cuts(move held)
+        let lo = ch.0
+        let hi = ch.1
+        for x in xs { if x <= across + 0.001 { lo = lo.max(x) } }
+        for i in 0..xs.len() { if xs[xs.len() - 1 - i] >= across - 0.001 { hi = hi.min(xs[xs.len() - 1 - i]) } }
+        let left = xs.len() > 0 && xs[0] <= lo + 0.001
+        let right = xs.len() > 0 && xs[xs.len() - 1] >= hi - 0.001
+        // With one side in the air, the beam goes to that edge. Otherwise, somewhere in the middle.
+        let options: Vec<f64> = []
+        if !left { options.push(ch.0) } else if !right { options.push(ch.1) } else {
+            let m = ((hi - lo) / 0.05).ceil().to_u64()
+            for i in 0..m { options.push(lo + (hi - lo) * i.to_f64() / m.to_f64()) }
+            for e in n.n.rooms { for r in e.r.rs { options.push((if along_x { r.x0 } else { r.y0 }) - 0.05); options.push((if along_x { r.x1 } else { r.y1 }) + 0.05) } }
+        }
+        let best: Option<Line> = .None
+        let least: f64 = 1000000.0
+        for q in options {
+            if left && right && (q < lo + (hi - lo) * 0.2 || q > hi - (hi - lo) * 0.2) { continue }
+            let taken = false
+            for l in sups { if l.x == along_x && (l.pos - q).abs() < 0.3 && l.covers(c0, 0.3) { taken = true } }
+            if taken { continue }
+            let .Some(run) = chord(base, along_x, q, c0) else { continue }
+            let l = Line { x: along_x, pos: (q * 1000.0).round() / 1000.0, lo: run.0, hi: run.1, t: 0.0 }
+            let gap = (q - lo).max(hi - q)
+            let cost = (gap / s.max_span - 1.0).max(0.0) * 12.0 + gap / (hi - lo).max(0.1) * 1.5 + (1.0 - hidden_share(n, l)) * 3.0
+            for b in below { if beam_line(b).x == along_x && (beam_line(b).pos - q).abs() < 0.03 { cost -= 2.0 } }
+            for t in stand(c, below, k, l, [], far) {
+                let at = l.spot(t)
+                cost += nuisance_down(c, below, k, at.0, at.1).min(20.0)
+            }
+            if cost < least {
+                least = cost
+                best = .Some(l)
+            }
+        }
+        let .Some(l) = best else { return (out, 1000.0) }
+        out.push(l)
+        sups.push(l)
+    }
+    let worst = strain(spread(ds, none, sups, along_x).1, s)
+    let total: f64 = worst.max(1.0) * 20.0
+    for l in out {
+        total += (l.hi - l.lo) * 0.6 + (1.0 - hidden_share(n, l)) * 3.0
+        for t in stand(c, below, k, l, [], far) {
+            let at = l.spot(t)
+            total += nuisance_down(c, below, k, at.0, at.1).min(20.0)
+        }
+    }
+    (out, total)
+}
+
+/// Adds a column in level `k` and in every level under it.
+priv fn stand_column(c: Compiled, k: u64, x: f64, y: f64, section: str, beams: [Beam], mut v: Vec<Column>) {
+    let j = k
+    for _ in 0..=c.levels.len() {
+        let id = c.levels[j].n.id.clone()
+        let there = false
+        for q in v { if q.level == id && (q.at[0] - x).abs() < 0.24 && (q.at[1] - y).abs() < 0.24 { there = true } }
+        if !there { v.push(Column { level: id, at: [(x * 1000.0).round() / 1000.0, (y * 1000.0).round() / 1000.0], section: section.clone() }) }
+        let .Some(d) = level_under(c, x, y, c.levels[j].n.z) else { return }
+        if nuisance(c, d, x, y) >= 50.0 && beam_under(c, beams, d, x, y) { return }
+        j = d
+    }
+}
+
+/// Takes the end of a line to the center of the wall it meets there.
+priv fn meet_end(all: [Line], l: Line, end: f64) -> f64 {
+    for q in all { if q.x != l.x && (q.pos - end).abs() < 0.31 && q.covers(l.pos, 0.31) { return q.pos } }
+    end
+}
+
+/// A whole new layout in `steel`, `timber` or `concrete`. It is a frame: the exterior walls only hold themselves. Keeps the loads and the inner bearing walls.
+pub fn propose(c: Compiled, now: Structure, material: str) -> Structure fails { Invalid } {
+    let kinds = match material {
+        "steel" => ("IPE 240", "HEB 140"),
+        "timber" => ("GL24h 140x320", "GL24h 160x160"),
+        "concrete" => ("RC 300x400", "RC 300x300"),
+        _ => fail Invalid { message: "unknown material \"$material\": use steel, timber or concrete" },
+    }
+    let s = now.clone()
+    s.facades = false
+    // Timber beams go with light timber floors.
+    if material == "timber" && s.slab == 4.0 { s.slab = 1.0 } else if material != "timber" && s.slab == 1.0 { s.slab = 4.0 }
+    s.beams = []
+    s.columns = []
+    let order: Vec<u64> = []
+    for i in 0..c.levels.len() { order.push(i) }
+    order.sort_by { a, b => if c.levels[a].n.z < c.levels[b].n.z { Ordering.Less } else if c.levels[a].n.z > c.levels[b].n.z { Ordering.Greater } else { Ordering.Equal } }
+    for k in order {
+        let sups = bearing_lines(c, s, k)
+        let lines: Vec<Line> = []
+        // A frame has a beam along each exterior wall, which holds the edge of the slab and the wall above.
+        if !s.facades && decks(c, s, k).len() > 0 {
+            let around = facade_lines(c, s, k)
+            for l in around {
+                let q = Line { lo: meet_end(around, l, l.lo), hi: meet_end(around, l, l.hi), ..l }
+                if q.hi - q.lo < 0.5 { continue }
+                sups.push(q)
+                lines.push(q)
+            }
+        }
+        for part in parts_of(c, decks(c, s, k), k) {
+            if part.len() == 0 { continue }
+            let a = lay(c, s, k, part, sups, true, s.beams, reach(kinds.0))
+            let b = lay(c, s, k, part, sups, false, s.beams, reach(kinds.0))
+            let best = if a.1 <= b.1 { a.0 } else { b.0 }
+            for l in best {
+                sups.push(l)
+                lines.push(l)
+            }
+        }
+        // The inner beams choose their columns first, and the ones around use them.
+        for l in lines { s.beams.push(beam_of(l, c.levels[k].n.id, kinds.0)) }
+        for i in 0..lines.len() {
+            let l = lines[lines.len() - 1 - i]
+            for t in stand(c, s.beams, k, l, s.columns, reach(kinds.0)) {
+                let p = l.spot(t)
+                stand_column(c, k, p.0, p.1, kinds.1, s.beams, mut s.columns)
+            }
+        }
+    }
+    brace_openings(c, mut s, kinds.1)
+    number_structure(mut s)
+    resize(c, s)
+}
+
+/// Gives an id to the pieces without one.
+pub fn number_structure(mut s: Structure) {
+    let used: Vec<str> = []
+    for b in s.beams { used.push(b.id.clone()) }
+    for b in s.columns { used.push(b.id.clone()) }
+    for b in s.walls { used.push(b.id.clone()) }
+    for b in mut s.beams { if b.id.is_empty() { b.id = clear(mut used, "beam") } }
+    for b in mut s.columns { if b.id.is_empty() { b.id = clear(mut used, "column") } }
+    for b in mut s.walls { if b.id.is_empty() { b.id = clear(mut used, "bearing") } }
+}
+
+/// The smallest section of each piece's own kind that works. A heavier piece loads the ones below, so it repeats until nothing changes.
+pub fn resize(c: Compiled, now: Structure) -> Structure {
+    let s = now.clone()
+    for _ in 0..6u64 {
+        let t = trace(c, s, "")
+        let same = true
+        for b in t.beams {
+            if b.supports.len() < 2 { continue }
+            let names = family(b.section, false)
+            let pick = names[names.len() - 1].clone()
+            for q in names {
+                let p = b.clone()
+                p.section = q.clone()
+                if design_beam(p, "", Case {}) is .Some(r) && r.0.used <= 1.0 {
+                    pick = q.clone()
+                    break
+                }
+            }
+            for x in mut s.beams {
+                if x.id == b.id && x.section != pick {
+                    x.section = pick.clone()
+                    same = false
+                }
+            }
+        }
+        for b in t.columns {
+            let names = family(b.section, true)
+            let pick = names[names.len() - 1].clone()
+            for q in names {
+                let p = b.clone()
+                p.section = q.clone()
+                if design_column(p, "", Case {}) is .Some(m) && m.used <= 1.0 {
+                    pick = q.clone()
+                    break
+                }
+            }
+            for x in mut s.columns {
+                if x.id == b.id && x.section != pick {
+                    x.section = pick.clone()
+                    same = false
+                }
+            }
+        }
+        if same { break }
+    }
+    s
+}
+
+/// Puts columns beside the openings where the masonry cannot take the load that goes around them.
+priv fn brace_openings(c: Compiled, mut s: Structure, section: str) {
+    for _ in 0..24u64 {
+        let t = trace(c, s, "")
+        let worst: f64 = 1.0
+        let at: Option<(u64, f64, f64)> = .None
+        for w in t.walls {
+            let used = wall_use(s, w, Case {})
+            if used <= worst { continue }
+            // The closest side of an opening in the same wall.
+            let n = c.levels[w.level]
+            let near: f64 = 0.8
+            for h in n.openings {
+                let across = if h.horizontal { (h.r.cy() - w.y).abs() } else { (h.r.cx() - w.x).abs() }
+                if across > 0.2 { continue }
+                let ends: [f64; 2] = if h.horizontal { [h.r.x0 - 0.13, h.r.x1 + 0.13] } else { [h.r.y0 - 0.13, h.r.y1 + 0.13] }
+                for e in ends {
+                    let x = if h.horizontal { e } else { w.x }
+                    let y = if h.horizontal { w.y } else { e }
+                    let d = (x - w.x).abs() + (y - w.y).abs()
+                    if d < near && nuisance(c, w.level, x, y) < 50.0 && !column_near(c, s, w.level, x, y) {
+                        near = d
+                        worst = used
+                        at = .Some((w.level, x, y))
+                    }
+                }
+            }
+        }
+        let .Some(p) = at else { return }
+        stand_column(c, p.0, p.1, p.2, section, s.beams, mut s.columns)
+    }
+}
+
+priv fn column_near(c: Compiled, s: Structure, k: u64, x: f64, y: f64) -> bool {
+    for q in s.columns { if q.level == c.levels[k].n.id && (q.at[0] - x).abs() < 0.24 && (q.at[1] - y).abs() < 0.24 { return true } }
+    false
+}

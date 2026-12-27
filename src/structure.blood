@@ -1,0 +1,766 @@
+/// The structure of a house as it is written in JSON, and the path of every load from the roof to the ground.
+/// Meters and kN. Loads are kept in four groups because each has its own safety factor.
+namespace bloodbrick
+
+/// A straight beam under the ceiling of `level`, along x or y. `a` and `b` are its ends.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Beam { pub id: str = "", pub level: str, pub a: Vec<f64>, pub b: Vec<f64>, pub section: str }
+
+/// A column that goes from the floor to the ceiling of `level`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Column { pub id: str = "", pub level: str, pub at: Vec<f64>, pub section: str }
+
+/// An inner masonry wall that carries load, from the floor to the ceiling of `level`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BearingWall { pub id: str = "", pub level: str, pub a: Vec<f64>, pub b: Vec<f64>, pub thickness: f64 = 0.14 }
+
+/// Loads in kN/m² of floor or of roof seen from above. Defaults from DB SE-AE, annex C.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Structure {
+    pub beams: Vec<Beam> = []
+    pub columns: Vec<Column> = []
+    @std.Json(omit_empty)
+    pub walls: Vec<BearingWall> = []
+    /// Exterior walls carry load. If not, beams and columns must do it all.
+    pub facades: bool = true
+    /// Thickness of the leaf of the exterior wall that carries load.
+    pub leaf: f64 = 0.14
+    pub slab: f64 = 4.0
+    pub finish: f64 = 1.0
+    pub partitions: f64 = 1.0
+    pub roof: f64 = 2.0
+    pub flat_roof: f64 = 2.5
+    /// Longest span of the floor slabs.
+    pub max_span: f64 = 5.5
+    /// Snow on the ground. If missing, from the altitude and winter zone; without them, 1 kN/m².
+    @std.Json(omit_empty)
+    pub snow: Option<f64> = .None
+    pub altitude: f64 = 0.0
+    pub snow_zone: u64 = 0
+    /// What the ground can take, from the geotechnical study. Zero: not known yet.
+    pub soil: f64 = 0.0
+    /// Strength of the masonry, N/mm².
+    pub masonry: f64 = 4.0
+}
+
+/// Own weight of the structure, other permanent weight, use, and snow or roof maintenance.
+pub const CASES: [str; 4] = ["structure", "finishes", "use", "snow"]
+
+pub fn four(a: f64, b: f64, c: f64, d: f64) -> [f64; 4] { [a, b, c, d] }
+priv fn plus4(a: [f64; 4], b: [f64; 4], k: f64) -> [f64; 4] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k, a[3] + b[3] * k] }
+
+/// Snow on level ground by altitude, for the seven winter zones. DB SE-AE, table E.2.
+priv const SNOW_AT: [f64; 13] = [0.0, 200.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1200.0, 1400.0, 1600.0, 1800.0]
+priv const SNOW: [[f64; 7]; 13] = [
+    [0.3, 0.4, 0.2, 0.2, 0.2, 0.2, 0.2], [0.5, 0.5, 0.2, 0.2, 0.3, 0.2, 0.2], [0.6, 0.6, 0.2, 0.3, 0.4, 0.2, 0.2], [0.7, 0.7, 0.3, 0.4, 0.4, 0.3, 0.2],
+    [0.9, 0.9, 0.3, 0.5, 0.5, 0.4, 0.2], [1.0, 1.0, 0.4, 0.6, 0.6, 0.5, 0.2], [1.2, 1.1, 0.5, 0.8, 0.7, 0.7, 0.2], [1.4, 1.3, 0.6, 1.0, 0.8, 0.9, 0.2],
+    [1.7, 1.5, 0.7, 1.2, 0.9, 1.2, 0.2], [2.3, 2.0, 1.1, 1.9, 1.3, 2.0, 0.2], [3.2, 2.6, 1.7, 3.0, 1.8, 3.3, 0.2], [4.3, 3.5, 2.6, 4.6, 2.5, 5.5, 0.2],
+    [0.0, 4.6, 4.0, 0.0, 0.0, 9.3, 0.2],
+]
+
+pub fn ground_snow(s: Structure) -> f64 {
+    if s.snow is .Some(x) { return x }
+    if s.snow_zone < 1 || s.snow_zone > 7 { return 1.0 }
+    for i in 0..13u64 {
+        if s.altitude <= SNOW_AT[i] {
+            let hi = SNOW[i][s.snow_zone - 1]
+            if i == 0 { return hi }
+            let lo = SNOW[i - 1][s.snow_zone - 1]
+            return lo + (hi - lo) * (s.altitude - SNOW_AT[i - 1]) / (SNOW_AT[i] - SNOW_AT[i - 1])
+        }
+    }
+    1.0
+}
+
+/// A line that holds things up. `x`: it is at a given x and runs along y.
+@derive(Copy)
+pub struct Line { pub x: bool, pub pos: f64, pub lo: f64, pub hi: f64, pub t: f64 }
+
+pub fn Line.covers(l: Line, c: f64, slack: f64) -> bool { c > l.lo - slack && c < l.hi + slack }
+/// Distance across and position along of a point.
+pub fn Line.off(l: Line, x: f64, y: f64) -> f64 { ((if l.x { x } else { y }) - l.pos).abs() }
+pub fn Line.along(l: Line, x: f64, y: f64) -> f64 { if l.x { y } else { x } }
+pub fn Line.spot(l: Line, c: f64) -> (f64, f64) { if l.x { (l.pos, c) } else { (c, l.pos) } }
+
+/// A load on its way down.
+@derive(Copy)
+pub struct Load { pub x: f64, pub y: f64, pub v: [f64; 4], pub column: bool }
+
+/// A piece of slab or roof and what weighs on each square meter.
+@derive(Copy)
+pub struct Deck { pub r: Rect, pub v: [f64; 4] }
+
+@derive(Copy)
+pub struct Held { pub s: f64, pub v: [f64; 4] }
+
+pub struct BeamPath {
+    pub id: str
+    pub level: u64
+    pub line: Line
+    pub section: str
+    pub supports: Vec<f64>
+    pub loads: Vec<Held>
+}
+
+pub struct ColumnPath { pub id: str, pub level: u64, pub x: f64, pub y: f64, pub section: str, pub height: f64, pub n: [f64; 4] }
+
+/// Load on one meter of masonry wall, of which `solid` is not opening.
+pub struct WallPath { pub level: u64, pub x: f64, pub y: f64, pub t: f64, pub solid: f64, pub height: f64, pub n: [f64; 4] }
+
+/// The load over a door or window, which goes to its sides.
+pub struct LintelPath { pub id: str, pub level: u64, pub span: f64, pub loads: Vec<Held> }
+
+pub struct SlabPath { pub level: u64, pub x: bool, pub span: f64, pub cantilever: f64, pub at: (f64, f64), pub lost: f64, pub slip: (f64, f64) }
+
+pub struct Paths {
+    pub beams: Vec<BeamPath>
+    pub columns: Vec<ColumnPath>
+    pub walls: Vec<WallPath>
+    pub lintels: Vec<LintelPath>
+    pub slabs: Vec<SlabPath>
+    pub ground: Vec<Load>
+    /// Problems found on the way: code, level, id, x, y.
+    pub broken: Vec<(str, u64, str, f64, f64)>
+    /// Everything put on, measured from the areas, with its turning effect around both axes, and the same at the ground.
+    pub applied: [f64; 4]
+    pub turn: (f64, f64)
+    pub arrived: [f64; 4]
+    pub arrived_turn: (f64, f64)
+}
+
+pub fn meet(a: Rect, b: Rect) -> Option<Rect> {
+    let r = rect(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1))
+    if r.x1 - r.x0 > 0.0001 && r.y1 - r.y0 > 0.0001 { .Some(r) } else { .None }
+}
+
+priv fn pieces(a: [Rect], b: [Rect]) -> Vec<Rect> {
+    let v: Vec<Rect> = []
+    let none: Vec<Rect> = []
+    for p in subtract(a, none) { for q in subtract(b, none) { if meet(p, q) is .Some(r) { v.push(r) } } }
+    v
+}
+
+/// The level that a point at height `z` rests on, if any.
+pub fn level_under(c: Compiled, x: f64, y: f64, z: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let top = -UNBOUNDED
+    for i in 0..c.levels.len() {
+        let n = c.levels[i]
+        if n.n.z < z - 0.8 && n.n.z > top && in_any(n.footings, x, y) {
+            top = n.n.z
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Everything the ceiling of level `k` carries: the floors above it and its own roof.
+pub fn decks(c: Compiled, s: Structure, k: u64) -> Vec<Deck> {
+    let v: Vec<Deck> = []
+    let n = c.levels[k]
+    let covered: Vec<Rect> = []
+    for i in 0..c.levels.len() {
+        let u = c.levels[i]
+        let gap = u.n.z - n.n.z - n.n.height
+        if i == k || gap < -0.3 || gap > 1.0 { continue }
+        let stairs: Vec<Rect> = []
+        for e in u.n.rooms { if e.void || e.use == "stair" { for r in e.r.rs { stairs.push(r) } } }
+        for r in u.footings { covered.push(r) }
+        let mine: Vec<Rect> = pieces(u.footings, n.footings)
+        // The part of the floor above that sticks out is held by this level too, if there is room to walk under it.
+        // Closer to the ground it has its own foundations, even on a slope.
+        for r in subtract(u.footings, n.footings) {
+            if level_under(c, r.cx(), r.cy(), u.n.z) is .None && u.n.z - c.ground_at_house(r.cx(), r.cy()) > 2.0 { mine.push(r) }
+        }
+        for r in subtract(mine, stairs) { v.push(Deck { r, v: four(s.slab, s.finish + s.partitions, 2.0, 0.0) }) }
+        for r in pieces(mine, stairs) { v.push(Deck { r, v: four(s.slab, s.finish + s.partitions, 3.0, 0.0) }) }
+    }
+    let snow = ground_snow(s)
+    let planes: Vec<Rect> = []
+    for f in n.n.roof_planes {
+        if f.hidden { continue }
+        // Planes that overlap count once.
+        for r in subtract(subtract([f.r], planes), covered) {
+            let deg = (f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt().atan() * 180.0 / std.f64.PI
+            let shape = if deg <= 30.0 { 1.0 } else { ((60.0 - deg) / 30.0).max(0.0) }
+            let upkeep = if deg <= 20.0 { 1.0 } else { ((40.0 - deg) / 20.0).max(0.0) }
+            v.push(Deck { r, v: four(s.slab, s.roof, 0.0, (snow * shape).max(upkeep)) })
+        }
+        planes.push(f.r)
+    }
+    for r in subtract(subtract(n.footings, planes), covered) { v.push(Deck { r, v: four(s.slab, s.flat_roof, 0.0, snow.max(1.0)) }) }
+    v
+}
+
+/// Center lines of the exterior walls of level `k`, whether they carry load or not.
+pub fn facade_lines(c: Compiled, s: Structure, k: u64) -> Vec<Line> {
+    let v: Vec<Line> = []
+    for e in closed_edges(c.levels[k]) {
+        let l = if e.nx != 0.0 { Line { x: true, pos: e.x0 - e.nx * 0.15, lo: e.y0.min(e.y1), hi: e.y0.max(e.y1), t: s.leaf } } else { Line { x: false, pos: e.y0 - e.ny * 0.15, lo: e.x0.min(e.x1), hi: e.x0.max(e.x1), t: s.leaf } }
+        let joined = false
+        for i in 0..v.len() {
+            if v[i].x == l.x && (v[i].pos - l.pos).abs() < 0.001 && l.lo < v[i].hi + 0.001 && l.hi > v[i].lo - 0.001 {
+                v[i] = Line { lo: v[i].lo.min(l.lo), hi: v[i].hi.max(l.hi), ..v[i] }
+                joined = true
+                break
+            }
+        }
+        if !joined { v.push(l) }
+    }
+    v
+}
+
+/// Lines of masonry that carry load in level `k`.
+pub fn bearing_lines(c: Compiled, s: Structure, k: u64) -> Vec<Line> {
+    let n = c.levels[k]
+    let v: Vec<Line> = if s.facades { facade_lines(c, s, k) } else { [] }
+    for w in s.walls {
+        if w.level != n.n.id { continue }
+        let x = (w.a[0] - w.b[0]).abs() < 0.001
+        v.push(if x { Line { x, pos: w.a[0], lo: w.a[1].min(w.b[1]), hi: w.a[1].max(w.b[1]), t: w.thickness } } else { Line { x, pos: w.a[1], lo: w.a[0].min(w.b[0]), hi: w.a[0].max(w.b[0]), t: w.thickness } })
+    }
+    v
+}
+
+pub fn beam_line(b: Beam) -> Line {
+    let x = (b.a[0] - b.b[0]).abs() < 0.001
+    if x { Line { x, pos: b.a[0], lo: b.a[1].min(b.b[1]), hi: b.a[1].max(b.b[1]), t: 0.0 } } else { Line { x, pos: b.a[1], lo: b.a[0].min(b.b[0]), hi: b.a[0].max(b.b[0]), t: 0.0 } }
+}
+
+/// What a strip of slab leaves on support `sup` at `c` along it.
+@derive(Copy)
+pub struct Hit { sup: u64, c: f64, v: [f64; 4] }
+
+/// Splits a load at `p` between the supports at either side, by levers. Outside them, the slab works as a cantilever.
+priv fn lever(sups: [(f64, u64)], p: f64) -> [(u64, f64); 2] {
+    let n = sups.len()
+    if n == 1 { return [(sups[0].1, 1.0), (sups[0].1, 0.0)] }
+    let i: u64 = 0
+    while i + 2 < n && p > sups[i + 1].0 { i += 1 }
+    let t = (p - sups[i].0) / (sups[i + 1].0 - sups[i].0)
+    [(sups[i].1, 1.0 - t), (sups[i + 1].1, t)]
+}
+
+priv fn near_any(v: [(f64, u64)], p: f64) -> bool {
+    for q in v { if (q.0 - p).abs() < 0.2 { return true } }
+    false
+}
+
+/// The strip at `c` lies over a wall or beam that runs along it at `at`: there it does not span, it rests.
+priv fn rests_along(sups: [Line], along_x: bool, c: f64, at: f64) -> bool {
+    for l in sups { if l.x != along_x && (l.pos - c).abs() < 0.201 && l.covers(at, 0.0) { return true } }
+    false
+}
+
+/// Spreads the ceiling of a level over its supports, with the slab spanning along x or along y.
+pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<Hit>, SlabPath) {
+    let hits: Vec<Hit> = []
+    let path = SlabPath { level: 0, x: along_x, span: 0.0, cantilever: 0.0, at: (0.0, 0.0), lost: 0.0, slip: (0.0, 0.0) }
+    // The worst place so far, comparing spans, cantilevers and slabs in the air.
+    let worst: f64 = 0.0
+    let marks: Vec<f64> = []
+    for d in ds {
+        marks.push(if along_x { d.r.y0 } else { d.r.x0 })
+        marks.push(if along_x { d.r.y1 } else { d.r.x1 })
+    }
+    for l in sups { if l.x == along_x { marks.push(l.lo); marks.push(l.hi) } }
+    let edges = cuts(move marks)
+    let lines: Vec<f64> = []
+    for i in 1..edges.len() {
+        let n = ((edges[i] - edges[i - 1]) / 0.25).ceil().max(1.0).to_u64()
+        for j in 0..n { lines.push(edges[i - 1] + (edges[i] - edges[i - 1]) * j.to_f64() / n.to_f64()) }
+    }
+    if edges.len() > 0 { lines.push(edges[edges.len() - 1]) }
+    for i in 1..lines.len() {
+        let c = (lines[i - 1] + lines[i]) / 2.0
+        let wide = lines[i] - lines[i - 1]
+        // Pieces of deck this strip crosses, joined where they touch.
+        let parts: Vec<(f64, f64, [f64; 4])> = []
+        for d in ds {
+            let r = d.r
+            if along_x && c > r.y0 && c < r.y1 { parts.push((r.x0, r.x1, d.v)) }
+            if !along_x && c > r.x0 && c < r.x1 { parts.push((r.y0, r.y1, d.v)) }
+        }
+        parts.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+        let k: u64 = 0
+        while k < parts.len() {
+            let a = parts[k].0
+            let b = parts[k].1
+            let e = k + 1
+            while e < parts.len() && parts[e].0 < b + 0.05 {
+                b = b.max(parts[e].1)
+                e += 1
+            }
+            let here: Vec<(f64, u64)> = []
+            for j in 0..sups.len() {
+                let l = sups[j]
+                if l.x != along_x || !l.covers(c, 0.16) || l.pos < a - 0.21 || l.pos > b + 0.21 { continue }
+                if !near_any(here, l.pos) { here.push((l.pos, j)) }
+            }
+            here.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } }
+            let mid = (a + b) / 2.0
+            let spot = if along_x { (mid, c) } else { (c, mid) }
+            // An edge strip with nothing across it, such as an eave, hangs from the wall or beam that runs along it,
+            // or from the ends of the ones that stop just short of it.
+            let on: f64 = c
+            let hangs = here.len() == 1 && (here[0].0 - a).max(b - here[0].0) > 0.8
+            if here.len() == 0 || hangs {
+                let beside: f64 = 100.0
+                for l in sups { if l.x != along_x && l.covers(mid, 0.8) { beside = beside.min((l.pos - c).abs()) } }
+                if beside > 0.8 || hangs {
+                    for j in 0..sups.len() {
+                        let l = sups[j]
+                        if l.x == along_x && l.covers(c, 0.8) && l.pos > a - 0.21 && l.pos < b + 0.21 && !near_any(here, l.pos) { here.push((l.pos, j)) }
+                    }
+                    here.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } }
+                }
+            }
+            if here.len() == 0 {
+                for q in k..e {
+                    let bits = ((parts[q].1 - parts[q].0) / 0.25).ceil().max(1.0).to_u64()
+                    let bit = (parts[q].1 - parts[q].0) / bits.to_f64()
+                    for t in 0..bits {
+                        let at = parts[q].0 + (t.to_f64() + 0.5) * bit
+                        let beside: Vec<(f64, u64)> = []
+                        let reach: f64 = 100.0
+                        for j in 0..sups.len() {
+                            if sups[j].x == along_x || !sups[j].covers(at, 0.8) { continue }
+                            beside.push((sups[j].pos, j))
+                            reach = reach.min((sups[j].pos - c).abs())
+                        }
+                        if beside.len() == 0 {
+                            if b - a > path.lost {
+                                path.lost = b - a
+                                path.at = spot
+                                worst = 1000.0
+                            }
+                            continue
+                        }
+                        path.cantilever = path.cantilever.max(reach)
+                        if reach / 0.43 > worst {
+                            worst = reach / 0.43
+                            path.at = if along_x { (at, c) } else { (c, at) }
+                        }
+                        beside.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } }
+                        for t in lever(beside, c) {
+                            if t.1 == 0.0 { continue }
+                            // Past the end of the wall, the load goes to its end.
+                            let shift = (at.max(sups[t.0].lo).min(sups[t.0].hi) - at) * wide * bit * t.1 * (parts[q].2[0] + parts[q].2[1] + parts[q].2[2] + parts[q].2[3])
+                            path.slip = if along_x { (path.slip.0 + shift, path.slip.1) } else { (path.slip.0, path.slip.1 + shift) }
+                            hits.push(Hit { sup: t.0, c: at.max(sups[t.0].lo).min(sups[t.0].hi), v: plus4(four(0.0, 0.0, 0.0, 0.0), parts[q].2, wide * bit * t.1) })
+                        }
+                    }
+                }
+                k = e
+                continue
+            }
+            for j in 1..here.len() {
+                let l = here[j].0 - here[j - 1].0
+                let m = (here[j].0 + here[j - 1].0) / 2.0
+                if rests_along(sups, along_x, c, m) { continue }
+                path.span = path.span.max(l)
+                if l > worst {
+                    worst = l
+                    path.at = if along_x { (m, c) } else { (c, m) }
+                }
+            }
+            let left = if rests_along(sups, along_x, c, (a + here[0].0) / 2.0) { 0.0 } else { here[0].0 - a }
+            let last = here[here.len() - 1].0
+            let right = if rests_along(sups, along_x, c, (last + b) / 2.0) { 0.0 } else { b - last }
+            path.cantilever = path.cantilever.max(left).max(right)
+            if here.len() == 1 && left.max(right) > 0.8 && left.max(right) > path.lost {
+                path.lost = left.max(right)
+                path.at = spot
+                worst = 1000.0
+            }
+            if left.max(right) / 0.43 > worst {
+                worst = left.max(right) / 0.43
+                let m = if left > right { (a + here[0].0) / 2.0 } else { (last + b) / 2.0 }
+                path.at = if along_x { (m, c) } else { (c, m) }
+            }
+            for t in here { on = on.max(sups[t.1].lo - 0.16).min(sups[t.1].hi + 0.16) }
+            let got: Vec<[f64; 4]> = Vec.filled(sups.len(), four(0.0, 0.0, 0.0, 0.0))
+            for q in k..e {
+                let stops: Vec<f64> = [parts[q].0, parts[q].1]
+                for t in here { if t.0 > parts[q].0 && t.0 < parts[q].1 { stops.push(t.0) } }
+                let xs = cuts(move stops)
+                for j in 1..xs.len() {
+                    let share = lever(here, (xs[j] + xs[j - 1]) / 2.0)
+                    for t in share { got[t.0] = plus4(got[t.0], parts[q].2, wide * (xs[j] - xs[j - 1]) * t.1) }
+                }
+            }
+            for p in on_slab {
+                let pc = if along_x { p.y } else { p.x }
+                let ps = if along_x { p.x } else { p.y }
+                if pc >= lines[i - 1] && pc < lines[i] && ps >= a - 0.05 && ps <= b + 0.05 {
+                    for t in lever(here, ps) { if t.1 != 0.0 { hits.push(Hit { sup: t.0, c: pc, v: plus4(four(0.0, 0.0, 0.0, 0.0), p.v, t.1) }) } }
+                }
+            }
+            for t in here {
+                let g = got[t.1]
+                if g[0] != 0.0 || g[1] != 0.0 || g[2] != 0.0 || g[3] != 0.0 { 
+                    let all = (g[0] + g[1] + g[2] + g[3]) * (on - c)
+                    path.slip = if along_x { (path.slip.0, path.slip.1 + all) } else { (path.slip.0 + all, path.slip.1) }
+                    hits.push(Hit { sup: t.1, c: on, v: g })
+                }
+            }
+            k = e
+        }
+    }
+    (hits, path)
+}
+
+/// How far a way of spanning is from working: 1 is just right, 10 if something has no support.
+pub fn strain(p: SlabPath, s: Structure) -> f64 { if p.lost > 0.0 { 10.0 + p.lost } else { (p.span / s.max_span).max(p.cantilever / (0.43 * s.max_span)) } }
+
+/// Rooms of a level that are open, and roofs that go well past the walls: their slabs can work the other way from the house.
+pub fn open_part(c: Compiled, ds: [Deck], k: u64) -> Vec<Rect> {
+    let n = c.levels[k]
+    let porch: Vec<Rect> = []
+    for e in n.n.rooms { if e.use == "porch" { for r in e.r.rs { porch.push(r) } } }
+    let closed = subtract(n.footings, porch)
+    let v: Vec<Rect> = porch.clone()
+    for d in ds { for r in subtract([d.r], n.footings) { if r.width() > 1.0 && r.depth() > 1.0 { v.push(r) } } }
+    // With their eaves.
+    let wide: Vec<Rect> = []
+    for r in v { wide.push(r.grow(0.65)) }
+    subtract(wide, closed)
+}
+
+/// The ceiling of a level in its two parts, closed and open.
+pub fn parts_of(c: Compiled, ds: [Deck], k: u64) -> [Vec<Deck>; 2] {
+    let open = open_part(c, ds, k)
+    let a: Vec<Deck> = []
+    let b: Vec<Deck> = []
+    for d in ds {
+        for r in subtract([d.r], open) { a.push(Deck { r, v: d.v }) }
+        for r in pieces([d.r], open) { b.push(Deck { r, v: d.v }) }
+    }
+    [a, b]
+}
+
+/// Follows all the loads down. `without` is a beam or column that is taken away, to see what happens.
+pub fn trace(c: Compiled, s: Structure, without: str) -> Paths {
+    let out = Paths {
+        beams: [], columns: [], walls: [], lintels: [], slabs: [], ground: [], broken: [],
+        applied: four(0.0, 0.0, 0.0, 0.0), turn: (0.0, 0.0), arrived: four(0.0, 0.0, 0.0, 0.0), arrived_turn: (0.0, 0.0),
+    }
+    let order: Vec<u64> = []
+    for i in 0..c.levels.len() { order.push(i) }
+    order.sort_by { a, b => if c.levels[a].n.z > c.levels[b].n.z { Ordering.Less } else if c.levels[a].n.z < c.levels[b].n.z { Ordering.Greater } else { Ordering.Equal } }
+    let coming: Vec<Vec<Load>> = []
+    for _ in 0..c.levels.len() { coming.push([]) }
+    for k in order { floor_path(c, s, k, without, mut coming, mut out) }
+    for g in out.ground {
+        out.arrived = plus4(out.arrived, g.v, 1.0)
+        let t = g.v[0] + g.v[1] + g.v[2] + g.v[3]
+        out.arrived_turn = (out.arrived_turn.0 + t * g.x, out.arrived_turn.1 + t * g.y)
+    }
+    out
+}
+
+priv fn put(mut out: Paths, x: f64, y: f64, v: [f64; 4]) {
+    out.applied = plus4(out.applied, v, 1.0)
+    let t = v[0] + v[1] + v[2] + v[3]
+    out.turn = (out.turn.0 + t * x, out.turn.1 + t * y)
+}
+
+/// A piece sits up to a few centimeters away from the load it takes: that small turn is counted, not lost.
+priv fn slide(mut out: Paths, v: [f64; 4], dx: f64, dy: f64) {
+    let t = v[0] + v[1] + v[2] + v[3]
+    out.turn = (out.turn.0 + t * dx, out.turn.1 + t * dy)
+}
+
+/// Sends a load to the level below, or to the ground.
+priv fn drop_down(c: Compiled, l: Load, z: f64, mut coming: Vec<Vec<Load>>, mut out: Paths) {
+    if level_under(c, l.x, l.y, z) is .Some(j) { coming[j].push(l) } else { out.ground.push(l) }
+}
+
+priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: Vec<Vec<Load>>, mut out: Paths) {
+    let n = c.levels[k]
+    let ds = decks(c, s, k)
+    for d in ds { put(mut out, d.r.cx(), d.r.cy(), plus4(four(0.0, 0.0, 0.0, 0.0), d.v, d.r.area())) }
+    let walls = bearing_lines(c, s, k)
+    let bs: Vec<BeamPath> = []
+    for b in s.beams { if b.level == n.n.id && b.id != without { bs.push(BeamPath { id: b.id.clone(), level: k, line: beam_line(b), section: b.section.clone(), supports: [], loads: [] }) } }
+    let cs: Vec<ColumnPath> = []
+    for q in s.columns { if q.level == n.n.id && q.id != without { cs.push(ColumnPath { id: q.id.clone(), level: k, x: q.at[0], y: q.at[1], section: q.section.clone(), height: n.n.height, n: four(0.0, 0.0, 0.0, 0.0) }) } }
+    let on_wall: Vec<(u64, f64, [f64; 4])> = []
+
+    // What comes from above lands on a column, a beam, a wall or, if there is nothing else, the slab.
+    let on_slab: Vec<Load> = []
+    for l in coming[k] {
+        let done = false
+        for i in 0..cs.len() {
+            if !done && (cs[i].x - l.x).abs() < 0.25 && (cs[i].y - l.y).abs() < 0.25 && (l.column || (cs[i].x - l.x).abs() + (cs[i].y - l.y).abs() < 0.05) {
+                cs[i].n = plus4(cs[i].n, l.v, 1.0)
+                slide(mut out, l.v, cs[i].x - l.x, cs[i].y - l.y)
+                done = true
+            }
+        }
+        for i in 0..bs.len() {
+            let q = bs[i].line
+            if !done && q.off(l.x, l.y) < 0.21 && q.covers(q.along(l.x, l.y), 0.01) {
+                bs[i].loads.push(Held { s: (q.along(l.x, l.y) - q.lo).max(0.0).min(q.hi - q.lo), v: l.v })
+                let on = q.spot(q.along(l.x, l.y).max(q.lo).min(q.hi))
+                slide(mut out, l.v, on.0 - l.x, on.1 - l.y)
+                done = true
+            }
+        }
+        for i in 0..walls.len() {
+            let q = walls[i]
+            if !done && q.off(l.x, l.y) < 0.21 && q.covers(q.along(l.x, l.y), 0.01) {
+                on_wall.push((i, q.along(l.x, l.y), l.v))
+                let on = q.spot(q.along(l.x, l.y))
+                slide(mut out, l.v, on.0 - l.x, on.1 - l.y)
+                done = true
+            }
+        }
+        if !done {
+            on_slab.push(l)
+            if l.column { out.broken.push(("column_on_slab", k, "", l.x, l.y)) }
+        }
+    }
+
+    // The slab. It spans the way that works best.
+    let sups: Vec<Line> = walls.clone()
+    for b in bs { sups.push(b.line) }
+    for part in parts_of(c, ds, k) {
+        if part.len() == 0 { continue }
+        let here: Vec<Load> = []
+        for l in on_slab { for d in part { if l.x >= d.r.x0 && l.x < d.r.x1 && l.y >= d.r.y0 && l.y < d.r.y1 { here.push(l); break } } }
+        let a = spread(part, here, sups, true)
+        let b = spread(part, here, sups, false)
+        let best = if strain(a.1, s) <= strain(b.1, s) { a } else { b }
+        let p = best.1
+        p.level = k
+        out.turn = (out.turn.0 + p.slip.0, out.turn.1 + p.slip.1)
+        out.slabs.push(p)
+        for h in best.0 {
+            if h.sup < walls.len() { on_wall.push((h.sup, h.c, h.v)) } else {
+                let i = h.sup - walls.len()
+                // Strips over the thickness of the wall at its end go to the end of the beam.
+                let q = bs[i].line
+                let at = h.c.max(q.lo).min(q.hi)
+                bs[i].loads.push(Held { s: at - q.lo, v: h.v })
+                slide(mut out, h.v, if q.x { 0.0 } else { at - h.c }, if q.x { at - h.c } else { 0.0 })
+            }
+        }
+    }
+
+    solve_beams(k, walls, mut bs, mut cs, mut on_wall, mut out)
+
+    // The walls: their weight, their openings and how much each half meter carries.
+    let height = n.n.height + SLAB
+    for i in 0..walls.len() {
+        let w = walls[i]
+        // Outer leaf, insulation and inner lining are carried too: 2.33 kN/m² of facade, 7 kN/m in 3 m. Inner walls, perforated brick.
+        let weigh = if i < walls.len() - own_walls(s, n.n.id) { 7.0 / 3.0 } else { w.t * 15.0 + 0.3 }
+        let steps = ((w.hi - w.lo) / 0.25).ceil().max(1.0).to_u64()
+        let step = (w.hi - w.lo) / steps.to_f64()
+        for j in 0..steps {
+            let q = w.lo + (j.to_f64() + 0.5) * step
+            let solid = height
+            for h in n.openings { if over(w, h, q) { solid = (n.n.z + n.n.height - h.z1).max(0.0) + SLAB } }
+            let v = four(0.0, weigh * solid * step, 0.0, 0.0)
+            let spot = w.spot(q)
+            put(mut out, spot.0, spot.1, v)
+            on_wall.push((i, q, v))
+        }
+    }
+    // Exterior walls that carry nothing still weigh, on the beams or the ground below them.
+    if !s.facades {
+        for w in facade_lines(c, s, k) {
+            let steps = ((w.hi - w.lo) / 0.25).ceil().max(1.0).to_u64()
+            let step = (w.hi - w.lo) / steps.to_f64()
+            for j in 0..steps {
+                let q = w.lo + (j.to_f64() + 0.5) * step
+                let solid = n.n.height
+                for h in n.openings { if over(w, h, q) { solid = (h.z0 - n.n.z + n.n.z + n.n.height - h.z1).max(0.0) } }
+                let spot = w.spot(q)
+                let v = four(0.0, 7.0 / 3.0 * solid * step, 0.0, 0.0)
+                put(mut out, spot.0, spot.1, v)
+                drop_down(c, Load { x: spot.0, y: spot.1, v, column: false }, n.n.z, mut coming, mut out)
+            }
+        }
+    }
+    let above: Vec<LintelPath> = []
+    for h in n.openings { above.push(LintelPath { id: h.id.clone(), level: k, span: h.width + 0.1, loads: [] }) }
+    let bins: Vec<(u64, i64, [f64; 4])> = []
+    for p in on_wall {
+        let w = walls[p.0]
+        let parts: Vec<(f64, [f64; 4])> = [(p.1, p.2)]
+        let i: u64 = 0
+        while i < parts.len() && i < 32 {
+            let q = parts[i]
+            i += 1
+            let hit = false
+            for j in 0..n.openings.len() {
+                let h = n.openings[j]
+                if hit || !over(w, h, q.0) { continue }
+                hit = true
+                let lo = (if h.horizontal { h.r.x0 } else { h.r.y0 }) - 0.05
+                let hi = (if h.horizontal { h.r.x1 } else { h.r.y1 }) + 0.05
+                above[j].loads.push(Held { s: q.0 - lo, v: q.1 })
+                let t = (q.0 - lo) / (hi - lo)
+                parts.push((lo, plus4(four(0.0, 0.0, 0.0, 0.0), q.1, 1.0 - t)))
+                parts.push((hi, plus4(four(0.0, 0.0, 0.0, 0.0), q.1, t)))
+            }
+            if hit { continue }
+            let spot = w.spot(q.0)
+            // A column inside the wall takes what falls on it, such as the end of a lintel.
+            let taken = false
+            for j in 0..cs.len() {
+                if !taken && w.off(cs[j].x, cs[j].y) < 0.21 && (w.along(cs[j].x, cs[j].y) - q.0).abs() < 0.26 {
+                    cs[j].n = plus4(cs[j].n, q.1, 1.0)
+                    slide(mut out, q.1, cs[j].x - spot.0, cs[j].y - spot.1)
+                    taken = true
+                }
+            }
+            if taken { continue }
+            drop_down(c, Load { x: spot.0, y: spot.1, v: q.1, column: false }, n.n.z, mut coming, mut out)
+            let b = (q.0 - w.lo).floor().to_i64()
+            let found = false
+            for m in 0..bins.len() {
+                if bins[m].0 == p.0 && bins[m].1 == b {
+                    bins[m] = (p.0, b, plus4(bins[m].2, q.1, 1.0))
+                    found = true
+                    break
+                }
+            }
+            if !found { bins.push((p.0, b, q.1)) }
+        }
+    }
+    for m in bins {
+        let w = walls[m.0]
+        let from = w.lo + m.1.to_f64()
+        let to = (from + 1.0).min(w.hi)
+        let solid = 0.0
+        for i in 0..50u64 {
+            let q = from + (to - from) * (i.to_f64() + 0.5) / 50.0
+            let hole = false
+            for h in n.openings { if over(w, h, q) { hole = true } }
+            if !hole { solid += (to - from) / 50.0 }
+        }
+        let spot = w.spot((from + to) / 2.0)
+        out.walls.push(WallPath { level: k, x: spot.0, y: spot.1, t: w.t, solid: solid.max(0.05), height: n.n.height, n: m.2 })
+    }
+    for l in above { if l.loads.len() > 0 { out.lintels.push(l.clone()) } }
+
+    for q in cs {
+        let g = if section(q.section) is .Some(x) { x.g * height } else { 0.0 }
+        let v = plus4(q.n, four(g, 0.0, 0.0, 0.0), 1.0)
+        put(mut out, q.x, q.y, four(g, 0.0, 0.0, 0.0))
+        drop_down(c, Load { x: q.x, y: q.y, v, column: true }, n.n.z, mut coming, mut out)
+        let e = q.clone()
+        e.n = v
+        out.columns.push(e)
+    }
+    for b in bs { out.beams.push(b.clone()) }
+}
+
+priv fn own_walls(s: Structure, level: str) -> u64 {
+    let k: u64 = 0
+    for w in s.walls { if w.level == level { k += 1 } }
+    k
+}
+
+/// The wall has the opening `h` at position `q`.
+priv fn over(w: Line, h: BuiltOpening, q: f64) -> bool {
+    if h.horizontal == w.x { return false }
+    if h.horizontal { (h.r.cy() - w.pos).abs() < 0.2 && q > h.r.x0 && q < h.r.x1 } else { (h.r.cx() - w.pos).abs() < 0.2 && q > h.r.y0 && q < h.r.y1 }
+}
+
+/// What holds a beam at `s`: a column (0), a wall (1) or another beam (2), and where along that wall or beam.
+@derive(Copy)
+priv struct Rest { s: f64, kind: u8, id: u64, c: f64 }
+
+/// Finds what holds each beam and passes its reactions on. Beams resting on other beams go first.
+priv fn solve_beams(k: u64, walls: [Line], mut bs: Vec<BeamPath>, mut cs: Vec<ColumnPath>, mut on_wall: Vec<(u64, f64, [f64; 4])>, mut out: Paths) {
+    // For each support of each beam: its place, and the column, wall or beam that gives it.
+    let rests: Vec<Vec<Rest>> = []
+    for i in 0..bs.len() {
+        let l = bs[i].line
+        let v: Vec<Rest> = []
+        for j in 0..cs.len() {
+            let q = l.along(cs[j].x, cs[j].y)
+            let twice = false
+            for r in v { if (r.s - q.max(l.lo).min(l.hi)).abs() < 0.05 { twice = true } }
+            if !twice && l.off(cs[j].x, cs[j].y) < 0.21 && l.covers(q, 0.21) { v.push(Rest { s: q.max(l.lo).min(l.hi), kind: 0, id: j, c: 0.0 }) }
+        }
+        for j in 0..walls.len() {
+            let w = walls[j]
+            // A wall that crosses the beam. One that runs under it holds it at both ends of the part they share.
+            if w.x != l.x {
+                if l.covers(w.pos, 0.21) && w.covers(l.pos, 0.01) { rest(mut v, w.pos.max(l.lo).min(l.hi), 1, j, l.pos) }
+            } else if (w.pos - l.pos).abs() < 0.21 && w.lo < l.hi && w.hi > l.lo {
+                rest(mut v, w.lo.max(l.lo), 1, j, w.lo.max(l.lo))
+                rest(mut v, w.hi.min(l.hi), 1, j, w.hi.min(l.hi))
+            }
+        }
+        let ends: [f64; 2] = [l.lo, l.hi]
+        for e in ends {
+            for j in 0..bs.len() {
+                let g = bs[j].line
+                if j != i && g.x != l.x && (g.pos - e).abs() < 0.21 && g.covers(l.pos, -0.05) { rest(mut v, e, 2, j, l.pos) }
+            }
+        }
+        v.sort_by { a, b => if a.s < b.s { Ordering.Less } else if a.s > b.s { Ordering.Greater } else { Ordering.Equal } }
+        rests.push(v)
+    }
+    let solved: Vec<bool> = Vec.filled(bs.len(), false)
+    for _ in 0..(bs.len() + 1) {
+        for i in 0..bs.len() {
+            if solved[i] { continue }
+            let ready = true
+            for j in 0..bs.len() { if j != i && !solved[j] { for r in rests[j] { if r.kind == 2 && r.id == i { ready = false } } } }
+            if !ready { continue }
+            solved[i] = true
+            pass_on(k, i, walls, rests[i], mut bs, mut cs, mut on_wall, mut out)
+        }
+    }
+    // Beams that hold each other up in a ring hold nothing.
+    for i in 0..bs.len() { if !solved[i] { out.broken.push(("beam_in_a_ring", k, bs[i].id.clone(), bs[i].line.spot(bs[i].line.lo).0, bs[i].line.spot(bs[i].line.lo).1)) } }
+}
+
+priv fn rest(mut v: Vec<Rest>, s: f64, kind: u8, id: u64, c: f64) {
+    // Next to a column, the column takes it.
+    for q in v { if (q.s - s).abs() < (if q.kind == 0 { 0.8 } else { 0.3 }) { return } }
+    v.push(Rest { s, kind, id, c })
+}
+
+priv fn pass_on(k: u64, i: u64, walls: [Line], rests: [Rest], mut bs: Vec<BeamPath>, mut cs: Vec<ColumnPath>, mut on_wall: Vec<(u64, f64, [f64; 4])>, mut out: Paths) {
+    let l = bs[i].line
+    let length = l.hi - l.lo
+    let g = if section(bs[i].section) is .Some(x) { x.g } else { 0.0 }
+    let mid = l.spot((l.lo + l.hi) / 2.0)
+    put(mut out, mid.0, mid.1, four(g * length, 0.0, 0.0, 0.0))
+    for r in rests { bs[i].supports.push(r.s - l.lo) }
+    if rests.len() < 2 {
+        out.broken.push(("beam_without_support", k, bs[i].id.clone(), mid.0, mid.1))
+        return
+    }
+    let give: Vec<[f64; 4]> = Vec.filled(rests.len(), four(0.0, 0.0, 0.0, 0.0))
+    for q in 0..4u64 {
+        let ps: Vec<Push> = []
+        for h in bs[i].loads { if h.v[q] != 0.0 { ps.push(Push { s: h.s, p: h.v[q] }) } }
+        let w = if q == 0 { g } else { 0.0 }
+        if ps.len() == 0 && w == 0.0 { continue }
+        if beam(length, bs[i].supports, ps, w) is .Some(x) { for j in 0..rests.len() { give[j][q] = x.reactions[j] } }
+    }
+    for j in 0..rests.len() {
+        let r = rests[j]
+        let on = l.spot(r.s)
+        let real = match r.kind { 0 => (cs[r.id].x, cs[r.id].y), 1 => walls[r.id].spot(r.c), _ => bs[r.id].line.spot(r.c) }
+        slide(mut out, give[j], real.0 - on.0, real.1 - on.1)
+        match r.kind {
+            0 => cs[r.id].n = plus4(cs[r.id].n, give[j], 1.0),
+            1 => on_wall.push((r.id, r.c, give[j])),
+            _ => bs[r.id].loads.push(Held { s: r.c - bs[r.id].line.lo, v: give[j] }),
+        }
+    }
+}

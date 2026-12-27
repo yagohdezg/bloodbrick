@@ -1,0 +1,148 @@
+/// The structure of the open house: its findings, and how it looks in the plan and in 3D.
+namespace bloodbrick
+
+pub struct Skeleton { pub report: StructureReport, pub paths: Paths }
+
+pub fn frame_of(c: Compiled) -> Option<Skeleton> {
+    let .Some(s) = c.house.structure else { return .None }
+    let paths = trace(c, s, "")
+    let report = structure_report(c, s, paths)
+    .Some(Skeleton { report, paths })
+}
+
+/// What is wrong with the structure, in the same form as the other checks.
+pub fn frame_findings(c: Compiled, f: Skeleton) -> Vec<Finding> {
+    let v: Vec<Finding> = []
+    let .Some(s) = c.house.structure else { return v }
+    if !f.report.balance.ok { v.push(finding("structure_balance", "", [], "The weight that reaches the ground is not the weight of the house (${dec(f.report.balance.error * 100.0)}% off). Do not trust the structure until this is solved.", "Look for slabs or beams with too little support: the loads get lost there.", .None, 0.0, 0.0)) }
+    for b in f.paths.broken {
+        let level = c.levels[b.1].n.id
+        match b.0 {
+            "column_on_slab" => v.push(finding("structure_no_support", level, [], "A column stands on a slab, with nothing under it, in ${dec(b.3)}, ${dec(b.4)}.", "Put a column or a beam under it in level $level.", .None, b.3, b.4)),
+            "beam_in_a_ring" => v.push(finding("structure_no_support", level, [b.2.clone()], "Beam ${b.2} rests on beams that rest on it.", "Give one of them a column.", .None, b.3, b.4)),
+            _ => v.push(finding("structure_no_support", level, [b.2.clone()], "Beam ${b.2} has fewer than two supports.", "Put columns at its ends, or make it reach a beam or a bearing wall.", .None, b.3, b.4)),
+        }
+    }
+    for p in f.paths.slabs {
+        let level = c.levels[p.level].n.id
+        if p.lost > 0.0 { v.push(finding("structure_slab_support", level, [], "Part of the slab over $level is in the air: ${dec(p.lost)} m without enough support.", "Add a beam at that edge, or use `structure` with `propose`.", .Some((p.lost, 0.0)), p.at.0, p.at.1)) } else {
+            if p.span > s.max_span + 0.001 { v.push(finding("structure_slab_span", level, [], "The slab over $level spans ${dec(p.span)} m.", "Add a beam in between, or raise `max_span` if the slab is designed for it.", .Some((p.span, s.max_span)), p.at.0, p.at.1)) }
+            if p.cantilever > 0.43 * s.max_span + 0.001 { v.push(finding("structure_slab_cantilever", level, [], "The slab over $level sticks out ${dec(p.cantilever)} m without support.", "Add a beam at its edge.", .Some((p.cantilever, 0.43 * s.max_span)), p.at.0, p.at.1)) }
+        }
+    }
+    for m in f.report.members {
+        if m.used <= 1.0 { continue }
+        let fix = match m.kind {
+            "wall" => "Put columns beside the openings, make the wall thicker with `leaf`, or use a frame with `facades: false`.",
+            "lintel" => "Make the opening narrower or put a column beside it.",
+            _ => "Choose a bigger section, or use `structure` with `resize`. If none works, shorten the span with a column.",
+        }
+        v.push(finding("structure_overload", m.level, [m.id.clone()], "The ${m.kind} ${m.id} (${m.section}) works at ${(m.used * 100.0).round().to_i64()}% of its capacity: ${m.governs}.", fix, .Some((m.used, 1.0)), m.at[0], m.at[1]))
+    }
+    for q in s.columns {
+        let .Some(k) = c.level(q.level) else { continue }
+        for h in c.levels[k].openings {
+            if h.r.touches(q.at[0], q.at[1]) { v.push(finding("structure_column_in_opening", q.level, [q.id.clone(), h.id.clone()], "Column ${q.id} is in the middle of ${h.id}.", "Move the column or the opening.", .None, q.at[0], q.at[1])) }
+        }
+    }
+    for p in f.paths.beams {
+        // The part that hangs under a 30 cm slab, where people walk.
+        let .Some(sec) = section(p.section) else { continue }
+        let n = c.levels[p.level]
+        let free = n.n.height - (sec.h / 1000.0 - 0.3).max(0.0)
+        if free >= 2.2 { continue }
+        let mid = p.line.spot((p.line.lo + p.line.hi) / 2.0)
+        if room_at(n.n, mid.0, mid.1) is .Some(_) {
+            let h = finding("structure_low_beam", n.n.id, [p.id.clone()], "Only ${dec(free)} m are left under beam ${p.id}.", "Use a shallower section, such as HEB, or hide it in a wall.", .Some((free, 2.2)), mid.0, mid.1)
+            h.severity = "warning"
+            v.push(h)
+        }
+    }
+    v
+}
+
+priv fn finding(code: str, level: str, move ids: Vec<str>, message: str, fix: str, sizes: Option<(f64, f64)>, x: f64, y: f64) -> Finding {
+    let h = Finding { code: code.clone(), severity: "error", level: level.clone(), ids, message: message.clone(), fix: fix.clone() }
+    if sizes is .Some(q) {
+        h.measured = .Some((q.0 * 100.0).round() / 100.0)
+        h.limit = .Some((q.1 * 100.0).round() / 100.0)
+    }
+    if !level.is_empty() { h.at = [(x * 100.0).round() / 100.0, (y * 100.0).round() / 100.0] }
+    h
+}
+
+/// What a column takes up on the floor.
+pub fn column_rect(q: Column) -> Rect {
+    let s = section(q.section)
+    let w = match s { .Some(x) => x.b / 2000.0, .None => 0.1 }
+    let d = match s { .Some(x) => x.h / 2000.0, .None => 0.1 }
+    rect(q.at[0] - w, q.at[1] - d, q.at[0] + w, q.at[1] + d)
+}
+
+/// Green up to 80%, amber up to the limit, red over it.
+pub fn effort(used: f64) -> Material { if used > 1.0 { .Over } else if used > 0.8 { .Tight } else { .Good } }
+
+pub fn used_by(f: [Member], kind: str, id: str) -> f64 {
+    for m in f { if m.kind == kind && m.id == id { return m.used } }
+    0.0
+}
+
+/// The structure alone: beams and columns by how hard they work, with the slabs, walls and footings behind.
+/// `members` can come from a stress test, and `without` is a piece that is not drawn.
+pub fn frame_mesh(c: Compiled, f: Skeleton, members: [Member], without: str) -> Vec<Tri> {
+    let t: Vec<Tri> = []
+    let .Some(s) = c.house.structure else { return t }
+    let none: Vec<Rect> = []
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        let top = n.n.z + n.n.height
+        for r in subtract(n.footings, none) { box(mut t, r, n.n.z - 0.3, n.n.z - 0.02, .Ghost) }
+        for l in bearing_lines(c, s, k) { box(mut t, if l.x { rect(l.pos - l.t / 2.0, l.lo, l.pos + l.t / 2.0, l.hi) } else { rect(l.lo, l.pos - l.t / 2.0, l.hi, l.pos + l.t / 2.0) }, n.n.z, top, .Ghost) }
+        for b in s.beams {
+            if b.level != n.n.id || b.id == without { continue }
+            let .Some(sec) = section(b.section) else { continue }
+            let l = beam_line(b)
+            let w = sec.b / 2000.0
+            box(mut t, if l.x { rect(l.pos - w, l.lo, l.pos + w, l.hi) } else { rect(l.lo, l.pos - w, l.hi, l.pos + w) }, top - (sec.h / 1000.0 - 0.3).max(0.0), top - (sec.h / 1000.0 - 0.3).max(0.0) + sec.h / 1000.0, effort(used_by(members, "beam", b.id)))
+        }
+        for q in s.columns { if q.level == n.n.id && q.id != without { box(mut t, column_rect(q), n.n.z - 0.3, top, effort(used_by(members, "column", q.id))) } }
+    }
+    for q in f.report.foundations {
+        if q.kind != "pad" { continue }
+        let z = lowest(c, q.x, q.y) - 0.35
+        box(mut t, rect(q.x - q.size / 2.0, q.y - q.size / 2.0, q.x + q.size / 2.0, q.y + q.size / 2.0), z - 0.4, z, .Stone)
+    }
+    t
+}
+
+priv fn lowest(c: Compiled, x: f64, y: f64) -> f64 {
+    let z = UNBOUNDED
+    for n in c.levels { if in_any(n.footings, x, y) { z = z.min(n.n.z) } }
+    if z == UNBOUNDED { c.levels[0].n.z } else { z }
+}
+
+/// The beams over a level and its columns, drawn on the plan with their sections.
+pub fn draw_frame(mut l: Canvas, e: Scale, c: Compiled, k: u64, members: [Member], u: f64) {
+    let .Some(s) = c.house.structure else { return }
+    let level = c.levels[k].n.id
+    for b in s.beams {
+        if b.level != level { continue }
+        let q = beam_line(b)
+        let w = match section(b.section) { .Some(x) => x.b / 1000.0, .None => 0.1 }
+        let r = if q.x { rect(q.pos - w / 2.0, q.lo, q.pos + w / 2.0, q.hi) } else { rect(q.lo, q.pos - w / 2.0, q.hi, q.pos + w / 2.0) }
+        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), effort(used_by(members, "beam", b.id)).color(), 0.85)
+    }
+    for q in s.columns {
+        if q.level != level { continue }
+        let r = column_rect(q)
+        l.fill_rect(e.px(r.x0) - u * 2.0, e.py(r.y1) - u * 2.0, e.px(r.x1) + u * 2.0, e.py(r.y0) + u * 2.0, v3(255.0, 255.0, 255.0), 1.0)
+        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), effort(used_by(members, "column", q.id)).color(), 1.0)
+    }
+    for b in s.beams {
+        if b.level != level { continue }
+        let q = beam_line(b)
+        let mid = q.spot(q.lo + (q.hi - q.lo) * 0.36)
+        label(mut l, e.px(mid.0), e.py(mid.1), u * 1.1, "${b.id} ${b.section}", v3(30.0, 34.0, 40.0))
+    }
+    for q in s.columns { if q.level == level { label(mut l, e.px(q.at[0]), e.py(q.at[1]) + u * 14.0, u * 0.9, "${q.id} ${q.section}", v3(30.0, 34.0, 40.0)) } }
+}
