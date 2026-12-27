@@ -1,7 +1,7 @@
 /// What the window knows, and what each action does to it. No drawing, files or processes here.
 namespace bloodbrick_app
 
-@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground }
+@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices }
 /// What the ground view shows.
 @derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
 @derive(Copy, Eq) pub enum Tab { Details, Problems, Price }
@@ -60,7 +60,32 @@ pub enum Msg {
     Chart(Chart)
     Soil(str)
     Survey(u64)
+    /// Prices: edit the price table, import and export CSV, and pick materials.
+    AddPrice
+    RemovePrice(str)
+    EditPriceField { id: str, field: str, value: str }
+    PreviewCsvFile(str)
+    ToggleCsvReplace(bool)
+    ConfirmCsvImport
+    CancelCsvImport
+    ExportCsv
+    Menu(str)
+    SetRoomMaterial { id: str, field: str, value: str }
+    SetOpeningMaterial { id: str, value: str }
+    SetMaterial { id: str, field: str, value: str }
+    SetSelectedMaterial { field: str, value: str }
     Quit
+}
+
+/// A transient edit string that is not valid yet, kept so the user's typing is not lost.
+pub struct Draft { pub id: str, pub field: str, pub value: str }
+
+/// The CSV import preview dialog.
+pub struct CsvPreviewModal {
+    pub file: str
+    pub text: str
+    pub replace: bool
+    pub preview: bloodbrick.PriceCsvPreview
 }
 
 /// A point in the area, in points of the screen.
@@ -74,6 +99,16 @@ pub struct State {
     pub files: Vec<str> = []
     /// Files in the folder that can hold a land survey.
     pub surveys: Vec<str> = []
+    /// CSV files in the folder that can hold prices.
+    pub csv_files: Vec<str> = []
+    /// CSV import preview dialog, when open.
+    pub csv_preview: Option<CsvPreviewModal> = .None
+    /// Date used for stale quote warnings. `.None` keeps tests deterministic.
+    pub today: Option<std.time.Date> = .None
+    /// Invalid in-progress edits, as (price id, field, text).
+    pub drafts: Vec<Draft> = []
+    /// Which dropdown menu is open.
+    pub menu: str = ""
     pub chart: Chart = .Natural
     pub choosing: bool = false
     pub dirty: bool = false
@@ -124,7 +159,47 @@ pub struct State {
 pub struct Fit { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub s: bloodbrick.Scale }
 
 /// The image is a plan, not a 3D view.
-pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || (s.mode == .Frame && s.flat) }
+pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Prices || (s.mode == .Frame && s.flat) }
+
+/// Recomputes findings when the state's date differs from the one the workspace was opened with.
+pub fn State.sync_today(mut s: State) {
+    let same = match (s.ws.today, s.today) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => std.time.days_from_civil(a) == std.time.days_from_civil(b),
+        _ => false,
+    }
+    if same { return }
+    s.ws.today = s.today
+    let c = bloodbrick.compile(s.ws.house)
+    let m = bloodbrick.measure(c)
+    let r = bloodbrick.check_on(c, m, s.today)
+    s.ws.c = c
+    s.ws.measures = m
+    s.ws.report = r
+}
+
+/// The draft text of one price field, if the user left it mid-edit.
+pub fn State.draft_of(s: State, id: str, field: str) -> Option<str> {
+    for d in s.drafts { if d.id == id && d.field == field { return .Some(d.value.clone()) } }
+    .None
+}
+
+priv fn drop_draft(mut s: State, id: str, field: str) {
+    let kept: Vec<Draft> = []
+    for d in s.drafts { if !(d.id == id && d.field == field) { kept.push(d.clone()) } }
+    s.drafts = kept
+}
+
+priv fn put_draft(mut s: State, id: str, field: str, value: str) {
+    drop_draft(mut s, id, field)
+    s.drafts.push(Draft { id: id.clone(), field: field.clone(), value: value.clone() })
+}
+
+priv fn drop_drafts(mut s: State, id: str) {
+    let kept: Vec<Draft> = []
+    for d in s.drafts { if d.id != id { kept.push(d.clone()) } }
+    s.drafts = kept
+}
 
 /// The pieces of the structure, as they are or as the test leaves them.
 pub fn State.members(s: State) -> Vec<bloodbrick.Member> {
@@ -305,6 +380,9 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.without = ""
     s.trial = .None
     s.piece = .None
+    s.csv_preview = .None
+    s.drafts = []
+    s.menu = ""
     s.say("", false)
 }
 
@@ -330,6 +408,7 @@ pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) {
     if s.asked != s.rev { s.say("You changed the house while the agent was working, so its version was not used. Ask again.", true); return }
     let h: Option<bloodbrick.House> = try std.json.decode<bloodbrick.House>(text)
     let .Some(new) = h else { s.say("The agent left a house that cannot be read.", true); return }
+    s.sync_today()
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(new)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     if r is .Some(q) {
         s.changed(q, "The agent changed the house")
@@ -339,6 +418,7 @@ pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) {
 }
 
 pub fn State.apply(mut s: State, changes: [bloodbrick.Change], what: str) {
+    s.ws.today = s.today
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.edit(changes)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     if r is .Some(q) {
         s.review = false
@@ -380,9 +460,308 @@ priv fn State.set(mut s: State, data: str, what: str) {
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+priv fn price_index(house: bloodbrick.House, id: str) -> Option<u64> {
+    for i in 0..house.budget.price_table.len() { if house.budget.price_table[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn parse_amount(text: str) -> Option<f64> {
+    let t = text.trim().replace("€", "").trim()
+    if t.is_empty() { return .None }
+    let b: [u8] = t
+    let last = b[b.len() - 1]
+    if last == '.' || last == ',' || last == '-' || last == '+' { return .None }
+    let clean = if t.contains(",") && !t.contains(".") { t.replace(",", ".") } else { t.replace(",", "") }
+    let out: Option<f64> = try { .Some(std.num.parse_f64(clean)?) } catch { _ => .None }
+    out
+}
+
+priv fn parse_flag(text: str) -> Option<bool> {
+    let t = bloodbrick.ascii_lower(text.trim())
+    match t {
+        "true" | "1" | "yes" | "on" | "y" => .Some(true),
+        "false" | "0" | "no" | "off" | "n" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn edit_price_field(mut s: State, id: str, field: str, value: str) {
+    let .Some(i) = price_index(s.ws.house, id) else { s.say("There is no price \"$id\".", true); return }
+    let old = s.ws.house.budget.price_table[i].clone()
+    let e = old.clone()
+    match field {
+        "material" => {
+            let v = value.trim()
+            if v.is_empty() { put_draft(mut s, id, field, value); return }
+            e.material = v.clone()
+            if old.material != v {
+                // Keep the default unit if the old one matched the old material.
+                if bloodbrick.expected_price_unit(s.ws.house, v) is .Some(u) && e.unit.is_empty() { e.unit = u }
+            }
+        }
+        "label" => e.label = value.clone(),
+        "unit" => {
+            let v = value.trim()
+            if v.is_empty() { put_draft(mut s, id, field, value); return }
+            e.unit = v.clone()
+        }
+        "price" => match parse_amount(value) {
+            .Some(v) => if v >= 0.0 { e.price = v } else { put_draft(mut s, id, field, value); return },
+            .None => { put_draft(mut s, id, field, value); return }
+        },
+        "covers" => {
+            let v = bloodbrick.ascii_lower(value.trim())
+            if v == "installed" || v == "material" { e.covers = v } else { put_draft(mut s, id, field, value); return }
+        }
+        "vat_pct" | "vat_percent" => match parse_amount(value.trim().replace("%", "")) {
+            .Some(v) => if v >= 0.0 && v <= 100.0 { e.vat_rate = v / 100.0 } else { put_draft(mut s, id, field, value); return },
+            .None => { put_draft(mut s, id, field, value); return }
+        },
+        "vat" | "vat_rate" => {
+            let raw = value.trim()
+            let pct = raw.ends_with("%")
+            match parse_amount(raw.replace("%", "")) {
+                .Some(v) => {
+                    let rate = if pct || v > 1.0 { v / 100.0 } else { v }
+                    if rate >= 0.0 && rate <= 1.0 { e.vat_rate = rate } else { put_draft(mut s, id, field, value); return }
+                }
+                .None => { put_draft(mut s, id, field, value); return }
+            }
+        }
+        "includes_vat" => match parse_flag(value) {
+            .Some(v) => e.includes_vat = v,
+            .None => { put_draft(mut s, id, field, value); return }
+        },
+        "supplier" => e.supplier = value.clone(),
+        "date" => {
+            let v = value.trim()
+            if v.is_empty() || bloodbrick.valid_date_text(v) { e.date = v.clone() } else { put_draft(mut s, id, field, value); return }
+        }
+        "source" => {
+            let v = bloodbrick.ascii_lower(value.trim())
+            if v == "ours" || v == "reference" { e.source = v } else { put_draft(mut s, id, field, value); return }
+        }
+        "active" => match parse_flag(value) {
+            .Some(v) => e.active = v,
+            .None => { put_draft(mut s, id, field, value); return }
+        },
+        "waste" => {
+            if value.trim().is_empty() { put_draft(mut s, id, field, value); return }
+            match parse_amount(value) {
+                .Some(v) => if v >= 0.0 { e.waste = .Some(v) } else { put_draft(mut s, id, field, value); return },
+                .None => { put_draft(mut s, id, field, value); return }
+            }
+        }
+        "pack_size" => {
+            if value.trim().is_empty() { put_draft(mut s, id, field, value); return }
+            match parse_amount(value) {
+                .Some(v) => if v > 0.0 { e.pack_size = .Some(v) } else { put_draft(mut s, id, field, value); return },
+                .None => { put_draft(mut s, id, field, value); return }
+            }
+        }
+        _ => return,
+    }
+    let data = std.json.encode(e)
+    s.ws.today = s.today
+    let r: Option<bloodbrick.Summary> = try {
+        .Some(s.ws.edit([bloodbrick.Change { op: "set".clone(), type: "price".clone(), id: id.clone(), data }])?)
+    } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    match r {
+        .Some(q) => {
+            drop_draft(mut s, id, field)
+            s.review = false
+            s.changed(q, "Updated price")
+        }
+        .None => put_draft(mut s, id, field, value),
+    }
+}
+
+priv fn add_price(mut s: State) {
+    let e = bloodbrick.PriceEntry { material: "porcelain_tile", unit: "m²", price: 0.0, covers: "material" }
+    let data = std.json.encode(e)
+    s.ws.today = s.today
+    s.apply([bloodbrick.Change { op: "set".clone(), type: "price".clone(), data }], "Added a price")
+}
+
+priv fn remove_price(mut s: State, id: str) {
+    s.ws.today = s.today
+    let before = s.ws.house.budget.price_table.len()
+    s.apply([bloodbrick.Change { op: "remove".clone(), type: "price".clone(), id: id.clone() }], "Removed price")
+    if s.ws.house.budget.price_table.len() < before { drop_drafts(mut s, id) }
+}
+
+priv fn slug(name: str) -> str {
+    let base = ""
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let k = b[i]
+        if (k >= 'a' && k <= 'z') || (k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9') { base.push(std.text.from_utf8_lossy(b[i..(i + 1)])) }
+        else if !base.is_empty() && !base.ends_with("-") { base.push("-") }
+    }
+    if base.is_empty() { "house".clone() } else { base }
+}
+
+/// The house file's stem, or the house name made into a file-name stem.
+pub fn house_stem(s: State) -> str {
+    if !s.path.is_empty() {
+        let p = s.path.replace("\\", "/")
+        let parts = std.text.split(p, "/")
+        let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { p.clone() }
+        let stem = if base.ends_with(".json") { base[0..base.len() - 5].clone() } else { base.clone() }
+        if !stem.is_empty() { return stem }
+    }
+    slug(if s.ws.house.name.is_empty() { "house" } else { s.ws.house.name.clone() })
+}
+
+priv fn export_csv(mut s: State) needs { std.sys.Fs } {
+    let text = bloodbrick.export_prices_csv(s.ws.house.budget.price_table)
+    let name = "${house_stem(s)}-prices.csv"
+    let path = std.path.join(s.folder, name)
+    let _ = try std.sys.Fs.make_dir_all(s.folder)
+    std.sys.Fs.write_atomic(path, text) catch { _ => { s.say("Cannot write $name", true); return } }
+    s.csv_files = csvs_in(s.folder)
+    s.say("Exported $name", false)
+}
+
+priv fn preview_csv_file(mut s: State, file: str) needs { std.sys.Fs } {
+    let path = std.path.join(s.folder, file)
+    let text = std.sys.Fs.read_text(path) catch { _ => { s.say("Cannot read $file as text", true); return } }
+    let replace = if s.csv_preview is .Some(m) { m.replace } else { false }
+    let preview = bloodbrick.preview_prices_csv(s.ws.house, text, replace, s.today)
+    s.csv_preview = .Some(CsvPreviewModal { file: file.clone(), text, replace, preview })
+    s.csv_files = csvs_in(s.folder)
+    s.say("Preview of $file", false)
+}
+
+priv fn toggle_csv_replace(mut s: State, replace: bool) {
+    let old = s.csv_preview.clone()
+    let .Some(m) = old else { return }
+    let preview = bloodbrick.preview_prices_csv(s.ws.house, m.text.clone(), replace, s.today)
+    s.csv_preview = .Some(CsvPreviewModal { file: m.file, text: m.text, replace, preview })
+}
+
+priv fn confirm_csv_import(mut s: State) {
+    let old = s.csv_preview.clone()
+    let .Some(m) = old else { return }
+    if m.preview.errors.len() > 0 { s.say("Fix the CSV errors before importing.", true); return }
+    if m.preview.entries.len() == 0 { s.say("There are no valid rows to import.", true); return }
+    let h = bloodbrick.apply_prices_csv(s.ws.house, m.text, m.replace)
+    s.ws.today = s.today
+    let r: Option<bloodbrick.Summary> = try {
+        .Some(s.ws.adopt(h)?)
+    } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) {
+        s.review = false
+        s.csv_preview = .None
+        s.menu = ""
+        s.drafts = []
+        s.changed(q, "Imported prices from ${m.file}")
+    }
+}
+
+priv fn cancel_csv_import(mut s: State) {
+    s.csv_preview = .None
+    s.say("Import cancelled", false)
+}
+
+priv fn room_field(house: bloodbrick.House, level: str, id: str, field: str) -> str {
+    for n in house.levels {
+        if n.id != level { continue }
+        for r in n.rooms {
+            if r.id != id { continue }
+            return match field {
+                "floor" => r.floor.clone(),
+                "walls" => r.walls.clone(),
+                "ceiling" => r.ceiling.clone(),
+                _ => "",
+            }
+        }
+    }
+    ""
+}
+
+/// The room's current floor, walls or ceiling material as edited in the app.
+pub fn preview_room_field(s: State, id: str, field: str) -> str {
+    if s.ws.house.levels.len() == 0 { return "" }
+    let lev = s.ws.house.levels[s.level].id.clone()
+    room_field(s.ws.house, lev, id, field)
+}
+
+priv fn set_room_material(mut s: State, id: str, field: str, value: str) {
+    if s.ws.house.levels.len() == 0 { return }
+    let lev = s.ws.house.levels[s.level].id.clone()
+    let v = value.trim()
+    let side: Option<str> = match field {
+        "wall_N" => Option.Some("N".clone()),
+        "wall_S" => Option.Some("S".clone()),
+        "wall_E" => Option.Some("E".clone()),
+        "wall_W" => Option.Some("W".clone()),
+        _ => Option.None,
+    }
+    if side is .Some(side_name) {
+        let has = false
+        for n in s.ws.house.levels {
+            if n.id != lev { continue }
+            for r in n.rooms {
+                if r.id == id { for f in r.wall_faces { if f.side == side_name { has = true } } }
+            }
+        }
+        s.ws.today = s.today
+        if v.is_empty() {
+            if !has { return }
+            s.apply([bloodbrick.Change { op: "remove".clone(), type: "wall_face".clone(), level: lev, room: id.clone(), side: side_name }], "Cleared wall finish")
+        } else {
+            s.apply([bloodbrick.Change { op: "set".clone(), type: "wall_face".clone(), level: lev, room: id.clone(), side: side_name, material: v.clone() }], "Updated wall finish")
+        }
+        return
+    }
+    if field != "floor" && field != "walls" && field != "ceiling" {
+        s.say("Unknown room material field \"$field\".", true)
+        return
+    }
+    let data = "{\"${field}\":${std.json.encode(v)}}"
+    s.ws.today = s.today
+    s.apply([bloodbrick.Change { op: "set".clone(), type: "room".clone(), level: lev, id: id.clone(), data }], "Changed ${field} in $id")
+}
+
+priv fn set_opening_material(mut s: State, id: str, value: str) {
+    if s.ws.house.levels.len() == 0 { return }
+    let lev = s.ws.house.levels[s.level].id.clone()
+    let data = "{\"material\":${std.json.encode(value.trim())}}"
+    s.ws.today = s.today
+    s.apply([bloodbrick.Change { op: "set".clone(), type: "opening".clone(), level: lev, id: id.clone(), data }], "Changed material of $id")
+}
+
+priv fn set_material(mut s: State, id: str, field: str, value: str) {
+    if s.ws.house.levels.len() == 0 { return }
+    let lev = s.ws.house.levels[s.level].id.clone()
+    let is_room = false
+    let is_opening = false
+    for n in s.ws.house.levels {
+        if n.id != lev { continue }
+        for r in n.rooms { if r.id == id { is_room = true } }
+        for o in n.openings { if o.id == id { is_opening = true } }
+    }
+    if is_room {
+        set_room_material(mut s, id, field, value)
+    } else if is_opening {
+        set_opening_material(mut s, id, value)
+    } else {
+        s.say("There is no room or opening \"$id\".", true)
+    }
+}
+
+@inline(never)
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    s.sync_today()
     match move msg {
-        .Show(m) => if s.has_house() || m == .Exterior || m == .Plot || m == .Ground { s.mode = m } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
+        .Show(m) => {
+            if s.has_house() || m == .Exterior || m == .Plot || m == .Ground || m == .Prices {
+                s.mode = m
+                s.menu = ""
+                if m == .Prices { s.csv_files = csvs_in(s.folder) }
+            } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
+        }
         .Level(i) => {
             s.level = i
             s.pick = .None
@@ -391,11 +770,22 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Open(t) => s.tab = t
         .Undo => {
             let r: Option<bloodbrick.Summary> = try { .Some(s.ws.undo()?) } catch { bloodbrick.Invalid { message } => { s.say(message, false); .None } }
-            if r is .Some(q) { s.review = false; s.changed(q, "Undone") }
+            if r is .Some(q) {
+                s.review = false
+                s.drafts = []
+                s.menu = ""
+                s.csv_preview = .None
+                s.changed(q, "Undone")
+            }
         }
         .Redo => {
             let r: Option<bloodbrick.Summary> = try { .Some(s.ws.redo()?) } catch { bloodbrick.Invalid { message } => { s.say(message, false); .None } }
-            if r is .Some(q) { s.changed(q, "Redone") }
+            if r is .Some(q) {
+                s.drafts = []
+                s.menu = ""
+                s.csv_preview = .None
+                s.changed(q, "Redone")
+            }
         }
         .Save => s.job = .Some(.Save)
         .Houses => s.choosing = !s.choosing
@@ -502,6 +892,39 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.apply([bloodbrick.Change { op: "set", type: "house", data: "{\"ground\":${std.json.encode(g)}}" }], "Ground: ${name.replace("_", " ")}, as a guess")
         }
         .Survey(i) => if i < s.surveys.len() { s.job = .Some(.Survey(s.surveys[i].clone())) }
+        .AddPrice => { s.menu = ""; add_price(mut s) }
+        .RemovePrice(id) => { s.menu = ""; remove_price(mut s, id) }
+        .EditPriceField { id, field, value } => { s.menu = ""; edit_price_field(mut s, id, field, value) }
+        .PreviewCsvFile(file) => preview_csv_file(mut s, file)
+        .ToggleCsvReplace(replace) => toggle_csv_replace(mut s, replace)
+        .ConfirmCsvImport => confirm_csv_import(mut s)
+        .CancelCsvImport => cancel_csv_import(mut s)
+        .ExportCsv => export_csv(mut s)
+        .Menu(key) => s.menu = if s.menu == key { "" } else { key }
+        .SetRoomMaterial { id, field, value } => {
+            s.menu = ""
+            set_room_material(mut s, id, field, value)
+        }
+        .SetOpeningMaterial { id, value } => {
+            s.menu = ""
+            set_opening_material(mut s, id, value)
+        }
+        .SetMaterial { id, field, value } => {
+            s.menu = ""
+            set_material(mut s, id, field, value)
+        }
+        .SetSelectedMaterial { field, value } => {
+            s.menu = ""
+            if s.pick is .Some(p) {
+                match p.kind {
+                    .Room => set_room_material(mut s, p.id.clone(), field, value),
+                    .Opening => set_opening_material(mut s, p.id.clone(), value),
+                    _ => s.say("Select a room or an opening first.", false),
+                }
+            } else {
+                s.say("Select a room or an opening first.", false)
+            }
+        }
         .Talk => s.job = .Some(if s.ear == .Off || s.ear == .Listen { .Talk } else { .Hush })
         .Quit => cmds.quit()
     }
