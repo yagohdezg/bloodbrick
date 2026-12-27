@@ -1,7 +1,9 @@
 /// What the window knows, and what each action does to it. No drawing, files or processes here.
 namespace bloodbrick_app
 
-@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame }
+@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground }
+/// What the ground view shows.
+@derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
 @derive(Copy, Eq) pub enum Tab { Details, Problems, Price }
 @derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
 
@@ -12,7 +14,7 @@ namespace bloodbrick_app
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8) }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Example, Ask(str), Stop, Talk, Hush }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Talk, Hush }
 
 /// What the voice is doing.
 @derive(Copy, Eq) pub enum Ear { Off, Download, Listen, Write }
@@ -54,6 +56,10 @@ pub enum Msg {
     Piece(u64)
     TakeAway
     EndTest
+    /// Ground: what to look at, what it is made of, and a surveyor's file to read.
+    Chart(Chart)
+    Soil(str)
+    Survey(u64)
     Quit
 }
 
@@ -66,6 +72,9 @@ pub struct State {
     pub path: str = ""
     pub folder: str = ""
     pub files: Vec<str> = []
+    /// Files in the folder that can hold a land survey.
+    pub surveys: Vec<str> = []
+    pub chart: Chart = .Natural
     pub choosing: bool = false
     pub dirty: bool = false
     pub mode: Mode = .Exterior
@@ -115,7 +124,7 @@ pub struct State {
 pub struct Fit { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub s: bloodbrick.Scale }
 
 /// The image is a plan, not a 3D view.
-pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || (s.mode == .Frame && s.flat) }
+pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || (s.mode == .Frame && s.flat) }
 
 /// The pieces of the structure, as they are or as the test leaves them.
 pub fn State.members(s: State) -> Vec<bloodbrick.Member> {
@@ -141,7 +150,29 @@ priv fn State.reframe(mut s: State, material: str) {
     if r is .Some(q) { s.changed(q, if material.is_empty() { "Sections adjusted" } else { "Structure designed in $material" }) }
 }
 
+pub fn State.has_house(s: State) -> bool { s.ws.house.levels.len() > 0 }
+
+/// Puts a survey under the open house, as one edit.
+pub fn State.lay(mut s: State, file: str, text: str) {
+    let said: Vec<str> = []
+    let r: Option<bloodbrick.Summary> = try {
+        let q = bloodbrick.place_survey(bloodbrick.read_survey(file, text, "")?, file, .Some(s.ws.house.plot.clone()), [], 0.0, true)?
+        said = q.said
+        let h = s.ws.house.clone()
+        h.plot = q.plot
+        .Some(s.ws.adopt(h)?)
+    } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) {
+        s.changed(q, "Ground read from $file")
+        s.mode = .Ground
+        s.chart = .Natural
+        s.say(std.text.join(said, " "), false)
+    }
+}
+
 pub fn State.fit(s: State) -> Fit {
+    // The maps of the ground are centered in the whole area when they are drawn.
+    if s.mode == .Ground { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
     let g = if s.mode == .Plot { bloodbrick.plot_bounds(s.ws.house.plot).grow(1.6) } else { bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings) }
     let w = s.area.x.min(s.area.y * g.width() / g.depth()).max(50.0).floor()
     let (e, h) = bloodbrick.plan_scale(g, w.to_u64())
@@ -263,6 +294,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.ws = ws
     s.path = path.clone()
     s.level = 0
+    if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
     s.choosing = false
@@ -350,7 +382,7 @@ priv fn State.set(mut s: State, data: str, what: str) {
 
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
-        .Show(m) => s.mode = m
+        .Show(m) => if s.has_house() || m == .Exterior || m == .Plot || m == .Ground { s.mode = m } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
         .Level(i) => {
             s.level = i
             s.pick = .None
@@ -464,6 +496,12 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.without = ""
             s.run_test()
         }
+        .Chart(x) => s.chart = x
+        .Soil(name) => {
+            let g = bloodbrick.Ground { boreholes: [bloodbrick.Borehole { id: "guess", layers: [bloodbrick.Layer { soil: "topsoil", thickness: 0.3 }, bloodbrick.Layer { soil: name.clone() }] }] }
+            s.apply([bloodbrick.Change { op: "set", type: "house", data: "{\"ground\":${std.json.encode(g)}}" }], "Ground: ${name.replace("_", " ")}, as a guess")
+        }
+        .Survey(i) => if i < s.surveys.len() { s.job = .Some(.Survey(s.surveys[i].clone())) }
         .Talk => s.job = .Some(if s.ear == .Off || s.ear == .Listen { .Talk } else { .Hush })
         .Quit => cmds.quit()
     }

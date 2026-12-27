@@ -1,0 +1,221 @@
+/// Survey, soil, digging and footings, against cases worked out by hand.
+namespace bloodbrick
+
+priv fn about(a: f64, b: f64, e: f64) -> bool { (a - b).abs() <= e }
+
+/// z = 700 + 0.1·x − 0.05·y, in a surveyor's coordinates.
+priv fn plane_file(shape: str) -> str {
+    let s = "Name;X;Y;Z\n"
+    let k: u64 = 0
+    for j in 0..6u64 {
+        for i in 0..8u64 {
+            // Points slightly out of line, as they are taken in the field.
+            let x = 440000.0 + i.to_f64() * 4.0 + (k % 3).to_f64() * 0.7
+            let y = 4470000.0 + j.to_f64() * 4.0 + (k % 5).to_f64() * 0.4
+            let z = 700.0 + 0.1 * (x - 440000.0) - 0.05 * (y - 4470000.0)
+            k += 1
+            match shape {
+                "names" => s.push("P$k $x $y $z WALL\n"),
+                "numbers" => s.push("$k,$x,$y,$z\n"),
+                "commas" => s.push("${"$x;$y;$z".replace(".", ",")}\n"),
+                _ => s.push("$x\t$y\t$z\n"),
+            }
+        }
+    }
+    s
+}
+
+test "a survey of a sloping plane gives back the plane, whatever the format of the points" {
+    for shape in ["names", "numbers", "commas", "tabs"] {
+        let p = place_survey(read_survey("Survey.TXT", plane_file(shape), "")?, "x", .None, [], 0.0, false)?.plot
+        let .Some(s) = p.survey else { assert false; return }
+        assert s.error < 0.001 && s.worst < 0.001
+        assert s.origin == [440000.0, 4470000.0, 699.0]
+        for q in [[3.3f64, 2.1], [15.0, 11.0], [28.0, 19.0]] { assert about(natural_ground(p.terrain, q[0], q[1]), 1.0 + 0.1 * q[0] - 0.05 * q[1], 0.002) }
+    }
+}
+
+test "contour lines alone are enough to get the slope between them" {
+    let c: Vec<str> = []
+    for k in 0..6u64 { c.push("{\"z\":${600.0 + k.to_f64()},\"points\":[${std.text.join(row(k.to_f64() * 5.0), ",")}]}") }
+    let text = "{\"contours\":[${std.text.join(c, ",")}],\"boundary\":[[0,0],[25,0],[25,30],[0,30]]}"
+    let p = place_survey(read_survey("a.json", text, "")?, "x", .None, [0.0, 0.0, 600.0], 0.0, true)?.plot
+    // One meter up every five: no flat steps along the lines.
+    for x in [2.5f64, 6.0, 11.3, 17.5, 22.0] { assert about(natural_ground(p.terrain, x, 15.0), x / 5.0, 0.03) }
+    assert p.outline.len() == 4
+}
+
+priv fn row(x: f64) -> Vec<str> {
+    let v: Vec<str> = []
+    for i in 0..61u64 { v.push("[$x,${i.to_f64() * 0.5}]") }
+    v
+}
+
+test "height grids and drawings are read" {
+    let g = read_survey("mdt.asc", "ncols 3\nnrows 2\nxllcorner 100\nyllcorner 200\ncellsize 5\nNODATA_value -9999\n4 5 6\n1 2 -9999\n", "")?
+    assert g.lines.len() == 5
+    // The first row is the northern one, and heights belong to the middle of the cell.
+    assert g.lines[0].x == 102.5 && g.lines[0].y == 207.5 && g.lines[0].z == 4.0
+    let line = "0\nLWPOLYLINE\n8\nCurves\n38\n691.5\n90\n2\n70\n0\n10\n1.0\n20\n2.0\n10\n3.0\n20\n4.0\n"
+    let old = "0\nPOLYLINE\n8\nPlot\n66\n1\n70\n1\n10\n0.0\n20\n0.0\n30\n0.0\n0\nVERTEX\n8\nPlot\n10\n0.0\n20\n0.0\n30\n0.0\n0\nVERTEX\n8\nPlot\n10\n10.0\n20\n0.0\n30\n0.0\n0\nVERTEX\n8\nPlot\n10\n10.0\n20\n8.0\n30\n0.0\n0\nSEQEND\n8\nPlot\n"
+    let d = read_survey("a.dxf", "0\r\nSECTION\r\n2\r\nENTITIES\r\n0\nPOINT\n8\nPoints\n10\n5.0\n20\n6.0\n30\n690.25\n$line${old}0\nENDSEC\n0\nEOF\n", "")?
+    assert d.spots.len() == 1 && d.spots[0].z == 690.25
+    assert d.lines.len() == 2 && d.lines[1].x == 3.0 && d.lines[1].z == 691.5
+    assert d.boundary.len() == 3 && ring_area(d.boundary) == 40.0
+}
+
+test "wrong surveys say what is wrong" {
+    for f in [("a.csv", "hello\nworld"), ("a.asc", "ncols 3\nnrows 2\ncellsize 1\n1 2 3"), ("a.dwg", "x"), ("a.dxf", "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n")] {
+        let r = try read_survey(f.0, f.1, "")
+        assert r.is_err()
+    }
+}
+
+priv fn ground_of(layers: str, water: str) -> str { "{\"boreholes\":[{\"id\":\"a\",\"layers\":$layers$water}]}" }
+
+/// 10 × 6 m with its floor at `z`, on flat ground at height 0, `x` meters from the western boundary.
+priv fn pit(z: f64, x: f64, ground: str) -> Workspace fails { Invalid, std.json.Bad } {
+    Workspace.open(std.json.decode<House>("{\"plot\":{\"outline\":[[0,0],[30,0],[30,30],[0,30]]},\"site\":{\"x\":$x,\"y\":12},\"start\":[1,1],\"ground\":$ground,\"levels\":[{\"id\":\"g\",\"z\":$z,\"height\":2.6,\"underground\":true,\"outline\":[[0,0,10,6]],\"rooms\":[]}]}")?)?
+}
+
+priv fn same_ground(soil: str, s: f64, w: f64) -> Under fails { Invalid } {
+    let .Some(k) = soil_named(soil) else { fail Invalid { message: "no soil" } }
+    k.stiffness = s
+    Under { surface: 0.0, finished: 0.0, layers: [Stratum { soil: k, top: 0.0, bottom: DEEP }], water: w }
+}
+
+test "a pad on even ground sinks what the integral says" {
+    // With the load opening 1 to each side every 2 down, to twice the width: 2 N / 3 B E.
+    let u = same_ground("dense_sand", 20.0, DEEP)?
+    assert about(sink(u, 400.0, 2.0, 2.0, -1.0, false), 2.0 * 400.0 / (3.0 * 2.0 * 20.0), 0.02)
+    // A strip, to four times the width: N ln 5 / E.
+    assert about(sink(u, 100.0, 0.8, 1.0, -1.0, true), 100.0 * 1.6094 / 20.0, 0.05)
+}
+
+test "a footing goes through the soft layers and enters the firm one" {
+    let u = same_ground("soft_clay", 3.0, DEEP)?
+    let .Some(dense) = soil_named("dense_sand") else { assert false; return }
+    let .Some(top) = soil_named("topsoil") else { assert false; return }
+    let soft = u.layers[0].soil
+    let v = Under { surface: 0.0, finished: 0.0, layers: [Stratum { soil: top, top: 0.0, bottom: 0.3 }, Stratum { soil: soft, top: 0.3, bottom: 1.5 }, Stratum { soil: dense, top: 1.5, bottom: DEEP }], water: DEEP }
+    let a = seat(v, 300.0, 0.0, false, 0.0)
+    // 300 × 1.1 / 300 kN/m² = 1.1 m², a side of 1.05 m.
+    assert a.2 && about(a.0, -1.7, 0.001) && about(a.1, 1.1, 0.001)
+    // The firm layer is only a crust: what is under it also has to take the load.
+    let crust = Under { surface: 0.0, finished: 0.0, layers: [Stratum { soil: dense, top: 0.0, bottom: 1.5 }, Stratum { soil: soft, top: 1.5, bottom: DEEP }], water: DEEP }
+    assert seat(crust, 300.0, 0.0, false, 0.0).1 > 1.5
+    // Water near the footing halves what sand takes.
+    let wet = same_ground("dense_sand", 40.0, 0.6)?
+    assert about(seat(wet, 300.0, 0.0, false, 0.0).1, 1.5, 0.001)
+    // Old fill cannot be used at any size.
+    assert !seat(same_ground("fill", 3.0, DEEP)?, 100.0, 0.0, false, 0.0).2
+}
+
+test "a sloped pit has the volume of its geometry" {
+    let t = pit(-2.55, 10.0, ground_of("[{\"soil\":\"very_firm_clay\"}]", ""))?
+    let .Some(e) = t.report.earth else { assert false; return }
+    // 3 m deep, 60 cm to work and sides at 45° with round corners: ∫ 60 + 32 (0.6 + h) + π (0.6 + h)² dh.
+    let room = 32.0 * 6.3 + std.f64.PI * (46.656 - 0.216) / 3.0
+    assert about(e.dig, 180.0 + room, 3.0) && about(e.room, room, 3.0) && about(e.backfill, room, 3.0)
+    assert e.ok && e.sides.len() == 4 && e.water is .None
+    for s in e.sides { assert s.how == "slope" && about(s.run, 3.6, 0.001) && about(s.angle, 45.0, 0.001) && !s.tall }
+    // What goes out is what is not put back, once compacted.
+    assert about(e.leaves, e.dig - e.backfill / 0.9, 0.001) && e.bought == 0.0
+    assert e.trucks == (e.leaves * 1.25 / 10.0).ceil().to_u64()
+    assert about(e.soils[0].tonnes, e.dig * 20.0 / 9.81, 0.001)
+}
+
+test "low cuts stay vertical, loose ground does not, and there is no digging into the neighbor" {
+    let firm = pit(-0.65, 10.0, ground_of("[{\"soil\":\"very_firm_clay\"}]", ""))?
+    let .Some(a) = firm.report.earth else { assert false; return }
+    // 1.10 m deep, with 60 cm to work around it.
+    for s in a.sides { assert s.how == "vertical" }
+    assert about(a.dig, 1.1 * (60.0 + 32.0 * 0.6 + std.f64.PI * 0.36), 1.0)
+    let sand = pit(-0.65, 10.0, ground_of("[{\"soil\":\"loose_sand\"}]", ""))?
+    let .Some(b) = sand.report.earth else { assert false; return }
+    for s in b.sides { assert s.how == "slope" && about(s.angle, 30.0, 0.01) }
+    let edge = pit(-2.55, 1.0, ground_of("[{\"soil\":\"very_firm_clay\"}]", ",\"water\":2"))?
+    let .Some(d) = edge.report.earth else { assert false; return }
+    for s in d.sides { if s.side == "west" { assert s.how == "shoring" && about(s.length, 6.0, 0.001) } else if s.side == "east" { assert s.how == "slope" } }
+    assert d.water is .Some(w) && about(w, -1.0, 0.001)
+    let codes: Vec<str> = []
+    for h in edge.report.findings { codes.push(h.code.clone()) }
+    assert codes.contains("dig_needs_shoring") && codes.contains("dig_under_water")
+}
+
+test "topsoil is kept apart and bad soil is not put back" {
+    let t = pit(-2.55, 10.0, ground_of("[{\"soil\":\"topsoil\",\"thickness\":0.5},{\"soil\":\"expansive_clay\"}]", ""))?
+    let .Some(e) = t.report.earth else { assert false; return }
+    // It is not spread again where the house is.
+    assert e.topsoil > 60.0 * 0.5 && e.reused == 0.0 && about(e.bought, e.backfill, 0.001)
+    let v = e.leaves - e.dig
+    assert about(v, 30.0, 0.5)
+}
+
+test "layers between two boreholes are in between" {
+    let g = std.json.decode<Ground>("{\"boreholes\":[{\"id\":\"a\",\"at\":[0,0],\"layers\":[{\"soil\":\"fill\",\"thickness\":1},{\"soil\":\"hard_clay\"}]},{\"id\":\"b\",\"at\":[10,0],\"layers\":[{\"soil\":\"fill\",\"thickness\":2},{\"soil\":\"hard_clay\"}],\"water\":4}]}")?
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.ground = .Some(g)
+    let s = subsoil(h)
+    assert about(s.layers(5.0, 0.0)[0].bottom, 1.5, 0.001) && about(s.layers(0.0, 0.0)[0].bottom, 1.0, 0.01) && s.water_at(0.0, 0.0) == 4.0
+    for bad in ["{\"boreholes\":[]}", "{\"boreholes\":[{\"layers\":[{\"soil\":\"cheese\"}]}]}", "{\"boreholes\":[{\"layers\":[{\"soil\":\"fill\"},{\"soil\":\"rock\"}]}]}"] {
+        let e: Vec<str> = []
+        validate_ground(std.json.decode<Ground>(bad)?, mut e)
+        assert e.len() > 0
+    }
+}
+
+test "the footings of a house on a slope hold, rest on whole ground and carry all the weight" {
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.plot.terrain = Terrain { z: -0.6, dx: 0.05 }
+    h.ground = .Some(std.json.decode<Ground>(ground_of("[{\"soil\":\"topsoil\",\"thickness\":0.3},{\"soil\":\"firm_clay\",\"thickness\":1.5},{\"soil\":\"dense_gravel\"}]", ""))?)
+    let t = Workspace.open(h)?
+    let q = t.house.clone()
+    q.structure = .Some(propose(t.c, Structure {}, "concrete")?)
+    let _ = t.adopt(q)?
+    let .Some(f) = t.report.frame else { assert false; return }
+    let .Some(e) = t.report.earth else { assert false; return }
+    let g = subsoil(t.house)
+    let d = dig_of(t.c, g)
+    let total: f64 = 0.0
+    for k in f.report.footings.items {
+        assert k.ok && k.pressure <= k.allowed * 1.001 && k.settles <= 25.0
+        let p = t.c.frame.to_plot(k.x, k.y)
+        assert k.z <= d.column(t.c, g, p.x, p.y).bottom + 0.001 && k.z <= t.c.ground_at(p.x, p.y) - 0.499
+        total += k.load
+    }
+    assert (total - f.report.balance.arrived).abs() < f.report.balance.arrived * 0.02
+    assert f.report.footings.slant <= 0.002
+    assert e.ok
+    // Part of the concrete fills what the topsoil left.
+    assert e.trenches > 0.0 && e.trenches + e.topsoil > e.concrete
+    // The budget pays for the same soil that the plan moves.
+    let .Some(m3) = t.report.estimate.rows[0].quantity else { assert false; return }
+    assert about(m3, e.topsoil + e.dig + e.trenches, 0.001)
+    // On ground that takes almost nothing, one slab is advised.
+    let w = t.house.clone()
+    w.ground = .Some(std.json.decode<Ground>(ground_of("[{\"soil\":\"soft_clay\",\"bearing\":25}]", ""))?)
+    let codes: Vec<str> = []
+    for x in Workspace.open(w)?.report.findings { codes.push(x.code.clone()) }
+    assert codes.contains("footing_raft") || codes.contains("footing_sinks") || codes.contains("footing_no_firm_ground")
+}
+
+test "a bare plot can be opened, seen and built on, but a house cannot lose its last floor" {
+    let t = Workspace.open(bare_plot("", place_survey(read_survey("p.txt", plane_file("tabs"), "")?, "p.txt", .None, [], 0.0, true)?.plot)?)?
+    assert t.report.findings.len() == 0 && t.report.estimate.all_in == 0.0
+    for v in ["plot", "contours", "exterior", "dig", "section"] { assert view(t, ViewArgs { view: v.clone(), width: 400 })?.w == 400 }
+    assert (try view(t, ViewArgs { width: 400 })).is_err()
+    let r = t.edit([Change { op: "set", type: "level", id: "g", data: "{\"z\":2,\"outline\":[[5,5,15,12]],\"rooms\":[]}" }])?
+    assert r.errors > 0 && t.house.levels.len() == 1
+    assert (try t.edit([Change { op: "remove", type: "level", id: "g" }])).is_err()
+}
+
+test "a heavy pad also sinks the ground beside it" {
+    let u = same_ground("dense_sand", 20.0, DEEP)?
+    let f = Foundation { kind: "pad", x: 0.0, y: 0.0, load: 400.0, size: 2.0, w: 2.0, d: 2.0, thick: 0.5, z: -1.0, depth: 1.0, soil: "", pressure: 0.0, allowed: 0.0, settles: 0.0, strip: 0, ok: true }
+    // At its own center, the same as by itself.
+    assert about(sink_beside(u, f, 0.0, 0.0), sink(u, 400.0, 2.0, 2.0, -1.0, false), 0.0001)
+    // 2 m away its load arrives from 2 m deep to 4: N / E (1/4 − 1/6).
+    assert about(sink_beside(u, f, 2.0, 0.0), 400.0 / 20.0 * (1.0 / 4.0 - 1.0 / 6.0), 0.02)
+    assert sink_beside(u, f, 3.1, 0.0) == 0.0
+}

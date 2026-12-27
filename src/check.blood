@@ -43,6 +43,8 @@ pub struct Report {
     /// Number of 10 cm squares that can be reached.
     pub steps: u64
     pub frame: Option<Skeleton>
+    /// It only gives findings and prices when the house says what its ground is made of.
+    pub earth: Option<EarthPlan>
 }
 
 pub fn Report.errors(i: Report) -> u64 {
@@ -52,7 +54,7 @@ pub fn Report.errors(i: Report) -> u64 {
 }
 
 pub fn dec(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
-priv fn cm(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+pub fn cm(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
 
 priv fn failure(code: str, level: str, move ids: Vec<str>, move message: str, move fix: str) -> Finding {
     Finding { code: code.clone(), severity: "error", level: level.clone(), ids, message, fix }
@@ -76,15 +78,23 @@ priv fn add(mut v: Vec<Finding>, move h: Finding) {
     v.push(move h)
 }
 
+/// The digging plan, with the footings if there is a structure.
+pub fn earth_plan(c: Compiled, frame: Option<Skeleton>) -> EarthPlan { plan_dig(c, subsoil(c.house), match frame { .Some(f) => .Some(f.report.footings.clone()), .None => .None }) }
+
 pub fn check(c: Compiled, m: Measures) -> Report {
     let v: Vec<Finding> = []
+    // Only the plot: there is nothing to check or to pay for yet.
+    if c.levels.len() == 0 { return Report { findings: v, reach: [], estimate: Estimate { rows: [], subtotal: 0.0, contingency: 0.0, vat: 0.0, construction: 0.0, per_m2: 0.0, fees: [], extras: [], all_in: 0.0, range: [0.0, 0.0] }, eave_height: 0.0, steps: 0, frame: .None, earth: .None } }
     let eave_height = check_rules(c, m, mut v)
     for n in c.levels {
         check_rooms(n, mut v)
         check_openings(c, n, mut v)
         check_furniture(n, mut v)
     }
-    let estimate = estimate_cost(c, m)
+    let frame = frame_of(c)
+    let earth = earth_plan(c, frame)
+    let known = c.house.ground is .Some(_)
+    let estimate = estimate_cost(c, m, if known { .Some(earth.clone()) } else { .None })
     let cap = c.house.budget.cap
     if cap > 0.0 && estimate.all_in > cap {
         let over = (estimate.all_in - cap).round()
@@ -110,9 +120,12 @@ pub fn check(c: Compiled, m: Measures) -> Report {
         h.severity = "warning"
         add(mut v, with_point(with_measure(move h, q.height, 0.55), q.x, q.y))
     }
-    let frame = frame_of(c)
-    if frame is .Some(f) { for h in frame_findings(c, f) { add(mut v, h.clone()) } }
-    Report { findings: v, reach, estimate, eave_height, steps: steps.len(), frame }
+    if frame is .Some(f) {
+        for h in frame_findings(c, f) { add(mut v, h.clone()) }
+        for h in footing_findings(c, f.report.footings) { add(mut v, h.clone()) }
+    }
+    if known { for h in dig_findings(earth) { add(mut v, h.clone()) } }
+    Report { findings: v, reach, estimate, eave_height, steps: steps.len(), frame, earth: .Some(earth) }
 }
 
 pub fn name(e: Room) -> str { if e.name.is_empty() { e.id.clone() } else { e.name.clone() } }

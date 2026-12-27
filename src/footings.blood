@@ -1,0 +1,407 @@
+/// Where each footing goes, how deep and how big, by what the ground can take and how much it sinks. DB SE-C, chapter 4.
+namespace bloodbrick
+
+/// A pad under a column, or about a meter of strip under a wall. In house axes; `z` is the height of its underside.
+@derive(std.Json)
+pub struct Foundation {
+    pub kind: str
+    pub x: f64
+    pub y: f64
+    /// kN, without safety factors.
+    pub load: f64
+    /// Shortest side of a pad, or width of a strip.
+    pub size: f64
+    /// Sides along x and y, and thickness.
+    pub w: f64
+    pub d: f64
+    pub thick: f64
+    pub z: f64
+    /// Depth of the underside from the finished ground or, in a basement, from its floor.
+    pub depth: f64
+    pub soil: str
+    /// Pressure on the ground and what it can take, kN/m².
+    pub pressure: f64
+    pub allowed: f64
+    /// How much it sinks, mm.
+    pub settles: f64
+    /// Meter of the same strip: the ones with the same number go together. Zero in pads.
+    pub strip: u64
+    pub ok: bool
+    pub note: str = ""
+}
+
+pub fn Foundation.rect(f: Foundation) -> Rect { rect(f.x - f.w / 2.0, f.y - f.d / 2.0, f.x + f.w / 2.0, f.y + f.d / 2.0) }
+
+@derive(std.Json)
+pub struct FootingPlan {
+    pub items: Vec<Foundation>
+    /// Greatest slant between two pads: how much more one sinks than the other, by the distance between them.
+    pub slant: f64
+    /// Share of the house's footprint that the footings cover.
+    pub cover: f64
+    /// Pressure of a single slab under the whole house, kN/m².
+    pub raft: f64
+}
+
+/// The ground under one point, by heights. `surface` is the natural one and `finished` the one that is left.
+pub struct Under { pub surface: f64, pub finished: f64, pub layers: Vec<Stratum>, pub water: f64 }
+
+priv const MAX_PAD: f64 = 3.5
+priv const MAX_STRIP: f64 = 2.0
+/// DB SE-C 4.3.3 works with 25 mm for common footings.
+pub const MAX_SINK: f64 = 25.0
+pub const BESIDE: str = "It goes down beside a deeper floor or footing."
+/// DB SE-C, table 2.2: frames with partitions.
+pub const MAX_SLANT: f64 = 0.002
+
+/// Pressure that a layer can take under a footing `b` wide. With water closer than `b`, sand and gravel take half.
+priv fn takes(u: Under, s: Stratum, z: f64, b: f64) -> f64 {
+    if s.soil.grains && u.surface - u.water > z - b { s.soil.bearing / 2.0 } else { s.soil.bearing }
+}
+
+/// Load spread at depth `t` under a footing: it opens one to each side for every two down.
+pub fn spread_load(load: f64, w: f64, d: f64, t: f64, strip: bool) -> f64 { if strip { load / d / (w + t) } else { load / ((w + t) * (d + t)) } }
+
+/// How much the ground gives way under a footing, in mm: the sum of what each slice shortens, down to where little pressure is left.
+pub fn sink(u: Under, load: f64, w: f64, d: f64, z: f64, strip: bool) -> f64 {
+    let b = w.min(if strip { w } else { d })
+    let end = b * (if strip { 4.0 } else { 2.0 })
+    let s: f64 = 0.0
+    let n: u64 = 40
+    let h = end / n.to_f64()
+    for i in 0..n {
+        let t = (i.to_f64() + 0.5) * h
+        s += spread_load(load, w, d, t, strip) * h / stratum_at(u.layers, u.surface - z + t).soil.stiffness
+    }
+    s
+}
+
+/// How much the load of footing `f` sinks the ground at another point: what its spread load adds in the slices that reach it.
+pub fn sink_beside(u: Under, f: Foundation, x: f64, y: f64) -> f64 {
+    let strip = f.kind == "strip"
+    let b = if strip { f.size } else { f.w.min(f.d) }
+    let end = b * (if strip { 4.0 } else { 2.0 })
+    let dx = (x - f.x).abs()
+    let dy = (y - f.y).abs()
+    // The load never reaches it.
+    if dx > (f.w + end) / 2.0 || dy > (f.d + end) / 2.0 { return 0.0 }
+    let s: f64 = 0.0
+    let n: u64 = 40
+    let h = end / n.to_f64()
+    for i in 0..n {
+        let t = (i.to_f64() + 0.5) * h
+        let along_x = strip && f.w > f.d
+        let w = if along_x { f.w } else { f.w + t }
+        let d = if strip && !along_x { f.d } else { f.d + t }
+        if dx > w / 2.0 || dy > d / 2.0 { continue }
+        s += f.load / (w * d) * h / stratum_at(u.layers, u.surface - f.z + t).soil.stiffness
+    }
+    s
+}
+
+/// The most loaded layer under the footing: pressure and limit. The weakest one below also counts.
+priv fn pressed(u: Under, load: f64, w: f64, d: f64, z: f64, strip: bool) -> (f64, f64) {
+    let b = if strip { w } else { w.min(d) }
+    let depth = u.surface - z
+    let first = stratum_at(u.layers, depth + 0.01)
+    // A tenth more for the weight of the footing itself.
+    let now = (spread_load(load * 1.1, w, d, 0.0, strip), takes(u, first, z, b))
+    for s in u.layers {
+        let t = s.top - depth
+        if t <= 0.01 || t > b * 3.0 { continue }
+        let p = spread_load(load * 1.1, w, d, t, strip)
+        let q = takes(u, s, z - t, b)
+        if p * now.1 > now.0 * q { now = (p, q) }
+    }
+    now
+}
+
+priv fn up10(x: f64) -> f64 { (x * 10.0 - 0.000001).ceil() / 10.0 }
+
+/// Thick enough to work without bending: it sticks out no more than twice its thickness.
+priv fn thickness(size: f64) -> f64 { up10(((size - 0.3) / 4.0).max(0.4)) }
+
+/// Smallest size that works with the underside at `z`, and whether there is one. `long`: how much longer than wide.
+priv fn size_at(u: Under, load: f64, z: f64, strip: bool, along: f64, start: f64) -> (f64, bool) {
+    let most = if strip { MAX_STRIP } else { MAX_PAD }
+    let b = start
+    while b <= most + 0.001 {
+        let d = if strip { along } else { b }
+        let p = pressed(u, load, b, d, z, strip)
+        if p.0 <= p.1 * 1.0001 && sink(u, load, b, d, z, strip) <= MAX_SINK { return (b, true) }
+        b = up10(b + 0.05)
+    }
+    (most, false)
+}
+
+/// Underside and size of a footing whose top is at `top`: it goes down layer by layer until it works, and enters 20 cm in the good one.
+pub fn seat(u: Under, load: f64, top: f64, strip: bool, along: f64) -> (f64, f64, bool) {
+    let start: f64 = if strip { 0.4 } else { 0.6 }
+    let roomy = if strip { 1.2 } else { 2.5 }
+    // Half a meter under the ground even when the firm layer is at the surface. DB SE-C 4.5.1.3.2.
+    let highest = (top - 0.4).min(u.surface.min(u.finished) - 0.5)
+    let best: Option<(f64, f64)> = .None
+    let last = highest
+    for s in u.layers {
+        if s.soil.bearing <= 0.0 || u.surface - s.bottom > highest - 0.2 { continue }
+        let z = highest.min(if s.top > 0.0 { u.surface - s.top - 0.2 } else { highest })
+        let q = size_at(u, load, z, strip, along, start)
+        // A bigger footing is thicker, and can need to go a bit deeper.
+        z = z.min(top - thickness(q.0))
+        q = size_at(u, load, z, strip, along, start)
+        last = z
+        if q.1 && q.0 <= roomy { return (z, q.0, true) }
+        if q.1 && (best is .None) { best = .Some((z, q.0)) }
+    }
+    if best is .Some(b) { (b.0, b.1, true) } else { (last, if strip { MAX_STRIP } else { MAX_PAD }, false) }
+}
+
+pub fn under(c: Compiled, g: Subsoil, x: f64, y: f64) -> Under {
+    let p = c.frame.to_plot(x, y)
+    Under { surface: natural_ground(c.house.plot.terrain, p.x, p.y), finished: c.ground_at(p.x, p.y), layers: g.layers(p.x, p.y), water: g.water_at(p.x, p.y) }
+}
+
+/// Lowest floor over a point.
+pub fn floor_over(c: Compiled, x: f64, y: f64) -> Option<u64> {
+    let k: Option<u64> = .None
+    for i in 0..c.levels.len() {
+        if in_any(c.levels[i].footings, x, y) && (match k { .Some(j) => c.levels[i].n.z < c.levels[j].n.z, .None => true }) { k = .Some(i) }
+    }
+    k
+}
+
+priv fn total(l: Load) -> f64 { l.v[0] + l.v[1] + l.v[2] + l.v[3] }
+
+/// Top of a footing: under the floor and its slab.
+priv fn top_at(c: Compiled, x: f64, y: f64, u: Under) -> f64 { match floor_over(c, x, y) { .Some(k) => c.levels[k].n.z - 0.45, .None => u.finished - 0.1 } }
+
+priv fn fill_in(mut f: Foundation, u: Under, top: f64) {
+    let strip = f.kind == "strip"
+    let across = if strip { f.size } else { f.w }
+    let along = if strip { f.w.max(f.d) } else { f.d }
+    let p = pressed(u, f.load, across, along, f.z, strip)
+    f.pressure = p.0
+    f.allowed = p.1
+    f.settles = sink(u, f.load, across, along, f.z, strip)
+    f.soil = stratum_at(u.layers, u.surface - f.z + 0.01).soil.name()
+    f.depth = u.finished.min(top + 0.45) - f.z
+    f.ok = f.pressure <= f.allowed * 1.0001 && f.settles <= MAX_SINK + 0.001
+}
+
+priv fn blank(kind: str, x: f64, y: f64, load: f64) -> Foundation {
+    Foundation { kind: kind.clone(), x, y, load, size: 0.0, w: 0.0, d: 0.0, thick: 0.4, z: 0.0, depth: 0.0, soil: "", pressure: 0.0, allowed: 0.0, settles: 0.0, strip: 0, ok: true }
+}
+
+/// Loads of the walls, gathered along each line of wall, a meter at a time.
+priv fn strips(c: Compiled, s: Structure, g: Subsoil, t: Paths) -> Vec<Foundation> {
+    let lines: Vec<(Line, u64)> = []
+    // Facades that carry nothing still weigh, and need a strip too.
+    let walls = s.clone()
+    walls.facades = true
+    for k in 0..c.levels.len() { for l in bearing_lines(c, walls, k) { lines.push((l, k)) } }
+    let mine: Vec<Vec<(f64, f64)>> = []
+    for _ in lines { mine.push([]) }
+    let v: Vec<Foundation> = []
+    for l in t.ground {
+        if l.column { continue }
+        let low = floor_over(c, l.x, l.y)
+        let best: Option<u64> = .None
+        let near: f64 = 0.35
+        for i in 0..lines.len() {
+            let q = lines[i].0
+            if !q.covers(q.along(l.x, l.y), 0.2) || q.off(l.x, l.y) >= near { continue }
+            if low is .Some(k) && k != lines[i].1 { continue }
+            near = q.off(l.x, l.y)
+            best = .Some(i)
+        }
+        if best is .Some(i) { mine[i].push((lines[i].0.along(l.x, l.y), total(l))) } else if total(l) > 0.5 {
+            // It lands away from every wall: it gets its own small pad.
+            v.push(blank("pad", l.x, l.y, total(l)))
+        }
+    }
+    for i in 0..lines.len() {
+        if mine[i].len() == 0 { continue }
+        let q = lines[i].0
+        let lo = UNBOUNDED
+        let hi = -UNBOUNDED
+        for m in mine[i] { lo = lo.min(m.0); hi = hi.max(m.0) }
+        lo = q.lo.max(lo - 0.6)
+        hi = q.hi.min(hi + 0.6).max(lo + 0.4)
+        let n = (hi - lo).round().max(1.0)
+        let step = (hi - lo) / n
+        let sums: Vec<f64> = Vec.filled(n.to_u64(), 0.0)
+        for m in mine[i] { sums[((m.0 - lo) / step).floor().max(0.0).min(n - 1.0).to_u64()] += m.1 }
+        for j in 0..sums.len() {
+            // The wall and the footing share each load with the meters beside it.
+            let a = if j > 0 { j - 1 } else { 0 }
+            let b = std.num.min(j + 2, sums.len())
+            let e: f64 = 0.0
+            for r in a..b { e += sums[r] }
+            let at = q.spot(lo + (j.to_f64() + 0.5) * step)
+            let f = blank("strip", at.0, at.1, e / (b - a).to_f64())
+            f.strip = i + 1
+            f.w = if q.x { 0.0 } else { step }
+            f.d = if q.x { step } else { 0.0 }
+            v.push(f)
+        }
+    }
+    v
+}
+
+/// How far apart two footings must be for each meter one is deeper than the other. DB SE-C 4.5.1.3.3.
+priv fn apart(u: Under, z: f64) -> f64 { if stratum_at(u.layers, u.surface - z).soil.bearing >= 300.0 { 1.0 } else { 2.0 } }
+
+priv fn gap(a: Foundation, b: Foundation) -> f64 {
+    if a.kind == "strip" && b.kind == "strip" { return ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt() }
+    if a.kind == "strip" { return b.rect().distance(a.x, a.y) }
+    if b.kind == "strip" { return a.rect().distance(b.x, b.y) }
+    let p = a.rect()
+    let q = b.rect()
+    let dx = (p.x0 - q.x1).max(q.x0 - p.x1).max(0.0)
+    let dy = (p.y0 - q.y1).max(q.y0 - p.y1).max(0.0)
+    (dx * dx + dy * dy).sqrt()
+}
+
+pub fn plan_footings(c: Compiled, s: Structure, t: Paths, g: Subsoil) -> FootingPlan {
+    let v: Vec<Foundation> = []
+    for l in t.ground { if l.column { v.push(blank("pad", l.x, l.y, total(l))) } }
+    for f in strips(c, s, g, t) { v.push(f.clone()) }
+    let us: Vec<Under> = []
+    for f in v { us.push(under(c, g, f.x, f.y)) }
+    for i in 0..v.len() {
+        let strip = v[i].kind == "strip"
+        let r = seat(us[i], v[i].load, top_at(c, v[i].x, v[i].y, us[i]), strip, v[i].w.max(v[i].d))
+        v[i].z = r.0
+        v[i].size = r.1
+    }
+    // A strip has one width all along.
+    for i in 0..v.len() {
+        if v[i].strip == 0 { continue }
+        for j in 0..v.len() { if v[j].strip == v[i].strip { v[i].size = v[i].size.max(v[j].size) } }
+    }
+    for f in mut v {
+        if f.kind == "pad" { f.w = f.size; f.d = f.size } else if f.w == 0.0 { f.w = f.size } else { f.d = f.size }
+    }
+    let dig = dig_of(c, g)
+    let slant: f64 = 0.0
+    join_pads(c, g, mut v, mut us)
+    // Nothing rests on soil that was dug and put back: beside a deeper floor, down to where the dig left the ground whole.
+    for i in 0..v.len() {
+        let r = v[i].rect()
+        for p in [(r.cx(), r.cy()), (r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)] {
+            let q = c.frame.to_plot(p.0, p.1)
+            let z = dig.column(c, g, q.x, q.y).bottom
+            if z < v[i].z - 0.05 { v[i].note = BESIDE }
+            v[i].z = v[i].z.min(z)
+        }
+    }
+    // The higher footing does not press on the side of the lower one's hole.
+    for _ in 0..12 {
+        let moved = false
+        for i in 0..v.len() {
+            for j in 0..v.len() {
+                if i == j || v[i].z <= v[j].z + 0.01 { continue }
+                let z = v[j].z + gap(v[i], v[j]) / apart(us[i], v[j].z)
+                if v[i].z > z + 0.01 {
+                    v[i].z = z
+                    v[i].note = BESIDE
+                    moved = true
+                }
+            }
+        }
+        if !moved { break }
+    }
+    for i in 0..v.len() {
+        v[i].z = (v[i].z * 20.0 + 0.0001).floor() / 20.0
+        v[i].thick = thickness(v[i].size)
+        fill_in(mut v[i], us[i], top_at(c, v[i].x, v[i].y, us[i]))
+        // Deeper or joined, it can need more width.
+        while !v[i].ok && v[i].kind != "strip" && v[i].size < MAX_PAD && v[i].allowed > 0.0 { widen(mut v[i], us[i], top_at(c, v[i].x, v[i].y, us[i])) }
+    }
+    // What each one sinks by itself, and what every other one adds. DB SE-C 4.3.3 asks to count nearby loads.
+    let n = v.len()
+    let alone: Vec<f64> = []
+    for f in v { alone.push(f.settles) }
+    let adds: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n { for j in 0..n { if i != j && (v[i].strip == 0 || v[i].strip != v[j].strip) { adds[i * n + j] = sink_beside(us[j], v[j], v[i].x, v[i].y) } } }
+    // Pads that sink more than their neighbors are made wider, while they do not touch another one.
+    let stuck: Vec<bool> = Vec.filled(n, false)
+    for _ in 0..400 {
+        for i in 0..n {
+            let t = alone[i]
+            for j in 0..n { t += adds[i * n + j] }
+            v[i].settles = t
+        }
+        slant = 0.0
+        let most: f64 = 1.0
+        let worst: Option<u64> = .None
+        for i in 0..n {
+            if v[i].kind == "strip" { continue }
+            if v[i].settles / MAX_SINK > most && !stuck[i] { most = v[i].settles / MAX_SINK; worst = .Some(i) }
+            for j in 0..n {
+                if i == j || v[j].kind == "strip" { continue }
+                let l = ((v[i].x - v[j].x) * (v[i].x - v[j].x) + (v[i].y - v[j].y) * (v[i].y - v[j].y)).sqrt()
+                if l < 1.0 || l > 10.0 { continue }
+                let a = (v[i].settles - v[j].settles) / 1000.0 / l
+                slant = slant.max(a)
+                if a / MAX_SLANT > most && !stuck[i] { most = a / MAX_SLANT; worst = .Some(i) }
+            }
+        }
+        let .Some(i) = worst else { break }
+        let before = v[i].clone()
+        widen(mut v[i], us[i], top_at(c, v[i].x, v[i].y, us[i]))
+        for j in 0..n { if j != i && v[j].kind != "strip" && v[i].rect().overlap(v[j].rect()) > 0.0 { stuck[i] = true } }
+        if v[i].size > MAX_PAD { stuck[i] = true }
+        if stuck[i] { v[i] = before; continue }
+        alone[i] = v[i].settles
+        for j in 0..n { if j != i { adds[j * n + i] = sink_beside(us[i], v[i], v[j].x, v[j].y) } }
+    }
+    for f in mut v { f.ok = f.pressure <= f.allowed * 1.0001 && f.settles <= MAX_SINK + 0.001 }
+    let rs: Vec<Rect> = []
+    let base: Vec<Rect> = []
+    let load: f64 = 0.0
+    for f in v { rs.push(f.rect()); load += f.load }
+    for n in c.levels { if !n.n.elevated { for r in n.footings { base.push(r) } } }
+    let house = area_union(base).max(1.0)
+    let cover = area_union(rs) / house
+    FootingPlan { items: v, slant, cover, raft: load * 1.1 / house }
+}
+
+priv fn widen(mut f: Foundation, u: Under, top: f64) {
+    f.w = up10(f.w + 0.05)
+    f.d = up10(f.d + 0.05)
+    f.size = f.w.min(f.d)
+    let was = f.thick
+    f.thick = thickness(f.size)
+    f.z -= f.thick - was
+    fill_in(mut f, u, top)
+}
+
+/// Two pads that would touch are built as one, centered on the load.
+priv fn join_pads(c: Compiled, g: Subsoil, mut v: Vec<Foundation>, mut us: Vec<Under>) {
+    let again = true
+    while again {
+        again = false
+        for i in 0..v.len() {
+            for j in (i + 1)..v.len() {
+                if v[i].kind == "strip" || v[j].kind == "strip" { continue }
+                let a = v[i].rect()
+                let b = v[j].rect()
+                if a.grow(0.1).overlap(b) <= 0.0 { continue }
+                let n = v[i].load + v[j].load
+                let k = blank("joined pad", (v[i].x * v[i].load + v[j].x * v[j].load) / n, (v[i].y * v[i].load + v[j].y * v[j].load) / n, n)
+                k.w = up10(2.0 * (k.x - a.x0.min(b.x0)).max(a.x1.max(b.x1) - k.x))
+                k.d = up10(2.0 * (k.y - a.y0.min(b.y0)).max(a.y1.max(b.y1) - k.y))
+                k.size = k.w.min(k.d)
+                k.z = v[i].z.min(v[j].z)
+                let _ = try v.remove(j)
+                let _ = try us.remove(j)
+                us[i] = under(c, g, k.x, k.y)
+                v[i] = k
+                again = true
+                break
+            }
+            if again { break }
+        }
+    }
+}

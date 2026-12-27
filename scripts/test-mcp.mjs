@@ -1,7 +1,7 @@
 // Talks to the MCP server as an agent would and checks its replies.
 //   node scripts/test-mcp.mjs <binary>
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -16,9 +16,23 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'structure', 'view', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'structure', 'survey', 'ground', 'view', 'export'])
+  const none = await use('check'); assert.ok(none.isError); assert.match(none.content[0].text, /create/)
+  // A survey opens the bare plot; a house can be put on it and dug.
+  const field = []; for (let x = 0; x <= 30; x += 3) for (let y = 0; y <= 24; y += 3) field.push([440000 + x, 4470000 + y, 650 + x * 0.1].join(';'))
+  writeFileSync(join(dir, 'survey.csv'), field.join('\n'))
+  let s = await use('survey', { file: '../survey.csv' }); assert.ok(s.isError)
+  s = await use('survey', { file: 'survey.csv' }); assert.match(s.content[0].text, /99 points/)
+  assert.equal((await use('view', { view: 'contours', width: 600 })).content[0].mimeType, 'image/png')
+  assert.ok((await use('view', { view: 'plan' })).isError)
+  s = await use('edit', { changes: [{ op: 'set', type: 'house', data: { site: { x: 10, y: 9 }, ground: { boreholes: [{ id: 'b1', layers: [{ soil: 'topsoil', thickness: 0.3 }, { soil: 'firm_clay' }], water: 5 }] } } }, { op: 'set', type: 'level', id: 'low', data: { z: -1, underground: true, outline: [[0, 0, 10, 6]], rooms: [{ id: 'a', use: 'basement', r: [0.3, 0.3, 9.7, 5.7] }] } }] }); assert.ok(!s.isError)
+  await use('structure', { action: 'propose', material: 'concrete' })
+  s = (await use('ground')).structuredContent
+  assert.ok(s.plan.ok && s.plan.dig > 100 && s.plan.trucks > 10 && s.plan.steps.length > 6 && s.footings.length > 3 && s.footings.every(f => f.ok))
+  for (const view of ['finished_contours', 'dig', 'footings', 'section']) assert.equal((await use('view', { view, width: 600 })).content[0].mimeType, 'image/png')
+  rmSync(join(dir, 'survey.csv')); await use('create', { example: true })
   assert.match((await use('guide')).content[0].text, /# Bloodbrick/)
-  let r = await use('check'); assert.ok(r.isError); assert.match(r.content[0].text, /create/)
+  let r
   r = await use('create', { example: true }); assert.equal(r.structuredContent.errors, 0)
   // Break it, see the finding, read the error of a bad batch and undo.
   r = await use('edit', { changes: [{ op: 'remove', type: 'opening', id: 'd-bed2' }] })

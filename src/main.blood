@@ -49,11 +49,19 @@ priv const HELP: str = """
     bloodbrick view house.json output.png [options as JSON]
                                              for example '{"view":"exterior","rotation":40}'
     bloodbrick export house.json output.glb  3D model
+    bloodbrick survey points.csv plot.json [boundary layer of a DXF]
+                                             turns a land survey into a plot, without a house yet
+    bloodbrick ground house.json             how to dig: steps, soil that moves, slopes and trucks
     bloodbrick example                       prints an example house
     bloodbrick guide                         house format
     """
 
 priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+priv fn bare_name(path: str) -> str {
+    let v = std.text.split(path.replace("\\", "/"), "/")
+    v[v.len() - 1].clone()
+}
 
 priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid, mcp.Error, mcp.stdio.Error } {
     if a.len() == 0 {
@@ -79,6 +87,13 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
         say(HELP)?
         return 2
     }
+    if a[0] == "survey" && a.len() > 2 {
+        let p = place_survey(read_survey(a[1], std.sys.Fs.read_text(a[1])?, if a.len() > 3 { a[3].clone() } else { "" })?, bare_name(a[1]), .None, [], 0.0, true)?
+        let t = Workspace.open(bare_plot("", p.plot)?)?
+        std.sys.Fs.write_atomic(a[2], std.json.format_pretty(std.json.encode(t.house))?)?
+        for s in p.said { say(s)? }
+        return 0
+    }
     let text = std.sys.Fs.read_text(a[1])?
     let house = std.json.decode<House>(text) catch { e => fail Invalid { message: explain(e, text) } }
     if a[0] == "raw" {
@@ -97,6 +112,10 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
             let .Some(f) = t.report.frame else { fail Invalid { message: "The house has no structure. Add steel, timber or concrete to propose one." } }
             say(std.json.format_pretty(std.json.encode(f.report))?)?
             if a.len() > 3 { std.sys.Fs.write_atomic(a[3], std.json.format_pretty(std.json.encode(t.house))?)? }
+            0
+        }
+        "ground" => {
+            say(std.json.format_pretty(std.json.encode(t.earth()))?)?
             0
         }
         "check" => {

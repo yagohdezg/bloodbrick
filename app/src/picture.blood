@@ -2,7 +2,7 @@
 namespace bloodbrick_app
 
 @derive(Copy, Eq)
-priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool, tests: u64 }
+priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool, tests: u64, chart: Chart }
 
 /// How long the view has to stay still before it is drawn in full quality.
 priv const SETTLE_NS: u64 = 180000000
@@ -31,12 +31,13 @@ pub fn Picture.update(mut p: Picture, s: State, mut sh: ui.Window, scale: f64) -
     let w = (f.w * scale * q).round().max(64.0).to_u64()
     let h = (f.h * scale * q).round().max(64.0).to_u64()
     let turn = if flat { 0.0 } else { 1.0 }
-    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests }
+    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart }
     if p.shot is .Some(x) && x == want { return false }
     p.shot = .Some(want)
     let i = match s.mode {
         .Plan => bloodbrick.plan(s.ws.c, s.level, s.ws.report.findings, true, w),
         .Plot => bloodbrick.site_plan(s.ws.c, w),
+        .Ground => ground_picture(s, w, h),
         .Frame if s.flat => bloodbrick.frame_plan(s.ws.c, s.level, [], s.members(), w),
         _ => {
             let cut = s.mode == .Cutaway
@@ -57,4 +58,31 @@ pub fn Picture.update(mut p: Picture, s: State, mut sh: ui.Window, scale: f64) -
     }
     p.id = sh.replace_image(p.id, i.pixels, i.w.to_u64(), i.h.to_u64())
     true
+}
+
+/// A map of the ground as big as it fits in `w` × `h`, centered on white.
+pub fn ground_picture(s: State, w: u64, h: u64) -> image.Image {
+    let i = chart_of(s, w)
+    if i.h.to_u64() > h { i = chart_of(s, std.num.max(w * h / i.h.to_u64(), 64)) }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    let iw = std.num.min(i.w.to_u64(), w)
+    let ih = std.num.min(i.h.to_u64(), h)
+    let x0 = (w - iw) / 2
+    let y0 = (h - ih) / 2
+    for y in 0..ih { for x in 0..(iw * 4) { out[((y + y0) * w + x0) * 4 + x] = i.pixels[y * i.w.to_u64() * 4 + x] } }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
+
+priv fn chart_of(s: State, w: u64) -> image.Image {
+    let t: Option<bloodbrick.FootingPlan> = if s.ws.report.frame is .Some(f) { .Some(f.report.footings.clone()) } else { .None }
+    match s.chart {
+        .Natural => bloodbrick.contour_map(s.ws.c, w, false),
+        .Finished => bloodbrick.contour_map(s.ws.c, w, true),
+        .Dig => bloodbrick.dig_map(s.ws.c, s.ws.earth(), w),
+        _ => {
+            if s.chart == .Footings && t is .Some(f) { return bloodbrick.footing_map(s.ws.c, f, w) }
+            let (a, b) = bloodbrick.best_cut(s.ws.c)
+            bloodbrick.ground_section(s.ws.c, t, a, b, w)
+        }
+    }
 }

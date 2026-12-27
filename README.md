@@ -13,6 +13,7 @@ It can be used as a desktop app for Linux and Windows, from any agent through MC
 - **Exterior** and **cutaway** in 3D, an editable **plan**, and the house on its **plot**.
 - In the plan, drag furniture, doors and windows, or the edges of a selected room to move its walls. Everything can be undone.
 - **Structure** in 3D or over the plan, colored by how hard each piece works, with a stress test.
+- **Ground**: contour map before and after, dig and fill, footings and a section, with the steps to dig and the soil that moves. It reads the surveyor's file from the houses folder.
 - The price, the areas and the problems are updated with each change.
 - Write or say what you want to change. An agent (Claude Code, installed separately) works on a copy with Bloodbrick's tools only, and you keep the result or undo it.
 - Speech is turned into text on your computer with Whisper. What it heard waits in the box until you send it.
@@ -45,7 +46,9 @@ It is an MCP server over standard input and output. The folder is the only one i
 | `measure` | Areas, facade, windows, roof and earthworks |
 | `budget` | Itemized price, with VAT, fees and taxes. `edit` says how much it goes up or down |
 | `structure` | Designs beams, columns and footings, checks them, and tests them with more load or without a piece |
-| `view` | PNG: `plan`, `plot`, `exterior`, `cutaway`, `interior`, `structure` or `structure_plan` |
+| `survey` | Reads a land survey (`.dxf`, `.csv`, `.txt`, `.xyz`, `.asc`, `.json`) and makes it the ground of the plot, with or without a house |
+| `ground` | How to dig, step by step: volumes by soil, trucks, slopes, shoring, and each footing with its depth, soil and settlement |
+| `view` | PNG: `plan`, `plot`, `exterior`, `cutaway`, `interior`, `structure`, `structure_plan`, `contours`, `finished_contours`, `dig`, `footings` or `section` |
 | `export` | 3D model, `.glb` |
 
 ## Using it by hand
@@ -58,6 +61,9 @@ build/bloodbrick view house.json plan.png
 build/bloodbrick view house.json outside.png '{"view":"exterior","rotation":40}'
 build/bloodbrick structure house.json concrete with-structure.json
 build/bloodbrick export house.json house.glb
+build/bloodbrick survey topography.dxf plot.json    # a plot without a house yet
+build/bloodbrick ground house.json                  # how to dig
+build/bloodbrick view house.json section.png '{"view":"section"}'
 ```
 
 ## Structure
@@ -76,7 +82,20 @@ The numbers are verified in three ways, every time:
 2. The weight put on the house, measured from its areas, must be the weight that reaches the ground, and arrive in the right place. If not, it is an error.
 3. The tests compare with published section tables, textbook beams, the buckling table of the rules and a frame done by hand.
 
-**It does not check** wind, earthquakes, joints, reinforcement of slabs and footings, punching, settlement or fire. Curved facades and very heavy layouts can end with errors that need a hand. It is a design aid: a structural engineer has to calculate and sign the real structure.
+**It does not check** wind, earthquakes, joints, reinforcement of slabs and footings, punching or fire. Curved facades and very heavy layouts can end with errors that need a hand. It is a design aid: a structural engineer has to calculate and sign the real structure.
+
+## Ground
+
+![Section through the ground, the dig, the footings and the floors](samples/section.png)
+
+- **Survey**: points, contour lines or height grids become a 0.5 m grid (coarser on large plots). Each height is a plane fitted to the nearest points in eight directions. To say how good it is, measured points are hidden one by one and worked out from the others.
+- **Layers**: one or more boreholes, with 18 kinds of soil and the depth of the water. Bearing and stiffness come from the geotechnical study or, without it, from the low end of tables D.23 and D.25 of DB SE-C. Slopes and unsupported heights follow NTP 278, and swelling the tables of [V. Yepes, UPV](https://victoryepes.blogs.upv.es/2019/03/01/coeficiente-de-esponjamiento-en-movimiento-de-tierras/). NTP 278 does not cover sand and gravel: 3 m without a calculation is our own limit.
+- **Dig**: topsoil, each floor from the deepest up, the sides sloped or shored if they would reach the neighbor, footings, fill, and what leaves. Volumes are measured by prisms and again by cross-sections, and must agree within 3%.
+- **Footings**: each one goes down to a layer that can take it, at least 0.5 m deep, never on soil that was dug and put back. Its size meets the pressure of its layer and the weaker ones below, 25 mm of settlement counting its neighbors, and 1/500 between them. If they cover more than half of the house, a single slab is advised.
+
+![Contour map of a made-up plot](samples/contours.png)
+
+With `ground` in the house, the budget uses these volumes. **It does not check** retaining walls, slopes that slide as a whole, soil that swells or settles for years, or water flowing through the ground. It does not replace the geotechnical study, which is mandatory, or the engineer's calculation of deep digs and shoring.
 
 ## Building and testing
 
@@ -107,6 +126,6 @@ It has no rules for cinemas, hot tubs, privacy from neighbors, cars, trees or ga
 
 ## Code
 
-`rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `stretch` moving walls · `sections`, `beam`, `structure` load paths, `design` checks, `propose` layouts and `frame` views of the structure · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
+`rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `stretch` moving walls · `sections`, `beam`, `structure` load paths, `design` checks, `propose` layouts and `frame` views of the structure · `soils` layers, `survey` import, `excavation` dig, `footings` and `ground_view` maps · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
 
 The desktop app is in `app/`: `state` what each action does · `view` how it looks · `picture` the house image · `agent` and `voice` · `run` other programs · `files` · `main` window loop

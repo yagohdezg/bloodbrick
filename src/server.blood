@@ -47,12 +47,41 @@ priv fn short(t: Workspace, f: Skeleton) -> ShortReport {
     for m in r.members { pieces.push(Piece { kind: m.kind.clone(), id: m.id.clone(), level: m.level.clone(), section: m.section.clone(), percent: (m.used * 100.0).round().to_i64(), governs: m.governs.clone(), note: m.note.clone() }) }
     let pads: u64 = 0
     let largest: f64 = 0.0
-    for q in r.foundations {
-        if q.kind != "pad" { continue }
+    for q in r.footings.items {
+        if q.kind == "strip" { continue }
         pads += 1
         largest = largest.max(q.size)
     }
     ShortReport { pieces, pads, largest_pad: largest, balance: r.balance.clone(), live_load_reserve: (r.reserve * 100.0).round() / 100.0, weakest: r.weakest.clone(), assumed: r.assumed.clone(), not_checked: r.not_checked.clone(), errors: t.report.errors() }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SurveyArgs { file: str, boundary_layer: str = "", keep_boundary: bool = false, origin: Vec<f64> = [], rotation: f64 = 0.0 }
+
+/// A footing, short. A strip is given once, with its highest and lowest underside.
+@derive(std.Json)
+struct ShortFooting { kind: str, at: Vec<f64>, size: Vec<f64>, thick: f64, z: Vec<f64>, load: f64, soil: str, percent: i64, sinks_mm: f64, ok: bool }
+
+@derive(std.Json)
+struct GroundReport { plan: EarthPlan, footings: Vec<ShortFooting>, uneven: f64, covers: f64 }
+
+priv fn short_footings(t: FootingPlan) -> Vec<ShortFooting> {
+    let v: Vec<ShortFooting> = []
+    let last: u64 = 0
+    for f in t.items {
+        let used = (f.pressure / f.allowed.max(0.1) * 100.0).round().to_i64()
+        if f.strip > 0 && f.strip == last {
+            let k = v.len() - 1
+            v[k].z = [v[k].z[0].min(cm(f.z)), v[k].z[1].max(cm(f.z))]
+            v[k].ok = v[k].ok && f.ok
+            if used > v[k].percent { v[k].percent = used; v[k].at = [cm(f.x), cm(f.y)]; v[k].load = f.load.round(); v[k].soil = f.soil.clone(); v[k].sinks_mm = cm(f.settles) }
+            continue
+        }
+        last = f.strip
+        v.push(ShortFooting { kind: f.kind.clone(), at: [cm(f.x), cm(f.y)], size: if f.strip > 0 { [cm(f.size)] } else { [cm(f.w), cm(f.d)] }, thick: f.thick, z: if f.strip > 0 { [cm(f.z), cm(f.z)] } else { [cm(f.z)] }, load: f.load.round(), soil: f.soil.clone(), percent: used, sinks_mm: cm(f.settles), ok: f.ok })
+    }
+    v
 }
 
 @derive(std.Json)
@@ -84,7 +113,9 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("measure", "Measure", "Areas per room and level, facade, windows, roof and earthworks.", NO_ARGS, true)?,
         tool("budget", "Budget", "Itemized price, with VAT, fees and taxes. Estimate with Spanish prices for 2026, which can be changed.", NO_ARGS, true)?,
         tool("structure", "Structure", "Beams, columns, bearing walls and footings, checked against the Spanish rules (DB SE, Código Estructural). `report` says how hard each piece works. `propose` designs a frame from nothing in steel, timber or concrete and replaces the current beams and columns. `resize` picks the smallest sections that work without moving anything. `test` multiplies use and snow by `load`, or takes away the piece `without`, and says what fails; it changes nothing.", r#"{"type":"object","properties":{"action":{"enum":["report","propose","resize","test"]},"material":{"enum":["steel","timber","concrete"]},"load":{"type":"number","minimum":0,"maximum":20},"without":{"type":"string","description":"Id of a beam or column"},"id":{"type":"string","description":"For report: every check of one piece"}},"additionalProperties":false}"#, false)?,
-        tool("view", "View", "PNG image. plan: with coordinates, ids and numbered findings. plot: the house on its plot, with boundaries, setback and ground heights, in plot axes. exterior: the whole house. cutaway: one level opened from above. interior: at eye level, looking from `from` to `to` in house axes. structure: beams and columns in 3D by how hard they work, green, amber or red. structure_plan: the same over the plan of a level, with ids and sections.", r#"{"type":"object","properties":{"view":{"enum":["plan","plot","exterior","cutaway","interior","structure","structure_plan"]},"level":{"type":"string","description":"The first one by default"},"rotation":{"type":"number","description":"Where exterior and cutaway are seen from: 0 south, 90 east, 180 north, 270 west"},"elevation":{"type":"number","description":"Degrees above the horizon"},"from":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"to":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"width":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"}},"additionalProperties":false}"#, true)?,
+        tool("survey", "Read a land survey", "Turns the surveyor's file, already in the working folder, into the ground of the plot: points (.csv, .txt, .xyz with x y z), height grids (.asc, as the Spanish IGN gives them), drawings (.dxf with heights) or .json {points, contours: [{z, points}], boundary}. With a house open it replaces its ground and boundary; without one, it opens the bare plot, to look at it and design on it. Look at the `contours` view afterwards.", r#"{"type":"object","properties":{"file":{"type":"string","description":"Name inside the working folder, without paths"},"boundary_layer":{"type":"string","description":"DXF layer with the boundary, if it is not found by its name"},"keep_boundary":{"type":"boolean","description":"Keep the outline the plot has now"},"origin":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Point of the survey that is 0, 0, 0 in the house file; worked out if missing"},"rotation":{"type":"number","description":"Degrees to turn the survey, counterclockwise"}},"required":["file"],"additionalProperties":false}"#, false)?,
+        tool("ground", "Ground and digging", "How to dig, step by step: volumes out and back in by kind of soil, trucks, how to slope or shore each side, and every footing with its size, depth, soil, pressure and how much it sinks. The layers come from `ground` in the house; without it, an ordinary ground is assumed.", NO_ARGS, true)?,
+        tool("view", "View", "PNG image. plan: with coordinates, ids and numbered findings. plot: the house on its plot, with boundaries, setback and ground heights, in plot axes. exterior: the whole house. cutaway: one level opened from above. interior: at eye level, looking from `from` to `to` in house axes. structure: beams and columns in 3D by how hard they work, green, amber or red. structure_plan: the same over the plan of a level, with ids and sections. contours: topographic map of the natural ground; finished_contours: after the works. dig: what is dug and filled, and where it needs shoring. footings: plan of the foundations. section: a cut through ground, dig, footings and floors, from `from` to `to` in house axes or down the steepest way.", r#"{"type":"object","properties":{"view":{"enum":["plan","plot","exterior","cutaway","interior","structure","structure_plan","contours","finished_contours","dig","footings","section"]},"level":{"type":"string","description":"The first one by default"},"rotation":{"type":"number","description":"Where exterior and cutaway are seen from: 0 south, 90 east, 180 north, 270 west"},"elevation":{"type":"number","description":"Degrees above the horizon"},"from":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"to":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"width":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"}},"additionalProperties":false}"#, true)?,
         tool("export", "Export 3D", "Writes the 3D model (.glb) to the working folder, for Blender or a web viewer.", FILE_SCHEMA, false)?,
     ])?
 }
@@ -106,7 +137,22 @@ pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
     }
     let height = p.width * 5 / 8
     let aspect = p.width.to_f64() / height.to_f64()
+    let on_ground = p.view == "plot" || p.view == "exterior" || p.view == "contours" || p.view == "finished_contours" || p.view == "dig" || p.view == "section"
+    if t.c.levels.len() == 0 && !on_ground { fail Invalid { message: "there is no house yet, only its plot: use plot, contours, exterior, dig or section" } }
     match p.view {
+        "contours" => contour_map(t.c, p.width, false),
+        "finished_contours" => contour_map(t.c, p.width, true),
+        "dig" => dig_map(t.c, t.earth(), p.width),
+        "footings" => {
+            let .Some(f) = t.report.frame else { fail Invalid { message: "the footings need a structure: use `structure` with `propose`" } }
+            footing_map(t.c, f.report.footings, p.width)
+        }
+        "section" => {
+            let (a, b) = best_cut(t.c)
+            if p.from.len() == 2 && p.to.len() == 2 { a = p.from.clone(); b = p.to.clone() }
+            if (a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1.0 || (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 900.0 { fail Invalid { message: "`from` and `to` are the ends of the cut, in house axes, at least 1 m apart" } }
+            ground_section(t.c, match t.report.frame { .Some(f) => .Some(f.report.footings.clone()), .None => .None }, a, b, p.width)
+        }
         "plot" => site_plan(t.c, p.width),
         "plan" => plan(t.c, k, t.report.findings, p.ids, p.width),
         "exterior" => render(mesh(t.c, Scene {}), orbit_camera(t.c, .None, p.rotation, p.elevation, aspect), p.width, height),
@@ -124,7 +170,7 @@ pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
             let eye = v3(p.from[0], p.from[1], z)
             render(mesh(t.c, Scene {}), Camera { eye, target: v3(p.to[0], p.to[1], z - 0.2), field: 62.0, interior: true }, p.width, height)
         }
-        _ => fail Invalid { message: "unknown view \"${p.view}\": use plan, plot, exterior, cutaway, interior, structure or structure_plan" },
+        _ => fail Invalid { message: "unknown view \"${p.view}\": use plan, plot, exterior, cutaway, interior, structure, structure_plan, contours, finished_contours, dig, footings or section" },
     }
 }
 
@@ -173,6 +219,25 @@ pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -
             state = .Some(t)
             return r
         }
+        "survey" => {
+            let p: SurveyArgs = parse(data)?
+            if p.file.contains("/") || p.file.contains("\\") || p.file.starts_with(".") || p.file.contains("\0") { fail Invalid { message: "`file` is a name inside the working folder, without folders" } }
+            let text = std.sys.Fs.read_text(std.path.join(folder, p.file)) catch { _ => fail Invalid { message: "cannot read ${p.file} as text" } }
+            let raw = read_survey(p.file, text, p.boundary_layer)?
+            let said: Vec<str> = []
+            if state is .Some(_) {
+                let .Some(t) = std.mem.replace(mut state, .None) else { fail Invalid { message: "no house" } }
+                let r = try lay_survey(mut t, raw, p)
+                state = .Some(t)
+                said = match move r { .Ok(x) => x, .Err(e) => fail e }
+            } else {
+                let q = place_survey(raw, p.file, .None, p.origin, p.rotation, true)?
+                state = .Some(Workspace.open(bare_plot("", q.plot)?)?)
+                said = q.said
+                said.push("The plot is open without a house. Add its first level with `edit`, or `save` it.")
+            }
+            return mcp.Tool.Result.text(std.text.join(said, "\n"))
+        }
         _ => (),
     }
     require_open(state)?
@@ -180,6 +245,17 @@ pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -
     let r = try with_house(mut t, folder, name, data)
     state = .Some(t)
     match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+/// Puts the survey under the open house, as one edit.
+priv fn lay_survey(mut t: Workspace, raw: Raw3, p: SurveyArgs) -> Vec<str> fails { Invalid } {
+    let q = place_survey(raw, p.file, .Some(t.house.plot.clone()), p.origin, p.rotation, !p.keep_boundary)?
+    let h = t.house.clone()
+    h.plot = q.plot
+    let r = t.adopt(h)?
+    let said = q.said
+    said.push("Now ${r.errors} errors and ${r.warnings} warnings. New: ${if r.introduced.len() == 0 { "none" } else { r.introduced[0].message.clone() }}")
+    said
 }
 
 priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.Tool.Result needs { std.sys.Fs } fails { Invalid } {
@@ -217,6 +293,14 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
         "budget" => {
             let _: NoArgs = parse(data)?
             structured(t.report.estimate.rounded())?
+        }
+        "ground" => {
+            let _: NoArgs = parse(data)?
+            let plan = t.earth().rounded()
+            match t.report.frame {
+                .Some(f) => structured(GroundReport { plan, footings: short_footings(f.report.footings), uneven: (f.report.footings.slant * 100000.0).round() / 100000.0, covers: cm(f.report.footings.cover) })?,
+                .None => structured(GroundReport { plan, footings: [], uneven: 0.0, covers: 0.0 })?,
+            }
         }
         "structure" => {
             let p: StructureArgs = parse(data)?
@@ -262,7 +346,7 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
 }
 
 pub fn serve(folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
-    let conf = mcp.Session.Config.new("bloodbrick", "0.6.0")
+    let conf = mcp.Session.Config.new("bloodbrick", "0.7.0")
     conf.instructions = .Some("Design houses with checked geometry. Start with `guide`. Edit in batches with `edit`, look at the result with `view` and do not finish until `check` gives 0 errors.")
     let s = mcp.Session.new(move conf, mcp_catalog()?)?
     let r = mcp.stdio.Runner.new()

@@ -151,7 +151,8 @@ priv fn flat_area(c: Compiled) -> f64 {
     s
 }
 
-pub fn estimate_cost(c: Compiled, m: Measures) -> Estimate {
+/// `earth` is the digging plan, when the ground is known: then its volumes count instead of the quick ones.
+pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Estimate {
     let q = c.house.budget
     let p = match q.prices { .Some(x) => x.clone(), .None => Prices {} }
     let k = quality_factor(q.quality) ?? 1.0
@@ -174,12 +175,15 @@ pub fn estimate_cost(c: Compiled, m: Measures) -> Estimate {
     let flat = match q.flat_roof { .Some(x) => x, .None => flat_area(c) }
     let stairs = match q.stairs { .Some(x) => x, .None => c.house.stairs.len().to_f64() }
     // Excavated soil fills the same plot, and 10% is lost when it is compacted. Only the surplus is taken away.
-    let own_soil = m.fill.min(m.excavation * 0.9)
+    let own_soil = match earth { .Some(e) => e.reused, .None => m.fill.min(m.excavation * 0.9) }
+    let dug = match earth { .Some(e) => e.topsoil + e.dig + e.trenches, .None => m.excavation }
+    let gone = match earth { .Some(e) => e.leaves, .None => m.excavation - own_soil / 0.9 }
+    let bought = match earth { .Some(e) => e.bought, .None => m.fill - own_soil }
     let v: Vec<Row> = [
-        priced("Groundworks", "Excavation", m.excavation, "m³", p.excavate),
-        priced("Groundworks", "Take surplus soil to landfill", m.excavation - own_soil / 0.9, "m³", p.haul_away),
+        priced("Groundworks", "Excavation", dug, "m³", p.excavate),
+        priced("Groundworks", "Take surplus soil to landfill", gone, "m³", p.haul_away),
         priced("Groundworks", "Backfill and compact with soil from the excavation", own_soil, "m³", p.backfill),
-        priced("Groundworks", "Backfill with purchased soil", m.fill - own_soil, "m³", p.backfill + p.bring_soil),
+        priced("Groundworks", "Backfill with purchased soil", bought, "m³", p.backfill + p.bring_soil),
         priced("Groundworks", "Walls against the ground, with drainage", m.against_ground + q.retaining_wall, "m²", p.earth_wall),
         priced("Structure", "Foundations, structure and floor slabs", m.above_ground, "m²", p.structure),
         priced("Structure", "Concrete slab saved by the timber roof", if q.timber_roof { m.pitched_roof } else { 0.0 }, "m²", -p.top_slab),
@@ -222,6 +226,10 @@ pub fn estimate_cost(c: Compiled, m: Measures) -> Estimate {
     let everything = construction + sum(fees) + sum(extras)
     let notes: Vec<str> = ["The price of the plot is not included. This is an estimate to compare ideas, not a quote."]
     if q.items.len() == 0 { notes.push("Nothing on the plot is counted: add the fence, utility connections, terraces and other outdoor work in `budget.items`.") }
+    if earth is .Some(e) {
+        for s in e.sides { if s.how == "shoring" { notes.push("Shoring for the dig is not priced: ask for a quote and add it to `budget.items`."); break } }
+        for s in e.soils { if s.soil.ends_with("rock") { notes.push("Digging rock costs much more than soil: raise `prices.excavate`."); break } }
+    }
     Estimate {
         rows, subtotal, contingency, vat, construction, per_m2: if m.built > 0.0 { construction / m.built } else { 0.0 },
         fees, extras, all_in: everything, range: [(everything * 0.93 / 1000.0).round() * 1000.0, (everything * 1.12 / 1000.0).round() * 1000.0], notes,

@@ -51,7 +51,7 @@ pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
                 stage(mut v, s, p)
                 v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: bar }) { mut v => ask(mut v, s, k) }
             }
-            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else if s.mode == .Frame { structure(mut v, s, k) } else { panel(mut v, s, k) } }
+            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else if s.mode == .Frame { structure(mut v, s, k) } else if s.mode == .Ground { ground(mut v, s, k) } else { panel(mut v, s, k) } }
         }
     }
 }
@@ -86,8 +86,8 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
         for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
         if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, 92.0 * names.len().to_f32(), T) { i => .Level(i) } }
     }
-    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4 }
-    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure"], at, 420.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, _ => .Frame }) }
+    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4, .Ground => 5 }
+    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure", "Ground"], at, 500.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, 4 => .Frame, _ => .Ground }) }
 }
 
 priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
@@ -294,6 +294,65 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
         for t in r.assumed { v.label_styled(t, k.small) }
         v.text("missing", "Not checked", k.strong)
         for t in r.not_checked { v.label_styled(t, k.small) }
+    }
+}
+
+priv fn ground(mut v: ui.View<Msg>, s: State, k: Look) {
+    let e = s.ws.earth()
+    let at: u64 = match s.chart { .Natural => 0, .Finished => 1, .Dig => 2, .Footings => 3, .Section => 4 }
+    v.text("title", "Ground", k.title)
+    ui.kit.segments(mut v, "charts", ["Before", "After", "Dig", "Pads", "Section"], at, SIDE - 32.0, T) { i => .Chart(match i { 0 => .Natural, 1 => .Finished, 2 => .Dig, 3 => .Footings, _ => .Section }) }
+    if s.chart == .Footings && (s.ws.report.frame is .None) { v.text_box("none", "The footings need a structure: lay it out in Structure. Meanwhile, this is the section.", .Fill, .Hug, k.soft) }
+    v.scroll("page", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        let slope = bloodbrick.steepness(s.ws.c)
+        pair(mut v, "slope", "Mean slope of the plot", "${bloodbrick.dec(slope.0 * 100.0)}%", k)
+        if s.has_house() {
+            pair(mut v, "out", "Soil that comes out", "${thousands(e.topsoil + e.dig + e.trenches)} m³", k)
+            pair(mut v, "in", "Put back or raised", "${thousands(e.backfill + e.raise)} m³", k)
+            pair(mut v, "away", "Leaves the plot", "${thousands(e.leaves)} m³ · ${e.trucks} trucks", k)
+            if s.ws.report.frame is .Some(f) {
+                let bad: u64 = 0
+                let deep: f64 = 0.0
+                for q in f.report.footings.items { if !q.ok { bad += 1 }; deep = deep.max(q.settles) }
+                v.text_box("feet", if bad == 0 { "Every footing holds. The one that sinks most goes down ${bloodbrick.dec(deep)} mm." } else { "$bad footings do not hold on this ground." }, .Fill, .Hug, if bad == 0 { k.ink } else { k.red })
+            }
+            for h in s.ws.report.findings { if h.code.starts_with("dig_") || h.code.starts_with("footing_") { v.label_styled("${h.message} ${h.fix}", if h.is_error() { k.red } else { k.ink }) } }
+        }
+        v.text("soil", "What it is made of", k.strong)
+        if s.ws.house.ground is .Some(g) {
+            for i in 0..g.boreholes.len() {
+                let b = g.boreholes[i]
+                if g.boreholes.len() > 1 { v.text("b$i", b.id, k.soft) }
+                for j in 0..b.layers.len() { pair(mut v, "l$i-$j", b.layers[j].soil.replace("_", " "), if j + 1 == b.layers.len() { "downwards" } else { "${bloodbrick.dec(b.layers[j].thickness)} m" }, k) }
+                if b.water is .Some(w) { pair(mut v, "w$i", "water", "at ${bloodbrick.dec(w)} m", k) }
+            }
+            if g.study.is_empty() { v.text_box("guess", "This is a guess. The geotechnical study is mandatory: tell the agent its layers when you have it.", .Fill, .Hug, k.small) } else { v.text_box("study", g.study, .Fill, .Hug, k.small) }
+        } else { v.text_box("ask", "Nobody has said yet. Choose one as a guess, or tell the agent the layers of the geotechnical study.", .Fill, .Hug, k.soft) }
+        v.row("soils1", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "sand", "Sand", .Secondary, false, .Soil("medium_sand"))
+            button(mut v, "clayey", "Clayey sand", .Secondary, false, .Soil("clayey_sand"))
+        }
+        v.row("soils2", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, "clay", "Clay", .Secondary, false, .Soil("firm_clay"))
+            button(mut v, "gravel", "Gravel", .Secondary, false, .Soil("medium_gravel"))
+            button(mut v, "rock", "Rock", .Secondary, false, .Soil("rock"))
+        }
+        if s.has_house() {
+            v.text("steps", "Steps", k.strong)
+            for i in 0..e.steps.len() {
+                let q = e.steps[i]
+                v.col("s$i", ui.Box { gap: 2.0 }) { mut v =>
+                    pair(mut v, "t", "${i + 1}. ${q.title}", if q.volume > 0.0 { "${thousands(q.volume)} m³" } else { "" }, k)
+                    v.text_box("d", q.detail, .Fill, .Hug, k.small)
+                }
+            }
+        }
+        v.text("survey", "Land survey", k.strong)
+        if s.ws.house.plot.survey is .Some(q) { v.text_box("from", "From ${q.source}. Typical error ${bloodbrick.dec(q.error * 100.0)} cm.", .Fill, .Hug, k.soft) }
+        for i in 0..s.surveys.len() { v.col_ix(i, ui.Box {}) { mut v => ui.kit.button(mut v, "read", "Read ${s.surveys[i]}", ui.kit.ButtonStyle { kind: .Secondary, fill: true }, T, .Survey(i)) } }
+        if s.surveys.len() == 0 { v.text_box("where", "Put the surveyor's file (.dxf, .csv, .txt, .xyz or .asc) in ${s.folder}.", .Fill, .Hug, k.small) }
+        v.text("assumed", "Assumed", k.strong)
+        for t in e.assumed { v.label_styled(t, k.small) }
     }
 }
 

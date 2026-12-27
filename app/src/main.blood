@@ -40,9 +40,11 @@ pub fn main() -> u8 needs { Machine } {
 priv fn start(o: Options) -> State needs { Machine } fails { bloodbrick.Invalid } {
     let ws = if o.file.is_empty() { parse_house(bloodbrick.EXAMPLE)? } else { read_house(o.file)? }
     let folder = if o.file.is_empty() { home_folder() } else { std.path.parent(o.file) ?? "." }
-    let s = State { ws, path: o.file.clone(), files: houses_in(folder), folder }
-    match o.show { "plan" => s.mode = .Plan, "cutaway" => s.mode = .Cutaway, "plot" => s.mode = .Plot, "structure" => s.mode = .Frame, "structure-plan" => { s.mode = .Frame; s.flat = true }, "houses" => s.choosing = true, _ => () }
+    let s = State { ws, path: o.file.clone(), files: houses_in(folder), surveys: surveys_in(folder), folder }
+    if !s.has_house() { s.mode = .Ground }
+    match o.show { "plan" => s.mode = .Plan, "cutaway" => s.mode = .Cutaway, "plot" => s.mode = .Plot, "structure" => s.mode = .Frame, "structure-plan" => { s.mode = .Frame; s.flat = true }, "houses" => s.choosing = true, "contours" => s.mode = .Ground, "dig" => { s.mode = .Ground; s.chart = .Dig }, "footings" => { s.mode = .Ground; s.chart = .Footings }, "section" => { s.mode = .Ground; s.chart = .Section }, _ => () }
     match o.tab { "price" => s.tab = .Price, "problems" => s.tab = .Problems, _ => () }
+    if !s.has_house() { return s }
     let n = s.now_level()
     for q in n.rooms { if q.id == o.pick { s.pick = .Some(Pick { kind: .Room, id: q.id.clone() }) } }
     for q in n.openings { if q.id == o.pick { s.pick = .Some(Pick { kind: .Opening, id: q.id.clone() }) } }
@@ -65,6 +67,7 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut voice: Option<Voice>) n
                 write_house(s.path, s.ws.house)?
                 s.dirty = false
                 s.files = houses_in(s.folder)
+                s.surveys = surveys_in(s.folder)
                 s.say("Saved in ${s.path}", false)
             }
             .Load(name) => {
@@ -73,18 +76,24 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut voice: Option<Voice>) n
                 let kept = rescue(s)
                 s.enter(move next, path)
                 s.files = houses_in(s.folder)
+                s.surveys = surveys_in(s.folder)
                 if !kept.is_empty() { s.say("Your unsaved changes were kept in $kept", false) }
+            }
+            .Survey(name) => {
+                let text = std.sys.Fs.read_text(std.path.join(s.folder, name)) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $name as text" } }
+                s.lay(name, text)
             }
             .Example => {
                 let kept = rescue(s)
                 s.enter(parse_house(bloodbrick.EXAMPLE)?, "")
                 s.files = houses_in(s.folder)
+                s.surveys = surveys_in(s.folder)
                 if !kept.is_empty() { s.say("Your unsaved changes were kept in $kept", false) }
             }
             .Ask(request) => {
                 let program = own_path()?
                 let pick = if s.pick is .Some(p) { p.id.clone() } else { "" }
-                let a = Agent.start(s.ws, s.ws.house.levels[s.level].id, pick, request, program)?
+                let a = Agent.start(s.ws, if s.has_house() { s.ws.house.levels[s.level].id.clone() } else { "none: there is only a plot" }, pick, request, program)?
                 if std.mem.replace(mut agent, .Some(move a)) is .Some(old) { old.stop() }
                 s.busy = true
                 s.asked = s.rev

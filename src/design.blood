@@ -22,9 +22,6 @@ pub struct Member {
 }
 
 @derive(std.Json)
-pub struct Foundation { pub kind: str, pub x: f64, pub y: f64, pub load: f64, pub size: f64 }
-
-@derive(std.Json)
 pub struct Balance {
     /// Total weight put on the house, from areas and volumes, and what reaches the ground, kN.
     pub applied: f64
@@ -39,7 +36,7 @@ pub struct Balance {
 @derive(std.Json)
 pub struct StructureReport {
     pub members: Vec<Member>
-    pub foundations: Vec<Foundation>
+    pub footings: FootingPlan
     pub balance: Balance
     /// How much the use and snow loads can be multiplied before something fails, and what fails first.
     pub reserve: f64
@@ -392,42 +389,6 @@ pub fn design(c: Compiled, s: Structure, t: Paths, q: Case) -> (Vec<Member>, f64
     (v, agree)
 }
 
-priv fn soil_of(s: Structure) -> f64 { if s.soil > 0.0 { s.soil } else { 150.0 } }
-
-priv fn foundations(s: Structure, t: Paths) -> Vec<Foundation> {
-    let v: Vec<Foundation> = []
-    let q = soil_of(s)
-    let used: Vec<bool> = Vec.filled(t.ground.len(), false)
-    for i in 0..t.ground.len() {
-        let g = t.ground[i]
-        if !g.column { continue }
-        used[i] = true
-        let n = g.v[0] + g.v[1] + g.v[2] + g.v[3]
-        // A tenth more for the weight of the footing itself.
-        v.push(Foundation { kind: "pad", x: g.x, y: g.y, load: n, size: ((n * 1.1 / q).sqrt() * 10.0).ceil().max(6.0) / 10.0 })
-    }
-    // Strips: the load of each meter of wall, by the square it falls in.
-    let bins: Vec<(i64, i64, f64, f64, f64)> = []
-    for i in 0..t.ground.len() {
-        if used[i] { continue }
-        let g = t.ground[i]
-        let n = g.v[0] + g.v[1] + g.v[2] + g.v[3]
-        let a = g.x.floor().to_i64()
-        let b = g.y.floor().to_i64()
-        let found = false
-        for j in 0..bins.len() {
-            if bins[j].0 == a && bins[j].1 == b {
-                bins[j] = (a, b, bins[j].2 + n, bins[j].3 + n * g.x, bins[j].4 + n * g.y)
-                found = true
-                break
-            }
-        }
-        if !found { bins.push((a, b, n, n * g.x, n * g.y)) }
-    }
-    for b in bins { if b.2 > 0.5 { v.push(Foundation { kind: "strip", x: b.3 / b.2, y: b.4 / b.2, load: b.2, size: (b.2 * 1.1 / q * 10.0).ceil().max(4.0) / 10.0 }) } }
-    v
-}
-
 pub fn structure_report(c: Compiled, s: Structure, t: Paths) -> StructureReport {
     let (members, agree) = design(c, s, t, Case {})
     let total = t.applied[0] + t.applied[1] + t.applied[2] + t.applied[3]
@@ -438,12 +399,14 @@ pub fn structure_report(c: Compiled, s: Structure, t: Paths) -> StructureReport 
     error = error.max((t.turn.0 - t.arrived_turn.0).abs() / total.max(1.0) / 10.0).max((t.turn.1 - t.arrived_turn.1).abs() / total.max(1.0) / 10.0)
     let (reserve, weakest) = reserve_of(c, s, t, members)
     let assumed: Vec<str> = ["Steel S275, concrete C25/30 with B500S bars, timber indoors (service class 1).", "Slabs work in one direction and hold the top of the beams sideways.", "The bracing against wind and earthquakes keeps the columns from swaying.", "Pitched roofs weigh like slabs seen from above and do not push outwards: the ridge is held or tied."]
-    if s.soil <= 0.0 { assumed.push("The ground takes 150 kN/m² until there is a geotechnical study, which is mandatory.") }
+    let g = subsoil(c.house)
+    if !g.known && s.soil <= 0.0 { assumed.push("The ground takes 150 kN/m² until there is a geotechnical study, which is mandatory.") }
+    if g.known && g.study.is_empty() { assumed.push("The layers in `ground` are a guess until there is a geotechnical study, which is mandatory.") }
     if s.snow is .None && s.snow_zone == 0 { assumed.push("Snow of 1 kN/m². Give the altitude and winter zone to refine it.") }
     StructureReport {
-        members, foundations: foundations(s, t), balance: Balance { applied: total, arrived, error, beams: agree, ok: error < 0.005 && agree < 0.0001 && (total - arrived).abs() <= total * 0.005 },
+        members, footings: plan_footings(c, s, t, g), balance: Balance { applied: total, arrived, error, beams: agree, ok: error < 0.005 && agree < 0.0001 && (total - arrived).abs() <= total * 0.005 },
         reserve, weakest, assumed,
-        not_checked: ["Wind and earthquakes.", "Joints between pieces, anchors and base plates.", "Reinforcement of slabs, foundations and stairs, and punching.", "Settlement of the ground and retaining walls.", "Fire resistance.", "Openings in slabs: they are loaded as if the slab were whole."],
+        not_checked: ["Wind and earthquakes.", "Joints between pieces, anchors and base plates.", "Reinforcement of slabs, foundations and stairs, and punching.", "Retaining walls, slopes that slide, and ground that swells or takes years to settle.", "Fire resistance.", "Openings in slabs: they are loaded as if the slab were whole."],
     }
 }
 

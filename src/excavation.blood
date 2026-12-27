@@ -1,0 +1,482 @@
+/// How to dig: in what order, how much soil comes out of each layer, how the sides hold and what happens with the soil.
+/// Volumes are in cubic meters of undisturbed ground unless they say loose.
+namespace bloodbrick
+
+@derive(std.Json)
+pub struct DigStep { pub title: str, pub detail: str, pub volume: f64, pub rule: str = "" }
+
+/// A side of a dig. `how` is vertical, slope or shoring; `run` is how far the slope reaches from the wall.
+@derive(std.Json)
+pub struct Side { pub level: str, pub side: str, pub how: str, pub length: f64, pub height: f64, pub angle: f64, pub run: f64, pub tall: bool }
+
+@derive(std.Json)
+pub struct SoilOut { pub soil: str, pub volume: f64, pub loose: f64, pub tonnes: f64 }
+
+@derive(std.Json)
+pub struct EarthPlan {
+    pub steps: Vec<DigStep>
+    pub topsoil: f64
+    /// General dig, of which `room` is only to work and to slope the sides; and trenches and holes for the footings.
+    pub dig: f64
+    pub room: f64
+    pub trenches: f64
+    pub soils: Vec<SoilOut>
+    /// Compacted volumes: around the house and over the footings, and to raise the ground.
+    pub backfill: f64
+    pub raise: f64
+    /// Soil from the dig that is used again, what has to be bought, and what has to leave.
+    pub reused: f64
+    pub bought: f64
+    pub leaves: f64
+    pub leaves_loose: f64
+    pub trucks: u64
+    pub concrete: f64
+    pub blinding: f64
+    pub deepest: f64
+    /// Depth of the water below the lowest point of the dig; negative if it is above it.
+    pub water: Option<f64>
+    pub sides: Vec<Side>
+    /// Footing holes that need shoring: how many and the deepest.
+    pub shored_holes: u64
+    pub deepest_hole: f64
+    /// The volumes worked out again by cross-sections, and the difference as a share.
+    pub sections: f64
+    pub difference: f64
+    pub ok: bool
+    pub assumed: Vec<str>
+}
+
+/// What happens at one point of the plot, as heights and thicknesses.
+@derive(Copy)
+pub struct Column3 { pub natural: f64, pub final: f64, pub strip: f64, pub back: f64, pub cut: f64, pub fill: f64, pub raise: f64, pub bottom: f64, pub level: u64, pub room: bool }
+
+@derive(Copy)
+priv struct Brink { x0: f64, y0: f64, x1: f64, y1: f64, nx: f64, ny: f64, z: f64, level: u64, height: f64, angle: f64, gap: f64, how: u64, reach: f64, tall: bool }
+
+/// The dig ready to be asked at any point.
+pub struct Dig { floors: Vec<(Rect, f64, u64)>, brinks: Vec<Brink>, near: Rect }
+
+priv const UNDER_FLOOR: f64 = 0.45
+/// Room to work beside a wall.
+priv const ROOM: f64 = 0.6
+/// Vertical sides without help, in meters: ordinary ground and firm ground. NTP 278.
+pub const LOW_CUT: f64 = 0.8
+pub const FIRM_CUT: f64 = 1.3
+/// A cubic meter dug fills this much once it is compacted.
+pub const COMPACTED: f64 = 0.9
+priv const BLINDING: f64 = 0.1
+
+priv fn slope_of(angle: f64) -> f64 { (angle * std.f64.PI / 180.0).tan() }
+
+/// The ground that a cut crosses: loose if anything in it is; the slope of the whole when each layer has its own;
+/// and the greatest height it holds without a calculation.
+pub fn weakest(v: [Stratum], from: f64, to: f64) -> (Hold, f64, f64) {
+    let hold: Hold = .Rock
+    let run: f64 = 0.0
+    let tall: f64 = 100.0
+    for s in v {
+        if s.bottom <= from + 0.05 || s.top >= to - 0.05 { continue }
+        if s.soil.hold == .Loose || hold == .Loose { hold = .Loose } else if s.soil.hold == .Firm { hold = .Firm }
+        let h = s.bottom.min(to) - s.top.max(from)
+        run += h / slope_of(s.soil.slope)
+        // A layer has to hold itself and what is over it.
+        if s.bottom.min(to) - from > s.soil.tall { tall = tall.min(s.soil.tall) }
+    }
+    (hold, ((to - from) / run.max(0.001)).atan() * 180.0 / std.f64.PI, tall)
+}
+
+pub fn dig_of(c: Compiled, g: Subsoil) -> Dig {
+    let floors: Vec<(Rect, f64, u64)> = []
+    let near = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        if n.n.elevated { continue }
+        for r in n.footings {
+            floors.push((r, n.n.z - UNDER_FLOOR, k))
+            near = rect(near.x0.min(r.x0), near.y0.min(r.y0), near.x1.max(r.x1), near.y1.max(r.y1))
+        }
+    }
+    let d = Dig { floors, brinks: [], near }
+    let far: f64 = 1.0
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        if n.n.elevated { continue }
+        let z = n.n.z - UNDER_FLOOR
+        for e in outer_edges(n) {
+            let l = ((e.x1 - e.x0) * (e.x1 - e.x0) + (e.y1 - e.y0) * (e.y1 - e.y0)).sqrt()
+            let m = l.ceil().max(1.0)
+            for i in 0..m.to_u64() {
+                let a = i.to_f64() / m
+                let b = (i + 1).to_f64() / m
+                let p = Brink { x0: e.x0 + (e.x1 - e.x0) * a, y0: e.y0 + (e.y1 - e.y0) * a, x1: e.x0 + (e.x1 - e.x0) * b, y1: e.y0 + (e.y1 - e.y0) * b, nx: e.nx, ny: e.ny, z, level: k, height: 0.0, angle: 90.0, gap: 0.0, how: 0, reach: 0.0, tall: false }
+                let x = (p.x0 + p.x1) / 2.0 + e.nx * 0.05
+                let y = (p.y0 + p.y1) / 2.0 + e.ny * 0.05
+                let q = c.frame.to_plot(x, y)
+                let v = g.layers(q.x, q.y)
+                let ground = natural_ground(c.house.plot.terrain, q.x, q.y)
+                let top = ground - topsoil(v)
+                if d.floor(x, y) is .Some(f) { top = top.min(f.0) }
+                p.height = top - z
+                if p.height <= 0.05 { continue }
+                let (hold, angle, tall) = weakest(v, ground - top, ground - z)
+                p.tall = p.height > tall
+                p.gap = if p.height > LOW_CUT { ROOM } else { 0.0 }
+                let free = c.boundary_at_house(x, y).max(0.0)
+                if p.height > LOW_CUT && (p.height > FIRM_CUT || hold == .Loose) {
+                    let run = p.height / slope_of(angle)
+                    if p.gap + run > free { p.how = 2 } else { p.how = 1; p.angle = angle; p.reach = run }
+                }
+                p.gap = p.gap.min(free)
+                p.reach += p.gap
+                far = far.max(p.reach)
+                d.brinks.push(p)
+            }
+        }
+    }
+    d.near = d.near.grow(far)
+    d
+}
+
+/// Lowest dig under a floor at a point in house axes, and its level.
+priv fn Dig.floor(d: Dig, x: f64, y: f64) -> Option<(f64, u64)> {
+    let b: Option<(f64, u64)> = .None
+    for f in d.floors { if f.0.touches(x, y) && (match b { .Some(q) => f.1 < q.0, .None => true }) { b = .Some((f.1, f.2)) } }
+    b
+}
+
+/// Height that the sloped sides reach at a point, and the level they are for.
+priv fn Dig.side(d: Dig, x: f64, y: f64) -> (f64, u64) {
+    let z = UNBOUNDED
+    let k: u64 = 0
+    for b in d.brinks {
+        if x < b.x0.min(b.x1) - b.reach || x > b.x0.max(b.x1) + b.reach || y < b.y0.min(b.y1) - b.reach || y > b.y0.max(b.y1) + b.reach { continue }
+        let dx = b.x1 - b.x0
+        let dy = b.y1 - b.y0
+        let t = (((x - b.x0) * dx + (y - b.y0) * dy) / (dx * dx + dy * dy).max(0.000001)).max(0.0).min(1.0)
+        let ex = x - b.x0 - dx * t
+        let ey = y - b.y0 - dy * t
+        // Behind the wall it is the house.
+        if ex * b.nx + ey * b.ny < -0.0001 { continue }
+        let l = (ex * ex + ey * ey).sqrt()
+        if l > b.reach { continue }
+        let h = if l <= b.gap { b.z } else { b.z + (l - b.gap) * slope_of(b.angle) }
+        if h < z { z = h; k = b.level }
+    }
+    (z, k)
+}
+
+pub fn Dig.column(d: Dig, c: Compiled, g: Subsoil, px: f64, py: f64) -> Column3 {
+    let natural = natural_ground(c.house.plot.terrain, px, py)
+    let final = c.ground_at(px, py)
+    let q = c.frame.to_house(px, py)
+    let none: u64 = c.levels.len()
+    let r = Column3 { natural, final, strip: 0.0, back: 0.0, cut: 0.0, fill: 0.0, raise: 0.0, bottom: natural, level: none, room: false }
+    let close = d.near.touches(q.x, q.y)
+    let under: Option<(f64, u64)> = if close { d.floor(q.x, q.y) } else { .None }
+    let side = if close { d.side(q.x, q.y) } else { (UNBOUNDED, none) }
+    let touched = under is .Some(_) || side.0 < natural || (final - natural).abs() > 0.02
+    if !touched { return r }
+    r.strip = topsoil(g.layers(px, py)).max(0.0)
+    let top = natural - r.strip
+    if under is .Some(f) {
+        r.bottom = top.min(f.0).min(side.0)
+        r.cut = top - r.bottom
+        r.fill = top.min(f.0) - r.bottom
+        r.level = if side.0 < f.0 { side.1 } else { f.1 }
+        r.final = f.0 + UNDER_FLOOR
+        return r
+    }
+    // The topsoil goes back on top.
+    r.back = r.strip
+    let wanted = final - r.back
+    r.bottom = top.min(side.0).min(wanted)
+    r.cut = top - r.bottom
+    r.fill = top.min(wanted) - r.bottom
+    r.raise = (wanted - top).max(0.0)
+    if side.0 < top.min(wanted) { r.level = side.1; r.room = true }
+    r
+}
+
+priv fn letter_of(b: Brink) -> str { if b.nx > 0.5 { "east" } else if b.nx < -0.5 { "west" } else if b.ny > 0.0 { "north" } else { "south" } }
+
+/// Sums `h` meters of ground starting at `from` meters deep into the soils it crosses.
+priv fn by_soil(mut soils: Vec<(Soil, f64)>, v: [Stratum], from: f64, h: f64, area: f64) {
+    for s in v {
+        let a = s.top.max(from)
+        let b = s.bottom.min(from + h)
+        if b <= a { continue }
+        let found = false
+        for i in 0..soils.len() {
+            if soils[i].0.kind == s.soil.kind {
+                soils[i] = (soils[i].0, soils[i].1 + (b - a) * area)
+                found = true
+            }
+        }
+        if !found { soils.push((s.soil, (b - a) * area)) }
+    }
+}
+
+priv fn m3(x: f64) -> str { "${std.text.fmt_f64_fixed(x, 1)} m³" }
+
+priv fn r1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+priv fn r2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+/// The same plan with short numbers, for display.
+pub fn EarthPlan.rounded(e: EarthPlan) -> EarthPlan {
+    let r = e.clone()
+    for s in mut r.steps { s.volume = r1(s.volume) }
+    for s in mut r.soils { s.volume = r1(s.volume); s.loose = r1(s.loose); s.tonnes = r1(s.tonnes) }
+    for s in mut r.sides { s.length = r2(s.length); s.height = r2(s.height); s.angle = s.angle.round(); s.run = r2(s.run) }
+    r.topsoil = r1(r.topsoil); r.dig = r1(r.dig); r.room = r1(r.room); r.trenches = r1(r.trenches)
+    r.backfill = r1(r.backfill); r.raise = r1(r.raise); r.reused = r1(r.reused); r.bought = r1(r.bought)
+    r.leaves = r1(r.leaves); r.leaves_loose = r1(r.leaves_loose); r.concrete = r1(r.concrete); r.blinding = r1(r.blinding)
+    r.deepest = r2(r.deepest); r.deepest_hole = r2(r.deepest_hole); r.sections = r1(r.sections); r.difference = r2(r.difference * 100.0) / 100.0
+    if r.water is .Some(w) { r.water = .Some(r2(w)) }
+    r
+}
+
+pub fn plan_dig(c: Compiled, g: Subsoil, f: Option<FootingPlan>) -> EarthPlan {
+    let d = dig_of(c, g)
+    let box = plot_bounds(c.house.plot)
+    let p: f64 = if box.area() > 10000.0 { 0.5 } else { 0.2 }
+    let levels = c.levels.len()
+    let per_level: Vec<f64> = Vec.filled(levels + 1, 0.0)
+    let soils: Vec<(Soil, f64)> = []
+    let strip: f64 = 0.0
+    let back: f64 = 0.0
+    let room: f64 = 0.0
+    let fill: f64 = 0.0
+    let raise: f64 = 0.0
+    let deepest: f64 = 0.0
+    let water = DEEP
+    let a = p * p
+    let y = (box.y0 / p).floor() * p + p / 2.0
+    while y < box.y1 {
+        let x = (box.x0 / p).floor() * p + p / 2.0
+        while x < box.x1 {
+            if in_plot(c.house.plot, x, y) {
+                let q = d.column(c, g, x, y)
+                strip += q.strip * a
+                back += q.back * a
+                fill += q.fill * a
+                raise += q.raise * a
+                per_level[q.level] += q.cut * a
+                if q.room { room += q.cut * a }
+                if q.cut > 0.0 {
+                    by_soil(mut soils, g.layers(x, y), q.strip, q.cut, a)
+                    deepest = deepest.max(q.natural - q.bottom)
+                    water = water.min(g.water_at(x, y) - (q.natural - q.bottom))
+                }
+            }
+            x += p
+        }
+        y += p
+    }
+    let dig: f64 = 0.0
+    for v in per_level { dig += v }
+    // Again, by cross-sections every `p` meters through other points: the mean of each pair by the distance between them.
+    let sections: f64 = 0.0
+    y = (box.y0 / p).floor() * p
+    let before: f64 = 0.0
+    while y <= box.y1 + p {
+        let now: f64 = 0.0
+        let last: f64 = 0.0
+        let x = (box.x0 / p).floor() * p
+        while x <= box.x1 + p {
+            let here: f64 = 0.0
+            if in_plot(c.house.plot, x, y) {
+                let q = d.column(c, g, x, y)
+                here = q.strip + q.cut + q.fill + q.raise
+            }
+            now += (last + here) / 2.0 * p
+            last = here
+            x += p
+        }
+        sections += (before + now) / 2.0 * p
+        before = now
+        y += p
+    }
+    let direct = strip + dig + fill + raise
+    let difference = (sections - direct).abs() / direct.max(1.0)
+
+    // Holes for the footings, from the bottom of the dig. Where two cross, the soil comes out once.
+    let trenches: f64 = 0.0
+    let concrete: f64 = 0.0
+    let blinding: f64 = 0.0
+    let shored: u64 = 0
+    let hole: f64 = 0.0
+    if f is .Some(t) {
+        let order: Vec<u64> = []
+        for i in 0..t.items.len() { order.push(i) }
+        order.sort_by { i, j => if t.items[i].z < t.items[j].z { Ordering.Less } else if t.items[i].z > t.items[j].z { Ordering.Greater } else { Ordering.Equal } }
+        let done: Vec<Rect> = []
+        for i in order {
+            let q = t.items[i]
+            let r = q.rect()
+            let near: Vec<Rect> = []
+            for o in done { if o.overlap(r) > 0.0 { near.push(o) } }
+            for s in subtract([r], near) {
+                let e = c.frame.to_plot(s.cx(), s.cy())
+                let k = d.column(c, g, e.x, e.y)
+                let h = (k.bottom - (q.z - BLINDING)).max(0.0)
+                trenches += s.area() * h
+                concrete += s.area() * q.thick
+                blinding += s.area() * BLINDING
+                let v = g.layers(e.x, e.y)
+                by_soil(mut soils, v, k.natural - k.bottom, h, s.area())
+                deepest = deepest.max(k.natural - k.bottom + h)
+                water = water.min(g.water_at(e.x, e.y) - (k.natural - k.bottom) - h)
+                hole = hole.max(h)
+                if s.area() > r.area() * 0.5 && h > LOW_CUT && (h > FIRM_CUT || weakest(v, k.natural - k.bottom, k.natural - k.bottom + h).0 == .Loose) { shored += 1 }
+            }
+            done.push(r)
+        }
+    }
+    let over = (trenches - concrete - blinding).max(0.0)
+    let backfill = fill + over
+
+    let out: Vec<SoilOut> = []
+    let bank: f64 = 0.0
+    let loose: f64 = 0.0
+    let good: f64 = 0.0
+    for s in soils {
+        out.push(SoilOut { soil: s.0.name(), volume: s.1, loose: s.1 * s.0.swell, tonnes: s.1 * s.0.weight / 9.81 })
+        bank += s.1
+        loose += s.1 * s.0.swell
+        // Soil with roots, old fill and clay that swells are not put back.
+        if s.0.kind != 0 && s.0.kind != 1 && s.0.kind != 2 && s.0.kind != 15 { good += s.1 }
+    }
+    let need = backfill + raise
+    let reused = need.min(good * COMPACTED)
+    let spare = (strip - back).max(0.0)
+    let leaves = bank - reused / COMPACTED + spare
+    let leaves_loose = (if bank > 0.0 { (bank - reused / COMPACTED) * loose / bank } else { 0.0 }) + spare * 1.45
+
+    let sides: Vec<Side> = []
+    for b in d.brinks {
+        let l = ((b.x1 - b.x0) * (b.x1 - b.x0) + (b.y1 - b.y0) * (b.y1 - b.y0)).sqrt()
+        let how = match b.how { 0 => "vertical", 1 => "slope", _ => "shoring" }
+        let side = letter_of(b)
+        let found = false
+        for s in mut sides {
+            if s.level == c.levels[b.level].n.id && s.side == side && s.how == how {
+                s.length += l
+                s.height = s.height.max(b.height)
+                s.angle = s.angle.min(b.angle)
+                s.run = s.run.max(b.reach)
+                s.tall = s.tall || b.tall
+                found = true
+            }
+        }
+        if !found { sides.push(Side { level: c.levels[b.level].n.id.clone(), side, how, length: l, height: b.height, angle: b.angle, run: b.reach, tall: b.tall }) }
+    }
+    let wet: Option<f64> = if water < DEEP / 2.0 { .Some(water) } else { .None }
+    let assumed: Vec<str> = ["Soil taken out swells, and a cubic meter dug fills ${dec(COMPACTED)} m³ once compacted. A truck takes ${dec(g.truck)} m³ loose."]
+    if !g.known { assumed.push("Nobody has described the ground: 30 cm of topsoil over ordinary loose ground, without water. Fill in `ground`.") } else if g.study.is_empty() { assumed.push("The layers in `ground` are a guess: `study` is empty.") }
+    if f is .None { assumed.push("The house has no structure, so the footings are missing from the dig.") }
+    let r = EarthPlan {
+        steps: [], topsoil: strip, dig, room, trenches, soils: out, backfill, raise, reused, bought: (need - reused).max(0.0), leaves, leaves_loose,
+        trucks: (leaves_loose / g.truck).ceil().to_u64(), concrete, blinding, deepest, water: wet, sides, shored_holes: shored, deepest_hole: hole,
+        sections, difference, ok: difference < 0.03, assumed,
+    }
+    r.steps = steps_of(c, r, per_level, over, back)
+    r
+}
+
+priv fn steps_of(c: Compiled, r: EarthPlan, per_level: [f64], over: f64, back: f64) -> Vec<DigStep> {
+    let v: Vec<DigStep> = []
+    v.push(DigStep { title: "Before digging", detail: "Ask the companies for the pipes and cables under the plot, photograph the neighbors' walls, mark out the house and set a fixed height reference. Fence the works.", volume: 0.0 })
+    if r.topsoil > 0.5 { v.push(DigStep { title: "Take off the topsoil", detail: "Pile it apart, away from the traffic, to spread it at the end. No footing or fill goes over it.", volume: r.topsoil }) }
+    if r.water is .Some(w) && w < 0.5 {
+        v.push(DigStep { title: "Keep the water out", detail: if w < 0.0 { "The dig goes ${dec(-w)} m under the water. Lower it with wells or a pumped sump before getting there, and keep pumping until the concrete has set." } else { "The water is only ${dec(w)} m under the bottom of the dig. Have a pump ready." }, volume: 0.0, rule: "DB SE-C 4.5.1.3.4" })
+    }
+    // Deepest first, so that nothing already built loses its support.
+    let order: Vec<u64> = []
+    for i in 0..c.levels.len() { if per_level[i] > 0.5 { order.push(i) } }
+    order.sort_by { a, b => if c.levels[a].n.z < c.levels[b].n.z { Ordering.Less } else if c.levels[a].n.z > c.levels[b].n.z { Ordering.Greater } else { Ordering.Equal } }
+    for k in order {
+        let id = c.levels[k].n.id
+        let t = "Down to ${dec(c.levels[k].n.z - UNDER_FLOOR)}, in layers of up to 1.30 m."
+        for s in r.sides {
+            if s.level != id || s.how == "vertical" { continue }
+            if s.how == "slope" { t.push(" The ${s.side} side, ${dec(s.height)} m high, sloped at ${s.angle.round().to_i64()}°: it reaches ${dec(s.run)} m out from the wall.") } else { t.push(" The ${s.side} side, ${dec(s.height)} m high, needs shoring along ${dec(s.length)} m: there is no room to slope it inside the plot.") }
+        }
+        t.push(" Keep soil and machines away from the edge, at least as far as the dig is deep.")
+        v.push(DigStep { title: "Dig for ${if c.levels[k].n.name.is_empty() { id } else { c.levels[k].n.name.clone() }}", detail: t, volume: per_level[k], rule: "NTP 278" })
+    }
+    if per_level[c.levels.len()] > 0.5 { v.push(DigStep { title: "Lower the garden", detail: "Cut the platforms to their height, with their banks.", volume: per_level[c.levels.len()] }) }
+    if r.trenches > 0.0 {
+        let t = "Start with the deepest ones. Leave the last 10 to 15 cm until the concrete is about to arrive, so that the bottom does not get soft; then clean it and tamp it lightly."
+        if r.shored_holes > 0 { t.push(" ${r.shored_holes} holes are deeper than their sides can hold, up to ${dec(r.deepest_hole)} m: shore them before anyone goes in.") }
+        v.push(DigStep { title: "Open the holes for the footings", detail: t, volume: r.trenches, rule: "DB SE-C 4.5.1.3" })
+        v.push(DigStep { title: "Have the bottom checked", detail: "The architect or the geologist looks at the ground before the concrete. If it is not the expected layer, go deeper there.", volume: 0.0 })
+        v.push(DigStep { title: "Pour the footings", detail: "10 cm of blinding concrete (${m3(r.blinding)}) and then the footings, the same day the hole is finished.", volume: r.concrete })
+    }
+    if r.backfill > 0.5 {
+        let t = "In layers of 20 to 30 cm, each one compacted."
+        if r.backfill - over > 0.5 { t.push(" Against basement walls, only when they are waterproofed, have their drain and are held at the top by the floor slab.") }
+        v.push(DigStep { title: "Fill around the house", detail: t, volume: r.backfill, rule: "DB SE-C 7.3" })
+    }
+    if r.raise > 0.5 { v.push(DigStep { title: "Raise the garden", detail: "In compacted layers of 20 to 30 cm, over ground without topsoil. No footing rests on it.", volume: r.raise, rule: "DB SE-C 7.3" }) }
+    if r.bought > 0.5 { v.push(DigStep { title: "Buy soil", detail: "The dig does not give enough good soil. Order granular fill.", volume: r.bought }) }
+    if back > 0.5 { v.push(DigStep { title: "Spread the topsoil", detail: "Over the garden, without compacting it.", volume: back }) }
+    if r.leaves > 0.5 { v.push(DigStep { title: "Take away what is left", detail: "${m3(r.leaves_loose)} once loose: ${r.trucks} trucks to an authorized site, with their papers.", volume: r.leaves }) }
+    v
+}
+
+priv fn note(code: str, severity: str, level: str, message: str, fix: str, value: f64, limit: f64) -> Finding {
+    Finding { code: code.clone(), severity: severity.clone(), level: level.clone(), message: message.clone(), fix: fix.clone(), measured: .Some((value * 100.0).round() / 100.0), limit: .Some((limit * 100.0).round() / 100.0) }
+}
+
+/// What is wrong with the footings and the ground.
+pub fn footing_findings(c: Compiled, t: FootingPlan) -> Vec<Finding> {
+    let v: Vec<Finding> = []
+    let deep: f64 = 0.0
+    for f in t.items {
+        let level = match floor_over(c, f.x, f.y) { .Some(k) => c.levels[k].n.id.clone(), .None => "" }
+        if !f.ok {
+            if f.settles > MAX_SINK && f.pressure <= f.allowed * 1.0001 { v.push(placed(note("footing_sinks", "error", level, "The ${f.kind} at ${dec(f.x)}, ${dec(f.y)} would sink ${dec(f.settles)} mm.", "Bring its load down with more columns, or use a slab under the whole house or piles.", f.settles, MAX_SINK), f)) } else { v.push(placed(note("footing_no_firm_ground", "error", level, "The ground under the ${f.kind} at ${dec(f.x)}, ${dec(f.y)} (${f.soil}) does not take its load: ${dec(f.pressure)} of ${dec(f.allowed)} kN/m².", "Spread the load over more columns, or use a slab under the whole house or piles down to a firm layer. If `ground` is a guess, get the geotechnical study first.", f.pressure, f.allowed), f)) }
+        }
+        let r = f.rect()
+        let out: f64 = 0.0
+        for p in [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)] { if c.boundary_at_house(p.0, p.1) < 0.0 { out = 1.0 } }
+        if out > 0.0 { v.push(placed(note("footing_outside_plot", "error", level, "The ${f.kind} at ${dec(f.x)}, ${dec(f.y)} goes into the neighbor's land.", "Move the column inwards, or tie an off-center footing to the next one with a beam.", 0.0, 0.0), f)) }
+        if f.note.is_empty() { deep = deep.max(f.depth) }
+    }
+    if deep > 3.0 { v.push(note("footing_deep", "warning", "", "The firm ground is deep: some footings go down ${dec(deep)} m.", "Compare it with wells filled with concrete, or with piles.", deep, 3.0)) }
+    if t.slant > MAX_SLANT * 1.0001 { v.push(note("footing_uneven", "error", "", "Two footings sink unevenly: 1 in ${(1.0 / t.slant).round().to_i64()}, and the limit is 1 in 500.", "Even out the loads of the columns, or use a slab under the whole house.", t.slant * 1000.0, MAX_SLANT * 1000.0)) }
+    if t.cover > 0.5 { v.push(note("footing_raft", "warning", "", "The footings cover ${(t.cover * 100.0).round().to_i64()}% of the house.", "A single slab under everything is usually cheaper and sinks more evenly: it would press only ${dec(t.raft)} kN/m².", t.cover, 0.5)) }
+    v
+}
+
+priv fn placed(move h: Finding, f: Foundation) -> Finding {
+    if !h.level.is_empty() { h.at = [(f.x * 100.0).round() / 100.0, (f.y * 100.0).round() / 100.0] }
+    h
+}
+
+pub fn dig_findings(e: EarthPlan) -> Vec<Finding> {
+    let v: Vec<Finding> = []
+    let seen: Vec<str> = []
+    for s in e.sides {
+        if seen.contains(s.level) { continue }
+        seen.push(s.level.clone())
+        let length: f64 = 0.0
+        let height: f64 = 0.0
+        let where_: Vec<str> = []
+        let tall: f64 = 0.0
+        for o in e.sides {
+            if o.level != s.level { continue }
+            if o.how == "shoring" {
+                length += o.length
+                height = height.max(o.height)
+                if !where_.contains(o.side) { where_.push(o.side.clone()) }
+            }
+            if o.tall { tall = tall.max(o.height) }
+        }
+        if length > 0.0 { v.push(note("dig_needs_shoring", "warning", s.level, "The dig for ${s.level} has no room to be sloped on its ${std.text.join(where_, " and ")} side: ${dec(length)} m long and up to ${dec(height)} m high.", "Budget shoring there, or move the house away from that boundary or raise the floor.", height, FIRM_CUT)) }
+        if tall > 0.0 { v.push(note("dig_too_tall", "warning", s.level, "The dig for ${s.level} is up to ${dec(tall)} m high: too much for this ground without a calculation.", "Have the slope or the shoring calculated.", tall, FIRM_CUT)) }
+    }
+    if e.water is .Some(w) && w < 0.0 { v.push(note("dig_under_water", "warning", "", "The dig goes ${dec(-w)} m under the water in the ground.", "Raise the floor, or budget pumping and a basement that keeps water out.", -w, 0.0)) }
+    if !e.ok { v.push(note("dig_volumes", "warning", "", "The two ways of measuring the dig differ by ${dec(e.difference * 100.0)}%.", "Do not order soil by these volumes.", e.difference, 0.03)) }
+    v
+}

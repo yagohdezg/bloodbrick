@@ -1,0 +1,539 @@
+/// Reads the file of a land survey and turns it into the ground of the plot.
+/// Accepts points (.csv, .txt, .xyz), height grids (.asc), drawings (.dxf) and Bloodbrick's own .json.
+namespace bloodbrick
+
+/// Where the ground came from. Plot coordinates are the survey's minus `origin`, turned by `rotation`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Survey {
+    pub source: str = ""
+    pub origin: Vec<f64> = []
+    /// Degrees the survey was turned around `origin`, counterclockwise.
+    pub rotation: f64 = 0.0
+    /// Typical and worst error when each measured point is hidden and worked out from the others, in meters.
+    pub error: f64 = 0.0
+    pub worst: f64 = 0.0
+    /// Spot heights [x, y, z] in plot axes, for the map.
+    @std.Json(omit_empty)
+    pub points: Vec<Vec<f64>> = []
+}
+
+@derive(Copy)
+pub struct P3 { pub x: f64, pub y: f64, pub z: f64 }
+
+/// What a file holds, still in the surveyor's coordinates.
+pub struct Raw3 { pub spots: Vec<P3>, pub lines: Vec<P3>, pub boundary: Vec<(f64, f64)>, pub layers: Vec<str> }
+
+@derive(std.Json)
+struct ContourJson { z: f64, points: Vec<Vec<f64>> }
+
+@derive(std.Json)
+struct SurveyJson {
+    points: Vec<Vec<f64>> = []
+    contours: Vec<ContourJson> = []
+    boundary: Vec<Vec<f64>> = []
+}
+
+/// Survey coordinates run into the millions, so `UNBOUNDED` is not enough here.
+priv const FAR: f64 = 1000000000000.0
+priv const MAX_POINTS: u64 = 400000
+
+priv fn number_in(t: str) -> Option<f64> {
+    let x: Option<f64> = try std.num.parse_f64(t)
+    if x is .Some(v) && v.abs() < 100000000.0 { .Some(v) } else { .None }
+}
+
+priv fn words(line: str, commas: bool) -> Vec<str> {
+    let t = line.replace("\t", " ").replace(";", " ").replace("\r", " ")
+    if commas { t = t.replace(",", " ") }
+    let v: Vec<str> = []
+    for w in std.text.split(t, " ") { if !w.is_empty() { v.push(w.clone()) } }
+    v
+}
+
+/// Lines `x y z`, or `name x y z code`. The decimal mark can be a comma if something else separates the columns.
+priv fn read_points(text: str) -> Raw3 fails { Invalid } {
+    let r = Raw3 { spots: [], lines: [], boundary: [], layers: [] }
+    let lines = text.lines()
+    // Commas separate columns unless there is another separator that already gives three.
+    let decimal: u64 = 0
+    let normal: u64 = 0
+    for i in 0..std.num.min(lines.len(), 200) {
+        if words(lines[i], false).len() >= 3 && lines[i].contains(",") && !lines[i].contains(", ") { decimal += 1 } else { normal += 1 }
+    }
+    let comma_decimals = decimal > normal
+    let skipped: u64 = 0
+    // The first column is a name if some line needs four columns to be read, or if it only counts up.
+    let rows: Vec<Vec<f64>> = []
+    let named: u64 = 0
+    let counting = true
+    let last: f64 = -FAR
+    for l in lines {
+        let v: Vec<f64> = []
+        let ws = words(l, !comma_decimals)
+        if ws.len() < 3 { continue }
+        let text_first = false
+        for i in 0..ws.len() {
+            if i > 4 { break }
+            if number_in(if comma_decimals { ws[i].replace(",", ".") } else { ws[i].clone() }) is .Some(x) { v.push(x) } else if i == 0 { text_first = true } else { break }
+        }
+        if v.len() < 3 { skipped += 1; continue }
+        if text_first { named += 1 }
+        if v.len() < 4 || text_first || v[0] != v[0].round() || v[0] <= last { counting = false }
+        last = v[0]
+        rows.push(v)
+        if rows.len() > MAX_POINTS { fail Invalid { message: "the file has more than $MAX_POINTS points: thin it out first" } }
+    }
+    if rows.len() < 3 { fail Invalid { message: "no points were found: each line needs x, y and z, for example `437210.35 4478102.10 690.42`" } }
+    if skipped > rows.len() { fail Invalid { message: "most lines are not points: each one needs x, y and z" } }
+    for v in rows {
+        let k: u64 = if counting && rows.len() > 1 { 1 } else { 0 }
+        r.spots.push(P3 { x: v[k], y: v[k + 1], z: v[k + 2] })
+    }
+    r
+}
+
+/// ESRI ASCII grid, as the IGN gives them.
+priv fn read_grid(text: str) -> Raw3 fails { Invalid } {
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    let x0: f64 = 0.0
+    let y0: f64 = 0.0
+    let cell: f64 = 0.0
+    let none: f64 = -9999.0
+    let half: f64 = 0.5
+    let r = Raw3 { spots: [], lines: [], boundary: [], layers: [] }
+    let k: u64 = 0
+    for l in text.lines() {
+        let ws = words(l, false)
+        if ws.len() == 0 { continue }
+        if ws.len() == 2 && number_in(ws[0]) is .None {
+            let x = number_in(ws[1]) ?? 0.0
+            match lower(ws[0]) {
+                "ncols" => nx = x,
+                "nrows" => ny = x,
+                "xllcorner" => x0 = x,
+                "yllcorner" => y0 = x,
+                "xllcenter" => { x0 = x; half = 0.0 }
+                "yllcenter" => { y0 = x; half = 0.0 }
+                "cellsize" => cell = x,
+                "nodata_value" => none = x,
+                _ => (),
+            }
+            continue
+        }
+        if nx < 1.0 || ny < 1.0 || cell <= 0.0 { fail Invalid { message: "the grid needs ncols, nrows and cellsize before the heights" } }
+        if nx * ny > 400000.0 { fail Invalid { message: "the grid has more than 400000 cells: cut out the surroundings of the plot first" } }
+        for w in ws {
+            let .Some(z) = number_in(w) else { fail Invalid { message: "\"$w\" is not a height" } }
+            let i = (k % nx.to_u64()).to_f64()
+            let j = ny - 1.0 - (k / nx.to_u64()).to_f64()
+            k += 1
+            if z != none { r.lines.push(P3 { x: x0 + (i + half) * cell, y: y0 + (j + half) * cell, z }) }
+        }
+    }
+    if k == 0 || k != nx.to_u64() * ny.to_u64() { fail Invalid { message: "the grid says ${(nx * ny).to_u64()} heights and has $k" } }
+    r
+}
+
+priv fn lower(s: str) -> str {
+    let v: Vec<u8> = []
+    let b: [u8] = s
+    for c in b { v.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(v)
+}
+
+priv struct Shape { kind: str, layer: str, points: Vec<P3>, z: f64, closed: bool }
+
+/// Text DXF: points, blocks with a height, lines and polylines. `chosen` is the layer that holds the boundary.
+priv fn read_dxf(text: str, chosen: str) -> Raw3 fails { Invalid } {
+    if text.starts_with("AutoCAD Binary") { fail Invalid { message: "this DXF is binary: save it as text (ASCII) DXF" } }
+    let r = Raw3 { spots: [], lines: [], boundary: [], layers: [] }
+    let lines = text.lines()
+    let shapes: Vec<Shape> = []
+    let inside = false
+    let now = Shape { kind: "", layer: "", points: [], z: 0.0, closed: false }
+    let held = false
+    let i: u64 = 0
+    while i + 1 < lines.len() {
+        let code = lines[i].trim()
+        let value = lines[i + 1].trim()
+        i += 2
+        if code == "2" && now.kind == "SECTION" { inside = value == "ENTITIES" }
+        if code == "0" {
+            // The vertices of an old-style polyline are separate entities.
+            if value == "VERTEX" && now.kind == "POLYLINE" && !held {
+                held = true
+                now.points = []
+                continue
+            }
+            if value == "VERTEX" && held { continue }
+            if inside && !now.kind.is_empty() { shapes.push(std.mem.replace(mut now, Shape { kind: "", layer: "", points: [], z: 0.0, closed: false })) }
+            held = false
+            now = Shape { kind: value.clone(), layer: "", points: [], z: 0.0, closed: false }
+            continue
+        }
+        if !inside { continue }
+        match code {
+            "8" => if now.layer.is_empty() { now.layer = value.clone() },
+            "10" | "11" => if number_in(value) is .Some(x) && (code == "10" || now.kind == "LINE") { now.points.push(P3 { x, y: 0.0, z: 0.0 }) },
+            "20" | "21" => if number_in(value) is .Some(y) && now.points.len() > 0 && (code == "20" || now.kind == "LINE") {
+                let k = now.points.len() - 1
+                now.points[k].y = y
+            },
+            "30" | "31" => if number_in(value) is .Some(z) && now.points.len() > 0 && (code == "30" || now.kind == "LINE") {
+                let k = now.points.len() - 1
+                now.points[k].z = z
+            },
+            "38" => now.z = number_in(value) ?? 0.0,
+            "70" => if !held && (now.kind == "LWPOLYLINE" || now.kind == "POLYLINE") { now.closed = (std.num.parse_i64(value) ?? 0) % 2 == 1 },
+            _ => (),
+        }
+    }
+    if inside && !now.kind.is_empty() { shapes.push(now) }
+    let biggest: f64 = 0.0
+    for s in shapes {
+        if !r.layers.contains(s.layer) { r.layers.push(s.layer.clone()) }
+        let flat = s.kind == "LWPOLYLINE"
+        if s.kind == "POINT" || s.kind == "INSERT" {
+            if s.points.len() > 0 && s.points[0].z != 0.0 { r.spots.push(s.points[0]) }
+            continue
+        }
+        if s.kind != "LINE" && s.kind != "LWPOLYLINE" && s.kind != "POLYLINE" { continue }
+        if s.layer != chosen || chosen.is_empty() {
+            for p in s.points {
+                let z = if flat { s.z } else { p.z }
+                if z != 0.0 { r.lines.push(P3 { x: p.x, y: p.y, z }) }
+            }
+        }
+        // The boundary: the largest closed line of its layer or, if none was named, of a layer that says so.
+        let n = lower(s.layer)
+        let mine = if chosen.is_empty() { n.contains("parcela") || n.contains("lindero") || n.contains("linde") || n.contains("boundary") || n.contains("plot") } else { s.layer == chosen }
+        let loop_ = s.points.len() > 3 && (s.points[0].x - s.points[s.points.len() - 1].x).abs() + (s.points[0].y - s.points[s.points.len() - 1].y).abs() < 0.01
+        if mine && (s.closed || loop_) {
+            let v: Vec<(f64, f64)> = []
+            for p in s.points { v.push((p.x, p.y)) }
+            let a = ring_area(v)
+            if a > biggest {
+                biggest = a
+                r.boundary = v
+            }
+        }
+    }
+    if !chosen.is_empty() && r.boundary.len() == 0 { fail Invalid { message: "there is no closed line in layer \"$chosen\". Layers: ${std.text.join(r.layers, ", ")}" } }
+    if r.spots.len() + r.lines.len() < 3 && r.boundary.len() == 0 { fail Invalid { message: "the drawing has no points or lines with a height. Ask the surveyor for the 3D version, or for the list of points. Layers: ${std.text.join(r.layers, ", ")}" } }
+    r
+}
+
+pub fn ring_area(v: [(f64, f64)]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..v.len() {
+        let b = v[(i + 1) % v.len()]
+        s += (v[i].0 - v[0].0) * (b.1 - v[0].1) - (b.0 - v[0].0) * (v[i].1 - v[0].1)
+    }
+    s.abs() / 2.0
+}
+
+pub fn read_survey(file: str, text: str, boundary_layer: str) -> Raw3 fails { Invalid } {
+    let n = lower(file)
+    if n.ends_with(".dxf") { return read_dxf(text, boundary_layer)? }
+    if n.ends_with(".asc") { return read_grid(text)? }
+    if n.ends_with(".json") {
+        let s = std.json.decode<SurveyJson>(text) catch { e => fail Invalid { message: explain(e, text) } }
+        let r = Raw3 { spots: [], lines: [], boundary: [], layers: [] }
+        for p in s.points {
+            if p.len() != 3 { fail Invalid { message: "each point is [x, y, z]" } }
+            r.spots.push(P3 { x: p[0], y: p[1], z: p[2] })
+        }
+        for c in s.contours {
+            for p in c.points {
+                if p.len() < 2 { fail Invalid { message: "each point of a contour is [x, y]" } }
+                r.lines.push(P3 { x: p[0], y: p[1], z: c.z })
+            }
+        }
+        for p in s.boundary {
+            if p.len() < 2 { fail Invalid { message: "each point of the boundary is [x, y]" } }
+            r.boundary.push((p[0], p[1]))
+        }
+        return r
+    }
+    if n.ends_with(".dwg") { fail Invalid { message: "DWG cannot be read: save the drawing as DXF" } }
+    if n.ends_with(".csv") || n.ends_with(".txt") || n.ends_with(".xyz") || n.ends_with(".pts") { return read_points(text)? }
+    fail Invalid { message: "a survey is a .csv, .txt, .xyz, .asc, .dxf or .json file" }
+}
+
+/// Points sorted into squares, to find the nearest ones fast.
+pub struct Cloud { points: Vec<P3>, cells: Vec<Vec<u64>>, x0: f64, y0: f64, side: f64, nx: i64, ny: i64, low: f64, high: f64 }
+
+pub fn Cloud.new(move points: Vec<P3>) -> Cloud {
+    let g = rect(FAR, FAR, -FAR, -FAR)
+    let low = FAR
+    let high = -FAR
+    for p in points {
+        g = rect(g.x0.min(p.x), g.y0.min(p.y), g.x1.max(p.x), g.y1.max(p.y))
+        low = low.min(p.z)
+        high = high.max(p.z)
+    }
+    let side = ((g.width() * g.depth() / points.len().to_f64() * 3.0).sqrt()).max((g.width() + g.depth()) / 400.0).max(0.05)
+    let nx = (g.width() / side).floor().to_i64() + 1
+    let ny = (g.depth() / side).floor().to_i64() + 1
+    let cells: Vec<Vec<u64>> = []
+    for _ in 0..(nx * ny) { cells.push([]) }
+    for i in 0..points.len() {
+        let a = ((points[i].x - g.x0) / side).floor().to_i64()
+        let b = ((points[i].y - g.y0) / side).floor().to_i64()
+        cells[(b * nx + a).to_u64()].push(i)
+    }
+    Cloud { points, cells, x0: g.x0, y0: g.y0, side, nx, ny, low, high }
+}
+
+/// Height at (x, y): the plane that best fits the nearest points all around, where near ones count far more.
+/// Taking them from eight directions keeps the points of one contour line from hiding the next line. `skip` hides a point.
+pub fn Cloud.height(c: Cloud, x: f64, y: f64, skip: Option<u64>) -> f64 {
+    let best: [[f64; 3]; 8] = [[FAR; 3]; 8]
+    let who: [[u64; 3]; 8] = [[0; 3]; 8]
+    let found: u64 = 0
+    let a = ((x - c.x0) / c.side).floor().max(-1.0).min(c.nx.to_f64()).to_i64()
+    let b = ((y - c.y0) / c.side).floor().max(-1.0).min(c.ny.to_f64()).to_i64()
+    let ring: i64 = 0
+    let extra: i64 = 0
+    let top = c.nx + c.ny + 2
+    while ring < top && extra < 3 {
+        if found >= 12 { extra += 1 }
+        for j in (b - ring)..(b + ring + 1) {
+            if j < 0 || j >= c.ny { continue }
+            let edge = j == b - ring || j == b + ring
+            let i = a - ring
+            while i <= a + ring {
+                if i >= 0 && i < c.nx {
+                    for k in c.cells[(j * c.nx + i).to_u64()] {
+                        if skip is .Some(s) && s == k { continue }
+                        let dx = c.points[k].x - x
+                        let dy = c.points[k].y - y
+                        let d = dx * dx + dy * dy
+                        let o = (if dx >= 0.0 { 0u64 } else { 1 }) + (if dy >= 0.0 { 0u64 } else { 2 }) + (if dx.abs() >= dy.abs() { 0u64 } else { 4 })
+                        if d >= best[o][2] { continue }
+                        found += 1
+                        let q: u64 = 2
+                        while q > 0 && best[o][q - 1] > d {
+                            best[o][q] = best[o][q - 1]
+                            who[o][q] = who[o][q - 1]
+                            q -= 1
+                        }
+                        best[o][q] = d
+                        who[o][q] = k
+                    }
+                }
+                i += if edge || ring == 0 { 1 } else { 2 * ring }
+            }
+        }
+        ring += 1
+    }
+    let nearest = FAR
+    for o in 0..8u64 { nearest = nearest.min(best[o][0]) }
+    // Weighted least squares for z = p + q·dx + r·dy.
+    let s: [f64; 6] = [0.0; 6]
+    let t: [f64; 3] = [0.0; 3]
+    let low = FAR
+    let high = -FAR
+    for o in 0..8u64 {
+        for q in 0..3u64 {
+            if best[o][q] == FAR { continue }
+            let p = c.points[who[o][q]]
+            let dx = p.x - x
+            let dy = p.y - y
+            let w = 1.0 / (best[o][q] + 0.0004)
+            w = w * w
+            s[0] += w
+            s[1] += w * dx
+            s[2] += w * dy
+            s[3] += w * dx * dx
+            s[4] += w * dx * dy
+            s[5] += w * dy * dy
+            t[0] += w * p.z
+            t[1] += w * p.z * dx
+            t[2] += w * p.z * dy
+            low = low.min(p.z)
+            high = high.max(p.z)
+        }
+    }
+    let mean = t[0] / s[0]
+    // Centered on the points, the slope comes from a 2×2 system. With all of them in a line there is no slope across.
+    let mx = s[1] / s[0]
+    let my = s[2] / s[0]
+    let xx = s[3] / s[0] - mx * mx
+    let xy = s[4] / s[0] - mx * my
+    let yy = s[5] / s[0] - my * my
+    let xz = t[1] / s[0] - mx * mean
+    let yz = t[2] / s[0] - my * mean
+    let det = xx * yy - xy * xy
+    let z = mean
+    if det > 0.0001 * (xx + yy) * (xx + yy) { z = mean - (xz * yy - yz * xy) / det * mx - (yz * xx - xz * xy) / det * my }
+    // Beyond the last points the slope goes on, but not far.
+    let room = (high - low) * 0.5
+    z.max(low - room).min(high + room)
+}
+
+/// How well the points agree with each other: root mean square and worst error, hiding each one in turn. At most 400 are tried.
+pub fn Cloud.blind_test(c: Cloud, spots: u64) -> (f64, f64) {
+    let n = if spots > 0 { spots } else { c.points.len() }
+    let step = std.num.max(n / 400, 1)
+    let s: f64 = 0.0
+    let worst: f64 = 0.0
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let e = (c.height(c.points[i].x, c.points[i].y, .Some(i)) - c.points[i].z).abs()
+        s += e * e
+        worst = worst.max(e)
+        k += 1
+        i += step
+    }
+    ((s / k.to_f64()).sqrt(), worst)
+}
+
+/// Repeated points say the same and make the plane lean on one side.
+priv fn thin(v: [P3], gap: f64) -> Vec<P3> {
+    let seen = Set.new<str>()
+    let out: Vec<P3> = []
+    for p in v { if seen.insert("${(p.x / gap).round().to_i64()},${(p.y / gap).round().to_i64()}") { out.push(p) } }
+    out
+}
+
+pub struct Placed { pub plot: Plot, pub said: Vec<str> }
+
+priv fn mm(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+/// Takes the origin off a point and turns it.
+priv fn moved(x: f64, y: f64, o: [f64; 3], turn: (f64, f64)) -> (f64, f64) {
+    let dx = x - o[0]
+    let dy = y - o[1]
+    (dx * turn.0 - dy * turn.1, dx * turn.1 + dy * turn.0)
+}
+
+/// Builds the plot from the survey. `old` is the plot it replaces, if there is one. `origin` [x, y, z] is what is taken off the
+/// surveyor's coordinates; empty, it is worked out. `boundary` replaces the plot's outline with the one in the file.
+pub fn place_survey(raw: Raw3, source: str, old: Option<Plot>, origin: [f64], rotation: f64, boundary: bool) -> Placed fails { Invalid } {
+    let said: Vec<str> = []
+    if raw.spots.len() + raw.lines.len() < 3 { fail Invalid { message: "the file has fewer than three points with a height" } }
+    let spots = thin(raw.spots, 0.02)
+    let all = spots.clone()
+    for p in thin(raw.lines, 0.25) { all.push(p) }
+    let g = rect(FAR, FAR, -FAR, -FAR)
+    let low = FAR
+    let high = -FAR
+    for p in all {
+        g = rect(g.x0.min(p.x), g.y0.min(p.y), g.x1.max(p.x), g.y1.max(p.y))
+        low = low.min(p.z)
+        high = high.max(p.z)
+    }
+    let ring = g
+    if raw.boundary.len() > 2 {
+        ring = rect(FAR, FAR, -FAR, -FAR)
+        for p in raw.boundary { ring = rect(ring.x0.min(p.0), ring.y0.min(p.1), ring.x1.max(p.0), ring.y1.max(p.1)) }
+    }
+    let o: [f64; 3] = [ring.x0.floor(), ring.y0.floor(), low.floor()]
+    let angle = rotation
+    if origin.len() == 3 { o = [origin[0], origin[1], origin[2]] } else if origin.len() > 0 { fail Invalid { message: "`origin` is [x, y, z]: what has to be taken off the survey's coordinates" } } else if old is .Some(p) {
+        let k = plot_bounds(p)
+        if p.survey is .Some(s) && s.origin.len() == 3 { angle = s.rotation; o = [s.origin[0], s.origin[1], s.origin[2]] } else if g.overlap(k) > k.area() * 0.5 && (low - natural_ground(p.terrain, k.cx(), k.cy())).abs() < 50.0 { o = [0.0, 0.0, 0.0] } else if raw.boundary.len() > 2 && (ring.width() - k.width()).abs() < 1.0 && (ring.depth() - k.depth()).abs() < 1.0 {
+            o = [ring.x0 - k.x0, ring.y0 - k.y0, (Cloud.new(all.clone()).height(ring.cx(), ring.cy(), .None) - natural_ground(p.terrain, k.cx(), k.cy())).round()]
+            said.push("The boundary has the size of the plot, so one was laid on the other. Check in the `contours` view that the house is where it should be.")
+        } else { fail Invalid { message: "the survey is not on top of the plot: it goes from ${dec(g.x0)}, ${dec(g.y0)} to ${dec(g.x1)}, ${dec(g.y1)}. Give `origin` [x, y, z]: the survey point that is 0, 0, 0 in the house file" } }
+    }
+    let turn = ((angle * std.f64.PI / 180.0).cos(), (angle * std.f64.PI / 180.0).sin())
+    let outline: Vec<Vec<f64>> = []
+    if raw.boundary.len() > 2 && (boundary || old is .None) {
+        for i in 0..raw.boundary.len() {
+            let p = raw.boundary[i]
+            let q = raw.boundary[(i + 1) % raw.boundary.len()]
+            // The closing point repeats the first one.
+            if (p.0 - q.0).abs() + (p.1 - q.1).abs() > 0.02 {
+                let m = moved(p.0, p.1, o, turn)
+                outline.push([mm(m.0), mm(m.1)])
+            }
+        }
+    } else if old is .Some(p) { outline = p.outline.clone() } else {
+        for q in [(g.x0, g.y0), (g.x1, g.y0), (g.x1, g.y1), (g.x0, g.y1)] {
+            let m = moved(q.0, q.1, o, turn)
+            outline.push([mm(m.0), mm(m.1)])
+        }
+        said.push("The file has no boundary, so the plot is the rectangle that holds all the points. Set `plot.outline` with the real one.")
+    }
+    if outline.len() < 3 { fail Invalid { message: "the boundary has fewer than three corners" } }
+    let local: Vec<P3> = []
+    for p in all {
+        let m = moved(p.x, p.y, o, turn)
+        local.push(P3 { x: m.0, y: m.1, z: p.z - o[2] })
+    }
+    let cloud = Cloud.new(local)
+    let (error, worst) = cloud.blind_test(spots.len())
+    let box = plot_bounds(Plot { outline: outline.clone() }).grow(3.0)
+    if box.width() > 310.0 || box.depth() > 310.0 { fail Invalid { message: "the plot is ${dec(box.width())} × ${dec(box.depth())} m: the limit is 300 m on one side. Give the boundary, or cut the file" } }
+    let step: f64 = if box.area() < 9000.0 { 0.5 } else if box.area() < 36000.0 { 1.0 } else { 2.0 }
+    let x0 = box.x0.floor()
+    let y0 = box.y0.floor()
+    let nx = ((box.x1 - x0) / step).ceil().to_u64() + 1
+    let ny = ((box.y1 - y0) / step).ceil().to_u64() + 1
+    let heights: Vec<f64> = []
+    for j in 0..ny { for i in 0..nx { heights.push(mm(cloud.height(x0 + i.to_f64() * step, y0 + j.to_f64() * step, .None))) } }
+    let shown: Vec<Vec<f64>> = []
+    let every = std.num.max(spots.len() / 200, 1)
+    for i in 0..spots.len() {
+        if i % every != 0 { continue }
+        let m = moved(spots[i].x, spots[i].y, o, turn)
+        shown.push([mm(m.0), mm(m.1), mm(spots[i].z - o[2])])
+    }
+    said.push("Read ${raw.spots.len()} points and ${raw.lines.len()} points on lines, from ${dec(low)} to ${dec(high)} m high. Height 0 is ${dec(o[2])} in the survey.")
+    said.push("Hiding each measured point and working it out from the others, the typical error is ${dec(error * 100.0)} cm and the worst ${dec(worst * 100.0)} cm. Walls and steps in the ground come out as slopes.")
+    let plot = Plot { outline, terrain: Terrain { x0, y0, step, nx, ny, heights }, survey: .Some(Survey { source: source.clone(), origin: [o[0], o[1], o[2]], rotation: angle, error: mm(error), worst: mm(worst), points: shown }) }
+    Placed { plot, said }
+}
+
+/// A plot with nothing on it, to start from the survey.
+pub fn bare_plot(name: str, plot: Plot) -> House fails { Invalid } {
+    // The start goes just inside the middle of the first side that allows it.
+    let v = plot.outline
+    let start: Vec<f64> = []
+    for i in 0..v.len() {
+        let b = v[(i + 1) % v.len()]
+        let dx = b[0] - v[i][0]
+        let dy = b[1] - v[i][1]
+        let l = (dx * dx + dy * dy).sqrt()
+        if l < 1.0 || start.len() > 0 { continue }
+        for s in [1.0f64, -1.0] {
+            let x = (v[i][0] + b[0]) / 2.0 - dy / l * 0.3 * s
+            let y = (v[i][1] + b[1]) / 2.0 + dx / l * 0.3 * s
+            if start.len() == 0 && in_plot(plot, x, y) { start = [mm(x), mm(y)] }
+        }
+    }
+    if start.len() == 0 { fail Invalid { message: "the boundary is not a plot: its sides are shorter than 1 m" } }
+    House { name: name.clone(), plot: plot.clone(), start, levels: [] }
+}
+
+/// Pieces of the line where the ground is `z` high: x0, y0, x1, y1. `at` gives the height at each node.
+pub fn contour(at: [f64], nx: u64, ny: u64, x0: f64, y0: f64, step: f64, z: f64) -> Vec<[f64; 4]> {
+    let v: Vec<[f64; 4]> = []
+    for j in 1..ny {
+        for i in 1..nx {
+            let q: [f64; 4] = [at[(j - 1) * nx + i - 1], at[(j - 1) * nx + i], at[j * nx + i], at[j * nx + i - 1]]
+            let px: [f64; 4] = [0.0, 1.0, 1.0, 0.0]
+            let py: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+            // Two triangles have only one way of being crossed.
+            for t in 0..2u64 {
+                let k: [u64; 3] = if t == 0 { [0, 1, 2] } else { [0, 2, 3] }
+                let hit: Vec<f64> = []
+                for e in 0..3u64 {
+                    let a = k[e]
+                    let b = k[(e + 1) % 3]
+                    if (q[a] >= z) == (q[b] >= z) { continue }
+                    let u = (z - q[a]) / (q[b] - q[a])
+                    hit.push(x0 + ((i - 1).to_f64() + px[a] + (px[b] - px[a]) * u) * step)
+                    hit.push(y0 + ((j - 1).to_f64() + py[a] + (py[b] - py[a]) * u) * step)
+                }
+                if hit.len() == 4 { v.push([hit[0], hit[1], hit[2], hit[3]]) }
+            }
+        }
+    }
+    v
+}
