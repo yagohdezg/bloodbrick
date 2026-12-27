@@ -1,0 +1,166 @@
+/// Errores que impiden compilar la casa. Se devuelven todos juntos para corregirlos de una vez.
+namespace tapial
+
+priv fn incluye(xs: [str], x: str) -> bool {
+    for q in xs {
+        if q == x { return true }
+    }
+    false
+}
+
+priv fn revisar_rect(r: Rect, donde: str, mut mal: Vec<str>) {
+    if r.x1 - r.x0 < 0.001 || r.y1 - r.y0 < 0.001 { mal.push("$donde: el rectángulo tiene que ser [x0, y0, x1, y1] con x1 > x0 e y1 > y0") }
+    if r.x0.abs() > 500.0 || r.y0.abs() > 500.0 || r.x1.abs() > 500.0 || r.y1.abs() > 500.0 { mal.push("$donde: coordenadas a más de 500 m; las medidas van en metros") }
+}
+
+priv fn revisar_ids(ids: [str], donde: str, mut mal: Vec<str>) {
+    for i in 0..ids.len() {
+        for j in 0..i {
+            if ids[i] == ids[j] { mal.push("$donde: id repetido «${ids[i]}»") }
+        }
+    }
+}
+
+priv fn numerar_nivel(mut n: Nivel) {
+    let usados: Vec<str> = []
+    for e in n.estancias { usados.push(e.id.clone()) }
+    for h in n.huecos { usados.push(h.id.clone()) }
+    for m in n.muebles { usados.push(m.id.clone()) }
+    for f in n.faldones { usados.push(f.id.clone()) }
+    for e in mut n.estancias { if e.id.is_empty() { e.id = libre(mut usados, e.uso) } }
+    for h in mut n.huecos { if h.id.is_empty() { h.id = libre(mut usados, h.tipo) } }
+    for m in mut n.muebles { if m.id.is_empty() { m.id = libre(mut usados, m.t) } }
+    for f in mut n.faldones { if f.id.is_empty() { f.id = libre(mut usados, "faldon") } }
+}
+
+/// Pone id a lo que no lo tenga. Los ids ya puestos no cambian nunca.
+pub fn numerar(mut c: Casa) {
+    for n in mut c.niveles { numerar_nivel(mut n) }
+    let usados: Vec<str> = []
+    for e in c.escaleras { usados.push(e.id.clone()) }
+    for p in c.plataformas { usados.push(p.id.clone()) }
+    for t in c.terrazas { usados.push(t.id.clone()) }
+    for o in c.obstaculos { usados.push(o.id.clone()) }
+    for e in mut c.escaleras { if e.id.is_empty() { e.id = libre(mut usados, "escalera") } }
+    for p in mut c.plataformas { if p.id.is_empty() { p.id = libre(mut usados, "plataforma") } }
+    for t in mut c.terrazas { if t.id.is_empty() { t.id = libre(mut usados, "terraza") } }
+    for o in mut c.obstaculos { if o.id.is_empty() { o.id = libre(mut usados, "obstaculo") } }
+}
+
+priv fn libre(mut usados: Vec<str>, raiz: str) -> str {
+    let k: u64 = 1
+    loop {
+        let id = "$raiz$k"
+        if !incluye(usados, id) {
+            usados.push(id.clone())
+            return id
+        }
+        k += 1
+    }
+}
+
+pub fn validar(c: Casa) -> Vec<str> {
+    let mal: Vec<str> = []
+    if c.parcela.contorno.len() < 3 { mal.push("parcela.contorno necesita al menos 3 vértices") }
+    for v in c.parcela.contorno {
+        if v.len() != 2 { mal.push("parcela.contorno: cada vértice es [x, y]") }
+    }
+    let t = c.parcela.terreno
+    if t.cotas.len() > 0 && (t.nx < 2 || t.ny < 2 || t.nx > 2000 || t.ny > 2000 || t.nx * t.ny != t.cotas.len() || t.paso <= 0.0) {
+        mal.push("parcela.terreno: `cotas` tiene que traer nx × ny valores, con nx y ny de 2 o más y paso mayor que cero")
+    }
+    if c.inicio.len() != 2 { mal.push("inicio es un punto [x, y] en ejes de la parcela") }
+    if mal.len() == 0 {
+        let k = caja_parcela(c.parcela)
+        if k.ancho() > 300.0 || k.fondo() > 300.0 { mal.push("parcela: mide más de 300 m de lado; las medidas van en metros") }
+        if !dentro_parcela(c.parcela, c.inicio[0], c.inicio[1]) { mal.push("inicio está fuera de la parcela") }
+    }
+    if c.niveles.len() == 0 { mal.push("la casa necesita al menos un nivel") }
+    let ids: Vec<str> = []
+    for n in c.niveles {
+        ids.push(n.id.clone())
+        validar_nivel(n, mut mal)
+    }
+    revisar_ids(ids, "niveles", mut mal)
+    let sueltos: Vec<str> = []
+    for e in c.escaleras {
+        sueltos.push(e.id.clone())
+        validar_escalera(e, ids, mut mal)
+    }
+    for p in c.plataformas {
+        sueltos.push(p.id.clone())
+        revisar_rect(p.r, "plataforma ${p.id}", mut mal)
+        if p.talud <= 0.0 { mal.push("plataforma ${p.id}: el talud tiene que ser mayor que cero") }
+    }
+    for p in c.terrazas {
+        sueltos.push(p.id.clone())
+        revisar_rect(p.r, "terraza ${p.id}", mut mal)
+    }
+    for p in c.obstaculos {
+        sueltos.push(p.id.clone())
+        revisar_rect(p.r, "obstáculo ${p.id}", mut mal)
+    }
+    revisar_ids(sueltos, "escaleras, plataformas, terrazas y obstáculos", mut mal)
+    mal
+}
+
+priv fn validar_escalera(e: Escalera, niveles: [str], mut mal: Vec<str>) {
+    let d = "escalera ${e.id}"
+    if !incluye(niveles, e.de) { mal.push("$d: no existe el nivel «${e.de}»") }
+    if !incluye(niveles, e.a) { mal.push("$d: no existe el nivel «${e.a}»") }
+    if e.salas.len() != 0 && e.salas.len() != 2 { mal.push("$d: `salas` son dos ids, la de abajo y la de arriba") }
+    let rectos: u64 = 0
+    for t in e.tramos {
+        revisar_rect(t.r, d, mut mal)
+        if t.rellano { continue }
+        rectos += 1
+        if !incluye(["+x", "-x", "+y", "-y"], t.sube) { mal.push("$d: `sube` es +x, -x, +y o -y") }
+        if t.n < 2 || t.n > 40 { mal.push("$d: `n` son las tabicas del tramo, de 2 a 40") }
+    }
+    if rectos == 0 { mal.push("$d: necesita algún tramo que no sea rellano") }
+}
+
+priv fn validar_nivel(n: Nivel, mut mal: Vec<str>) {
+    let d = "nivel ${n.id}"
+    if n.id.is_empty() || n.id.contains("/") { mal.push("cada nivel necesita un id sin barras") }
+    if n.contorno.len() == 0 { mal.push("$d: falta el contorno, los rectángulos que ocupa con sus muros") }
+    for k in n.contorno { revisar_rect(k.r, "$d, contorno", mut mal) }
+    let ids: Vec<str> = []
+    for e in n.estancias {
+        let q = "$d, estancia ${e.id}"
+        ids.push(e.id.clone())
+        if e.r.rs.len() == 0 { mal.push("$q: falta `r`") }
+        for r in e.r.rs { revisar_rect(r, q, mut mal) }
+        if !incluye(USOS, e.uso) { mal.push("$q: uso «${e.uso}» desconocido; vale ${std.text.join(lista(USOS), ", ")}") }
+    }
+    for h in n.huecos {
+        let q = "$d, hueco ${h.id}"
+        ids.push(h.id.clone())
+        if !incluye(TIPOS_HUECO, h.tipo) { mal.push("$q: tipo «${h.tipo}» desconocido; vale ${std.text.join(lista(TIPOS_HUECO), ", ")}") }
+        if h.en.len() != 2 { mal.push("$q: `en` es un punto [x, y] dentro del muro") }
+        if h.dir != "x" && h.dir != "y" { mal.push("$q: `dir` es x si el muro corre de oeste a este, o y si corre de sur a norte") }
+        if h.ancho < 0.1 || h.ancho > 30.0 { mal.push("$q: el ancho va en metros, de 0.1 a 30") }
+        if (h.alto ?? 1.0) <= 0.0 { mal.push("$q: el alto tiene que ser mayor que cero") }
+        if !incluye(["+", "-"], h.abre) || !incluye(["+", "-"], h.bis) { mal.push("$q: `abre` y `bis` son + o -") }
+    }
+    for m in n.muebles {
+        let q = "$d, mueble ${m.id}"
+        ids.push(m.id.clone())
+        if catalogo(m.t) is .None { mal.push("$q: «${m.t}» no está en el catálogo; mira la guía") }
+        if !incluye(["N", "S", "E", "O"], m.f) { mal.push("$q: `f` es N, S, E u O") }
+        if (m.w ?? 1.0) <= 0.0 || (m.d ?? 1.0) <= 0.0 { mal.push("$q: `w` y `d` tienen que ser mayores que cero") }
+    }
+    for f in n.faldones {
+        ids.push(f.id.clone())
+        revisar_rect(f.r, "$d, faldón ${f.id}", mut mal)
+        if f.p.len() != 3 { mal.push("$d, faldón ${f.id}: `p` son tres números [cota, pendiente en x, pendiente en y]") }
+    }
+    for b in n.bajos { revisar_rect(b.r, "$d, bajos", mut mal) }
+    revisar_ids(ids, d, mut mal)
+}
+
+priv fn lista(xs: [str]) -> Vec<str> {
+    let v: Vec<str> = []
+    for x in xs { v.push(x.clone()) }
+    v
+}

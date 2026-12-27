@@ -1,0 +1,217 @@
+/// Servidor MCP por entrada y salida estándar. Guarda una casa abierta y solo toca ficheros de su carpeta.
+namespace tapial
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PideCrear { @std.Json(raw: true) casa: str = "", ejemplo: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PideFichero { fichero: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PideLeer { nivel: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PideEditar { cambios: Vec<Cambio> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PideVer {
+    pub vista: str = "plano"
+    pub nivel: str = ""
+    pub giro: f64 = -35.0
+    pub alto: f64 = 32.0
+    pub desde: Vec<f64> = []
+    pub hacia: Vec<f64> = []
+    pub ancho: u64 = 1200
+    pub ids: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Nada {}
+
+@derive(std.Json)
+struct Comprobacion { fallos: u64, avisos: u64, hallazgos: Vec<Hallazgo>, recorrido: Vec<Recorrido> }
+
+priv fn herramienta(nombre: str, titulo: str, texto: str, esquema: str, lee: bool) -> mcp.Tool fails { mcp.Error } {
+    let t = mcp.Tool.new(nombre.clone(), texto.clone(), mcp.Schema.parse(esquema)?)
+    t.annotations = .Some(mcp.Tool.Annotations { title: .Some(titulo.clone()), read_only_hint: .Some(lee), destructive_hint: .Some(false), open_world_hint: .Some(false) })
+    t
+}
+
+priv const SIN_DATOS: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+priv const FICHERO: str = r#"{"type":"object","properties":{"fichero":{"type":"string","description":"Nombre dentro de la carpeta de trabajo, sin rutas"}},"required":["fichero"],"additionalProperties":false}"#
+
+priv fn catalogo_mcp() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        herramienta("guia", "Guía del formato", "Formato de la casa, catálogo de muebles y forma de trabajar. Léela antes de crear o editar.", SIN_DATOS, true)?,
+        herramienta("crear", "Crear una casa", "Abre una casa nueva a partir de su JSON completo, o de la casa de ejemplo. Sustituye a la que hubiera abierta.", r#"{"type":"object","properties":{"casa":{"type":"object","description":"La casa entera, como explica la guía"},"ejemplo":{"type":"boolean"}},"additionalProperties":false}"#, false)?,
+        herramienta("abrir", "Abrir un fichero", "Abre una casa guardada en la carpeta de trabajo (.json).", FICHERO, false)?,
+        herramienta("guardar", "Guardar", "Guarda la casa abierta en la carpeta de trabajo (.json).", FICHERO, false)?,
+        herramienta("leer", "Leer la casa", "Devuelve el JSON de la casa abierta, o solo el de un nivel.", r#"{"type":"object","properties":{"nivel":{"type":"string"}},"additionalProperties":false}"#, true)?,
+        herramienta("editar", "Editar", "Aplica un lote de cambios: o todos o ninguno. Devuelve los fallos que aparecen y los que se resuelven.", r#"{"type":"object","properties":{"cambios":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["poner","quitar","mover"],"description":"poner crea, o modifica solo los campos que traiga datos"},"tipo":{"enum":["casa","nivel","estancia","hueco","mueble","faldon","escalera","plataforma","terraza","obstaculo"]},"nivel":{"type":"string","description":"Nivel de la estancia, hueco, mueble o faldón"},"id":{"type":"string"},"datos":{"type":"object","description":"Campos que se ponen; null borra uno"},"dx":{"type":"number"},"dy":{"type":"number"}},"required":["op","tipo"],"additionalProperties":false}}},"required":["cambios"],"additionalProperties":false}"#, false)?,
+        herramienta("deshacer", "Deshacer", "Vuelve a la casa de antes de la última edición.", SIN_DATOS, false)?,
+        herramienta("comprobar", "Comprobar", "Todos los fallos y avisos, con lo medido, el límite y cómo arreglarlo, y los metros andando desde la calle hasta cada estancia.", SIN_DATOS, true)?,
+        herramienta("medir", "Medir", "Superficies por estancia y nivel, fachada, ventanas, tejado y movimiento de tierras.", SIN_DATOS, true)?,
+        herramienta("ver", "Ver", "Imagen PNG. plano: con coordenadas, ids y fallos numerados. exterior: la casa entera. corte: un nivel abierto por arriba. interior: a la altura de los ojos, de `desde` a `hacia` en ejes de la casa.", r#"{"type":"object","properties":{"vista":{"enum":["plano","exterior","corte","interior"]},"nivel":{"type":"string","description":"Por defecto, el primero"},"giro":{"type":"number","description":"Desde dónde se mira en exterior y corte: 0 sur, 90 este, 180 norte, 270 oeste"},"alto":{"type":"number","description":"Grados sobre el horizonte"},"desde":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"hacia":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"ancho":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"}},"additionalProperties":false}"#, true)?,
+        herramienta("exportar", "Exportar 3D", "Escribe el modelo 3D (.glb) en la carpeta de trabajo, para Blender o un visor web.", FICHERO, false)?,
+    ])?
+}
+
+/// Un nombre de fichero sin carpetas y con la extensión que toca.
+pub fn ruta_segura(carpeta: str, fichero: str, extension: str) -> str fails { NoVale } {
+    if fichero.contains("/") || fichero.contains("\\") || fichero.starts_with(".") || !fichero.ends_with(extension) || fichero.contains("\0") {
+        fail NoVale { mensaje: "`fichero` es un nombre acabado en $extension, sin carpetas" }
+    }
+    std.path.join(carpeta, fichero)
+}
+
+pub fn ver(t: Taller, p: PideVer) -> image.Image fails { NoVale } {
+    if p.ancho < 400 || p.ancho > 2000 { fail NoVale { mensaje: "`ancho` va de 400 a 2000 píxeles" } }
+    let k: u64 = 0
+    if !p.nivel.is_empty() {
+        let .Some(i) = t.c.nivel(p.nivel) else { fail NoVale { mensaje: "no existe el nivel «${p.nivel}»" } }
+        k = i
+    }
+    let alto = p.ancho * 5 / 8
+    let aspecto = p.ancho.to_f64() / alto.to_f64()
+    match p.vista {
+        "plano" => plano(t.c, k, t.informe.hallazgos, p.ids, p.ancho),
+        "exterior" => pintar(malla(t.c, Escena {}), camara_orbital(t.c, .None, p.giro, p.alto, aspecto), p.ancho, alto),
+        "corte" => pintar(malla(t.c, Escena { nivel: .Some(k), terreno: false }), camara_orbital(t.c, .Some(k), p.giro, p.alto.max(20.0), aspecto), p.ancho, alto),
+        "interior" => {
+            if p.desde.len() != 2 || p.hacia.len() != 2 { fail NoVale { mensaje: "la vista interior necesita `desde` y `hacia`, dos puntos [x, y] en ejes de la casa" } }
+            let dx = p.hacia[0] - p.desde[0]
+            let dy = p.hacia[1] - p.desde[1]
+            if dx * dx + dy * dy < 0.0001 { fail NoVale { mensaje: "`desde` y `hacia` no pueden ser el mismo punto" } }
+            let z = t.c.niveles[k].n.z + 1.55
+            let ojo = v3(p.desde[0], p.desde[1], z)
+            pintar(malla(t.c, Escena {}), Camara { ojo, mira: v3(p.hacia[0], p.hacia[1], z - 0.2), campo: 62.0 }, p.ancho, alto)
+        }
+        _ => fail NoVale { mensaje: "vista «${p.vista}» desconocida: vale plano, exterior, corte o interior" },
+    }
+}
+
+pub fn png(i: image.Image) -> Vec<u8> fails { NoVale } {
+    image.png_encode(i) catch { _ => fail NoVale { mensaje: "no se ha podido codificar la imagen" } }
+}
+
+priv fn lee<T: std.Json>(texto: str) -> T fails { NoVale } {
+    std.json.decode<T>(texto) catch { e => fail NoVale { mensaje: explica(e, texto) } }
+}
+
+priv fn estructura<T: std.Json>(x: T) -> mcp.Tool.Result fails { NoVale } {
+    mcp.Tool.Result.structured<T>(x) catch { e => fail NoVale { mensaje: e.message.clone() } }
+}
+
+priv fn comprobacion(t: Taller) -> Comprobacion {
+    let f = t.informe.fallos()
+    Comprobacion { fallos: f, avisos: t.informe.hallazgos.len() - f, hallazgos: t.informe.hallazgos.clone(), recorrido: t.informe.recorrido.clone() }
+}
+
+priv fn abierta(t: Option<Taller>) fails { NoVale } {
+    if t is .None { fail NoVale { mensaje: "No hay ninguna casa abierta. Usa `crear` o `abrir`." } }
+}
+
+/// Atiende una llamada. Todo error vuelve al agente como texto que puede corregir.
+pub fn atender(mut estado: Option<Taller>, carpeta: str, nombre: str, datos: str) -> mcp.Tool.Result needs { std.sys.Fs } fails { NoVale } {
+    match nombre {
+        "guia" => {
+            let _: Nada = lee(datos)?
+            return mcp.Tool.Result.text(GUIA.clone())
+        }
+        "crear" => {
+            let p: PideCrear = lee(datos)?
+            if p.ejemplo == !p.casa.is_empty() { fail NoVale { mensaje: "pasa `casa` o `ejemplo: true`, una de las dos" } }
+            let t = Taller.abrir(lee<Casa>(if p.ejemplo { EJEMPLO } else { p.casa })?)?
+            let r = estructura(comprobacion(t))?
+            estado = .Some(t)
+            return r
+        }
+        "abrir" => {
+            let p: PideFichero = lee(datos)?
+            let ruta = ruta_segura(carpeta, p.fichero, ".json")?
+            let texto = std.sys.Fs.read_text(ruta) catch { _ => fail NoVale { mensaje: "no se puede leer ${p.fichero}" } }
+            let t = Taller.abrir(lee<Casa>(texto)?)?
+            let r = estructura(comprobacion(t))?
+            estado = .Some(t)
+            return r
+        }
+        _ => (),
+    }
+    abierta(estado)?
+    let .Some(t) = std.mem.replace(mut estado, .None) else { fail NoVale { mensaje: "sin casa" } }
+    let r = try con_casa(mut t, carpeta, nombre, datos)
+    estado = .Some(t)
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+priv fn con_casa(mut t: Taller, carpeta: str, nombre: str, datos: str) -> mcp.Tool.Result needs { std.sys.Fs } fails { NoVale } {
+    match nombre {
+        "guardar" => {
+            let p: PideFichero = lee(datos)?
+            let ruta = ruta_segura(carpeta, p.fichero, ".json")?
+            let texto = std.json.format_pretty(std.json.encode(t.casa)) catch { _ => fail NoVale { mensaje: "no se ha podido escribir el JSON" } }
+            std.sys.write_text(ruta, texto) catch { _ => fail NoVale { mensaje: "no se puede escribir ${p.fichero}" } }
+            mcp.Tool.Result.text("Guardada en ${p.fichero}.")
+        }
+        "leer" => {
+            let p: PideLeer = lee(datos)?
+            if p.nivel.is_empty() { return estructura(t.casa)? }
+            let .Some(i) = t.c.nivel(p.nivel) else { fail NoVale { mensaje: "no existe el nivel «${p.nivel}»" } }
+            estructura(t.casa.niveles[i])?
+        }
+        "editar" => {
+            let p: PideEditar = lee(datos)?
+            if p.cambios.len() == 0 { fail NoVale { mensaje: "`cambios` está vacío" } }
+            estructura(t.editar(p.cambios)?)?
+        }
+        "deshacer" => {
+            let _: Nada = lee(datos)?
+            estructura(t.deshacer()?)?
+        }
+        "comprobar" => {
+            let _: Nada = lee(datos)?
+            estructura(comprobacion(t))?
+        }
+        "medir" => {
+            let _: Nada = lee(datos)?
+            estructura(t.medidas.redondas())?
+        }
+        "ver" => {
+            let p: PideVer = lee(datos)?
+            let b = png(ver(t, p)?)?
+            mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(b, .Standard), mime_type: "image/png" }] }
+        }
+        "exportar" => {
+            let p: PideFichero = lee(datos)?
+            let ruta = ruta_segura(carpeta, p.fichero, ".glb")?
+            let b = glb(malla(t.c, Escena {}))
+            let n = b.len()
+            std.sys.Fs.write(ruta, b) catch { _ => fail NoVale { mensaje: "no se puede escribir ${p.fichero}" } }
+            mcp.Tool.Result.text("Modelo 3D en ${p.fichero}, ${n / 1024} KB.")
+        }
+        _ => fail NoVale { mensaje: "no existe la herramienta «$nombre»" },
+    }
+}
+
+pub fn servir(carpeta: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
+    let conf = mcp.Session.Config.new("tapial", "0.1.0")
+    conf.instructions = .Some("Diseña casas con geometría comprobada. Empieza por `guia`. Edita en lotes con `editar`, mira el resultado con `ver` y no termines hasta que `comprobar` dé 0 fallos.")
+    let s = mcp.Session.new(move conf, catalogo_mcp()?)?
+    let r = mcp.stdio.Runner.new()
+    let estado: Option<Taller> = .None
+    while r.next(mut s)? is .Some(ev) {
+        match move ev {
+            .CallTool(q) => {
+                let res = atender(mut estado, carpeta, q.name, q.arguments_raw) catch { NoVale { mensaje } => mcp.Tool.Result.error(mensaje) }
+                let _ = s.reply_tool(q.id, move res)
+            }
+            _ => (),
+        }
+    }
+}

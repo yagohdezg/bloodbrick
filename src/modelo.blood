@@ -1,0 +1,367 @@
+/// La descripción de una casa: lo que se guarda en JSON y lo que edita un agente.
+/// Metros. `x` crece hacia el este e `y` hacia el norte de la casa; `z` es la cota.
+namespace tapial
+
+pub const USOS: [str; 13] = [
+    "dia", "doble", "individual", "despacho", "bano", "aseo", "paso", "escalera", "servicio", "garaje", "sotano", "porche", "cine",
+]
+pub const TIPOS_HUECO: [str; 7] = ["puerta", "corredera", "paso", "entrada", "garaje", "balconera", "ventana"]
+
+/// Uno o varios rectángulos. En JSON vale `[x0,y0,x1,y1]` o una lista de ellos.
+pub struct Zona { pub rs: Vec<Rect> }
+
+impl std.Json for Zona {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.rs, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Zona fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Zona fails { std.json.Bad } {
+        let a = std.json.skip_ws(bytes, at)
+        if a < bytes.len() && bytes[a] == '[' {
+            let b = std.json.skip_ws(bytes, a + 1)
+            if b < bytes.len() && bytes[b] != '[' {
+                let r: Rect = std.Json.from_json_at(bytes, mut at, depth)?
+                return Zona { rs: [r] }
+            }
+        }
+        let rs: Vec<Rect> = std.Json.from_json_at(bytes, mut at, depth)?
+        Zona { rs }
+    }
+    fn absent() -> Zona fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "un rectángulo o una lista de rectángulos", found: .Missing }
+    }
+}
+
+/// Un trozo de la huella de un nivel. `puente`: cuerpo que solo une otros dos y cuenta la mitad.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrozoJson {
+    pub r: Rect
+    @std.Json(omit_empty)
+    pub alto: Option<f64> = .None
+    pub puente: bool = false
+}
+
+pub struct Trozo {
+    pub r: Rect
+    pub alto: Option<f64>
+    pub puente: bool
+}
+
+/// En JSON vale un rectángulo a secas o `{"r": [...], "alto": 3.2}`.
+impl std.Json for Trozo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.alto is .None && !x.puente {
+            std.Json.to_json(x.r, mut out, mut at)
+        } else {
+            std.Json.to_json(TrozoJson { r: x.r, alto: x.alto, puente: x.puente }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Trozo fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Trozo fails { std.json.Bad } {
+        let a = std.json.skip_ws(bytes, at)
+        if a < bytes.len() && bytes[a] == '[' {
+            let r: Rect = std.Json.from_json_at(bytes, mut at, depth)?
+            return Trozo { r, alto: .None, puente: false }
+        }
+        let t: TrozoJson = std.Json.from_json_at(bytes, mut at, depth)?
+        Trozo { r: t.r, alto: t.alto, puente: t.puente }
+    }
+    fn absent() -> Trozo fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "un rectángulo", found: .Missing }
+    }
+}
+
+/// Terreno natural: un plano `z + dx·x + dy·y`, o una malla de cotas si `cotas` no está vacío.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Terreno {
+    pub z: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub paso: f64 = 1.0
+    pub nx: u64 = 0
+    pub ny: u64 = 0
+    @std.Json(omit_empty)
+    pub cotas: Vec<f64> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Parcela {
+    /// Vértices `[x, y]` del lindero, en orden.
+    pub contorno: Vec<Vec<f64>>
+    pub terreno: Terreno = Terreno {}
+}
+
+/// Dónde se coloca la casa en la parcela. `giro` en grados.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Sitio {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub giro: f64 = 0.0
+}
+
+/// Límites de la norma. Un cero quita ese límite.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Norma {
+    pub edificabilidad: f64 = 0.0
+    pub ocupacion: f64 = 0.0
+    pub retranqueo: f64 = 3.0
+    pub alero: f64 = 7.5
+    pub libre: f64 = 2.5
+    pub pendiente: f64 = 0.35
+    pub desnivel: f64 = 1.5
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Estancia {
+    pub id: str = ""
+    pub nombre: str = ""
+    pub r: Zona
+    pub uso: str
+    /// Hueco de escalera o doble altura: no hay suelo.
+    pub vacio: bool = false
+    /// Metros que no se construyen por la doble altura.
+    pub doble: f64 = 0.0
+    /// Baño o vestidor propio de un dormitorio: puede no tener otro acceso.
+    pub propio: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hueco {
+    pub id: str = ""
+    pub tipo: str
+    /// Un punto del muro que atraviesa.
+    pub en: Vec<f64>
+    /// `x` si el muro corre de oeste a este; `y` si corre de sur a norte.
+    pub dir: str
+    pub ancho: f64
+    @std.Json(omit_empty)
+    pub alto: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub base: Option<f64> = .None
+    /// Hacia qué lado del muro abre la hoja: `+` o `-`.
+    pub abre: str = "+"
+    /// En qué extremo está la bisagra: `-` o `+`.
+    pub bis: str = "-"
+    pub interior: bool = false
+    /// Lado (0 o 1) que se da por exterior aunque no lo parezca.
+    @std.Json(omit_empty)
+    pub exterior: Option<u64> = .None
+    pub amplio: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Mueble {
+    pub id: str = ""
+    pub t: str
+    pub x: f64
+    pub y: f64
+    /// Hacia dónde mira: N, S, E u O.
+    pub f: str = "S"
+    @std.Json(omit_empty)
+    pub w: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub d: Option<f64> = .None
+}
+
+/// Tejado inclinado: su cara inferior está en `p[0] + p[1]·x + p[2]·y`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Faldon {
+    pub id: str = ""
+    pub r: Rect
+    pub p: Vec<f64>
+    /// Cuenta para la altura pero no para la superficie ni se dibuja.
+    pub oculto: bool = false
+}
+
+/// Muros que no llegan al techo dentro de una zona.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Bajo {
+    pub r: Rect
+    pub alto: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Nivel {
+    pub id: str
+    pub nombre: str = ""
+    /// Cota del suelo terminado.
+    pub z: f64
+    /// Altura libre.
+    pub alto: f64 = 2.6
+    pub enterrado: bool = false
+    /// Vuela sobre el terreno: ni excava ni impide pasar por debajo.
+    pub vuela: bool = false
+    pub contorno: Vec<Trozo>
+    pub estancias: Vec<Estancia> = []
+    pub huecos: Vec<Hueco> = []
+    pub muebles: Vec<Mueble> = []
+    @std.Json(omit_empty)
+    pub faldones: Vec<Faldon> = []
+    @std.Json(omit_empty)
+    pub bajos: Vec<Bajo> = []
+}
+
+/// Un tramo recto de `n` tabicas, o un rellano plano a cota `z`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tramo {
+    pub r: Rect
+    /// Hacia dónde sube: `+x`, `-x`, `+y` o `-y`.
+    pub sube: str = ""
+    pub z0: f64 = 0.0
+    pub z1: f64 = 0.0
+    pub n: u64 = 0
+    pub rellano: bool = false
+    pub z: f64 = 0.0
+    /// Gradas para sentarse: no se les exige peldaño cómodo.
+    pub grada: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Escalera {
+    pub id: str = ""
+    pub de: str
+    pub a: str
+    /// Estancias que une, abajo y arriba. Si falta, las de uso `escalera`.
+    @std.Json(omit_empty)
+    pub salas: Vec<str> = []
+    pub tramos: Vec<Tramo>
+}
+
+/// Terreno allanado: cota `z` en `r`, con pendiente opcional y un talud alrededor.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Plataforma {
+    pub id: str = ""
+    pub r: Rect
+    pub z: f64
+    pub zx: f64 = 0.0
+    pub zy: f64 = 0.0
+    pub talud: f64 = 0.6
+    /// `r` está en ejes de la parcela y no de la casa.
+    pub parcela: bool = false
+}
+
+/// Terraza o porche que se puede pisar.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Terraza {
+    pub id: str = ""
+    pub r: Rect
+    pub z: f64
+}
+
+/// Cuerpo macizo que corta el paso: un muro de jardín, una celosía, un jacuzzi.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Obstaculo {
+    pub id: str = ""
+    pub r: Rect
+    pub z0: f64
+    pub z1: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Casa {
+    pub nombre: str = ""
+    pub parcela: Parcela
+    pub sitio: Sitio = Sitio {}
+    pub norma: Norma = Norma {}
+    /// Motivo por el que se acepta pasar de edificabilidad u ocupación. Vacío: no se acepta.
+    pub excede: str = ""
+    /// Desde dónde se llega andando, en ejes de la parcela.
+    pub inicio: Vec<f64>
+    pub niveles: Vec<Nivel>
+    pub escaleras: Vec<Escalera> = []
+    @std.Json(omit_empty)
+    pub plataformas: Vec<Plataforma> = []
+    @std.Json(omit_empty)
+    pub terrazas: Vec<Terraza> = []
+    @std.Json(omit_empty)
+    pub obstaculos: Vec<Obstaculo> = []
+}
+
+@derive(Copy)
+pub struct Ficha {
+    pub w: f64
+    pub d: f64
+    pub h: f64
+    /// No choca con nada: una alfombra, un proyector en el techo.
+    pub suelto: bool
+}
+
+priv fn ficha(w: f64, d: f64, h: f64) -> Option<Ficha> { .Some(Ficha { w, d, h, suelto: false }) }
+
+/// Medidas de cada mueble: ancho, fondo y alto.
+pub fn catalogo(t: str) -> Option<Ficha> {
+    match t {
+        "cama90" => ficha(0.95, 2.0, 0.55),
+        "cama135" => ficha(1.4, 2.0, 0.55),
+        "cama150" => ficha(1.55, 2.05, 0.55),
+        "mesilla" => ficha(0.42, 0.38, 0.5),
+        "armario" => ficha(1.8, 0.6, 2.35),
+        "escritorio" => ficha(1.2, 0.6, 0.74),
+        "despacho" => ficha(1.6, 0.75, 0.74),
+        "silla" => ficha(0.45, 0.45, 0.85),
+        "sofa" => ficha(2.2, 0.92, 0.8),
+        "butaca" => ficha(0.78, 0.8, 0.8),
+        "mesaCentro" => ficha(1.1, 0.6, 0.36),
+        "mesa" => ficha(1.8, 1.9, 0.75),
+        "encimera" => ficha(3.0, 0.62, 0.9),
+        "isla" => ficha(2.2, 0.9, 0.9),
+        "taburete" => ficha(0.4, 0.4, 0.68),
+        "columna" => ficha(1.2, 0.62, 2.3),
+        "inodoro" => ficha(0.38, 0.62, 0.8),
+        "lavabo" => ficha(0.8, 0.47, 0.86),
+        "ducha" => ficha(1.2, 0.8, 2.0),
+        "banera" => ficha(1.7, 0.75, 0.56),
+        "lavadora" => ficha(0.62, 0.64, 1.75),
+        "aerotermia" => ficha(0.62, 0.68, 1.95),
+        "chimenea" => ficha(0.75, 0.75, 1.3),
+        "tele" => ficha(1.8, 0.38, 0.48),
+        "pantallaCine" => ficha(2.2, 0.1, 2.1),
+        "teleCine" => ficha(1.9, 0.4, 1.9),
+        "proyector" => .Some(Ficha { w: 0.42, d: 0.36, h: 2.5, suelto: true }),
+        "sofaCine" => ficha(3.0, 1.5, 0.95),
+        "estanteria" => ficha(1.2, 0.32, 2.1),
+        "baldas" => ficha(1.6, 0.42, 2.0),
+        "banco" => ficha(1.1, 0.36, 0.46),
+        "zapatero" => ficha(0.9, 0.2, 1.2),
+        "paraguero" => ficha(0.2, 0.2, 0.85),
+        "tumbona" => ficha(0.7, 1.95, 0.8),
+        "sauna" => ficha(1.5, 1.3, 2.1),
+        "cinta" => ficha(0.8, 1.7, 1.3),
+        "pesas" => ficha(1.6, 0.5, 0.9),
+        "espejoGrande" => .Some(Ficha { w: 2.0, d: 0.04, h: 2.0, suelto: true }),
+        "coche" => ficha(1.82, 4.4, 1.5),
+        "bici" => ficha(0.5, 1.75, 1.0),
+        "alfombra" => .Some(Ficha { w: 2.0, d: 1.4, h: 0.012, suelto: true }),
+        "planta" => ficha(0.45, 0.45, 1.3),
+        _ => .None,
+    }
+}
+
+/// Lo que ocupa un mueble en planta. `x`, `y` son su esquina de menor coordenada.
+pub fn Mueble.r(m: Mueble) -> Rect {
+    let k = catalogo(m.t) ?? Ficha { w: 1.0, d: 1.0, h: 1.0, suelto: false }
+    let w = m.w ?? k.w
+    let d = m.d ?? k.d
+    if m.f == "E" || m.f == "O" { rect(m.x, m.y, m.x + d, m.y + w) } else { rect(m.x, m.y, m.x + w, m.y + d) }
+}

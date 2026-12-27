@@ -1,0 +1,457 @@
+/// Comprueba con geometría que la casa cumple la norma, se puede construir y se puede recorrer.
+namespace tapial
+
+/// Algo que falla. Un agente lo lee, aplica `arreglo` y vuelve a comprobar.
+@derive(std.Json, Eq)
+pub struct Hallazgo {
+    /// Nombre fijo del problema, por ejemplo `puerta_golpea`.
+    pub codigo: str
+    /// `fallo` hay que arreglarlo; `aviso` conviene mirarlo.
+    pub nivel_gravedad: str
+    @std.Json(omit_empty)
+    pub nivel: str = ""
+    @std.Json(omit_empty)
+    pub ids: Vec<str> = []
+    pub mensaje: str
+    @std.Json(omit_empty)
+    pub medido: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub limite: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub en: Vec<f64> = []
+    @std.Json(omit_empty)
+    pub arreglo: str = ""
+}
+
+pub fn Hallazgo.es_fallo(h: Hallazgo) -> bool { h.nivel_gravedad == "fallo" }
+
+pub fn mismo(a: Hallazgo, b: Hallazgo) -> bool { a.codigo == b.codigo && a.nivel == b.nivel && a.ids == b.ids }
+
+@derive(std.Json)
+pub struct Recorrido {
+    pub nivel: str
+    pub id: str
+    /// Metros andando desde la calle. `null` si no se llega.
+    pub metros: Option<f64>
+}
+
+pub struct Informe {
+    pub hallazgos: Vec<Hallazgo>
+    pub recorrido: Vec<Recorrido>
+    pub alero: f64
+    /// Casillas de 10 cm a las que se llega.
+    pub pisadas: u64
+}
+
+pub fn Informe.fallos(i: Informe) -> u64 {
+    let k: u64 = 0
+    for h in i.hallazgos { if h.es_fallo() { k += 1 } }
+    k
+}
+
+pub fn dec(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+priv fn cm(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+priv fn fallo(codigo: str, nivel: str, move ids: Vec<str>, move mensaje: str, move arreglo: str) -> Hallazgo {
+    Hallazgo { codigo: codigo.clone(), nivel_gravedad: "fallo", nivel: nivel.clone(), ids, mensaje, arreglo }
+}
+
+priv fn con_medida(move h: Hallazgo, medido: f64, limite: f64) -> Hallazgo {
+    h.medido = .Some(cm(medido))
+    h.limite = .Some(limite)
+    h
+}
+priv fn con_punto(move h: Hallazgo, x: f64, y: f64) -> Hallazgo {
+    h.en = [cm(x), cm(y)]
+    h
+}
+
+/// Deja un solo hallazgo por código, nivel e ids.
+priv fn apunta(mut v: Vec<Hallazgo>, move h: Hallazgo) {
+    for q in v {
+        if mismo(q, h) { return }
+    }
+    v.push(move h)
+}
+
+pub fn comprobar(c: Compilada, m: Medidas) -> Informe {
+    let v: Vec<Hallazgo> = []
+    let alero = revisar_norma(c, m, mut v)
+    for n in c.niveles {
+        revisar_estancias(n, mut v)
+        revisar_huecos(c, n, mut v)
+        revisar_muebles(n, mut v)
+    }
+    let p = Paseo.new(c)
+    revisar_escaleras(c, p, mut v)
+    let pisadas = inundar(c, p)
+    let recorrido: Vec<Recorrido> = []
+    for n in c.niveles {
+        for e in n.n.estancias {
+            if e.vacio { continue }
+            let q = metros_hasta(pisadas, n.n, e)
+            if q is .None {
+                apunta(mut v, fallo("sin_acceso", n.n.id, [e.id.clone()], "No se llega andando a ${nombre(e)}.", "Abre una puerta o un paso de 75 cm o más, o aparta los muebles que cortan el camino (hacen falta 40 cm libres)."))
+            }
+            recorrido.push(Recorrido { nivel: n.n.id.clone(), id: e.id.clone(), metros: match q { .Some(x) => .Some(cm(x)), .None => .None } })
+        }
+    }
+    revisar_paso_por_dormitorio(c, mut v)
+    Informe { hallazgos: v, recorrido, alero, pisadas: pisadas.len() }
+}
+
+pub fn nombre(e: Estancia) -> str { if e.nombre.is_empty() { e.id.clone() } else { e.nombre.clone() } }
+
+priv fn revisar_norma(c: Compilada, m: Medidas, mut v: Vec<Hallazgo>) -> f64 {
+    let k = c.casa.norma
+    // Zona edificable: contorno de muros y aleros, cada 1 % de su lado.
+    if k.retranqueo > 0.0 {
+        for n in c.niveles {
+            let peor = TECHO
+            let px = 0.0
+            let py = 0.0
+            let rs = n.huellas.clone()
+            for f in n.n.faldones { if !f.oculto { rs.push(f.r) } }
+            for r in rs {
+                for i in 0..=100 {
+                    let t = i.to_f64() / 100.0
+                    let x = r.x0 + r.ancho() * t
+                    let y = r.y0 + r.fondo() * t
+                    let ps: [(f64, f64); 4] = [(x, r.y0), (x, r.y1), (r.x0, y), (r.x1, y)]
+                    for q in ps {
+                        let d = c.lindero_casa(q.0, q.1)
+                        if d < peor {
+                            peor = d
+                            px = q.0
+                            py = q.1
+                        }
+                    }
+                }
+            }
+            if peor < k.retranqueo - 0.005 {
+                let texto = if peor < 0.0 { "El nivel ${n.n.id} se sale de la parcela." } else { "El nivel ${n.n.id} queda a ${dec(peor)} m del lindero; el mínimo son ${dec(k.retranqueo)} m." }
+                apunta(mut v, con_punto(con_medida(fallo("retranqueo", n.n.id, [], texto, "Mueve la casa con `sitio` o recorta el contorno por ese lado."), peor, k.retranqueo), px, py))
+            }
+        }
+    }
+    for n in c.niveles {
+        for f in n.n.faldones {
+            let p = (f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt()
+            if k.pendiente > 0.0 && p > k.pendiente + 0.000000001 { apunta(mut v, con_medida(fallo("pendiente_tejado", n.n.id, [f.id.clone()], "El tejado ${f.id} tiene demasiada pendiente.", "Baja los coeficientes de `p`."), p, k.pendiente)) }
+        }
+        if k.libre > 0.0 && n.n.alto < k.libre - EPS { apunta(mut v, con_medida(fallo("altura_libre", n.n.id, [], "La altura libre del nivel ${n.n.id} es de ${dec(n.n.alto)} m.", "Sube `alto` y, si hay otro nivel encima, también su `z`."), n.n.alto, k.libre)) }
+    }
+    if k.edificabilidad > 0.0 && m.sobre_rasante > k.edificabilidad {
+        let h = con_medida(fallo("edificabilidad", "", [], "Construye ${dec(m.sobre_rasante)} m² sobre rasante y el máximo son ${dec(k.edificabilidad)} m².", "Quita superficie o pasa parte de la casa a un nivel enterrado."), m.sobre_rasante, k.edificabilidad)
+        if !c.casa.excede.is_empty() { h.nivel_gravedad = "aviso" }
+        apunta(mut v, move h)
+    }
+    if k.ocupacion > 0.0 && m.ocupacion > k.ocupacion {
+        let h = con_medida(fallo("ocupacion", "", [], "Ocupa ${dec(m.ocupacion)} m² de parcela y el máximo son ${dec(k.ocupacion)} m².", "Reduce la huella o sube parte de la casa a otra planta."), m.ocupacion, k.ocupacion)
+        if !c.casa.excede.is_empty() { h.nivel_gravedad = "aviso" }
+        apunta(mut v, move h)
+    }
+    let alero = 0.0
+    let peor_nivel = ""
+    for n in c.niveles {
+        for b in bordes(n) {
+            let x = (b.x0 + b.x1) / 2.0
+            let y = (b.y0 + b.y1) / 2.0
+            let ix = x - b.nx * 0.01
+            let iy = y - b.ny * 0.01
+            let top = techo(n.n, ix, iy, ix, iy)
+            let natural = c.natural_casa(x, y)
+            // La altura se mide en el alero: el triángulo del piñón no cuenta.
+            let pinon = false
+            for f in n.n.faldones {
+                if f.r.dentro(ix, iy, 0.0) {
+                    pinon = (f.p[1] * b.nx + f.p[2] * b.ny).abs() < EPS
+                    break
+                }
+            }
+            if pinon { continue }
+            let alto = top - natural.min(c.cota_casa(x + b.nx * 0.3, y + b.ny * 0.3))
+            if alto > alero {
+                alero = alto
+                peor_nivel = n.n.id.clone()
+            }
+            if n.n.enterrado && top > natural { apunta(mut v, con_punto(fallo("sotano_asoma", n.n.id, [], "El nivel ${n.n.id} está marcado como enterrado y asoma del terreno.", "Baja su `z` o quita `enterrado` para que cuente como construido."), x, y)) }
+        }
+    }
+    if k.alero > 0.0 && alero > k.alero { apunta(mut v, con_medida(fallo("altura_alero", peor_nivel, [], "El alero queda a ${dec(alero)} m del suelo y el máximo son ${dec(k.alero)} m.", "Baja la cota `z` o la altura del nivel más alto."), alero, k.alero)) }
+    if k.desnivel > 0.0 && c.casa.plataformas.len() > 0 { revisar_desnivel(c, k.desnivel, mut v) }
+    alero
+}
+
+priv fn revisar_desnivel(c: Compilada, limite: f64, mut v: Vec<Hallazgo>) {
+    let caja = caja_parcela(c.casa.parcela)
+    let peor = 0.0
+    let px = 0.0
+    let py = 0.0
+    let y = caja.y0 + 0.5
+    while y < caja.y1 {
+        let x = caja.x0 + 0.5
+        while x < caja.x1 {
+            if dentro_parcela(c.casa.parcela, x, y) && distancia_lindero(c.casa.parcela, x, y) < 0.6 {
+                let d = (c.cota(x, y) - cota_natural(c.casa.parcela.terreno, x, y)).abs()
+                if d > peor {
+                    peor = d
+                    px = x
+                    py = y
+                }
+            }
+            x += 0.5
+        }
+        y += 0.5
+    }
+    if peor > limite {
+        let q = c.marco.a_casa(px, py)
+        apunta(mut v, con_punto(con_medida(fallo("terreno_lindero", "", [], "El terreno cambia ${dec(peor)} m junto al lindero.", "Aleja la plataforma del lindero o hazla más suave con `talud`."), peor, limite), q.x, q.y))
+    }
+}
+
+priv fn minimo_de(uso: str) -> f64 {
+    match uso {
+        "doble" => 10.0,
+        "individual" => 6.5,
+        "bano" => 3.2,
+        "despacho" => 5.9,
+        _ => 0.0,
+    }
+}
+
+priv fn revisar_estancias(k: NivelC, mut v: Vec<Hallazgo>) {
+    let n = k.n
+    for i in 0..n.estancias.len() {
+        let e = n.estancias[i]
+        for j in (i + 1)..n.estancias.len() {
+            for r in e.r.rs {
+                for q in n.estancias[j].r.rs {
+                    if r.solape(q) > EPS { apunta(mut v, con_punto(fallo("estancias_solapadas", n.id, [e.id.clone(), n.estancias[j].id.clone()], "${nombre(e)} y ${nombre(n.estancias[j])} se pisan.", "Separa sus rectángulos; el hueco que quede entre ellos será el muro."), r.x0.max(q.x0), r.y0.max(q.y0))) }
+                }
+            }
+        }
+        let sobra = restar(e.r.rs, k.huellas)
+        if sobra.len() > 0 { apunta(mut v, con_punto(fallo("fuera_contorno", n.id, [e.id.clone()], "${nombre(e)} se sale del contorno del nivel.", "Encoge la estancia o amplía `contorno`, que incluye el grueso de los muros."), sobra[0].cx(), sobra[0].cy())) }
+        let min = minimo_de(e.uso)
+        if k.m2[i] < min - 0.005 { apunta(mut v, con_medida(fallo("estancia_pequena", n.id, [e.id.clone()], "${nombre(e)} tiene ${dec(k.m2[i])} m² y necesita ${dec(min)} m².", "Amplía la estancia o cambia su uso."), k.m2[i], min)) }
+        let ancho: f64 = 0.0
+        for r in e.r.rs { ancho = ancho.max(r.ancho().min(r.fondo())) }
+        let duerme = e.uso == "doble" || e.uso == "individual"
+        if e.uso == "paso" && ancho < 0.9 - EPS { apunta(mut v, con_medida(fallo("paso_estrecho", n.id, [e.id.clone()], "${nombre(e)} tiene ${dec(ancho)} m de ancho.", "Ensánchalo hasta 0.90 m."), ancho, 0.9)) }
+        if duerme && ancho < 2.0 - EPS { apunta(mut v, con_medida(fallo("dormitorio_estrecho", n.id, [e.id.clone()], "${nombre(e)} solo tiene ${dec(ancho)} m en su lado corto.", "Dale al menos 2 m."), ancho, 2.0)) }
+        if duerme || e.uso == "dia" || e.uso == "despacho" {
+            let luz = 0.0
+            for h in k.huecos {
+                let suyo = (h.lado0 == e.id && h.lado1 == "exterior") || (h.lado1 == e.id && h.lado0 == "exterior")
+                if suyo && (h.tipo == "ventana" || h.tipo == "balconera") { luz += h.ancho * h.alto }
+            }
+            if luz < k.m2[i] * 0.1 { apunta(mut v, con_medida(fallo("poca_luz", n.id, [e.id.clone()], "${nombre(e)} tiene ${dec(luz)} m² de ventana para ${dec(k.m2[i])} m² de suelo.", "Pon ventanas al exterior que sumen el 10 % del suelo."), luz, cm(k.m2[i] * 0.1))) }
+        }
+    }
+}
+
+priv fn revisar_huecos(c: Compilada, k: NivelC, mut v: Vec<Hallazgo>) {
+    let n = k.n
+    let muros: Vec<Rect> = []
+    for q in k.celdas { if q.clase is .Muro { muros.push(q.r) } }
+    for i in 0..k.huecos.len() {
+        let h = k.huecos[i]
+        if !h.en_muro {
+            apunta(mut v, con_punto(fallo("hueco_sin_muro", n.id, [h.id.clone()], "El hueco ${h.id} no está en un muro.", "Pon `en` dentro del grueso del muro: entre las caras de las dos estancias, o entre la estancia y el contorno. Revisa también `dir`."), h.ex, h.ey))
+            continue
+        }
+        if h.lado0 == h.lado1 { apunta(mut v, con_punto(fallo("hueco_no_separa", n.id, [h.id.clone()], "El hueco ${h.id} tiene ${h.lado0} a los dos lados.", "Revisa `en` y `dir`: `dir` es la dirección en la que corre el muro."), h.ex, h.ey)) }
+        if restar([h.r], muros).len() > 0 { apunta(mut v, con_punto(fallo("hueco_no_cabe", n.id, [h.id.clone()], "El hueco ${h.id} es más ancho que su muro o pisa una estancia.", "Redúcelo o muévelo para que quede entero dentro del muro."), h.ex, h.ey)) }
+        let t = techo(n, h.ex, h.ey, h.ex, h.ey)
+        if h.z1 > t + EPS { apunta(mut v, con_medida(fallo("hueco_alto", n.id, [h.id.clone()], "El hueco ${h.id} sube más que el techo.", "Baja `alto` o `base`."), h.z1 - n.z, cm(t - n.z))) }
+        for j in (i + 1)..k.huecos.len() {
+            let q = k.huecos[j]
+            if h.r.solape(q.r) > 0.0001 && h.z0 < q.z1 && q.z0 < h.z1 { apunta(mut v, con_punto(fallo("huecos_encima", n.id, [h.id.clone(), q.id.clone()], "Los huecos ${h.id} y ${q.id} se pisan.", "Separa uno del otro."), h.ex, h.ey)) }
+        }
+        let s: f64 = if h.lado0 == "exterior" { -1.0 } else if h.lado1 == "exterior" { 1.0 } else { 0.0 }
+        if s != 0.0 {
+            let ds: [f64; 2] = [0.4, 0.9]
+            for d in ds {
+                let w = h.fondo / 2.0 + d
+                let x = if h.horizontal { h.r.cx() } else { h.r.cx() + s * w }
+                let y = if h.horizontal { h.r.cy() + s * w } else { h.r.cy() }
+                let tierra = c.cota_casa(x, y) - h.z0
+                if tierra > 0.06 { apunta(mut v, con_punto(con_medida(fallo("hueco_enterrado", n.id, [h.id.clone()], "Hay tierra ${dec(tierra)} m por encima del borde del hueco ${h.id}.", "Sube el hueco con `base` o rebaja el terreno con una plataforma."), tierra, 0.06), x, y)) }
+            }
+        }
+        if es_paso(h.tipo) && h.ancho < 0.75 - EPS { apunta(mut v, con_medida(fallo("puerta_estrecha", n.id, [h.id.clone()], "Por el hueco ${h.id} no se pasa bien: mide ${dec(h.ancho)} m.", "Dale 0.75 m o más."), h.ancho, 0.75)) }
+        if barrido(h) is .Some(g) {
+            let x = g.cx + g.radio * 0.98 * g.ax + g.hx * 0.03
+            let y = g.cy + g.radio * 0.98 * g.ay + g.hy * 0.03
+            if estancia_en(n, x, y) is .None { apunta(mut v, con_punto(fallo("puerta_no_abre", n.id, [h.id.clone()], "La puerta ${h.id} no puede abrirse del todo.", "Cambia `abre` (hacia qué lado) o `bis` (la bisagra), o usa una corredera."), x, y)) }
+        }
+    }
+}
+
+priv fn golpea(g: Barrido, r: Rect) -> bool {
+    for i in 0..=8 {
+        let t = i.to_f64() / 8.0 * std.f64.PI / 2.0
+        let co = t.cos()
+        let se = t.sin()
+        let qs: [f64; 2] = [0.5, 1.0]
+        for q in qs {
+            let x = g.cx + g.radio * q * (co * g.hx + se * g.ax)
+            let y = g.cy + g.radio * q * (co * g.hy + se * g.ay)
+            if r.dentro(x, y, 0.01) { return true }
+        }
+    }
+    false
+}
+
+priv fn revisar_muebles(k: NivelC, mut v: Vec<Hallazgo>) {
+    let n = k.n
+    for i in 0..n.muebles.len() {
+        let m = n.muebles[i]
+        let r = m.r()
+        let .Some(e) = estancia_en(n, r.cx(), r.cy()) else {
+            apunta(mut v, con_punto(fallo("mueble_fuera", n.id, [m.id.clone()], "${m.id} no está dentro de ninguna estancia.", "Mueve su esquina `x`, `y` (la de menor coordenada)."), r.cx(), r.cy()))
+            continue
+        }
+        let sala = n.estancias[e]
+        let sale: f64 = 0.0
+        for q in restar([r], sala.r.rs) { sale = sale.max(q.area()) }
+        if sale > 0.0001 { apunta(mut v, con_punto(fallo("mueble_fuera", n.id, [m.id.clone()], "${m.id} se sale de ${nombre(sala)}.", "Muévelo o redúcelo; ocupa de (${dec(r.x0)}, ${dec(r.y0)}) a (${dec(r.x1)}, ${dec(r.y1)})."), r.cx(), r.cy())) }
+        if sala.vacio { apunta(mut v, con_punto(fallo("mueble_en_vacio", n.id, [m.id.clone()], "${m.id} está sobre el hueco de la escalera.", "Llévalo a una zona con suelo."), r.cx(), r.cy())) }
+        if catalogo(m.t) is .Some(f) && f.suelto { continue }
+        for j in (i + 1)..n.muebles.len() {
+            let o = n.muebles[j]
+            if catalogo(o.t) is .Some(f) && f.suelto { continue }
+            if r.solape(o.r()) > 0.001 { apunta(mut v, con_punto(fallo("muebles_chocan", n.id, [m.id.clone(), o.id.clone()], "${m.id} y ${o.id} se pisan.", "Separa uno del otro."), r.cx(), r.cy())) }
+        }
+        for h in k.huecos {
+            if !es_paso(h.tipo) { continue }
+            let z = if h.horizontal { rect(h.r.x0, h.r.y0 - 0.55, h.r.x1, h.r.y1 + 0.55) } else { rect(h.r.x0 - 0.55, h.r.y0, h.r.x1 + 0.55, h.r.y1) }
+            if h.tipo != "balconera" && h.tipo != "garaje" && !h.amplio && z.solape(r) > 0.002 { apunta(mut v, con_punto(fallo("tapa_puerta", n.id, [m.id.clone(), h.id.clone()], "${m.id} tapa el paso de ${h.id}.", "Deja 55 cm libres delante de la puerta."), h.ex, h.ey)) }
+            if barrido(h) is .Some(g) && golpea(g, r) { apunta(mut v, con_punto(fallo("puerta_golpea", n.id, [h.id.clone(), m.id.clone()], "La puerta ${h.id} golpea ${m.id} al abrirse.", "Aparta el mueble o cambia `abre` o `bis` de la puerta."), g.cx, g.cy)) }
+        }
+    }
+}
+
+priv fn revisar_escaleras(c: Compilada, p: Paseo, mut v: Vec<Hallazgo>) {
+    for e in c.casa.escaleras {
+        let .Some(de) = c.nivel(e.de) else { continue }
+        let .Some(a) = c.nivel(e.a) else { continue }
+        let abajo = c.niveles[de].n.z
+        let arriba = c.niveles[a].n.z
+        let z0 = TECHO
+        let z1 = -TECHO
+        for t in e.tramos {
+            if t.rellano { continue }
+            if z0 == TECHO { z0 = t.z0 }
+            z1 = t.z1
+        }
+        if (z0 - abajo).abs() > EPS || (z1 - arriba).abs() > EPS { apunta(mut v, fallo("escalera_no_une", "", [e.id.clone()], "La escalera ${e.id} va de ${dec(z0)} a ${dec(z1)} y los niveles están a ${dec(abajo)} y ${dec(arriba)}.", "Ajusta `z0` del primer tramo y `z1` del último a las cotas de los niveles.")) }
+        for t in e.tramos {
+            if t.rellano || t.grada { continue }
+            let en_x = t.sube == "+x" || t.sube == "-x"
+            let largo = if en_x { t.r.ancho() } else { t.r.fondo() }
+            let ancho = if en_x { t.r.fondo() } else { t.r.ancho() }
+            let ch = (t.z1 - t.z0) / t.n.to_f64()
+            let hu = largo / (t.n - 1).to_f64()
+            let paso = 2.0 * ch + hu
+            if ch > 0.185 || hu < 0.26 || paso < 0.54 || paso > 0.7 { apunta(mut v, con_punto(fallo("peldano", "", [e.id.clone()], "Peldaños de ${dec(ch * 100.0)} cm de alto y ${dec(hu * 100.0)} cm de fondo en ${e.id}.", "Alto máximo 18.5 cm, fondo mínimo 26 cm, y dos altos más un fondo entre 54 y 70 cm. Cambia `n` o el largo del tramo."), t.r.cx(), t.r.cy())) }
+            if ancho < 0.85 - EPS { apunta(mut v, con_medida(fallo("escalera_estrecha", "", [e.id.clone()], "La escalera ${e.id} tiene ${dec(ancho)} m de ancho.", "Dale 0.85 m o más."), ancho, 0.85)) }
+            let q: f64 = 0.02
+            while q < 1.0 {
+                let x = if en_x { t.r.x0 + largo * q } else { t.r.cx() }
+                let y = if en_x { t.r.cy() } else { t.r.y0 + largo * q }
+                let z = t.altura(x, y)
+                let libre = TECHO
+                for n in c.niveles {
+                    let bajo = n.n.z - FORJADO
+                    if bajo <= z || !en_alguno(n.huellas, x, y) { continue }
+                    if estancia_en(n.n, x, y) is .Some(s) && n.n.estancias[s].vacio { continue }
+                    libre = libre.min(bajo - z)
+                }
+                for o in p.tramos {
+                    if !o.r.dentro(x, y, 0.0) { continue }
+                    let h = o.altura(x, y)
+                    if h > z + 0.2 { libre = libre.min(h - 0.2 - z) }
+                }
+                if libre < 2.05 { apunta(mut v, con_punto(con_medida(fallo("cabezada", "", [e.id.clone()], "En la escalera ${e.id} solo quedan ${dec(libre)} m de altura libre.", "Marca `vacio` la estancia de encima de la escalera o amplía ese hueco."), libre, 2.05), x, y)) }
+                q += 0.06
+            }
+        }
+    }
+}
+
+priv struct Nodo { nivel: u64, id: str }
+
+priv fn sala_escalera(c: Compilada, e: Escalera, k: u64, nivel: u64) -> str {
+    if e.salas.len() == 2 { return e.salas[k].clone() }
+    for q in c.niveles[nivel].n.estancias {
+        if q.uso == "escalera" { return q.id.clone() }
+    }
+    ""
+}
+
+/// Ninguna estancia obliga a cruzar un dormitorio, salvo su propio baño o vestidor.
+priv fn revisar_paso_por_dormitorio(c: Compilada, mut v: Vec<Hallazgo>) {
+    let nodos: Vec<str> = ["exterior"]
+    let corta: Vec<bool> = [false]
+    let aristas: Vec<(str, str)> = []
+    for n in c.niveles {
+        for e in n.n.estancias {
+            nodos.push("${n.n.id}/${e.id}")
+            corta.push(e.uso == "doble" || e.uso == "individual" || e.uso == "bano" || e.uso == "despacho")
+        }
+        for h in n.huecos {
+            if !es_paso(h.tipo) || h.tipo == "balconera" || h.tipo == "garaje" || h.interior { continue }
+            let a = if h.lado0 == "exterior" { "exterior" } else { "${n.n.id}/${h.lado0}" }
+            let b = if h.lado1 == "exterior" { "exterior" } else { "${n.n.id}/${h.lado1}" }
+            aristas.push((a, b))
+        }
+        for i in 0..n.n.estancias.len() {
+            for j in (i + 1)..n.n.estancias.len() {
+                let junto = false
+                for r in n.n.estancias[i].r.rs {
+                    for q in n.n.estancias[j].r.rs { if r.crece(0.01).solape(q) > 0.005 { junto = true } }
+                }
+                if junto { aristas.push(("${n.n.id}/${n.n.estancias[i].id}", "${n.n.id}/${n.n.estancias[j].id}")) }
+            }
+        }
+    }
+    for e in c.casa.escaleras {
+        let .Some(de) = c.nivel(e.de) else { continue }
+        let .Some(a) = c.nivel(e.a) else { continue }
+        aristas.push(("${e.de}/${sala_escalera(c, e, 0, de)}", "${e.a}/${sala_escalera(c, e, 1, a)}"))
+    }
+    let libre: Vec<bool> = Vec.filled(nodos.len(), false)
+    let cola: Vec<u64> = [0]
+    libre[0] = true
+    let k: u64 = 0
+    while k < cola.len() {
+        let aqui = nodos[cola[k]].clone()
+        k += 1
+        for a in aristas {
+            let otro = if a.0 == aqui { a.1.clone() } else if a.1 == aqui { a.0.clone() } else { "" }
+            if otro.is_empty() { continue }
+            for i in 0..nodos.len() {
+                if nodos[i] == otro && !libre[i] {
+                    libre[i] = true
+                    if !corta[i] { cola.push(i) }
+                }
+            }
+        }
+    }
+    let i: u64 = 1
+    let banos: u64 = 0
+    let comunes: u64 = 0
+    for n in c.niveles {
+        for e in n.n.estancias {
+            if e.uso == "bano" {
+                banos += 1
+                if libre[i] { comunes += 1 }
+            }
+            if !e.vacio && !libre[i] && !e.propio { apunta(mut v, fallo("solo_por_dormitorio", n.n.id, [e.id.clone()], "A ${nombre(e)} solo se llega cruzando un dormitorio, un baño o un despacho, o no tiene entrada.", "Dale una puerta a un pasillo, o marca `propio` si es el baño de ese dormitorio.")) }
+            i += 1
+        }
+    }
+    if comunes == 0 { apunta(mut v, fallo("sin_bano_comun", "", [], if banos == 0 { "La casa no tiene baño." } else { "A todos los baños se entra por un dormitorio." }, "Pon un baño con puerta a un pasillo.")) }
+}

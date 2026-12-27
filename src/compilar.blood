@@ -1,0 +1,383 @@
+/// De la descripción a la geometría: muros con espesor real, huecos recortados y terreno.
+/// El plano, el 3D, las medidas y las comprobaciones parten de aquí.
+namespace tapial
+
+pub const FORJADO: f64 = 0.35
+/// Cota de un tramo de muro que llega hasta el techo.
+pub const TECHO: f64 = 1000000.0
+
+@derive(Copy)
+pub struct Marco { x: f64, y: f64, c: f64, s: f64 }
+
+@derive(Copy)
+pub struct Punto { pub x: f64, pub y: f64 }
+
+pub fn Marco.a_parcela(m: Marco, u: f64, v: f64) -> Punto {
+    Punto { x: m.x + u * m.c - v * m.s, y: m.y + u * m.s + v * m.c }
+}
+pub fn Marco.a_casa(m: Marco, p: f64, q: f64) -> Punto {
+    Punto { x: (p - m.x) * m.c + (q - m.y) * m.s, y: (q - m.y) * m.c - (p - m.x) * m.s }
+}
+
+@derive(Copy)
+pub struct Solido { pub a: f64, pub b: f64 }
+
+@derive(Copy, Eq)
+pub enum Clase { Fuera, Dentro { estancia: u64 }, Muro }
+
+pub struct Celda {
+    pub clase: Clase
+    pub r: Rect
+    pub solidos: Vec<Solido>
+}
+
+/// Un hueco ya ajustado a las caras de su muro.
+pub struct HuecoC {
+    pub id: str
+    pub tipo: str
+    pub ex: f64
+    pub ey: f64
+    /// Corre a lo largo de x.
+    pub horizontal: bool
+    pub ancho: f64
+    pub alto: f64
+    pub base: f64
+    pub r: Rect
+    pub fondo: f64
+    pub en_muro: bool
+    pub lado0: str
+    pub lado1: str
+    pub z0: f64
+    pub z1: f64
+    pub abre: f64
+    pub bis: f64
+    pub interior: bool
+    pub amplio: bool
+}
+
+pub struct NivelC {
+    pub n: Nivel
+    pub huellas: Vec<Rect>
+    /// Superficie útil de cada estancia, en el orden de `n.estancias`.
+    pub m2: Vec<f64>
+    pub huecos: Vec<HuecoC>
+    pub xs: Vec<f64>
+    pub ys: Vec<f64>
+    pub celdas: Vec<Celda>
+}
+
+pub struct Compilada {
+    pub casa: Casa
+    pub marco: Marco
+    pub niveles: Vec<NivelC>
+    /// Huellas que tocan la tierra.
+    pub apoyo: Vec<Rect>
+}
+
+pub fn es_paso(tipo: str) -> bool { tipo != "ventana" }
+
+priv fn alto_de(tipo: str) -> f64 {
+    match tipo {
+        "puerta" | "corredera" => 2.05,
+        "paso" => 2.3,
+        "entrada" => 2.15,
+        "garaje" | "balconera" => 2.2,
+        _ => 1.2,
+    }
+}
+
+pub fn NivelC.nx(n: NivelC) -> u64 { if n.xs.len() == 0 { 0 } else { n.xs.len() - 1 } }
+pub fn NivelC.ny(n: NivelC) -> u64 { if n.ys.len() == 0 { 0 } else { n.ys.len() - 1 } }
+
+pub fn estancia_en(n: Nivel, x: f64, y: f64) -> Option<u64> {
+    for i in 0..n.estancias.len() {
+        if en_alguno(n.estancias[i].r.rs, x, y) { return .Some(i) }
+    }
+    .None
+}
+
+/// Cota de la cara inferior del techo en (x, y). `cx`, `cy` deciden qué faldón manda.
+pub fn techo(n: Nivel, x: f64, y: f64, cx: f64, cy: f64) -> f64 {
+    for f in n.faldones {
+        if f.r.dentro(cx, cy, 0.0) { return f.p[0] + f.p[1] * x + f.p[2] * y }
+    }
+    for k in n.contorno {
+        if k.r.dentro(cx, cy, 0.0) { return n.z + (k.alto ?? n.alto) }
+    }
+    n.z + n.alto
+}
+
+/// Cota natural del terreno, en ejes de la parcela.
+pub fn cota_natural(t: Terreno, x: f64, y: f64) -> f64 {
+    if t.cotas.len() == 0 { return t.z + t.dx * x + t.dy * y }
+    let a = ((x - t.x0) / t.paso).max(0.0).min(t.nx.to_f64() - 1.001)
+    let b = ((y - t.y0) / t.paso).max(0.0).min(t.ny.to_f64() - 1.001)
+    let i = a.floor()
+    let j = b.floor()
+    let u = a - i
+    let v = b - j
+    let k = j.to_u64() * t.nx + i.to_u64()
+    let sur = t.cotas[k] * (1.0 - u) + t.cotas[k + 1] * u
+    let norte = t.cotas[k + t.nx] * (1.0 - u) + t.cotas[k + t.nx + 1] * u
+    sur * (1.0 - v) + norte * v
+}
+
+pub fn dentro_parcela(p: Parcela, x: f64, y: f64) -> bool {
+    let c = false
+    let n = p.contorno.len()
+    for i in 0..n {
+        let j = if i == 0 { n - 1 } else { i - 1 }
+        let ax = p.contorno[i][0]
+        let ay = p.contorno[i][1]
+        let bx = p.contorno[j][0]
+        let by = p.contorno[j][1]
+        if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax { c = !c }
+    }
+    c
+}
+
+pub fn distancia_lindero(p: Parcela, x: f64, y: f64) -> f64 {
+    let m = TECHO
+    let n = p.contorno.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ax = p.contorno[i][0]
+        let ay = p.contorno[i][1]
+        let dx = p.contorno[j][0] - ax
+        let dy = p.contorno[j][1] - ay
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0 { (((x - ax) * dx + (y - ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+        let ex = x - ax - t * dx
+        let ey = y - ay - t * dy
+        m = m.min((ex * ex + ey * ey).sqrt())
+    }
+    m
+}
+
+/// Cota del terreno ya modificado por las plataformas, en ejes de la parcela.
+pub fn Compilada.cota(c: Compilada, px: f64, py: f64) -> f64 {
+    let z = cota_natural(c.casa.parcela.terreno, px, py)
+    if c.casa.plataformas.len() == 0 { return z }
+    // El borde conserva la cota natural: el escalón queda tras la valla.
+    if !dentro_parcela(c.casa.parcela, px, py) || distancia_lindero(c.casa.parcela, px, py) < 0.1 { return z }
+    let q = c.marco.a_casa(px, py)
+    for p in c.casa.plataformas {
+        let x = if p.parcela { px } else { q.x }
+        let y = if p.parcela { py } else { q.y }
+        let d = p.r.distancia(x, y)
+        let zp = if p.zx != 0.0 { p.z + p.zx * (x - p.r.x0) } else if p.zy != 0.0 { p.z + p.zy * (y - p.r.y0) } else { p.z }
+        z = z.max(zp - p.talud * d).min(zp + p.talud * d)
+    }
+    z
+}
+
+/// Cota del terreno en ejes de la casa.
+pub fn Compilada.cota_casa(c: Compilada, x: f64, y: f64) -> f64 {
+    let p = c.marco.a_parcela(x, y)
+    c.cota(p.x, p.y)
+}
+
+pub fn Compilada.natural_casa(c: Compilada, x: f64, y: f64) -> f64 {
+    let p = c.marco.a_parcela(x, y)
+    cota_natural(c.casa.parcela.terreno, p.x, p.y)
+}
+
+pub fn Compilada.nivel(c: Compilada, id: str) -> Option<u64> {
+    for i in 0..c.niveles.len() {
+        if c.niveles[i].n.id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Compilada.lindero_casa(c: Compilada, x: f64, y: f64) -> f64 {
+    let p = c.marco.a_parcela(x, y)
+    if dentro_parcela(c.casa.parcela, p.x, p.y) { distancia_lindero(c.casa.parcela, p.x, p.y) } else { -1.0 }
+}
+
+priv fn es_muro(n: Nivel, huellas: [Rect], x: f64, y: f64) -> bool {
+    en_alguno(huellas, x, y) && estancia_en(n, x, y) is .None
+}
+
+/// Cuánto muro hay desde (x, y) hacia un lado, hasta 80 cm.
+priv fn barrer(n: Nivel, huellas: [Rect], x: f64, y: f64, dx: f64, dy: f64) -> f64 {
+    let d = 0.0
+    while d < 0.8 && es_muro(n, huellas, x + dx * d, y + dy * d) { d += 0.005 }
+    d
+}
+
+priv fn mas_cerca(caras: [f64], v: f64) -> f64 {
+    let m = TECHO
+    for q in caras {
+        if (q - v).abs() < (m - v).abs() { m = q }
+    }
+    m
+}
+
+priv fn lado(n: Nivel, h: Hueco, k: u64, x: f64, y: f64) -> str {
+    if h.exterior is .Some(e) && e == k { return "exterior" }
+    if estancia_en(n, x, y) is .Some(i) { return n.estancias[i].id.clone() }
+    if h.interior { "interior" } else { "exterior" }
+}
+
+priv fn resolver_hueco(n: Nivel, huellas: [Rect], h: Hueco, carasx: [f64], carasy: [f64]) -> HuecoC {
+    let x = h.en[0]
+    let y = h.en[1]
+    let w = h.ancho / 2.0
+    let hor = h.dir == "x"
+    let a = if hor { barrer(n, huellas, x, y, 0.0, -1.0) } else { barrer(n, huellas, x, y, -1.0, 0.0) }
+    let b = if hor { barrer(n, huellas, x, y, 0.0, 1.0) } else { barrer(n, huellas, x, y, 1.0, 0.0) }
+    let r = if hor {
+        rect(x - w, mas_cerca(carasy, y - a), x + w, mas_cerca(carasy, y + b))
+    } else {
+        rect(mas_cerca(carasx, x - a), y - w, mas_cerca(carasx, x + b), y + w)
+    }
+    let lado0 = if hor { lado(n, h, 0, x, r.y0 - 0.05) } else { lado(n, h, 0, r.x0 - 0.05, y) }
+    let lado1 = if hor { lado(n, h, 1, x, r.y1 + 0.05) } else { lado(n, h, 1, r.x1 + 0.05, y) }
+    let base = h.base ?? (if h.tipo == "ventana" { 1.0 } else { 0.0 })
+    let alto = h.alto ?? alto_de(h.tipo)
+    HuecoC {
+        id: h.id.clone(), tipo: h.tipo.clone(), ex: x, ey: y, horizontal: hor, ancho: h.ancho, alto, base, r,
+        fondo: a + b, en_muro: a + b > 0.02 && a < 0.79 && b < 0.79, lado0, lado1,
+        z0: n.z + base, z1: n.z + base + alto,
+        abre: if h.abre == "-" { -1.0 } else { 1.0 }, bis: if h.bis == "-" { 1.0 } else { -1.0 },
+        interior: h.interior, amplio: h.amplio,
+    }
+}
+
+/// Partes macizas de una celda de muro: por debajo y por encima de sus huecos.
+priv fn macizos(n: Nivel, huecos: [HuecoC], x: f64, y: f64) -> Vec<Solido> {
+    let vanos: Vec<Solido> = []
+    for h in huecos {
+        if h.r.dentro(x, y, 0.0) { vanos.push(Solido { a: h.z0, b: h.z1 }) }
+    }
+    vanos.sort_by { p, q => if p.a < q.a { Ordering.Less } else if p.a > q.a { Ordering.Greater } else { Ordering.Equal } }
+    let s: Vec<Solido> = []
+    let z = n.z
+    for v in vanos {
+        if v.a > z + EPS { s.push(Solido { a: z, b: v.a }) }
+        z = z.max(v.b)
+    }
+    if z < techo(n, x, y, x, y) - EPS { s.push(Solido { a: z, b: TECHO }) }
+    for k in n.bajos {
+        if k.r.dentro(x, y, 0.0) {
+            let t: Vec<Solido> = []
+            for q in s {
+                let b = q.b.min(n.z + k.alto)
+                if b > q.a { t.push(Solido { a: q.a, b }) }
+            }
+            return t
+        }
+    }
+    s
+}
+
+priv fn compilar_nivel(n: Nivel) -> NivelC {
+    let huellas: Vec<Rect> = []
+    for k in n.contorno { huellas.push(k.r) }
+    let m2: Vec<f64> = []
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for r in huellas {
+        xs.push(r.x0)
+        xs.push(r.x1)
+        ys.push(r.y0)
+        ys.push(r.y1)
+    }
+    for e in n.estancias {
+        m2.push(area_union(e.r.rs))
+        for r in e.r.rs {
+            xs.push(r.x0)
+            xs.push(r.x1)
+            ys.push(r.y0)
+            ys.push(r.y1)
+        }
+    }
+    let huecos: Vec<HuecoC> = []
+    for h in n.huecos { huecos.push(resolver_hueco(n, huellas, h, xs, ys)) }
+    for h in huecos {
+        xs.push(h.r.x0)
+        xs.push(h.r.x1)
+        ys.push(h.r.y0)
+        ys.push(h.r.y1)
+    }
+    for f in n.faldones {
+        xs.push(f.r.x0)
+        xs.push(f.r.x1)
+        ys.push(f.r.y0)
+        ys.push(f.r.y1)
+    }
+    let gx = cortes(move xs)
+    let gy = cortes(move ys)
+    let celdas: Vec<Celda> = []
+    for j in 1..gy.len() {
+        for i in 1..gx.len() {
+            let r = rect(gx[i - 1], gy[j - 1], gx[i], gy[j])
+            let x = r.cx()
+            let y = r.cy()
+            if !en_alguno(huellas, x, y) {
+                celdas.push(Celda { clase: .Fuera, r, solidos: [] })
+            } else if estancia_en(n, x, y) is .Some(e) {
+                celdas.push(Celda { clase: .Dentro(e), r, solidos: [] })
+            } else {
+                celdas.push(Celda { clase: .Muro, r, solidos: macizos(n, huecos, x, y) })
+            }
+        }
+    }
+    NivelC { n: n.clone(), huellas, m2, huecos, xs: gx, ys: gy, celdas }
+}
+
+pub fn compilar(casa: Casa) -> Compilada {
+    let g = casa.sitio.giro * std.f64.PI / 180.0
+    let marco = Marco { x: casa.sitio.x, y: casa.sitio.y, c: g.cos(), s: g.sin() }
+    let niveles: Vec<NivelC> = []
+    let apoyo: Vec<Rect> = []
+    for n in casa.niveles {
+        let k = compilar_nivel(n)
+        if !n.vuela {
+            for r in k.huellas { apoyo.push(r) }
+        }
+        niveles.push(move k)
+    }
+    Compilada { casa: casa.clone(), marco, niveles, apoyo }
+}
+
+/// Un lado de una celda que da al exterior. (nx, ny) apunta hacia fuera.
+@derive(Copy)
+pub struct Borde { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64, pub nx: f64, pub ny: f64 }
+
+priv fn fuera(n: NivelC, i: i64, j: i64) -> bool {
+    if i < 0 || j < 0 || i >= n.nx().to_i64() || j >= n.ny().to_i64() { return true }
+    n.celdas[j.to_u64() * n.nx() + i.to_u64()].clase is .Fuera
+}
+
+pub fn bordes(n: NivelC) -> Vec<Borde> {
+    let s: Vec<Borde> = []
+    for j in 0..n.ny() {
+        for i in 0..n.nx() {
+            let c = n.celdas[j * n.nx() + i].r
+            let a = i.to_i64()
+            let b = j.to_i64()
+            if fuera(n, a, b) { continue }
+            if fuera(n, a - 1, b) { s.push(Borde { x0: c.x0, y0: c.y1, x1: c.x0, y1: c.y0, nx: -1.0, ny: 0.0 }) }
+            if fuera(n, a + 1, b) { s.push(Borde { x0: c.x1, y0: c.y0, x1: c.x1, y1: c.y1, nx: 1.0, ny: 0.0 }) }
+            if fuera(n, a, b - 1) { s.push(Borde { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y0, nx: 0.0, ny: -1.0 }) }
+            if fuera(n, a, b + 1) { s.push(Borde { x0: c.x1, y0: c.y1, x1: c.x0, y1: c.y1, nx: 0.0, ny: 1.0 }) }
+        }
+    }
+    s
+}
+
+/// Cuarto de círculo que barre una puerta abatible: centro en la bisagra.
+@derive(Copy)
+pub struct Barrido { pub cx: f64, pub cy: f64, pub hx: f64, pub hy: f64, pub ax: f64, pub ay: f64, pub radio: f64 }
+
+pub fn barrido(h: HuecoC) -> Option<Barrido> {
+    if h.tipo != "puerta" && h.tipo != "entrada" { return .None }
+    let s = h.abre
+    let t = h.bis
+    if h.horizontal {
+        .Some(Barrido { cx: if t > 0.0 { h.r.x0 } else { h.r.x1 }, cy: if s > 0.0 { h.r.y1 } else { h.r.y0 }, hx: t, hy: 0.0, ax: 0.0, ay: s, radio: h.ancho })
+    } else {
+        .Some(Barrido { cx: if s > 0.0 { h.r.x1 } else { h.r.x0 }, cy: if t > 0.0 { h.r.y0 } else { h.r.y1 }, hx: 0.0, hy: t, ax: s, ay: 0.0, radio: h.ancho })
+    }
+}

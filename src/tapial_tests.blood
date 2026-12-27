@@ -1,0 +1,169 @@
+namespace tapial
+
+priv fn ejemplo() -> Taller fails { NoVale, std.json.Bad } { Taller.abrir(std.json.decode<Casa>(EJEMPLO)?)? }
+
+/// Aplica un lote escrito en JSON.
+priv fn lote(mut t: Taller, cambios: str) -> Resumen fails { NoVale, std.json.Bad } {
+    t.editar(std.json.decode<Vec<Cambio>>(cambios)?)?
+}
+
+priv fn sale(r: Resumen, codigo: str) -> bool {
+    for h in r.nuevos { if h.codigo == codigo { return true } }
+    false
+}
+
+/// El lote provoca justo ese problema en el ejemplo, y al deshacer se va.
+priv fn provoca(cambios: str, codigo: str) -> bool fails { NoVale, std.json.Bad } {
+    let t = ejemplo()?
+    let r = lote(mut t, cambios)?
+    let vuelve = t.deshacer()?
+    sale(r, codigo) && vuelve.fallos == 0 && vuelve.resueltos.len() == r.nuevos.len()
+}
+
+test "el ejemplo cumple todo" {
+    let t = ejemplo()?
+    assert t.informe.hallazgos.len() == 0
+    assert t.medidas.dormitorios == 3 && t.medidas.banos == 1
+    assert (t.medidas.construida - 102.0).abs() < 0.0001
+    assert (t.medidas.niveles[0].estancias[0].m2 - 45.03).abs() < 0.0001
+    for r in t.informe.recorrido { assert r.metros is .Some(_) }
+}
+
+test "restar rectángulos" {
+    let mas: Vec<Rect> = [rect(0.0, 0.0, 4.0, 4.0), rect(2.0, 2.0, 6.0, 6.0)]
+    let menos: Vec<Rect> = [rect(1.0, 1.0, 2.0, 2.0)]
+    let nada: Vec<Rect> = []
+    assert (area_union(mas) - 28.0).abs() < 0.0001
+    let s: f64 = 0.0
+    for r in restar(mas, menos) { s += r.area() }
+    assert (s - 27.0).abs() < 0.0001
+    assert restar(nada, mas).len() == 0
+}
+
+test "norma: retranqueo, superficie, altura y tejado" {
+    assert provoca(r#"[{"op":"poner","tipo":"casa","datos":{"sitio":{"x":2}}}]"#, "retranqueo")?
+    assert provoca(r#"[{"op":"poner","tipo":"casa","datos":{"norma":{"edificabilidad":100}}}]"#, "edificabilidad")?
+    assert provoca(r#"[{"op":"poner","tipo":"casa","datos":{"norma":{"ocupacion":100}}}]"#, "ocupacion")?
+    assert provoca(r#"[{"op":"poner","tipo":"casa","datos":{"norma":{"alero":2.5}}}]"#, "altura_alero")?
+    assert provoca(r#"[{"op":"poner","tipo":"casa","datos":{"norma":{"libre":2.7}}}]"#, "altura_libre")?
+    assert provoca(r#"[{"op":"poner","tipo":"faldon","id":"sur","datos":{"p":[2.65,0,0.4]}}]"#, "pendiente_tejado")?
+    assert provoca(r#"[{"op":"poner","tipo":"nivel","id":"casa","datos":{"enterrado":true}}]"#, "sotano_asoma")?
+    assert provoca(r#"[{"op":"poner","tipo":"plataforma","id":"p","datos":{"r":[-4.5,-4.5,0,-1],"z":3}}]"#, "terreno_lindero")?
+}
+
+test "con motivo escrito, pasarse de superficie es un aviso" {
+    let t = ejemplo()?
+    let r = lote(mut t, r#"[{"op":"poner","tipo":"casa","datos":{"excede":"pendiente del ayuntamiento","norma":{"edificabilidad":100}}}]"#)?
+    assert r.fallos == 0 && r.avisos == 1
+}
+
+test "estancias" {
+    assert provoca(r#"[{"op":"mover","tipo":"estancia","id":"dorm1","dy":0.3}]"#, "estancias_solapadas")?
+    assert provoca(r#"[{"op":"mover","tipo":"estancia","id":"dorm2","dx":0.5}]"#, "fuera_contorno")?
+    assert provoca(r#"[{"op":"poner","tipo":"estancia","id":"dorm1","datos":{"r":[6.1,1.3,9.3,3.8]}}]"#, "estancia_pequena")?
+    assert provoca(r#"[{"op":"poner","tipo":"estancia","id":"pasillo","datos":{"r":[6.1,4.1,9.3,4.9]}}]"#, "paso_estrecho")?
+    assert provoca(r#"[{"op":"poner","tipo":"estancia","id":"dorm2","datos":{"r":[9.8,0.3,11.7,4.9]}}]"#, "dormitorio_estrecho")?
+    assert provoca(r#"[{"op":"quitar","tipo":"hueco","id":"v-dorm1"}]"#, "poca_luz")?
+}
+
+test "huecos" {
+    assert provoca(r#"[{"op":"mover","tipo":"hueco","id":"v-dorm1","dy":1.5}]"#, "hueco_sin_muro")?
+    assert provoca(r#"[{"op":"poner","tipo":"hueco","datos":{"tipo":"ventana","en":[6.05,2],"dir":"x","ancho":1}}]"#, "hueco_sin_muro")?
+    assert provoca(r#"[{"op":"mover","tipo":"hueco","id":"v-dorm3","dx":1.5}]"#, "hueco_no_cabe")?
+    assert provoca(r#"[{"op":"poner","tipo":"hueco","id":"v-dorm1","datos":{"alto":2.5}}]"#, "hueco_alto")?
+    assert provoca(r#"[{"op":"mover","tipo":"hueco","id":"entrada","dx":-1.2}]"#, "huecos_encima")?
+    assert provoca(r#"[{"op":"poner","tipo":"hueco","id":"p-bano","datos":{"ancho":0.6}}]"#, "puerta_estrecha")?
+    assert provoca(r#"[{"op":"poner","tipo":"hueco","id":"p-dorm3","datos":{"en":[8.72,4.95]}}]"#, "puerta_no_abre")?
+    assert provoca(r#"[{"op":"poner","tipo":"casa","datos":{"parcela":{"terreno":{"z":1.5}}}}]"#, "hueco_enterrado")?
+}
+
+test "muebles" {
+    assert provoca(r#"[{"op":"mover","tipo":"mueble","id":"sofa","dx":-0.2}]"#, "mueble_fuera")?
+    assert provoca(r#"[{"op":"mover","tipo":"mueble","id":"tele","dx":-1,"dy":3}]"#, "muebles_chocan")?
+    assert provoca(r#"[{"op":"mover","tipo":"mueble","id":"tele","dx":1.4,"dy":-1}]"#, "tapa_puerta")?
+    assert provoca(r#"[{"op":"mover","tipo":"mueble","id":"armario1","dx":1.3}]"#, "puerta_golpea")?
+}
+
+test "recorrido a pie" {
+    assert provoca(r#"[{"op":"quitar","tipo":"hueco","id":"p-dorm2"}]"#, "sin_acceso")?
+    assert provoca(r#"[{"op":"quitar","tipo":"hueco","id":"p-dorm2"},{"op":"poner","tipo":"hueco","datos":{"tipo":"corredera","en":[9.35,2.9],"dir":"y","ancho":0.8}}]"#, "solo_por_dormitorio")?
+    assert provoca(r#"[{"op":"poner","tipo":"estancia","id":"bano","datos":{"uso":"servicio"}}]"#, "sin_bano_comun")?
+}
+
+priv const ARRIBA: str = r#"[
+  {"op":"quitar","tipo":"faldon","nivel":"casa","id":"sur"},
+  {"op":"quitar","tipo":"faldon","nivel":"casa","id":"norte"},
+  {"op":"poner","tipo":"nivel","id":"arriba","datos":{"z":3,"alto":2.55,"contorno":[[0,0,6.4,8.5]],
+    "estancias":[{"id":"estudio","r":[0.3,0.3,6.1,6.9],"uso":"dia"},{"id":"llegada","r":[4.5,6.9,6.1,8.2],"uso":"paso"},{"id":"ojo","r":[0.3,6.9,4.5,8.2],"uso":"escalera","vacio":true}],
+    "huecos":[{"tipo":"balconera","en":[3,0.15],"dir":"x","ancho":2.4}]}},
+  {"op":"quitar","tipo":"mueble","nivel":"casa","id":"encimera"},
+  {"op":"quitar","tipo":"mueble","nivel":"casa","id":"nevera"},
+  {"op":"poner","tipo":"escalera","id":"esc","datos":{"de":"casa","a":"arriba","salas":["salon","llegada"],"tramos":[{"r":[0.4,7.2,4.5,8.2],"sube":"+x","z0":0.1,"z1":3,"n":16}]}}
+]"#
+
+test "una segunda planta con su escalera" {
+    let t = ejemplo()?
+    let r = lote(mut t, ARRIBA)?
+    assert r.fallos == 0
+    assert t.casa.niveles.len() == 2
+    assert t.informe.recorrido.len() == 8
+    for q in t.informe.recorrido { assert q.metros is .Some(_) }
+    let a = lote(mut t, r#"[{"op":"poner","tipo":"estancia","nivel":"arriba","id":"ojo","datos":{"vacio":false}}]"#)?
+    assert sale(a, "cabezada")
+    let _ = t.deshacer()?
+    let b = lote(mut t, r#"[{"op":"poner","tipo":"escalera","id":"esc","datos":{"tramos":[{"r":[0.4,7.4,4.5,8.2],"sube":"+x","z0":0.1,"z1":2.8,"n":12}]}}]"#)?
+    assert sale(b, "peldano") && sale(b, "escalera_estrecha") && sale(b, "escalera_no_une")
+    let _ = t.deshacer()?
+    let c = lote(mut t, r#"[{"op":"poner","tipo":"mueble","nivel":"arriba","datos":{"t":"silla","x":2,"y":7.3}}]"#)?
+    assert sale(c, "mueble_en_vacio")
+}
+
+test "un lote con un error no cambia nada" {
+    let t = ejemplo()?
+    let antes = std.json.encode(t.casa)
+    let malos: Vec<str> = [
+        r#"[{"op":"quitar","tipo":"mueble","id":"sofa"},{"op":"quitar","tipo":"mueble","id":"nada"}]"#,
+        r#"[{"op":"quitar","tipo":"mueble","id":"sofa"},{"op":"poner","tipo":"hueco","id":"entrada","datos":{"achno":1}}]"#,
+        r#"[{"op":"quitar","tipo":"mueble","id":"sofa"},{"op":"poner","tipo":"mueble","datos":{"t":"trono","x":1,"y":1}}]"#,
+        r#"[{"op":"quitar","tipo":"mueble","id":"sofa"},{"op":"poner","tipo":"estancia","id":"nueva","datos":{"r":[3,3,1,1],"uso":"dia"}}]"#,
+        r#"[{"op":"quitar","tipo":"nivel","id":"casa"}]"#,
+    ]
+    for m in malos {
+        let fallo = try { let _ = lote(mut t, m)?; false } catch { NoVale { mensaje } => mensaje.len() > 10, std.json.Bad { .. } => false }
+        assert fallo
+        assert std.json.encode(t.casa) == antes
+    }
+    assert try { let _ = t.deshacer()?; false } catch { NoVale { .. } => true }
+}
+
+test "los ids no cambian al quitar otros" {
+    let t = ejemplo()?
+    let _ = lote(mut t, r#"[{"op":"poner","tipo":"mueble","datos":{"t":"silla","x":4.6,"y":4}},{"op":"poner","tipo":"mueble","datos":{"t":"silla","x":4.6,"y":5}}]"#)?
+    let _ = lote(mut t, r#"[{"op":"quitar","tipo":"mueble","id":"silla1"}]"#)?
+    let m = t.casa.niveles[0].muebles
+    assert m[m.len() - 1].id == "silla2" && m[m.len() - 1].y == 5.0
+}
+
+test "guardar y volver a leer da la misma casa" {
+    let t = ejemplo()?
+    let a = std.json.encode(t.casa)
+    assert std.json.encode(std.json.decode<Casa>(a)?) == a
+}
+
+test "solo se tocan ficheros de la carpeta" {
+    assert ruta_segura("/casas", "mia.json", ".json")? == "/casas/mia.json"
+    let malos: Vec<str> = ["../mia.json", "/etc/mia.json", "a/b.json", ".oculta.json", "mia.txt", "..\\mia.json"]
+    for m in malos { assert try { let _ = ruta_segura("/casas", m, ".json")?; false } catch { NoVale { .. } => true } }
+}
+
+test "las cuatro vistas salen pintadas" {
+    let t = ejemplo()?
+    let vistas: Vec<str> = [r#"{"ancho":400}"#, r#"{"vista":"exterior","ancho":400}"#, r#"{"vista":"corte","ancho":400}"#, r#"{"vista":"interior","desde":[5.5,1],"hacia":[1,6],"ancho":400}"#]
+    for v in vistas {
+        let i = ver(t, std.json.decode<PideVer>(v)?)?
+        assert i.w == 400 && i.pixels.len() == i.w.to_u64() * i.h.to_u64() * 4
+        let distintos: Set<u64> = Set.new()
+        for k in 0..(i.pixels.len() / 4) { let _ = distintos.insert(i.pixels[k * 4].to_u64() * 65536 + i.pixels[k * 4 + 1].to_u64() * 256 + i.pixels[k * 4 + 2].to_u64()) }
+        assert distintos.len() > 30
+    }
+}
