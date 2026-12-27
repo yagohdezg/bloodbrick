@@ -51,7 +51,7 @@ pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
                 stage(mut v, s, p)
                 v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: bar }) { mut v => ask(mut v, s, k) }
             }
-            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else if s.mode == .Frame { structure(mut v, s, k) } else if s.mode == .Ground { ground(mut v, s, k) } else { panel(mut v, s, k) } }
+            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else if s.mode == .Walk { walk_panel(mut v, s, k) } else if s.mode == .Frame { structure(mut v, s, k) } else if s.mode == .Ground { ground(mut v, s, k) } else { panel(mut v, s, k) } }
         }
     }
 }
@@ -86,12 +86,13 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
         for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
         if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, 92.0 * names.len().to_f32(), T) { i => .Level(i) } }
     }
-    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4, .Ground => 5 }
-    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure", "Ground"], at, 500.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, 4 => .Frame, _ => .Ground }) }
+    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4, .Ground => 5, .Walk => 6 }
+    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure", "Ground", "Walk"], at, 590.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, 4 => .Frame, 5 => .Ground, _ => .Walk }) }
 }
 
 priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
     let flat = s.is_flat()
+    let walking = s.mode == .Walk
     let f = s.fit()
     let (w, h) = (s.area.x.to_f32(), s.area.y.to_f32())
     let back = v.style(ui.Style { bg: .Some(if flat { c(0xffffff) } else { c(0xe9edf1) }), clip_children: true })
@@ -101,18 +102,123 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
             if !p.is_none() { v.image("house", if flat { ui.Size { w: f.w.to_f32(), h: f.h.to_f32() } } else { ui.Size { w, h } }, p) }
         }
         if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
+        if walking {
+            v.canvas_static("reticle", ui.Size { w, h }) { mut c => reticle(mut c, w, h) }
+            let badge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x16181d, 0.78)), radius: 8.0, pad: ui.Insets.all(10.0) })
+            v.col("hud", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: badge }) { mut v =>
+                let light = v.style(ui.Style { color: .Some(c(0xffffff)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+                let dim = v.style(ui.Style { color: .Some(c(0xcfd5de)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+                match s.walk_hovered {
+                    .Some(hit) => {
+                        let room = if hit.tag.room.is_empty() { "outside".clone() } else { hit.tag.room.clone() }
+                        v.text("what", surface_label(hit.tag), light)
+                        v.text("where", "Level ${hit.tag.level} · room $room", dim)
+                        v.text("height", "h = ${bloodbrick.dec(hit.height_above_floor)} m · [${bloodbrick.dec(hit.point.x)}, ${bloodbrick.dec(hit.point.y)}, ${bloodbrick.dec(hit.point.z)}]", dim)
+                    },
+                    .None => v.text("what", "Aim the dot at something", dim),
+                }
+                if s.walk_pins.len() > 0 { v.text("pins", "Pinned: ${s.walk_pins.len()}", dim) }
+            }
+        }
     }
     let held = s.grab != .None
     v.on_input() { move e =>
-        match e.kind {
-            .Down { button, .. } => if button == .Left { .Send(.Press { x: e.x, y: e.y }) } else { .Pass },
-            .Move => if held { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
-            .Up { .. } => .Send(.Release),
-            .Cancel => .Send(.Cancel),
-            .Wheel { dy, .. } => .Send(.Zoom(dy)),
-            _ => .Pass,
+        if walking {
+            match e.kind {
+                .Down { button, .. } => match button {
+                    .Left => .Send(.WalkDown { x: e.x.to_f64(), y: e.y.to_f64() }),
+                    .Right => .Send(.Pin),
+                    _ => .Send(.HoldTalk(true)),
+                },
+                .Move => .Send(.WalkMove { x: e.x.to_f64(), y: e.y.to_f64() }),
+                .Up { button } => match button {
+                    .Left => .Send(.WalkRelease),
+                    .Right => .Take,
+                    _ => .Send(.HoldTalk(false)),
+                },
+                .Cancel => .Send(.WalkBlur),
+                .Wheel { dy, .. } => if dy > 0.0 { .Send(.EyeDown) } else if dy < 0.0 { .Send(.EyeUp) } else { .Pass },
+                .Key { key, repeat } => walk_key_event(key, true, repeat, e.mods),
+                .KeyUp { key } => walk_key_event(key, false, false, e.mods),
+                .Text { text } => walk_text_event(text, e.mods),
+                .Mods => .Send(.WalkMods { shift: e.mods.shift }),
+                .Blur => .Send(.WalkBlur),
+                _ => .Pass,
+            }
+        } else {
+            match e.kind {
+                .Down { button, .. } => if button == .Left { .Send(.Press { x: e.x, y: e.y }) } else { .Pass },
+                .Move => if held { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
+                .Up { .. } => .Send(.Release),
+                .Cancel => .Send(.Cancel),
+                .Wheel { dy, .. } => .Send(.Zoom(dy)),
+                _ => .Pass,
+            }
         }
     }
+}
+
+priv fn walk_key_for(key: ui.KeyIn) -> Option<WalkKey> {
+    match key {
+        .Up => .Some(.Forward),
+        .Down => .Some(.Back),
+        .Left => .Some(.Left),
+        .Right => .Some(.Right),
+        .Char { ch } => {
+            if ch == 'w' || ch == 'W' { .Some(.Forward) }
+            else if ch == 's' || ch == 'S' { .Some(.Back) }
+            else if ch == 'a' || ch == 'A' { .Some(.Left) }
+            else if ch == 'd' || ch == 'D' { .Some(.Right) }
+            else if ch == 'e' || ch == 'E' { .Some(.Interact) }
+            else if ch == 'p' || ch == 'P' { .Some(.Pin) }
+            else if ch == 'v' || ch == 'V' { .Some(.Talk) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn walk_key_event(key: ui.KeyIn, down: bool, repeat: bool, mods: ui.Mods) -> ui.Reply<Msg> {
+    if key is .Escape {
+        if down && !repeat { return .Send(.Clear) }
+        return .Take
+    }
+    if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    match walk_key_for(key) {
+        .Some(k) => .Send(.WalkKey { key: k, down }),
+        .None => .Pass,
+    }
+}
+
+priv fn walk_text_event(text: str, mods: ui.Mods) -> ui.Reply<Msg> {
+    if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    let k: Option<WalkKey> = if text == "w" || text == "W" { .Some(.Forward) }
+        else if text == "s" || text == "S" { .Some(.Back) }
+        else if text == "a" || text == "A" { .Some(.Left) }
+        else if text == "d" || text == "D" { .Some(.Right) }
+        else if text == "e" || text == "E" { .Some(.Interact) }
+        else if text == "p" || text == "P" { .Some(.Pin) }
+        else if text == "v" || text == "V" { .Some(.Talk) }
+        else { .None }
+    match k {
+        .Some(wk) => .Send(.WalkKey { key: wk, down: true }),
+        .None => .Pass,
+    }
+}
+
+priv fn reticle(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let cx = w / 2.0
+    let cy = h / 2.0
+    let shadow = ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.from_rgb(0x101216, 0.72) }
+    let ink = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0xffffff, 0.95) }
+    for st in [shadow, ink] {
+        c.line(ui.canvas.Pt.new(cx - 9.0, cy), ui.canvas.Pt.new(cx - 3.0, cy), st)
+        c.line(ui.canvas.Pt.new(cx + 3.0, cy), ui.canvas.Pt.new(cx + 9.0, cy), st)
+        c.line(ui.canvas.Pt.new(cx, cy - 9.0), ui.canvas.Pt.new(cx, cy - 3.0), st)
+        c.line(ui.canvas.Pt.new(cx, cy + 3.0), ui.canvas.Pt.new(cx, cy + 9.0), st)
+    }
+    c.line(ui.canvas.Pt.new(cx - 1.0, cy), ui.canvas.Pt.new(cx + 1.0, cy), ink)
+    c.line(ui.canvas.Pt.new(cx, cy - 1.0), ui.canvas.Pt.new(cx, cy + 1.0), ink)
 }
 
 priv fn marks(s: State, f: Fit, mut c: ui.canvas.Ctx) {
@@ -145,9 +251,21 @@ priv fn box(mut c: ui.canvas.Ctx, f: Fit, r: bloodbrick.Rect, st: ui.canvas.Stro
 
 priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
     v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        ui.kit.field(mut v, "command", "Tell the agent what to change, for example: make the living room 1 m longer", s.command, T) { move change => .Type(move change) }
+        ui.kit.field(mut v, "command", if s.mode == .Walk { "Ask the agent about what you see, for example: put wallpaper on this wall" } else { "Tell the agent what to change, for example: make the living room 1 m longer" }, s.command, T) { move change => .Type(move change) }
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Ask)
-        button(mut v, "talk", match s.ear { .Off => "Speak", .Listen => "Done speaking", _ => "Cancel" }, .Secondary, s.busy, .Talk)
+        if s.mode == .Walk {
+            let hold_label = if s.ear == .Listen { "Release to send" } else if s.ear == .Write { "Writing…" } else if s.ear == .Download { "Downloading…" } else { "Hold to talk (V)" }
+            let off = s.busy || s.ear == .Write || s.ear == .Download
+            ui.kit.button(mut v, "holdtalk", hold_label, ui.kit.ButtonStyle { kind: .Secondary, disabled: off }, T, .Nop)
+            v.on_input() { move e => match e.kind {
+                .Down { button: .Left, .. } => if off { .Pass } else { .Send(.HoldTalk(true)) },
+                .Up { button: .Left } => if off { .Pass } else { .Send(.HoldTalk(false)) },
+                .Cancel => .Send(.HoldTalk(false)),
+                _ => .Pass,
+            } }
+        } else {
+            button(mut v, "talk", match s.ear { .Off => "Speak", .Listen => "Done speaking", _ => "Cancel" }, .Secondary, s.busy, .Talk)
+        }
         if s.busy { button(mut v, "stop", "Stop", .Secondary, false, .Stop) } else { button(mut v, "go", "Ask", .Primary, s.command.value.is_empty(), .Ask) }
     }
     v.row("note", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -159,6 +277,60 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
             button(mut v, "keep", "Keep it", .Secondary, false, .Keep)
         }
     }
+}
+
+priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.text("title", "Walk mode", k.title)
+    let card = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 8.0, bg: .Some(c(0xf7f8fa)), border_w: 1.0, border: .Some(c(0xe3e5e9)) })
+    v.col("target", ui.Box { gap: 3.0, style: card }) { mut v =>
+        match s.walk_hovered {
+            .Some(h) => {
+                let room = if h.tag.room.is_empty() { "outside".clone() } else { h.tag.room.clone() }
+                v.text("what", surface_label(h.tag), k.strong)
+                v.text_box("where", "Level ${h.tag.level} · room $room · h = ${bloodbrick.dec(h.height_above_floor)} m", .Fill, .Hug, k.soft)
+                v.text_box("point", "Point [${bloodbrick.dec(h.point.x)}, ${bloodbrick.dec(h.point.y)}, ${bloodbrick.dec(h.point.z)}]", .Fill, .Hug, k.small)
+            },
+            .None => v.text_box("none", "Aim the center dot at a wall, opening, floor or piece of furniture.", .Fill, .Hug, k.soft),
+        }
+    }
+    if s.review {
+        let note = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 8.0, bg: .Some(c(0xeaf1fd)), border_w: 1.0, border: .Some(c(0xbcd4f5)) })
+        v.col("review", ui.Box { gap: 6.0, style: note }) { mut v =>
+            v.text_box("said", if s.reply.is_empty() { "The agent changed the house." } else { s.reply.clone() }, .Fill, .Hug, k.ink)
+            if !s.note.is_empty() { v.text_box("warn", s.note.clone(), .Fill, .Hug, if s.bad { k.red } else { k.soft }) }
+            v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, "walk-undo", "Undo", .Ghost, s.busy, .Undo)
+                button(mut v, "walk-keep", "Keep", .Secondary, s.busy, .Keep)
+            }
+        }
+    } else if !s.note.is_empty() {
+        v.text_box("note", s.note.clone(), .Fill, .Hug, if s.bad { k.red } else { k.soft })
+    }
+    v.text("pins", "Pinned references", k.strong)
+    v.scroll("pinlist", ui.Box { h: .Hug, max_h: 120.0, gap: 3.0 }) { mut v =>
+        if s.walk_pins.len() == 0 { v.text_box("nopins", "Point at something and press P (or right-click) to pin it for \"this\" / \"here\" commands.", .Fill, .Hug, k.small) }
+        for i in 0..s.walk_pins.len() {
+            v.text_box("pin$i", "#${i + 1} ${surface_label(s.walk_pins[i].hit.tag)} · h = ${bloodbrick.dec(s.walk_pins[i].hit.height_above_floor)} m", .Fill, .Hug, k.ink)
+        }
+        if s.walk_talk_locked is .Some(q) {
+            v.text_box("locked", "Spoken target: ${surface_label(q.hit.tag)}", .Fill, .Hug, k.soft)
+        }
+    }
+    v.row("pinbtns", ui.Box { gap: 6.0 }) { mut v =>
+        button(mut v, "pin", "Pin (P)", .Secondary, s.walk_hovered is .None, .WalkKey { key: .Pin, down: true })
+        button(mut v, "clearpins", "Clear", .Ghost, s.walk_pins.len() == 0 && s.walk_talk_locked is .None, .Clear)
+    }
+    v.text("eye", "Eye height", k.strong)
+    v.row("eyebtns", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        button(mut v, "eyedown", "−", .Secondary, false, .EyeDown)
+        let eye = match s.walker { .Some(w) => w.eye_height, .None => bloodbrick.DEFAULT_EYE_HEIGHT }
+        v.text("eyeval", "${bloodbrick.dec(eye)} m", k.ink)
+        button(mut v, "eyeup", "+", .Secondary, false, .EyeUp)
+    }
+    v.row("interact", ui.Box { gap: 6.0 }) { mut v =>
+        button(mut v, "interact", "Interact (E)", .Secondary, false, .WalkKey { key: .Interact, down: true })
+    }
+    v.text_box("hints", "Click the view to capture the mouse, drag to look, Esc releases it. W/A/S/D move, Shift runs, E opens doors, P pins the target, V (or the button below) holds to talk.", .Fill, .Hug, k.small)
 }
 
 priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
