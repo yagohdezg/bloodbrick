@@ -1,0 +1,242 @@
+/// Cuánto cuesta la casa: partidas medidas sobre la geometría, impuestos y honorarios.
+namespace tapial
+
+/// Euros sin IVA, salvo donde se dice. Referencias de España en 2026; se cambian en `presupuesto.precios`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Precios {
+    pub excavar: f64 = 8.0
+    pub retirar: f64 = 16.0
+    pub rellenar: f64 = 15.0
+    pub traer_tierra: f64 = 12.0
+    pub muro_tierra: f64 = 215.0
+    pub estructura: f64 = 282.0
+    pub ultimo_forjado: f64 = 55.0
+    pub sotano: f64 = 420.0
+    pub fachada: f64 = 168.0
+    pub tejado: f64 = 168.0
+    pub cubierta_plana: f64 = 145.0
+    pub ventana: f64 = 510.0
+    pub interior: f64 = 252.0
+    pub garaje: f64 = 95.0
+    pub sin_terminar: f64 = 70.0
+    pub instalaciones: f64 = 122.0
+    pub bano: f64 = 5200.0
+    pub cocina: f64 = 11500.0
+    pub escalera: f64 = 5000.0
+    pub climatizacion: f64 = 7800.0
+    pub climatizacion_m2: f64 = 56.0
+    pub red_despacho: f64 = 650.0
+    /// Fracciones: 0.1 es el 10 %.
+    pub imprevistos: f64 = 0.1
+    pub iva: f64 = 0.1
+    pub gastos_constructora: f64 = 0.19
+    pub arquitecto: f64 = 0.085
+    pub aparejador: f64 = 0.035
+    pub iva_honorarios: f64 = 0.21
+    pub impuesto_obras: f64 = 0.038
+    pub tasa_licencia: f64 = 0.0025
+    pub obra_nueva: f64 = 0.015
+    /// Con IVA.
+    pub seguro_aparejador: f64 = 900.0
+    pub estudio_terreno: f64 = 1500.0
+    pub notaria: f64 = 5200.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Partida {
+    pub grupo: str = "Parcela"
+    pub texto: str
+    pub importe: f64
+}
+
+/// Lo que el precio necesita saber y no se ve en la geometría.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Presupuesto {
+    /// `sencilla`, `normal` o `buena`.
+    pub calidad: str = "normal"
+    /// Máximo con todo incluido. Un cero quita el límite.
+    pub tope: f64 = 0.0
+    pub tejado_madera: bool = false
+    /// Niveles que se entregan en bruto.
+    @std.Json(omit_empty)
+    pub sin_terminar: Vec<str> = []
+    /// Cuántas escaleras se pagan. Si falta, las que haya.
+    @std.Json(omit_empty)
+    pub escaleras: Option<f64> = .None
+    /// Metros cuadrados de cubierta plana. Si falta, lo que quede sin tejado ni planta encima.
+    @std.Json(omit_empty)
+    pub cubierta_plana: Option<f64> = .None
+    /// Metros cuadrados de muro de contención en el jardín.
+    pub contencion: f64 = 0.0
+    /// Obra que no se mide sola, sin IVA: terrazas, valla, piscina.
+    @std.Json(omit_empty)
+    pub partidas: Vec<Partida> = []
+    /// Lo que se compra hecho, con IVA.
+    @std.Json(omit_empty)
+    pub extras: Vec<Partida> = []
+    /// El aparejador no cobra: solo se pagan su seguro y el visado.
+    pub aparejador_propio: bool = false
+    @std.Json(omit_empty)
+    pub precios: Option<Precios> = .None
+}
+
+@derive(std.Json)
+pub struct Fila {
+    pub grupo: str
+    pub texto: str
+    @std.Json(omit_empty)
+    pub cantidad: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub unidad: str = ""
+    @std.Json(omit_empty)
+    pub precio: Option<f64> = .None
+    pub importe: f64
+}
+
+@derive(std.Json)
+pub struct Cuentas {
+    pub filas: Vec<Fila>
+    pub subtotal: f64
+    pub imprevistos: f64
+    pub iva: f64
+    /// Lo que cobra la constructora, con imprevistos e IVA.
+    pub construir: f64
+    pub por_m2: f64
+    /// Honorarios, impuestos y papeles.
+    pub gastos: Vec<Fila>
+    pub extras: Vec<Fila>
+    pub todo_incluido: f64
+    /// Margen razonable de `todo_incluido` antes de tener proyecto y ofertas.
+    pub horquilla: Vec<f64>
+    @std.Json(omit_empty)
+    pub notas: Vec<str> = []
+}
+
+pub fn factor_calidad(c: str) -> Option<f64> {
+    match c {
+        "sencilla" => .Some(0.86),
+        "normal" => .Some(1.0),
+        "buena" => .Some(1.22),
+        _ => .None,
+    }
+}
+
+priv fn fija(grupo: str, texto: str, importe: f64) -> Fila { Fila { grupo: grupo.clone(), texto: texto.clone(), importe: importe.round() } }
+
+priv fn medida(grupo: str, texto: str, cantidad: f64, unidad: str, precio: f64) -> Fila {
+    Fila { grupo: grupo.clone(), texto: texto.clone(), cantidad: .Some(cantidad), unidad: unidad.clone(), precio: .Some(precio), importe: (cantidad * precio).round() }
+}
+
+priv fn suma(fs: [Fila]) -> f64 {
+    let s: f64 = 0.0
+    for f in fs { s += f.importe }
+    s
+}
+
+/// Cubierta sin tejado inclinado y sin otra planta encima.
+priv fn plana_de(c: Compilada) -> f64 {
+    let s: f64 = 0.0
+    for n in c.niveles {
+        if n.n.enterrado { continue }
+        let tapado: Vec<Rect> = []
+        for f in n.n.faldones { tapado.push(f.r) }
+        for o in c.niveles {
+            if o.n.z > n.n.z + 1.2 { for r in o.huellas { tapado.push(r) } }
+        }
+        s += area_union(restar(n.huellas, tapado))
+    }
+    s
+}
+
+pub fn presupuestar(c: Compilada, m: Medidas) -> Cuentas {
+    let q = c.casa.presupuesto
+    let p = match q.precios { .Some(x) => x.clone(), .None => Precios {} }
+    let k = factor_calidad(q.calidad) ?? 1.0
+    let garaje: f64 = 0.0
+    let bruto: f64 = 0.0
+    let porche: f64 = 0.0
+    for n in m.niveles {
+        // El garaje, con sus muros: acabado sencillo y sin calefacción.
+        let g: f64 = 0.0
+        for e in n.estancias {
+            if e.uso == "garaje" { g += e.m2 * 1.12 }
+            if e.uso == "porche" { porche += e.m2 }
+        }
+        garaje += g
+        for id in q.sin_terminar { if id == n.id { bruto += n.construida - g } }
+    }
+    let puestos: f64 = 0.0
+    for n in c.niveles { for x in n.n.muebles { if x.t == "despacho" { puestos += 1.0 } } }
+    let habitable = (m.sobre_rasante - garaje - bruto - porche).max(0.0)
+    let plana = match q.cubierta_plana { .Some(x) => x, .None => plana_de(c) }
+    let escaleras = match q.escaleras { .Some(x) => x, .None => c.casa.escaleras.len().to_f64() }
+    // La tierra que sale rellena la misma parcela y al compactarla se pierde un 10 %. Solo se retira la que sobra.
+    let propia = m.relleno.min(m.excavacion * 0.9)
+    let v: Vec<Fila> = [
+        medida("Terreno", "Excavar", m.excavacion, "m³", p.excavar),
+        medida("Terreno", "Llevar al vertedero la tierra que sobra", m.excavacion - propia / 0.9, "m³", p.retirar),
+        medida("Terreno", "Rellenar y compactar con tierra de la propia excavación", propia, "m³", p.rellenar),
+        medida("Terreno", "Rellenar con tierra comprada", m.relleno - propia, "m³", p.rellenar + p.traer_tierra),
+        medida("Terreno", "Muros contra el terreno, con drenaje", m.contra_tierra + q.contencion, "m²", p.muro_tierra),
+        medida("Estructura", "Cimientos, estructura y forjados", m.sobre_rasante, "m²", p.estructura),
+        medida("Estructura", "Forjado de hormigón que ahorra el tejado de madera", if q.tejado_madera { m.tejado_inclinado } else { 0.0 }, "m²", -p.ultimo_forjado),
+        medida("Estructura", "Sótano: losa, forjado y acabado sencillo", m.bajo_rasante, "m²", p.sotano),
+        medida("Exterior de la casa", "Fachadas con aislamiento", m.fachada, "m²", p.fachada * (0.6 + 0.4 * k)),
+        medida("Exterior de la casa", "Tejados con aislamiento", m.tejado_inclinado, "m²", p.tejado),
+        medida("Exterior de la casa", "Cubiertas planas con aislamiento", plana, "m²", p.cubierta_plana),
+        medida("Exterior de la casa", "Ventanas, persianas y puerta de entrada", m.ventanas, "m²", p.ventana * k),
+        medida("Interior", "Tabiques, suelos, puertas y pintura", habitable, "m²", p.interior * k),
+        medida("Interior", "Acabado del garaje y cuartos de servicio", garaje, "m²", p.garaje),
+        medida("Interior", "Zona sin terminar: suelo de hormigón, ventilación y tomas previstas", bruto, "m²", p.sin_terminar),
+        fija("Interior", "Muebles de cocina y electrodomésticos", p.cocina * k),
+        fija("Interior", "Escaleras y barandillas", p.escalera * escaleras * (0.5 + 0.5 * k)),
+        medida("Instalaciones", "Electricidad, agua, desagües y ventilación", habitable + (garaje + m.bajo_rasante) * 0.5, "m²", p.instalaciones),
+        fija("Instalaciones", "Aerotermia y suelo radiante", p.climatizacion + habitable * p.climatizacion_m2),
+        medida("Instalaciones", "Baños completos (un aseo cuenta 0,55)", m.banos.to_f64() + m.aseos.to_f64() * 0.55, "ud", p.bano * k),
+        fija("Instalaciones", "Enchufes, red y luz de trabajo en los despachos", puestos * p.red_despacho),
+    ]
+    for x in q.partidas { v.push(fija(x.grupo, x.texto, x.importe)) }
+    let filas: Vec<Fila> = []
+    for f in v { if f.importe.abs() >= 50.0 { filas.push(f.clone()) } }
+    filas.push(fija("Seguridad", "Seguridad en la obra, residuos y control de calidad", suma(filas) * 0.025))
+    let subtotal = suma(filas)
+    let imprevistos = (subtotal * p.imprevistos).round()
+    let iva = ((subtotal + imprevistos) * p.iva).round()
+    let construir = subtotal + imprevistos + iva
+    // Honorarios, impuesto municipal y tasa van sobre la obra sin gastos ni beneficio de la constructora.
+    let pem = subtotal / (1.0 + p.gastos_constructora)
+    let gastos: Vec<Fila> = [
+        fija("Gastos", "Arquitecto: proyecto y dirección de obra", pem * p.arquitecto * (1.0 + p.iva_honorarios)),
+        if q.aparejador_propio { fija("Gastos", "Aparejador: seguro y visado", p.seguro_aparejador) } else { fija("Gastos", "Aparejador: dirección y seguridad", pem * p.aparejador * (1.0 + p.iva_honorarios)) },
+        fija("Gastos", "Impuesto municipal de obras", pem * p.impuesto_obras),
+        fija("Gastos", "Tasa de la licencia", pem * p.tasa_licencia),
+        fija("Gastos", "Estudio del terreno", p.estudio_terreno),
+        fija("Gastos", "Impuesto de la escritura de obra nueva", (subtotal + imprevistos) * p.obra_nueva),
+        fija("Gastos", "Notaría, registro, certificados y altas de luz y agua", p.notaria),
+    ]
+    let extras: Vec<Fila> = []
+    for x in q.extras { extras.push(fija("Extras", x.texto, x.importe)) }
+    let todo = construir + suma(gastos) + suma(extras)
+    let notas: Vec<str> = ["No incluye el precio del solar. Es una estimación para comparar ideas, no una oferta."]
+    if q.partidas.len() == 0 { notas.push("Nada de la parcela está contado: añade en `presupuesto.partidas` la valla, las conexiones, las terrazas y lo demás de fuera.") }
+    Cuentas {
+        filas, subtotal, imprevistos, iva, construir, por_m2: if m.construida > 0.0 { construir / m.construida } else { 0.0 },
+        gastos, extras, todo_incluido: todo, horquilla: [(todo * 0.93 / 1000.0).round() * 1000.0, (todo * 1.12 / 1000.0).round() * 1000.0], notas,
+    }
+}
+
+priv fn c1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+/// Las mismas cuentas con cantidades cortas, para enseñarlas.
+pub fn Cuentas.redondas(c: Cuentas) -> Cuentas {
+    let r = c.clone()
+    for f in mut r.filas {
+        f.cantidad = match f.cantidad { .Some(x) => .Some(c1(x)), .None => .None }
+        f.precio = match f.precio { .Some(x) => .Some(c1(x)), .None => .None }
+    }
+    r.por_m2 = r.por_m2.round()
+    r
+}

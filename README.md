@@ -7,7 +7,7 @@ Motor de casas para agentes, escrito en [Blood](https://github.com/anomalyco/blo
 Es un servidor MCP por entrada y salida estándar. La carpeta es la única en la que lee y escribe.
 
 ```json
-{ "mcpServers": { "tapial": { "command": "/ruta/a/tapial/build/tapial", "args": ["mcp", "/ruta/a/mis-casas"] } } }
+{ "mcpServers": { "tapial": { "command": "/home/t3/.local/bin/tapial", "args": ["mcp", "/ruta/a/mis-casas"] } } }
 ```
 
 | Herramienta | Qué hace |
@@ -18,6 +18,7 @@ Es un servidor MCP por entrada y salida estándar. La carpeta es la única en la
 | `deshacer` | Hasta 50 pasos |
 | `comprobar` | Cada fallo con código, ids, medida, límite, punto y arreglo |
 | `medir` | Superficies, fachada, ventanas, tejado y tierras |
+| `presupuesto` | Precio por partidas, con IVA, honorarios e impuestos. `editar` dice cuánto sube o baja |
 | `ver` | PNG: `plano`, `exterior`, `corte` o `interior` |
 | `exportar` | Modelo 3D `.glb` |
 
@@ -26,6 +27,7 @@ Es un servidor MCP por entrada y salida estándar. La carpeta es la única en la
 ```sh
 build/tapial ejemplo > casa.json
 build/tapial comprobar casa.json
+build/tapial presupuesto casa.json
 build/tapial ver casa.json plano.png
 build/tapial ver casa.json fuera.png '{"vista":"exterior","giro":40}'
 build/tapial exportar casa.json casa.glb
@@ -33,12 +35,13 @@ build/tapial exportar casa.json casa.glb
 
 ## Compilar y probar
 
-Hace falta Blood 0.0.25 y Clang 16 o posterior. En NixOS, `nix shell nixpkgs#clang`.
+`scripts/blood` descarga la primera vez Blood 0.0.25, comprueba su suma y usa Clang de nixpkgs. Lo guarda todo en `~/.local/state/tapial/blood`.
 
 ```sh
-blood build -o build/tapial
-blood test
+scripts/blood build -o build/tapial
+scripts/blood test
 node scripts/probar-mcp.mjs build/tapial
+scripts/instalar.sh        # compila, prueba y deja ~/.local/bin/tapial, el que usan los agentes
 ```
 
 Para comparar con el motor original (`privado/` no entra en git: lleva la parcela real):
@@ -52,8 +55,8 @@ Blood es una versión muy temprana y cambia sin compatibilidad hacia atrás: al 
 
 ## Qué no hace
 
-Presupuesto, cine, jacuzzi, intimidad frente a vecinos, coches, árboles y jardín siguen solo en `casas-interactivas`. Los muros curvos se aproximan con tiras rectas. Las comprobaciones son geometría y los límites que se escriban en `norma`; no sustituyen a un arquitecto ni al planeamiento municipal.
+Las reglas de cine y jacuzzi, la intimidad frente a vecinos, los coches, los árboles y el jardín siguen solo en `casas-interactivas`. Los muros curvos se aproximan con tiras rectas. Las comprobaciones son geometría y los límites que se escriban en `norma`; no sustituyen a un arquitecto ni al planeamiento municipal. Los precios son una estimación con referencias de España en 2026.
 
 ## Código
 
-`plano` rectángulos · `modelo` formato · `validar` · `compilar` muros y terreno · `medir` · `andar` recorrido · `comprobar` · `editar` lotes y deshacer · `malla` y `pintar` 3D · `dibujo` y `letra` plano · `glb` · `servidor` MCP · `main` órdenes
+`plano` rectángulos · `modelo` formato · `validar` · `compilar` muros y terreno · `medir` · `andar` recorrido · `comprobar` · `presupuesto` · `editar` lotes y deshacer · `malla` y `pintar` 3D · `dibujo` y `letra` plano · `glb` · `servidor` MCP · `main` órdenes

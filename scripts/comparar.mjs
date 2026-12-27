@@ -12,6 +12,8 @@ for (const f of readdirSync(dir).filter(q => q.endsWith('.espera.json'))) {
   const dif = []
   for (const [a, b] of Object.entries(pares)) if (Math.abs(s.medidas[a] - e[b]) > 1e-6) dif.push(`${a}: ${s.medidas[a]} en vez de ${e[b]}`)
   for (const k of ['celdas', 'muros']) if (JSON.stringify(s[k]) !== JSON.stringify(e[k])) dif.push(`${k}: ${s[k]} en vez de ${e[k]}`)
+  for (const [k, v] of Object.entries(e.cuentas)) if (s.cuentas[k] !== v) dif.push(`${k}: ${s.cuentas[k]} € en vez de ${v} €`)
+  if (s.cuentas.filas.map(f => f.importe).join() !== e.filas.join()) dif.push(`partidas: ${s.cuentas.filas.map(f => f.importe)} en vez de ${e.filas}`)
   let huecos = 0
   e.huecos.forEach((hs, i) => hs.forEach((h, j) => { huecos++; const g = s.huecos[i][j]; if (h.lados.join() !== g.lados.join() || [...h.r, h.z0, h.z1].some((v, q) => Math.abs(v - [...g.r, g.z0, g.z1][q]) > 1e-9)) dif.push(`hueco ${i}/${j}: ${JSON.stringify(g)} en vez de ${JSON.stringify(h)}`) }))
   if ([...s.alcanzadas].sort().join() !== [...e.alcanzadas].sort().join()) dif.push(`se llega a ${s.alcanzadas} en vez de ${e.alcanzadas}`)

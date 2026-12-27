@@ -16,7 +16,7 @@ try {
   assert.equal(ini.result.serverInfo.name, 'tapial')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await manda('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guia', 'crear', 'abrir', 'guardar', 'leer', 'editar', 'deshacer', 'comprobar', 'medir', 'ver', 'exportar'])
+  assert.deepEqual(tools.map(t => t.name), ['guia', 'crear', 'abrir', 'guardar', 'leer', 'editar', 'deshacer', 'comprobar', 'medir', 'presupuesto', 'ver', 'exportar'])
   assert.match((await usa('guia')).content[0].text, /# Tapial/)
   let r = await usa('comprobar'); assert.ok(r.isError); assert.match(r.content[0].text, /crear/)
   r = await usa('crear', { ejemplo: true }); assert.equal(r.structuredContent.fallos, 0)
@@ -38,6 +38,12 @@ try {
   assert.ok(j.bufferViews.every(v => v.byteOffset % 4 === 0 && v.byteOffset + v.byteLength <= j.buffers[0].byteLength))
   r = await usa('abrir', { fichero: 'casa.json' }); assert.equal(r.structuredContent.fallos, 0)
   r = await usa('medir'); assert.equal(r.structuredContent.construida, 102)
+  r = await usa('presupuesto'); const q = r.structuredContent, suma = v => v.reduce((s, f) => s + f.importe, 0)
+  assert.equal(suma(q.filas), q.subtotal); assert.equal(q.construir + suma(q.gastos) + suma(q.extras), q.todo_incluido)
+  // Pasarse del tope es un fallo, y cada edición dice lo que cambia el precio.
+  r = await usa('editar', { cambios: [{ op: 'poner', tipo: 'casa', datos: { presupuesto: { tope: 1000, extras: [{ texto: 'Placas', importe: 6500 }] } } }] })
+  assert.equal(r.structuredContent.diferencia, 6500); assert.ok(r.structuredContent.nuevos.some(h => h.codigo === 'presupuesto'))
+  await usa('deshacer')
   r = await usa('crear', { casa: { nombre: 'x' } }); assert.ok(r.isError); assert.match(r.content[0].text, /parcela/)
   r = await usa('comprobar'); assert.equal(r.structuredContent.fallos, 0)
   console.log('MCP correcto')
