@@ -90,7 +90,7 @@ The numbers are verified in three ways, every time:
 
 - **Survey**: points, contour lines or height grids become a 0.5 m grid (coarser on large plots). Each height is a plane fitted to the nearest points in eight directions. To say how good it is, measured points are hidden one by one and worked out from the others.
 - **Layers**: one or more boreholes, with 18 kinds of soil and the depth of the water. Bearing and stiffness come from the geotechnical study or, without it, from the low end of tables D.23 and D.25 of DB SE-C. Slopes and unsupported heights follow NTP 278, and swelling the tables of [V. Yepes, UPV](https://victoryepes.blogs.upv.es/2019/03/01/coeficiente-de-esponjamiento-en-movimiento-de-tierras/). NTP 278 does not cover sand and gravel: 3 m without a calculation is our own limit.
-- **Dig**: topsoil, each floor from the deepest up, the sides sloped or shored if they would reach the neighbor, footings, fill, and what leaves. Volumes are measured by prisms and again by cross-sections, and must agree within 3%.
+- **Dig**: topsoil, each floor from the deepest up, the sides sloped or shored if they would reach the neighbor, footings, fill, and what leaves. Volumes are measured by prisms and again by cross-sections, and must agree within 3% or 2 m³.
 - **Footings**: each one goes down to a layer that can take it, at least 0.5 m deep, never on soil that was dug and put back. Its size meets the pressure of its layer and the weaker ones below, 25 mm of settlement counting its neighbors, and 1/500 between them. If they cover more than half of the house, a single slab is advised.
 
 ![Contour map of a made-up plot](samples/contours.png)
