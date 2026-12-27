@@ -1,15 +1,15 @@
-# Plaqueta
+# Bloodbrick
 
-Motor de casas para agentes, escrito en [Blood](https://github.com/anomalyco/blood). Un agente describe la casa en JSON; Plaqueta levanta los muros, mide, comprueba que cumple la norma y que se puede recorrer a pie, y devuelve imágenes. Sigue el diseño del núcleo de `casas-interactivas`.
+Motor de casas para agentes, escrito en [Blood](https://github.com/anomalyco/blood). Un agente describe la casa en JSON; Bloodbrick levanta los muros, mide, comprueba que cumple la norma y que se puede recorrer a pie, y devuelve imágenes. Sigue el diseño del núcleo de `casas-interactivas`.
 
-Una plaqueta es una pieza de la sangre y también un ladrillo fino.
+El nombre es literal: un ladrillo hecho con Blood.
 
 ## Usarlo desde un agente
 
 Es un servidor MCP por entrada y salida estándar. La carpeta es la única en la que lee y escribe.
 
 ```json
-{ "mcpServers": { "plaqueta": { "command": "/home/t3/.local/bin/plaqueta", "args": ["mcp", "/ruta/a/mis-casas"] } } }
+{ "mcpServers": { "bloodbrick": { "command": "/home/t3/.local/bin/bloodbrick", "args": ["mcp", "/ruta/a/mis-casas"] } } }
 ```
 
 | Herramienta | Qué hace |
@@ -27,30 +27,30 @@ Es un servidor MCP por entrada y salida estándar. La carpeta es la única en la
 ## Usarlo a mano
 
 ```sh
-build/plaqueta ejemplo > casa.json
-build/plaqueta comprobar casa.json
-build/plaqueta presupuesto casa.json
-build/plaqueta ver casa.json plano.png
-build/plaqueta ver casa.json fuera.png '{"vista":"exterior","giro":40}'
-build/plaqueta exportar casa.json casa.glb
+build/bloodbrick ejemplo > casa.json
+build/bloodbrick comprobar casa.json
+build/bloodbrick presupuesto casa.json
+build/bloodbrick ver casa.json plano.png
+build/bloodbrick ver casa.json fuera.png '{"vista":"exterior","giro":40}'
+build/bloodbrick exportar casa.json casa.glb
 ```
 
 ## Compilar y probar
 
-`scripts/blood` descarga la primera vez Blood 0.0.25, comprueba su suma y usa Clang de nixpkgs. Lo guarda todo en `~/.local/state/plaqueta/blood`.
+`scripts/blood` descarga la primera vez Blood 0.0.25, comprueba su suma y usa Clang de nixpkgs. Lo guarda todo en `~/.local/state/bloodbrick/blood`.
 
 ```sh
-scripts/blood build -o build/plaqueta
+scripts/blood build -o build/bloodbrick
 scripts/blood test
-node scripts/probar-mcp.mjs build/plaqueta
-scripts/instalar.sh        # compila, prueba y deja ~/.local/bin/plaqueta, el que usan los agentes
+node scripts/probar-mcp.mjs build/bloodbrick
+scripts/instalar.sh        # compila, prueba y deja ~/.local/bin/bloodbrick, el que usan los agentes
 ```
 
 Para comparar con el motor original (`privado/` no entra en git: lleva la parcela real):
 
 ```sh
 node scripts/exportar.mjs ~/.t3/projects/casas-interactivas privado
-node scripts/comparar.mjs build/plaqueta privado
+node scripts/comparar.mjs build/bloodbrick privado
 ```
 
 Blood es una versión muy temprana y cambia sin compatibilidad hacia atrás: al actualizarlo, vuelve a pasar estas pruebas.
