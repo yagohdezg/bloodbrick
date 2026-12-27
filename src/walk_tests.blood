@@ -1,0 +1,427 @@
+namespace bloodbrick
+
+priv const WALK_DT: f64 = 1.0 / 60.0
+
+priv fn walk_house_of(text: str) -> Compiled fails { Invalid, std.json.Bad } {
+    compile(std.json.decode<House>(text)?)
+}
+
+/// Walks a straight line from `w` for `ticks`, calling `Walker.step` each tick.
+priv fn walk_straight(c: Compiled, world: Walk, w: Walker, ticks: u64, inp: WalkInput) -> Walker {
+    let cur = w.clone()
+    let i: u64 = 0
+    while i < ticks {
+        cur = cur.step(c, world, WALK_DT, inp)
+        i += 1
+    }
+    cur
+}
+
+/// One steering tick toward a waypoint, without touching the walker's position.
+priv fn walk_step_toward(c: Compiled, world: Walk, w: Walker, tx: f64, ty: f64, auto_doors: bool) -> Walker {
+    let dx = tx - w.x
+    let dy = ty - w.y
+    let dist = (dx * dx + dy * dy).sqrt()
+    if dist < 0.0001 { return w.clone() }
+    let ux = dx / dist
+    let uy = dy / dist
+    let fx = w.yaw.cos()
+    let fy = w.yaw.sin()
+    let cross = fx * uy - fy * ux
+    let dot = fx * ux + fy * uy
+    let turn = if cross > 0.03 { 0.06 } else if cross < -0.03 { -0.06 } else if dot < 0.8 { 0.04 } else { 0.0 }
+    let fwd = if dot > 0.9 && cross.abs() < 0.35 { 1.0 } else { 0.0 }
+    w.step(c, world, WALK_DT, WalkInput { forward: fwd, turn_yaw: turn, auto_open_doors: auto_doors })
+}
+
+/// True when the point is inside a wall cell at walking body height (not in a doorway gap).
+priv fn walk_in_wall_solid(c: Compiled, x: f64, y: f64, z: f64) -> bool {
+    for k in c.levels {
+        for q in k.cells {
+            if q.kind is .Wall && q.r.touches(x, y) {
+                for s in q.solids {
+                    if s.a < z + 1.75 && s.b > z + 0.35 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn walk_open_of(w: Walker, id: str) -> f64 {
+    for d in w.doors {
+        if d.id == id { return d.open }
+    }
+    0.0
+}
+
+priv fn walk_manual_of(w: Walker, id: str) -> bool {
+    for d in w.doors {
+        if d.id == id { return d.manual_open }
+    }
+    false
+}
+
+priv const WALK_ROOM: str = r#"{
+  "plot": {"outline": [[-10, -10], [20, -10], [20, 20], [-10, 20]], "terrain": {"z": 0}},
+  "site": {"x": 0, "y": 0},
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 6, 4]],
+    "rooms": [{"id": "living", "r": [0.3, 0.3, 5.7, 3.7], "use": "living"}]
+  }]
+}"#
+
+priv const WALK_PARTITION: str = r#"{
+  "plot": {"outline": [[-10, -10], [20, -10], [20, 20], [-10, 20]], "terrain": {"z": 0}},
+  "site": {"x": 0, "y": 0},
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 8, 4]],
+    "rooms": [
+      {"id": "a", "r": [0.3, 0.3, 3.9, 3.7], "use": "living"},
+      {"id": "b", "r": [4.1, 0.3, 7.7, 3.7], "use": "single"}
+    ]
+  }]
+}"#
+
+priv const WALK_FURNISHED: str = r#"{
+  "plot": {"outline": [[-10, -10], [20, -10], [20, 20], [-10, 20]], "terrain": {"z": 0}},
+  "site": {"x": 0, "y": 0},
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 6, 4]],
+    "rooms": [{"id": "living", "r": [0.3, 0.3, 5.7, 3.7], "use": "living"}],
+    "furniture": [
+      {"id": "counter", "t": "counter", "x": 2.0, "y": 1.5, "f": "S", "w": 2.0},
+      {"id": "wc", "t": "wc", "x": 4.5, "y": 1.5, "f": "S"}
+    ]
+  }]
+}"#
+
+priv const WALK_RAILED: str = r#"{
+  "plot": {"outline": [[-10, -10], [20, -10], [20, 20], [-10, 20]], "terrain": {"z": 0}},
+  "site": {"x": 0, "y": 0},
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 8, 4]],
+    "rooms": [
+      {"id": "living", "r": [0.3, 0.3, 4.0, 3.7], "use": "living"},
+      {"id": "stairwell", "r": [4.0, 0.3, 7.7, 3.7], "use": "stair", "void": true}
+    ]
+  }]
+}"#
+
+priv const WALK_DOORED: str = r#"{
+  "plot": {"outline": [[-10, -10], [20, -10], [20, 20], [-10, 20]], "terrain": {"z": 0}},
+  "site": {"x": 0, "y": 0},
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 8, 5]],
+    "rooms": [
+      {"id": "a", "r": [0.3, 0.3, 3.8, 4.7], "use": "living"},
+      {"id": "b", "r": [4.0, 0.3, 7.7, 4.7], "use": "single"}
+    ],
+    "openings": [{"id": "d", "type": "door", "at": [3.9, 2.5], "dir": "y", "width": 0.9, "height": 2.05}]
+  }]
+}"#
+
+priv const WALK_TWO_FLOORS: str = r#"{
+  "plot": {"outline": [[-10, -10], [20, -10], [20, 20], [-10, 20]], "terrain": {"z": 0}},
+  "site": {"x": 0, "y": 0},
+  "start": [1, 1],
+  "levels": [
+    {"id": "g", "z": 0.1, "height": 2.55, "outline": [[0, 0, 6.4, 8.5]],
+      "rooms": [{"id": "living", "r": [0.3, 0.3, 6.1, 8.2], "use": "living"}]},
+    {"id": "u", "z": 3.0, "height": 2.55, "outline": [[0, 0, 6.4, 8.5]],
+      "rooms": [
+        {"id": "studio", "r": [0.3, 0.3, 6.1, 6.9], "use": "living"},
+        {"id": "landing", "r": [4.5, 6.9, 6.1, 8.2], "use": "hallway"},
+        {"id": "stairwell", "r": [0.3, 6.9, 4.5, 8.2], "use": "stair", "void": true}
+      ]}
+  ],
+  "stairs": [{"id": "stair", "from": "g", "to": "u", "rooms": ["living", "landing"],
+    "flights": [{"r": [0.6, 7.2, 4.5, 8.2], "up": "+x", "z0": 0.1, "z1": 3.0, "n": 16}]}]
+}"#
+
+priv const WALK_LEDGE: str = r#"{
+  "plot": {"outline": [[-10, -10], [20, -10], [20, 20], [-10, 20]], "terrain": {"z": 0}},
+  "site": {"x": 0, "y": 0},
+  "start": [1, 1],
+  "levels": [{
+    "id": "u", "z": 3.0, "height": 2.5, "elevated": true, "outline": [[0, 0, 4, 4]],
+    "rooms": [{"id": "room", "r": [0.3, 0.3, 3.8, 3.8], "use": "living"}],
+    "openings": [{"id": "east", "type": "passage", "at": [3.9, 2.0], "dir": "y", "width": 1.2, "height": 2.2}]
+  }]
+}"#
+
+test "walk: walls stop movement and never leak" {
+    let c = walk_house_of(WALK_ROOM)?
+    let world = Walk.new(c)
+    let w0 = Walker { x: 2.0, y: 2.0, z: 0.0, yaw: 0.0 }
+    let w = walk_straight(c, world, w0, 240, WalkInput { forward: 1.0 })
+    // East exterior wall starts at x = 5.7; the circle keeps its radius clear.
+    assert w.x <= 5.7 - RADIUS + 0.0005
+    assert w.x > 5.45
+    assert w.y == 2.0 || (w.y - 2.0).abs() < 0.0005
+    assert !walk_in_wall_solid(c, w.x, w.y, w.z)
+    assert !world.collides(w.x, w.y, w.z)
+
+    // An interior partition also stops the walker.
+    let p = walk_house_of(WALK_PARTITION)?
+    let pw = Walk.new(p)
+    let q0 = Walker { x: 2.0, y: 1.5, z: 0.0, yaw: 0.0 }
+    let q = walk_straight(p, pw, q0, 180, WalkInput { forward: 1.0 })
+    assert q.x <= 3.9 - RADIUS + 0.0005
+    assert q.x > 3.65
+    assert !walk_in_wall_solid(p, q.x, q.y, q.z)
+
+    // At 45 degrees the walker slides along the partition without crossing it.
+    let d0 = Walker { x: 3.0, y: 1.2, z: 0.0, yaw: std.f64.PI / 4.0 }
+    let cur = d0
+    let i: u64 = 0
+    while i < 150 {
+        cur = cur.step(p, pw, WALK_DT, WalkInput { forward: 1.0 })
+        assert cur.x <= 3.9 - RADIUS + 0.002
+        assert !walk_in_wall_solid(p, cur.x, cur.y, cur.z)
+        i += 1
+    }
+    assert cur.y > 3.1
+    assert cur.y <= 3.7 - RADIUS + 0.002
+    assert cur.x > 3.55
+}
+
+test "walk: furniture and railings stop movement" {
+    let c = walk_house_of(WALK_FURNISHED)?
+    let world = Walk.new(c)
+    // Counter: x 2..4, y 1.5..2.12. Walking north stops at the furniture radius.
+    let w0 = Walker { x: 3.0, y: 0.8, z: 0.0, yaw: std.f64.PI / 2.0 }
+    let w = walk_straight(c, world, w0, 180, WalkInput { forward: 1.0 })
+    assert w.y <= 1.5 - RADIUS * 0.9 + 0.002
+    assert w.y > 1.25
+    // WC: x 4.5..4.88, y 1.5..2.12.
+    let v0 = Walker { x: 4.7, y: 0.8, z: 0.0, yaw: std.f64.PI / 2.0 }
+    let v = walk_straight(c, world, v0, 180, WalkInput { forward: 1.0 })
+    assert v.y <= 1.5 - RADIUS * 0.9 + 0.002
+    assert v.y > 1.25
+
+    // Railing at the edge of the stairwell void.
+    let r = walk_house_of(WALK_RAILED)?
+    let rw = Walk.new(r)
+    assert rw.railings.len() > 0
+    let r0 = Walker { x: 3.0, y: 2.0, z: 0.0, yaw: 0.0 }
+    let cur = r0
+    let i: u64 = 0
+    while i < 180 {
+        cur = cur.step(r, rw, WALK_DT, WalkInput { forward: 1.0 })
+        assert cur.x <= 4.0 - RADIUS + 0.002
+        i += 1
+    }
+    assert cur.x > 3.75
+}
+
+test "walk: closed doors block, interact opens, automatic doors open" {
+    let c = walk_house_of(WALK_DOORED)?
+    let world = Walk.new(c)
+    assert world.doors.len() == 1
+    assert world.doors[0].passable
+
+    // Closed and no auto-open: the door is solid.
+    let w0 = Walker { x: 3.2, y: 2.5, z: 0.0, yaw: 0.0 }
+    let blocked = walk_straight(c, world, w0, 90, WalkInput { forward: 1.0, auto_open_doors: false })
+    assert blocked.x <= 3.8 - RADIUS + 0.002
+    assert blocked.x > 3.5
+    assert walk_open_of(blocked, "d") == 0.0
+
+    // Interact toggles the nearest door open, and it admits the walker.
+    let opened = blocked.step(c, world, WALK_DT, WalkInput { interact: true, auto_open_doors: false })
+    assert walk_manual_of(opened, "d")
+    let wait = walk_straight(c, world, opened, 30, WalkInput { auto_open_doors: false })
+    assert walk_open_of(wait, "d") > 0.95
+    let passed = walk_straight(c, world, wait, 90, WalkInput { forward: 1.0, auto_open_doors: false })
+    assert passed.x > 4.5
+
+    // Automatic doors open while approaching and permit passage.
+    let a0 = Walker { x: 1.5, y: 2.5, z: 0.0, yaw: 0.0 }
+    let cur = a0
+    let saw_open = false
+    let saw_blocked_closed = false
+    let i: u64 = 0
+    while i < 240 {
+        cur = cur.step(c, world, WALK_DT, WalkInput { forward: 1.0, auto_open_doors: true })
+        let o = walk_open_of(cur, "d")
+        if o > 0.85 { saw_open = true }
+        if i > 5 && o < 0.2 && cur.x < 3.6 { saw_blocked_closed = true }
+        i += 1
+    }
+    assert saw_open && saw_blocked_closed
+    assert cur.x > 4.5
+    // Walk away far enough and the door closes behind the walker.
+    let away = walk_straight(c, world, cur, 420, WalkInput { forward: 1.0, auto_open_doors: true })
+    assert away.x > 5.0
+    assert walk_open_of(away, "d") < 0.05
+}
+
+test "walk: full example house traversal from the street to every room" {
+    let c = compile(std.json.decode<House>(EXAMPLE)?)
+    let world = Walk.new(c)
+    let p0 = c.frame.to_house(c.house.start[0], c.house.start[1])
+    let z0 = c.ground_at_house(p0.x, p0.y)
+    let start = Walker { x: p0.x, y: p0.y, z: z0, yaw: std.f64.PI / 2.0 }
+    let room_count: u64 = 6
+    let visited: Vec<bool> = Vec.filled(room_count, false)
+    let w = start
+    let pts: [(f64, f64); 18] = [
+        (5.3, -0.9), (5.3, 1.4), (5.4, 4.4), (6.6, 4.4), (8.7, 4.35), (8.7, 3.0),
+        (8.7, 4.35), (8.9, 4.4), (10.2, 4.4), (8.9, 4.4), (8.85, 4.45), (8.85, 5.4),
+        (8.85, 4.45), (6.9, 4.4), (6.9, 5.4), (6.9, 4.4), (5.4, 4.4), (5.3, 1.4),
+    ]
+    for pt in pts {
+        let ticks: u64 = 0
+        let reached = false
+        while ticks < 700 && !reached {
+            let dx = pt.0 - w.x
+            let dy = pt.1 - w.y
+            if dx * dx + dy * dy < 0.12 * 0.12 {
+                reached = true
+            } else {
+                w = walk_step_toward(c, world, w, pt.0, pt.1, true)
+                assert !walk_in_wall_solid(c, w.x, w.y, w.z)
+                assert !world.collides(w.x, w.y, w.z)
+                let ri: u64 = 0
+                for k in 0..c.levels.len() {
+                    let n = c.levels[k]
+                    for e in n.n.rooms {
+                        if !e.void {
+                            if ri < visited.len() && in_any(e.r.rs, w.x, w.y) && (w.z - n.n.z).abs() < 0.5 { visited[ri] = true }
+                            ri += 1
+                        }
+                    }
+                }
+                ticks += 1
+            }
+        }
+        assert reached
+    }
+    for i in 0..visited.len() { assert visited[i] }
+}
+
+test "walk: stairs climb to the upper floor and descend again" {
+    let c = walk_house_of(WALK_TWO_FLOORS)?
+    let world = Walk.new(c)
+    let w0 = Walker { x: 0.55, y: 7.7, z: 0.1, yaw: 0.0 }
+    let w = w0
+    let top = false
+    let i: u64 = 0
+    while i < 400 && !top {
+        w = w.step(c, world, WALK_DT, WalkInput { forward: 1.0 })
+        assert w.grounded
+        assert !walk_in_wall_solid(c, w.x, w.y, w.z)
+        if w.x > 4.75 && w.z > 2.95 { top = true }
+        i += 1
+    }
+    assert top
+    assert (w.z - 3.0).abs() < 0.05
+
+    // Turn around and walk back down.
+    w = w.step(c, world, WALK_DT, WalkInput { turn_yaw: std.f64.PI - w.yaw })
+    let down = false
+    let j: u64 = 0
+    while j < 400 && !down {
+        w = w.step(c, world, WALK_DT, WalkInput { forward: 1.0 })
+        assert w.grounded
+        assert !walk_in_wall_solid(c, w.x, w.y, w.z)
+        if w.x < 0.65 && w.z < 0.12 { down = true }
+        j += 1
+    }
+    assert down
+    assert (w.z - 0.1).abs() < 0.02
+}
+
+test "walk: stepping off an unrailed ledge falls and lands" {
+    let c = walk_house_of(WALK_LEDGE)?
+    let world = Walk.new(c)
+    let w = Walker { x: 2.0, y: 2.0, z: 3.0, yaw: 0.0 }
+    let cur = w
+    let fell = false
+    let i: u64 = 0
+    while i < 400 && !fell {
+        cur = cur.step(c, world, WALK_DT, WalkInput { forward: 1.0 })
+        if !cur.grounded {
+            fell = true
+            assert cur.vz < 0.0
+            assert !cur.grounded
+        }
+        i += 1
+    }
+    assert fell
+    let landed = false
+    let j: u64 = 0
+    while j < 300 && !landed {
+        cur = cur.step(c, world, WALK_DT, WalkInput {})
+        if cur.grounded && cur.z < 0.05 { landed = true }
+        if !cur.grounded { assert cur.vz < 0.0 }
+        j += 1
+    }
+    assert landed
+    assert cur.grounded
+    assert cur.z.abs() < 0.01
+}
+
+test "walk: eye height, look direction and spawns" {
+    let c = compile(std.json.decode<House>(EXAMPLE)?)
+    let world = Walk.new(c)
+    // Doors start closed, including passage entries that stay passable.
+    assert world.doors.len() == 7
+    let door_leaves = 6
+    let leaves: u64 = 0
+    for d in world.doors { if d.passable { leaves += 1 } }
+    assert leaves == door_leaves
+
+    // Eye height defaults to 1.60 and clamps to 0.8..2.2.
+    let w0 = Walker { x: 1.0, y: 1.0, z: 0.0 }
+    assert w0.eye_height == 1.60
+    assert (w0.eye().z - 1.60).abs() < 0.000001
+    let low = w0.set_eye_height(0.1)
+    assert low.eye_height == 0.8
+    let high = w0.set_eye_height(3.0)
+    assert high.eye_height == 2.2
+    let mid = w0.set_eye_height(1.25)
+    assert mid.eye_height == 1.25
+
+    // Yaw 0 faces +x; yaw pi/2 faces +y; pitch looks up.
+    let d0 = w0.forward_dir()
+    assert (d0.x - 1.0).abs() < 0.000001 && d0.y.abs() < 0.000001 && d0.z.abs() < 0.000001
+    let east = Walker { x: 0.0, y: 0.0, z: 0.0, yaw: std.f64.PI / 2.0, pitch: 0.5 }
+    let de = east.forward_dir()
+    assert de.x.abs() < 0.000001 && de.y > 0.8 && de.z > 0.4
+
+    // Spawning at the entrance is outside, on the ground, facing into the house.
+    let e = spawn_at_entrance(c, world)
+    assert e.doors.len() == door_leaves
+    for d in e.doors { assert d.open == 0.0 }
+    assert e.x > 4.8 && e.x < 5.8
+    assert e.y < 0.0
+    assert e.y > -1.5
+    let dir = e.forward_dir()
+    assert dir.y > 0.7
+    assert !world.collides(e.x, e.y, e.z)
+    assert !walk_in_wall_solid(c, e.x, e.y, e.z)
+
+    // Every room has a collision-free spawn point, even with furniture at its center.
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        for e in n.n.rooms {
+            let lid = n.n.id.clone()
+            let rid = e.id.clone()
+            let .Some(s) = spawn_in_room(c, world, lid, rid) else { assert false; return }
+            assert in_any(e.r.rs, s.x, s.y)
+            assert (s.z - n.n.z).abs() < 0.05
+            assert !world.collides(s.x, s.y, s.z)
+            assert !walk_in_wall_solid(c, s.x, s.y, s.z)
+            assert s.grounded
+        }
+    }
+    assert spawn_in_room(c, world, "house", "missing") is .None
+    assert spawn_in_room(c, world, "missing", "living") is .None
+}
