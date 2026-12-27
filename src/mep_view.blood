@@ -1,0 +1,541 @@
+/// MEP discipline views: shared color coding, 2D plan overlays and 3D geometry.
+namespace bloodbrick
+
+@derive(Copy, Eq)
+pub enum Discipline { House, Plumbing, Electricity, Coordination }
+
+pub fn parse_discipline(s: str) -> Option<Discipline> {
+    match s {
+        "house" => .Some(.House),
+        "plumbing" => .Some(.Plumbing),
+        "electricity" => .Some(.Electricity),
+        "coordination" => .Some(.Coordination),
+        _ => .None,
+    }
+}
+
+pub fn Discipline.as_str(d: Discipline) -> str {
+    match d {
+        .House => "house",
+        .Plumbing => "plumbing",
+        .Electricity => "electricity",
+        .Coordination => "coordination",
+    }
+}
+
+/// Whether a system group is shown in a discipline.
+pub fn group_visible(d: Discipline, g: SystemGroup) -> bool {
+    match d {
+        .House => false,
+        .Plumbing => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent",
+        .Electricity => g.kind == "electricity",
+        .Coordination => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "electricity" || g.kind == "heating" || g.kind == "ventilation",
+    }
+}
+
+fn mep_rgb(r: f64, g: f64, b: f64) -> V3 { v3(r, g, b) }
+
+/// Standard readable colors for MEP systems and electrical circuits.
+pub fn circuit_color(ct: str) -> V3 {
+    match ct {
+        "C1" | "C6" => mep_rgb(217.0, 119.0, 6.0),
+        "C2" | "C7" => mep_rgb(234.0, 88.0, 12.0),
+        "C3" => mep_rgb(192.0, 38.0, 211.0),
+        "C4" => mep_rgb(124.0, 58.0, 237.0),
+        "C5" | "C12" => mep_rgb(8.0, 145.0, 178.0),
+        "C8" => mep_rgb(79.0, 70.0, 229.0),
+        "C9" => mep_rgb(15.0, 118.0, 110.0),
+        "C10" => mep_rgb(2.0, 132.0, 199.0),
+        "C11" => mep_rgb(71.0, 85.0, 105.0),
+        "C13" => mep_rgb(5.0, 150.0, 105.0),
+        _ => mep_rgb(30.0, 41.0, 59.0),
+    }
+}
+
+pub fn system_color(g: SystemGroup) -> V3 {
+    match g.kind {
+        "cold_water" => mep_rgb(37.0, 99.0, 235.0),
+        "hot_water" => mep_rgb(220.0, 38.0, 38.0),
+        "drainage" => mep_rgb(120.0, 83.0, 59.0),
+        "vent" => mep_rgb(22.0, 163.0, 74.0),
+        "electricity" => circuit_color(g.circuit_type),
+        "heating" => mep_rgb(217.0, 70.0, 239.0),
+        "ventilation" => mep_rgb(13.0, 148.0, 136.0),
+        _ => mep_rgb(100.0, 116.0, 139.0),
+    }
+}
+
+pub fn color_u32(c: V3) -> u32 {
+    let r = c.x.round().max(0.0).min(255.0).to_u64()
+    let g = c.y.round().max(0.0).min(255.0).to_u64()
+    let b = c.z.round().max(0.0).min(255.0).to_u64()
+    (r * 65536u64 + g * 256u64 + b).to_u32()
+}
+
+pub fn finding_is_mep(code: str) -> bool {
+    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_")
+}
+
+/// Findings shown on a discipline plan. Coordination shows every finding as an overlay.
+pub fn finding_visible(d: Discipline, code: str) -> bool {
+    match d {
+        .House => true,
+        .Plumbing => code.starts_with("plumb_") || code.starts_with("drain_"),
+        .Electricity => code.starts_with("elec_"),
+        .Coordination => true,
+    }
+}
+
+pub fn node_group(sys: Systems, n: SystemNode) -> Option<SystemGroup> {
+    if find_group(sys, n.system) is .Some(g) { return .Some(g) }
+    if !n.circuit.is_empty() {
+        if find_group(sys, n.circuit) is .Some(g) { return .Some(g) }
+        for g in sys.groups {
+            if g.kind == "electricity" && (g.id == n.circuit || g.circuit_type == n.circuit) { return .Some(g.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn node_visible(d: Discipline, sys: Systems, n: SystemNode) -> bool {
+    let .Some(g) = node_group(sys, n) else { return false }
+    group_visible(d, g)
+}
+
+pub fn node_color(sys: Systems, n: SystemNode) -> V3 {
+    if node_group(sys, n) is .Some(g) {
+        if g.kind == "electricity" {
+            let ct = node_circuit_type(sys, n)
+            if !ct.is_empty() { return circuit_color(ct) }
+        }
+        return system_color(g)
+    }
+    if !n.circuit.is_empty() {
+        for g in sys.groups {
+            if g.kind == "electricity" && (g.id == n.circuit || g.circuit_type == n.circuit) { return circuit_color(g.circuit_type) }
+        }
+        return circuit_color(n.circuit)
+    }
+    mep_rgb(100.0, 116.0, 139.0)
+}
+
+fn run_circuit_type(sys: Systems, r: SystemRun, g: SystemGroup) -> str {
+    if !g.circuit_type.is_empty() { return g.circuit_type.clone() }
+    for id in [r.from.clone(), r.to.clone()] {
+        if find_node(sys, id) is .Some(n) {
+            let ct = node_circuit_type(sys, n)
+            if !ct.is_empty() { return ct }
+        }
+    }
+    "".clone()
+}
+
+pub fn run_color(sys: Systems, r: SystemRun, g: SystemGroup) -> V3 {
+    if g.kind == "electricity" {
+        let ct = run_circuit_type(sys, r, g)
+        if !ct.is_empty() { return circuit_color(ct) }
+    }
+    system_color(g)
+}
+
+fn mep_key(kind: str, ct: str) -> str {
+    if kind == "electricity" {
+        if ct.is_empty() { "mep_electricity_main".clone() } else { "mep_electricity_$ct".clone() }
+    } else {
+        "mep_$kind".clone()
+    }
+}
+
+fn short_num(x: f64) -> str {
+    let r = (x * 10.0).round() / 10.0
+    if (r - r.round()).abs() < 0.0001 { "${r.round().to_i64()}" } else { std.text.fmt_f64_fixed(r, 1) }
+}
+
+fn run_label(sys: Systems, r: SystemRun, g: SystemGroup) -> str {
+    if g.kind == "electricity" {
+        let ct = run_circuit_type(sys, r, g)
+        if !ct.is_empty() { return ct }
+        return "".clone()
+    }
+    let s = ""
+    if r.dn_mm is .Some(d) {
+        s = "Ø${short_num(d)}"
+    } else if g.default_dn_mm is .Some(d) {
+        s = "Ø${short_num(d)}"
+    }
+    if r.slope is .Some(sl) {
+        if !s.is_empty() { s.push(" ") }
+        s.push("${short_num(sl * 100.0)}%")
+    }
+    s
+}
+
+fn mep_dashed(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, c: V3, u: f64) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt()
+    if len < 0.001 { return }
+    if len < u * 12.0 {
+        l.line(x0, y0, x1, y1, g, c)
+        return
+    }
+    let t: f64 = 0.0
+    while t < len {
+        let a = t / len
+        let b = ((t + u * 8.0) / len).min(1.0)
+        l.line(x0 + dx * a, y0 + dy * a, x0 + dx * b, y0 + dy * b, g, c)
+        t += u * 14.0
+    }
+}
+
+fn mep_circle(mut l: Canvas, x: f64, y: f64, r: f64, g: f64, c: V3) {
+    let seg: u64 = 24
+    let px = x + r
+    let py = y
+    for i in 1..=seg {
+        let a = i.to_f64() / seg.to_f64() * 2.0 * std.f64.PI
+        let nx = x + r * a.cos()
+        let ny = y + r * a.sin()
+        l.line(px, py, nx, ny, g, c)
+        px = nx
+        py = ny
+    }
+}
+
+fn mep_plain(mut l: Canvas, x: f64, y: f64, p: f64, s: str, c: V3) {
+    l.text(x - text_width(s, p) / 2.0, y - p * 3.5, p, s, c)
+}
+
+fn draw_mep_node(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: SystemNode, col: V3, u: f64, ids: bool) {
+    let p = node_pos(c, n)
+    let x = e.px(p[0])
+    let y = e.py(p[1])
+    let r = u * 8.5
+    let dark = v3(30.0, 41.0, 59.0)
+    match n.kind {
+        "panel" => {
+            l.fill_rect(x - u * 17.0, y - u * 10.0, x + u * 17.0, y + u * 10.0, col, 1.0)
+            l.frame(x - u * 17.0, y - u * 10.0, x + u * 17.0, y + u * 10.0, u * 1.6, v3(255.0, 255.0, 255.0))
+            // Lightning bolt.
+            let bolt = v3(250.0, 204.0, 21.0)
+            l.line(x + u * 2.0, y - u * 7.0, x - u * 4.0, y + u * 1.0, u * 1.8, bolt)
+            l.line(x - u * 4.0, y + u * 1.0, x + u * 3.0, y + u * 1.0, u * 1.8, bolt)
+            l.line(x + u * 3.0, y + u * 1.0, x - u * 2.0, y + u * 7.0, u * 1.8, bolt)
+            label(mut l, x, y - u * 16.0, u * 0.95, if ids { "${n.id} CGMP" } else { "CGMP" }, dark)
+        },
+        "socket_16a" | "socket_20a" | "socket_25a" => {
+            l.fill_rect(x - r, y - r, x + r, y + r, v3(255.0, 255.0, 255.0), 0.75)
+            mep_circle(mut l, x, y, r * 0.82, u * 1.8, col)
+            l.line(x - r * 0.45, y - r * 0.18, x + r * 0.45, y - r * 0.18, u * 1.6, col)
+            l.line(x - r * 0.28, y + r * 0.28, x + r * 0.28, y + r * 0.28, u * 1.6, col)
+            let ct = node_circuit_type(sys, n)
+            if !ct.is_empty() { label(mut l, x, y + u * 14.0, u * 0.85, ct, col) }
+        },
+        "light" => {
+            l.fill_rect(x - r, y - r, x + r, y + r, v3(255.0, 255.0, 255.0), 0.8)
+            mep_circle(mut l, x, y, r * 0.9, u * 2.0, col)
+            let k = r * 0.64
+            l.line(x - k, y - k, x + k, y + k, u * 1.8, col)
+            l.line(x - k, y + k, x + k, y - k, u * 1.8, col)
+        },
+        "switch" | "bell_push" => {
+            l.fill_rect(x - r, y - r, x + r, y + r, v3(255.0, 255.0, 255.0), 0.75)
+            mep_circle(mut l, x, y, r * 0.62, u * 1.8, col)
+            l.line(x + r * 0.18, y - r * 0.18, x + r * 1.0, y - r * 0.92, u * 1.8, col)
+            let ct = node_circuit_type(sys, n)
+            if !ct.is_empty() { label(mut l, x + u * 12.0, y + u * 9.0, u * 0.78, ct, col) }
+        },
+        "shutoff" => {
+            let q = r * 0.95
+            l.line(x - q, y, x, y - q, u * 1.9, col)
+            l.line(x, y - q, x + q, y, u * 1.9, col)
+            l.line(x + q, y, x, y + q, u * 1.9, col)
+            l.line(x, y + q, x - q, y, u * 1.9, col)
+            l.line(x - q, y - q * 0.45, x, y, u * 1.5, col)
+            l.line(x + q, y + q * 0.45, x, y, u * 1.5, col)
+        },
+        "stack" => {
+            l.fill_rect(x - r * 1.25, y - r * 1.25, x + r * 1.25, y + r * 1.25, v3(255.0, 255.0, 255.0), 0.78)
+            mep_circle(mut l, x, y, r * 1.05, u * 2.0, col)
+            mep_circle(mut l, x, y, r * 0.62, u * 1.5, col)
+            let dn = n.dn_mm ?? 110.0
+            label(mut l, x, y + u * 17.0, u * 0.9, "Ø${short_num(dn)}", col)
+        },
+        "siphon_box" | "manhole" => {
+            let q = r * 0.95
+            l.fill_rect(x - q, y - q, x + q, y + q, v3(255.0, 255.0, 255.0), 0.78)
+            l.frame(x - q, y - q, x + q, y + q, u * 1.8, col)
+            l.line(x - q, y - q, x + q, y + q, u * 1.5, col)
+            let t = if n.kind == "siphon_box" { "BS" } else { "MH" }
+            label(mut l, x + u * 13.0, y - u * 11.0, u * 0.8, t, col)
+        },
+        _ => {
+            let q = if n.kind == "manifold" { r * 0.9 } else if n.kind == "junction_box" { r * 0.7 } else { r * 0.6 }
+            l.disc(x, y, q, col)
+            if n.kind == "manifold" {
+                l.line(x - q, y - q * 0.35, x + q, y - q * 0.35, u * 1.4, v3(255.0, 255.0, 255.0))
+                l.line(x - q, y + q * 0.35, x + q, y + q * 0.35, u * 1.4, v3(255.0, 255.0, 255.0))
+            }
+            let t = match n.kind {
+                "manifold" => "manifold".clone(),
+                "junction_box" => "JB".clone(),
+                "fixture_in" | "fixture_out" | "sink" => fixture_label(c, n),
+                _ => n.kind.clone(),
+            }
+            if !t.is_empty() { label(mut l, x, y + u * 13.0, u * 0.8, t, col) }
+        },
+    }
+}
+
+/// Overlays active MEP runs, symbols and filtered findings on the washed architectural plan.
+pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, u: f64) {
+    let lev = c.levels[k].n.id
+    if c.house.systems is .Some(sys) {
+        for r in sys.runs {
+            let .Some(g) = find_group(sys, r.system) else { continue }
+            if !group_visible(d, g) { continue }
+            let col = run_color(sys, r, g)
+            let pts: Vec<(f64, f64)> = []
+            if r.path.len() >= 2 {
+                for p in r.path {
+                    let x = if p.len() > 0 { p[0] } else { 0.0 }
+                    let y = if p.len() > 1 { p[1] } else { 0.0 }
+                    pts.push((x, y))
+                }
+            } else {
+                let .Some(a) = find_node(sys, r.from) else { continue }
+                let .Some(b) = find_node(sys, r.to) else { continue }
+                let pa = node_pos(c, a)
+                let pb = node_pos(c, b)
+                pts.push((pa[0], pa[1]))
+                pts.push((pb[0], pb[1]))
+            }
+            if pts.len() < 2 { continue }
+            let schematic = r.path.len() < 2
+            let dashed = g.kind == "vent" || schematic
+            let thick = if g.kind == "drainage" { u * 3.4 } else if g.kind == "cold_water" || g.kind == "hot_water" { u * 2.8 } else { u * 2.4 }
+            let best = 0.0
+            let mx = 0.0
+            let my = 0.0
+            for i in 1..pts.len() {
+                let x0 = e.px(pts[i - 1].0)
+                let y0 = e.py(pts[i - 1].1)
+                let x1 = e.px(pts[i].0)
+                let y1 = e.py(pts[i].1)
+                if dashed {
+                    mep_dashed(mut l, x0, y0, x1, y1, thick, col, u)
+                } else {
+                    l.line(x0, y0, x1, y1, thick, col)
+                }
+                let dx = x1 - x0
+                let dy = y1 - y0
+                let len2 = dx * dx + dy * dy
+                if len2 > best {
+                    best = len2
+                    mx = (x0 + x1) / 2.0
+                    my = (y0 + y1) / 2.0
+                }
+            }
+            let text = run_label(sys, r, g)
+            if !text.is_empty() && best > u * u * 400.0 {
+                label(mut l, mx, my, u * 0.9, text, col)
+            }
+        }
+        for n in sys.nodes {
+            if n.level != lev { continue }
+            if !node_visible(d, sys, n) { continue }
+            draw_mep_node(mut l, e, c, sys, n, node_color(sys, n), u, ids)
+        }
+    }
+    for i in 0..findings.len() {
+        let q = findings[i]
+        if q.level != lev || q.at.len() != 2 { continue }
+        if !finding_visible(d, q.code) { continue }
+        let x = e.px(q.at[0])
+        let y = e.py(q.at[1])
+        let t = "${i + 1}"
+        l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
+        l.disc(x, y, u * 13.0, v3(206.0, 44.0, 38.0))
+        l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D MEP geometry
+
+priv fn palette_color(mut p: Palette, key: str, color: V3, opacity: f64, roughness: f64) -> u16 {
+    for i in 0..p.ids.len() {
+        if p.ids[i] == key { return (22 + i).to_u16() }
+    }
+    let idx = p.shades.len().to_u16()
+    p.ids.push(key.clone())
+    p.shades.push(Shade { color, opacity, roughness, pattern: "solid".clone(), is_terrain: false })
+    idx
+}
+
+priv fn mep_tag(mut tags: Vec<SurfaceTag>, level: str, id: str, name: str) -> u32 {
+    tags.push(SurfaceTag { kind: .None, level: level.clone(), id: id.clone(), room: "".clone(), side: "".clone(), name: name.clone() })
+    (tags.len() - 1).to_u32()
+}
+
+priv fn mep_quad(mut tris: Vec<Tri>, a: V3, b: V3, c: V3, d: V3, slot: u16, tag: u32) {
+    tris.push(tri_tagged(a, b, c, .Accent, slot, tag, 0.0))
+    tris.push(tri_tagged(a, c, d, .Accent, slot, tag, 0.0))
+}
+
+priv fn mep_box(mut tris: Vec<Tri>, x: f64, y: f64, z: f64, hx: f64, hy: f64, hz: f64, slot: u16, tag: u32) {
+    let x0 = x - hx
+    let x1 = x + hx
+    let y0 = y - hy
+    let y1 = y + hy
+    let z0 = z - hz
+    let z1 = z + hz
+    mep_quad(mut tris, v3(x0, y0, z1), v3(x1, y0, z1), v3(x1, y1, z1), v3(x0, y1, z1), slot, tag)
+    mep_quad(mut tris, v3(x0, y1, z0), v3(x1, y1, z0), v3(x1, y0, z0), v3(x0, y0, z0), slot, tag)
+    mep_quad(mut tris, v3(x0, y0, z0), v3(x1, y0, z0), v3(x1, y0, z1), v3(x0, y0, z1), slot, tag)
+    mep_quad(mut tris, v3(x1, y1, z0), v3(x0, y1, z0), v3(x0, y1, z1), v3(x1, y1, z1), slot, tag)
+    mep_quad(mut tris, v3(x1, y0, z0), v3(x1, y1, z0), v3(x1, y1, z1), v3(x1, y0, z1), slot, tag)
+    mep_quad(mut tris, v3(x0, y1, z0), v3(x0, y0, z0), v3(x0, y0, z1), v3(x0, y1, z1), slot, tag)
+}
+
+priv fn mep_segment(mut tris: Vec<Tri>, a: V3, b: V3, r: f64, slot: u16, tag: u32) {
+    let d = b.minus(a)
+    let l = d.dot(d).sqrt()
+    if l < 0.001 { return }
+    let dir = d.times(1.0 / l)
+    let up = if dir.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+    let u = dir.cross(up).unit()
+    let v = dir.cross(u).unit()
+    let c0 = u.plus(v).times(r)
+    let c1 = v.minus(u).times(r)
+    let c2 = u.plus(v).times(-r)
+    let c3 = u.minus(v).times(r)
+    let cs: [V3; 4] = [c0, c1, c2, c3]
+    let bs: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
+    let es: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
+    for i in 0..4 {
+        bs[i] = a.plus(cs[i])
+        es[i] = b.plus(cs[i])
+    }
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        mep_quad(mut tris, bs[i], bs[j], es[j], es[i], slot, tag)
+    }
+    mep_quad(mut tris, bs[3], bs[2], bs[1], bs[0], slot, tag)
+    mep_quad(mut tris, es[0], es[1], es[2], es[3], slot, tag)
+}
+
+priv fn mep_radius_pipe(run: SystemRun, g: SystemGroup) -> f64 {
+    let dn = match run.dn_mm {
+        .Some(x) => x,
+        .None => match g.default_dn_mm {
+            .Some(y) => y,
+            .None => if g.kind == "drainage" { 50.0 } else { 20.0 },
+        },
+    }
+    (dn / 1000.0 * 0.9).max(0.02).min(0.06)
+}
+
+priv fn mep_radius_cable(run: SystemRun, g: SystemGroup) -> f64 {
+    let sec = match run.section_mm2 {
+        .Some(x) => x,
+        .None => match g.section_mm2 {
+            .Some(y) => y,
+            .None => 1.5,
+        },
+    }
+    (0.018 + sec * 0.006).max(0.02).min(0.06)
+}
+
+priv fn mep_path_point(p: [f64], fallback_z: f64) -> V3 {
+    let x = if p.len() > 0 { p[0] } else { 0.0 }
+    let y = if p.len() > 1 { p[1] } else { 0.0 }
+    let z = if p.len() > 2 { p[2] } else { fallback_z }
+    v3(x, y, z)
+}
+
+fn level_z(c: Compiled, id: str) -> f64 {
+    for k in c.levels { if k.n.id == id { return k.n.z } }
+    0.0
+}
+
+fn level_h(c: Compiled, id: str) -> f64 {
+    for k in c.levels { if k.n.id == id { return k.n.height } }
+    2.6
+}
+
+fn node_in_cap(c: Compiled, n: SystemNode, cap: f64) -> bool {
+    level_z(c, n.level) <= cap + 0.001
+}
+
+/// Adds 3D MEP runs and node markers to a ghosted shell mesh.
+pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette, mut tags: Vec<SurfaceTag>) {
+    let .Some(sys) = c.house.systems else { return }
+    let cap = if s.level is .Some(i) { c.levels[i].n.z + 0.01 } else { UNBOUNDED }
+    // Runs.
+    for r in sys.runs {
+        let .Some(g) = find_group(sys, r.system) else { continue }
+        if !group_visible(s.discipline, g) { continue }
+        let from_ok = if find_node(sys, r.from) is .Some(n) { node_in_cap(c, n, cap) } else { false }
+        let to_ok = if find_node(sys, r.to) is .Some(n) { node_in_cap(c, n, cap) } else { false }
+        if s.level is .Some(_) && !from_ok && !to_ok { continue }
+        let col = run_color(sys, r, g)
+        let ct = if g.kind == "electricity" { run_circuit_type(sys, r, g) } else { "".clone() }
+        let slot = palette_color(mut palette, mep_key(g.kind, ct), col, 1.0, 0.55)
+        let radius = if g.kind == "electricity" { mep_radius_cable(r, g) } else { mep_radius_pipe(r, g) }
+        let tag = mep_tag(mut tags, if find_node(sys, r.from) is .Some(n) { n.level.clone() } else { "".clone() }, r.id.clone(), "mep run ${r.id}")
+        let pts: Vec<V3> = []
+        if r.path.len() >= 2 {
+            for p in r.path { pts.push(mep_path_point(p, 0.0)) }
+        } else {
+            let .Some(a) = find_node(sys, r.from) else { continue }
+            let .Some(b) = find_node(sys, r.to) else { continue }
+            let pa = node_pos(c, a)
+            let pb = node_pos(c, b)
+            let p0 = v3(pa[0], pa[1], pa[2])
+            let p3 = v3(pb[0], pb[1], pb[2])
+            // Schematic orthogonal route in 3D.
+            let mid1 = v3(pb[0], pa[1], pa[2])
+            pts.push(p0)
+            pts.push(mid1)
+            pts.push(p3)
+        }
+        for i in 1..pts.len() {
+            mep_segment(mut tris, pts[i - 1], pts[i], radius, slot, tag)
+        }
+    }
+    // Nodes.
+    for n in sys.nodes {
+        if !node_in_cap(c, n, cap) { continue }
+        if !node_visible(s.discipline, sys, n) { continue }
+        let .Some(g) = node_group(sys, n) else { continue }
+        let col = node_color(sys, n)
+        let ct = if g.kind == "electricity" { node_circuit_type(sys, n) } else { "".clone() }
+        let key = mep_key(g.kind, ct)
+        let slot = palette_color(mut palette, key, col, 1.0, 0.55)
+        let tag = mep_tag(mut tags, n.level.clone(), n.id.clone(), "${n.kind} ${n.id}")
+        let p = node_pos(c, n)
+        let x = p[0]
+        let y = p[1]
+        let z = p[2]
+        match n.kind {
+            "stack" => {
+                let floor = level_z(c, n.level)
+                let h = level_h(c, n.level)
+                let top = floor + h.min(2.8)
+                let dn = match n.dn_mm { .Some(x) => x, .None => 110.0 }
+                let r = (dn / 1000.0 * 0.55).max(0.03).min(0.08)
+                mep_segment(mut tris, v3(x, y, floor), v3(x, y, top), r, slot, tag)
+            },
+            "panel" => mep_box(mut tris, x, y, z, 0.30, 0.10, 0.34, slot, tag),
+            "socket_16a" | "socket_20a" | "socket_25a" | "switch" | "bell_push" => mep_box(mut tris, x, y, z, 0.075, 0.075, 0.075, slot, tag),
+            "light" => mep_box(mut tris, x, y, z, 0.12, 0.12, 0.07, slot, tag),
+            "shutoff" => mep_box(mut tris, x, y, z, 0.10, 0.10, 0.10, slot, tag),
+            "siphon_box" | "manhole" => mep_box(mut tris, x, y, z + 0.09, 0.20, 0.20, 0.09, slot, tag),
+            "manifold" => mep_box(mut tris, x, y, z + 0.15, 0.20, 0.12, 0.15, slot, tag),
+            "junction_box" => mep_box(mut tris, x, y, z + 0.09, 0.08, 0.08, 0.08, slot, tag),
+            "fixture_in" | "fixture_out" | "sink" | "cooktop" | "ev_charger" | "heater" | "ac" => mep_box(mut tris, x, y, z + 0.09, 0.12, 0.12, 0.09, slot, tag),
+            _ => mep_box(mut tris, x, y, z, 0.10, 0.10, 0.10, slot, tag),
+        }
+    }
+}
