@@ -6,18 +6,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import assert from 'node:assert/strict'
-const dir = mkdtempSync(join(tmpdir(), 'tapial-')), p = spawn(process.argv[2], ['mcp', dir], { stdio: ['pipe', 'pipe', 'inherit'] })
+const dir = mkdtempSync(join(tmpdir(), 'plaqueta-')), p = spawn(process.argv[2], ['mcp', dir], { stdio: ['pipe', 'pipe', 'inherit'] })
 const espera = new Map(); let n = 0
 createInterface({ input: p.stdout }).on('line', l => { const m = JSON.parse(l); espera.get(m.id)?.(m); espera.delete(m.id) })
 const manda = (method, params) => new Promise((si, no) => { const id = ++n; const t = setTimeout(() => no(new Error(`sin respuesta a ${method}`)), 15000); espera.set(id, m => { clearTimeout(t); si(m) }); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
 const usa = async (name, args = {}) => (await manda('tools/call', { name, arguments: args })).result
 try {
   const ini = await manda('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'prueba', version: '1' } })
-  assert.equal(ini.result.serverInfo.name, 'tapial')
+  assert.equal(ini.result.serverInfo.name, 'plaqueta')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await manda('tools/list', {})).result
   assert.deepEqual(tools.map(t => t.name), ['guia', 'crear', 'abrir', 'guardar', 'leer', 'editar', 'deshacer', 'comprobar', 'medir', 'presupuesto', 'ver', 'exportar'])
-  assert.match((await usa('guia')).content[0].text, /# Tapial/)
+  assert.match((await usa('guia')).content[0].text, /# Plaqueta/)
   let r = await usa('comprobar'); assert.ok(r.isError); assert.match(r.content[0].text, /crear/)
   r = await usa('crear', { ejemplo: true }); assert.equal(r.structuredContent.fallos, 0)
   // Romper, ver el fallo, leer el error de un lote malo y deshacer.

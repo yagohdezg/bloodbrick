@@ -1,4 +1,4 @@
-// Convierte las casas de casas-interactivas al formato de Tapial y guarda al lado lo que mide el motor original.
+// Convierte las casas de casas-interactivas al formato de Plaqueta y guarda al lado lo que mide el motor original.
 //   node scripts/exportar.mjs <carpeta de casas-interactivas> <carpeta de salida> [--parte=1/2]
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'

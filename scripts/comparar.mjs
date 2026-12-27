@@ -1,4 +1,4 @@
-// Compara Tapial con lo que midió el motor original (ver exportar.mjs).
+// Compara Plaqueta con lo que midió el motor original (ver exportar.mjs).
 //   node scripts/comparar.mjs <binario> <carpeta con las casas exportadas>
 import { execFile } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
