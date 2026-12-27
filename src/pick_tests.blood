@@ -1,0 +1,276 @@
+namespace bloodbrick
+
+priv fn p_house() -> House fails { std.json.Bad } { std.json.decode<House>(EXAMPLE)? }
+
+priv fn p_small_house(custom: bool) -> House fails { std.json.Bad } {
+    let text = r##"{
+      "name": "pick box",
+      "plot": { "outline": [[-4,-4],[12,-4],[12,12],[-4,12]], "terrain": { "z": 0 } },
+      "start": [1, 1],
+      "levels": [{
+        "id": "g", "z": 0.0, "height": 2.5, "outline": [[0, 0, 6, 5]],
+        "rooms": [{ "id": "r", "use": "living", "r": [0.3, 0.3, 5.7, 4.7] }],
+        "openings": [{ "id": "w", "type": "window", "at": [3, 0.15], "dir": "x", "width": 1.2, "height": 1.0, "base": 1.0 }]
+      }]
+    }"##
+    let h = std.json.decode<House>(text)?
+    if custom {
+        h.materials_catalog.push(MaterialSpec {
+            id: "custom_red", name: "Custom red", category: "wall_finish", kind: "material",
+            color: "#ff0000", roughness: 0.42, pattern: "paint", unit: "m²", waste: 0.0,
+        })
+        h.levels[0].rooms[0].walls = "custom_red".clone()
+    }
+    h
+}
+
+test "wall decomposition culls internal faces and tags every room side" {
+    let c = compile(p_house()?)
+    let tm = tagged_mesh(c, Scene {})
+    let unculled: u64 = 0
+    for level in c.levels {
+        for q in level.cells {
+            if q.kind is .Wall {
+                for s in q.solids { if s.a < UNBOUNDED { unculled += 12 } }
+            }
+        }
+    }
+    let wall_tris: u64 = 0
+    let n_living = false
+    let s_living = false
+    let e_living = false
+    let w_living = false
+    for t in tm.tris {
+        let tag = tm.tags[t.tag]
+        if tag.kind != .Wall { continue }
+        wall_tris += 1
+        if tag.room == "living" {
+            if tag.side == "N" { n_living = true }
+            if tag.side == "S" { s_living = true }
+            if tag.side == "E" { e_living = true }
+            if tag.side == "W" { w_living = true }
+            if tag.id != "living:${tag.side}" { assert false }
+        }
+    }
+    assert unculled > 0
+    assert wall_tris > 0
+    assert wall_tris * 100 < unculled * 78
+    assert n_living && s_living && e_living && w_living
+}
+
+test "per-face wall finishes resolve independently" {
+    let h = p_house()?
+    h.levels[0].rooms[0].wall_faces.push(WallFaceFinish {
+        side: "N", material: "wallpaper", z0: .None, z1: .None, r: .None,
+    })
+    let c = compile(h)
+    let tm = tagged_mesh(c, Scene {})
+    let mut_n = 0u64
+    let mut_s = 0u64
+    let mut_e = 0u64
+    let mut_w = 0u64
+    let mut_wallpaper_n = false
+    for t in tm.tris {
+        let tag = tm.tags[t.tag]
+        if tag.kind != .Wall || tag.room != "living" { continue }
+        let pattern = tm.palette.shades[t.mat.to_u64()].pattern
+        if tag.side == "N" {
+            mut_n += 1
+            if pattern == "wallpaper" { mut_wallpaper_n = true } else { assert false }
+        } else if tag.side == "S" {
+            mut_s += 1
+            assert pattern != "wallpaper"
+        } else if tag.side == "E" {
+            mut_e += 1
+            assert pattern != "wallpaper"
+        } else if tag.side == "W" {
+            mut_w += 1
+            assert pattern != "wallpaper"
+        }
+    }
+    assert mut_n > 0 && mut_s > 0 && mut_e > 0 && mut_w > 0
+    assert mut_wallpaper_n
+}
+
+test "structure beams are included and tagged in the mesh" {
+    let h = p_house()?
+    let st = Structure {}
+    st.beams.push(Beam { id: "b1", level: "house", a: [1.0, 4.25], b: [5.0, 4.25], section: "RC 300x400" })
+    h.structure = .Some(st)
+    let c = compile(h)
+    let tm = tagged_mesh(c, Scene {})
+    let beam_tag: Option<u32> = .None
+    for i in 1..tm.tags.len() {
+        let tag = tm.tags[i]
+        if tag.kind == .Beam && tag.id == "b1" && tag.level == "house" { beam_tag = .Some(i.to_u32()) }
+    }
+    let .Some(bt) = beam_tag else { assert false; return }
+    let n: u64 = 0
+    for t in tm.tris { if t.tag == bt { n += 1 } }
+    assert n > 0
+}
+
+test "3D raycast picking hits walls, windows, doors, furniture, floor, ceiling and roof" {
+    let c = compile(p_house()?)
+    let tm = tagged_mesh(c, Scene {})
+    let idx = PickIndex.new(tm)
+
+    // Interior wall face: living room south wall.
+    let .Some(wall) = pick_center(idx, c, v3(0.8, 2.0, 1.8), v3(0.8, 0.3, 1.8)) else { assert false; return }
+    assert wall.tag.kind == .Wall && wall.tag.id == "living:S" && wall.tag.room == "living" && wall.tag.side == "S"
+    assert wall.tag.level == "house"
+    assert (wall.point.x - 0.8).abs() < 0.02 && (wall.point.y - 0.3).abs() < 0.02 && (wall.point.z - 1.8).abs() < 0.02
+    assert (wall.height_above_floor - 1.7).abs() < 0.02
+    assert wall.normal.y > 0.9
+
+    // Window glass.
+    let .Some(win) = pick_center(idx, c, v3(1.8, 6.0, 1.7), v3(1.8, 8.35, 1.7)) else { assert false; return }
+    assert win.tag.kind == .Opening && win.tag.id == "w-kitchen" && win.tag.room == "living"
+    assert (win.point.x - 1.8).abs() < 0.02 && (win.point.y - 8.33).abs() < 0.04 && (win.point.z - 1.7).abs() < 0.02
+    assert (win.height_above_floor - 1.6).abs() < 0.03
+
+    // Open interior door leaf.
+    let .Some(door) = pick_center(idx, c, v3(7.0, 3.05, 1.5), v3(9.06, 3.05, 1.5)) else { assert false; return }
+    assert door.tag.kind == .Door && door.tag.id == "d-bed1" && door.tag.room == "bed1"
+    assert (door.point.x - 9.06).abs() < 0.02 && (door.point.y - 3.05).abs() < 0.02 && (door.point.z - 1.5).abs() < 0.02
+    assert (door.height_above_floor - 1.4).abs() < 0.02
+
+    // Sofa side.
+    let .Some(sofa) = pick_center(idx, c, v3(3.0, 2.0, 0.5), v3(1.22, 2.0, 0.5)) else { assert false; return }
+    assert sofa.tag.kind == .Furniture && sofa.tag.id == "sofa" && sofa.tag.room == "living"
+    assert (sofa.point.x - 1.22).abs() < 0.02 && (sofa.point.z - 0.5).abs() < 0.02
+    assert (sofa.height_above_floor - 0.4).abs() < 0.02
+
+    // Floor.
+    let .Some(fl) = pick_center(idx, c, v3(3.0, 4.0, 1.6), v3(3.0, 4.0, 0.1)) else { assert false; return }
+    assert fl.tag.kind == .Floor && fl.tag.room == "living" && fl.tag.id == "living"
+    assert (fl.point.z - 0.1).abs() < 0.02
+    assert fl.height_above_floor.abs() < 0.02
+
+    // Sloped ceiling under the roof.
+    let .Some(ce) = pick_center(idx, c, v3(3.0, 4.0, 1.6), v3(3.0, 4.0, 3.45)) else { assert false; return }
+    assert ce.tag.kind == .Ceiling && ce.tag.room == "living"
+    assert (ce.point.z - 3.446).abs() < 0.03
+    assert (ce.height_above_floor - (ce.point.z - 0.1)).abs() < 0.01
+
+    // Pitched roof top from outside.
+    let .Some(roof) = pick_center(idx, c, v3(4.0, 2.0, 8.0), v3(4.0, 2.0, 3.0)) else { assert false; return }
+    assert roof.tag.kind == .Roof && roof.tag.id == "south" && roof.tag.room == "exterior"
+    assert (roof.point.z - 3.31).abs() < 0.03
+    assert roof.normal.z > 0.9
+}
+
+test "3D raycast picking hits a structure beam" {
+    let h = p_house()?
+    let st = Structure {}
+    st.beams.push(Beam { id: "b1", level: "house", a: [1.0, 4.25], b: [5.0, 4.25], section: "RC 300x400" })
+    h.structure = .Some(st)
+    let c = compile(h)
+    let idx = PickIndex.new(tagged_mesh(c, Scene {}))
+    let .Some(hit) = pick_center(idx, c, v3(3.0, 2.5, 2.6), v3(3.0, 4.1, 2.6)) else { assert false; return }
+    assert hit.tag.kind == .Beam && hit.tag.id == "b1" && hit.tag.level == "house"
+    assert (hit.point.x - 3.0).abs() < 0.02 && (hit.point.y - 4.1).abs() < 0.02 && (hit.point.z - 2.6).abs() < 0.02
+    assert (hit.height_above_floor - 2.5).abs() < 0.02
+}
+
+test "fast walk render, target outline, pins and multi-frame timing" {
+    let c = compile(p_house()?)
+    let tm = tagged_mesh(c, Scene {})
+    let hi: u32 = 0
+    for i in 1..tm.tags.len() {
+        let tag = tm.tags[i]
+        if tag.kind == .Wall && tag.room == "living" && tag.side == "N" { hi = i.to_u32() }
+    }
+    assert hi > 0
+    let stage = Stage.from_tagged(tm)
+    let cam = WalkCamera { eye: v3(0.8, 4.0, 1.6), yaw: 0.0, pitch: 0.0 }
+    let t0 = std.perf.now_ns()
+    let frames: u64 = 4
+    let img1 = stage.paint_walk(cam, 640, 400, hi)
+    let t1 = std.perf.now_ns()
+    for f in 1..frames { let i = stage.paint_walk(cam, 640, 400, hi) }
+    let t2 = std.perf.now_ns()
+    assert img1.w == 640 && img1.h == 400 && img1.pixels.len() == 640u64 * 400 * 4
+    let distinct: Set<u64> = Set.new()
+    let outline: u64 = 0
+    for k in 0..(img1.pixels.len() / 4) {
+        let r = img1.pixels[k * 4]
+        let g = img1.pixels[k * 4 + 1]
+        let b = img1.pixels[k * 4 + 2]
+        let _ = distinct.insert(r.to_u64() * 65536 + g.to_u64() * 256 + b.to_u64())
+        if r == 255 && g == 205 && b == 32 { outline += 1 }
+    }
+    assert distinct.len() > 30
+    assert outline > 10
+    let img2 = stage.paint_walk(cam, 640, 400, hi)
+    let before = img2.pixels.clone()
+    annotate_pins(mut img2, cam, [PinMarker { point: v3(0.8, 8.2, 1.6), label: "wall" }, PinMarker { point: v3(0.8, 4.0, 0.1), label: "floor" }])
+    let pinned: u64 = 0
+    let changed: u64 = 0
+    for k in 0..(img2.pixels.len() / 4) {
+        let r = img2.pixels[k * 4]
+        let g = img2.pixels[k * 4 + 1]
+        let b = img2.pixels[k * 4 + 2]
+        if r == 255 && g == 220 && b == 40 { pinned += 1 }
+        if img2.pixels[k * 4] != before[k * 4] || img2.pixels[k * 4 + 1] != before[k * 4 + 1] || img2.pixels[k * 4 + 2] != before[k * 4 + 2] { changed += 1 }
+    }
+    assert pinned > 20 && changed > 50
+    let ms = (t2 - t1).to_f64() / 1000.0 / (frames - 1).to_f64()
+    dbg(ms)
+    assert t1 > t0 && t2 > t1
+}
+
+test "GLB export uses the dynamic palette, custom materials and opacity" {
+    let c = compile(p_small_house(true)?)
+    let tm = tagged_mesh(c, Scene {})
+    let out = glb(tm)
+    assert out.len() > 40
+    assert out[0] == 'g' && out[1] == 'l' && out[2] == 'T' && out[3] == 'F'
+    let version = out[4].to_u64() + out[5].to_u64() * 256 + out[6].to_u64() * 65536 + out[7].to_u64() * 16777216
+    assert version == 2
+    let total = out[8].to_u64() + out[9].to_u64() * 256 + out[10].to_u64() * 65536 + out[11].to_u64() * 16777216
+    assert total == out.len()
+    let jlen = out[12].to_u64() + out[13].to_u64() * 256 + out[14].to_u64() * 65536 + out[15].to_u64() * 16777216
+    assert out[16] == 'J' && out[17] == 'S' && out[18] == 'O' && out[19] == 'N'
+    let js = std.text.from_utf8(out.slice(20, 20 + jlen)) ?? ""
+    assert js.contains("baseColorFactor")
+    assert js.contains("roughnessFactor")
+    assert js.contains("0.42")
+    assert js.contains("alphaMode") && js.contains("BLEND")
+    let bin_at = 20 + jlen
+    assert out[bin_at + 4] == 'B' && out[bin_at + 5] == 'I' && out[bin_at + 6] == 'N' && out[bin_at + 7] == 0
+}
+
+test "dynamic door mesh opens at arbitrary ratios" {
+    let c = compile(p_house()?)
+    let pal = Palette.default()
+    let tags: Vec<SurfaceTag> = [SurfaceTag { kind: .None, level: "", id: "", room: "", side: "", name: "none" }]
+    let tris = door_mesh(c, Scene { terrain: false }, [("d-bed1", 0.5)], mut pal, mut tags)
+    assert tris.len() > 0
+    let found: bool = false
+    for t in tris {
+        if t.tag.to_u64() < tags.len() {
+            let tag = tags[t.tag]
+            if tag.kind == .Door && tag.id == "d-bed1" { found = true }
+        }
+    }
+    assert found
+}
+
+test "parallel walk shading matches sequential frames" {
+    let c = compile(p_house()?)
+    let tm = tagged_mesh(c, Scene {})
+    let hi: u32 = 0
+    for i in 1..tm.tags.len() {
+        let tag = tm.tags[i]
+        if tag.kind == .Wall && tag.room == "living" && tag.side == "N" { hi = i.to_u32() }
+    }
+    let stage = Stage.from_tagged(tm)
+    let cam = WalkCamera { eye: v3(0.8, 4.0, 1.6), yaw: 0.0, pitch: 0.0 }
+    let a = stage.paint_walk(cam, 320, 200, hi)
+    let b = provide { std.tasks.PoolTasks } { stage.paint_walk_par(cam, 320, 200, hi) }
+    assert a.w == b.w && a.h == b.h && a.pixels.len() == b.pixels.len()
+    let same: bool = true
+    for i in 0..a.pixels.len() { if a.pixels[i] != b.pixels[i] { same = false; break } }
+    assert same
+}
