@@ -4,7 +4,27 @@ House design engine for agents, written in [Blood](https://github.com/anomalyco/
 
 The name is literal: a brick made with Blood.
 
-![A house designed by an agent using only these tools](samples/agent-exterior.png)
+![The desktop app with a house designed by an agent](samples/app.png)
+
+It can be used as a desktop app for Linux and Windows, from any agent through MCP, or from the command line.
+
+## Desktop app
+
+- **Exterior** and **cutaway** in 3D, an editable **plan**, and the house on its **plot**.
+- In the plan, drag furniture, doors and windows, or the edges of a selected room to move its walls. Everything can be undone.
+- The price, the areas and the problems are updated with each change.
+- Write or say what you want to change. An agent (Claude Code, installed separately) works on a copy with Bloodbrick's tools only, and you keep the result or undo it.
+- Speech is turned into text on your computer with Whisper. What it heard waits in the box until you send it.
+
+Everything works without internet except the agent and the one-time download of the voice model. The agent receives the open house and your request.
+
+Each change on GitHub builds the app for both systems: Actions, last run of `app`, Artifacts. To build it on Linux with Podman:
+
+```sh
+scripts/linux/run.sh scripts/linux/test.sh       # tests of the engine and the app
+scripts/linux/run.sh scripts/linux/package.sh    # build/bloodbrick-linux.tar.gz
+scripts/linux/run.sh scripts/linux/shot.sh house.json "--show plan=plan"   # screenshot in build/plan.png
+```
 
 ## Using it from an agent
 
@@ -65,4 +85,6 @@ It has no rules for cinemas, hot tubs, privacy from neighbors, cars, trees or ga
 
 ## Code
 
-`rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
+`rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `stretch` moving walls · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
+
+The desktop app is in `app/`: `state` what each action does · `view` how it looks · `picture` the house image · `agent` and `voice` · `run` other programs · `files` · `main` window loop
