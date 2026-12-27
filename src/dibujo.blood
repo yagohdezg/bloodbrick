@@ -14,7 +14,7 @@ pub fn Lienzo.new(w: u64, h: u64, c: V3) -> Lienzo {
 }
 
 @inline
-priv fn Lienzo.pon(mut l: Lienzo, x: u64, y: u64, c: V3, a: f64) {
+fn Lienzo.pon(mut l: Lienzo, x: u64, y: u64, c: V3, a: f64) {
     let i = (y * l.w + x) * 3
     l.px[i] = (l.px[i].to_f64() * (1.0 - a) + c.x * a).to_f32()
     l.px[i + 1] = (l.px[i + 1].to_f64() * (1.0 - a) + c.y * a).to_f32()
@@ -64,12 +64,12 @@ priv fn Lienzo.marco(mut l: Lienzo, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, 
 /// Pasa de metros a píxeles, con el norte arriba.
 @derive(Copy)
 struct Escala { x: f64, y: f64, k: f64 }
-priv fn Escala.px(e: Escala, x: f64) -> f64 { (x - e.x) * e.k }
-priv fn Escala.py(e: Escala, y: f64) -> f64 { (e.y - y) * e.k }
+fn Escala.px(e: Escala, x: f64) -> f64 { (x - e.x) * e.k }
+fn Escala.py(e: Escala, y: f64) -> f64 { (e.y - y) * e.k }
 
-priv const TINTA: V3 = V3 { x: 44.0, y: 47.0, z: 54.0 }
-priv const SUAVE: V3 = V3 { x: 128.0, y: 132.0, z: 140.0 }
-priv const ROJO: V3 = V3 { x: 206.0, y: 44.0, z: 38.0 }
+const TINTA: V3 = V3 { x: 44.0, y: 47.0, z: 54.0 }
+const SUAVE: V3 = V3 { x: 128.0, y: 132.0, z: 140.0 }
+const ROJO: V3 = V3 { x: 206.0, y: 44.0, z: 38.0 }
 
 priv fn color_uso(uso: str) -> V3 {
     match uso {
@@ -89,6 +89,7 @@ pub fn plano(c: Compilada, k: u64, hallazgos: [Hallazgo], ids: bool, ancho: u64)
     let g = rect(TECHO, TECHO, -TECHO, -TECHO)
     for r in n.huellas { g = rect(g.x0.min(r.x0), g.y0.min(r.y0), g.x1.max(r.x1), g.y1.max(r.y1)) }
     for h in hallazgos { if h.nivel == n.n.id && h.en.len() == 2 { g = rect(g.x0.min(h.en[0]), g.y0.min(h.en[1]), g.x1.max(h.en[0]), g.y1.max(h.en[1])) } }
+    for t in c.casa.terrazas { if a_mano(n.n, t.z) { g = rect(g.x0.min(t.r.x0), g.y0.min(t.r.y0), g.x1.max(t.r.x1), g.y1.max(t.r.y1)) } }
     g = g.crece(1.3)
     let ss: u64 = 2
     let w = ancho * ss
@@ -101,6 +102,12 @@ pub fn plano(c: Compilada, k: u64, hallazgos: [Hallazgo], ids: bool, ancho: u64)
     let u = w.to_f64() / 1200.0
 
     reglas(mut l, e, g, w.to_f64(), h2.to_f64(), u)
+    for t in c.casa.terrazas {
+        if !a_mano(n.n, t.z) { continue }
+        l.rellena(e.px(t.r.x0), e.py(t.r.y1), e.px(t.r.x1), e.py(t.r.y0), v3(238.0, 234.0, 226.0), 1.0)
+        l.marco(e.px(t.r.x0), e.py(t.r.y1), e.px(t.r.x1), e.py(t.r.y0), u * 1.2, v3(190.0, 180.0, 164.0))
+        if ids && ancho_texto(t.id, u) < t.r.ancho() * esc { rotulo(mut l, e.px(t.r.cx()), e.py(t.r.cy()), u, "${t.id} ${dec(t.z)}", v3(130.0, 112.0, 84.0)) }
+    }
     for q in n.n.estancias {
         for r in q.r.rs {
             l.rellena(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), color_uso(q.uso), 1.0)
@@ -110,7 +117,7 @@ pub fn plano(c: Compilada, k: u64, hallazgos: [Hallazgo], ids: bool, ancho: u64)
             }
         }
     }
-    for s in c.casa.escaleras { if s.de == n.n.id || s.a == n.n.id { peldanos(mut l, e, s, u) } }
+    for s in c.casa.escaleras { if s.de == n.n.id || s.a == n.n.id { peldanos(mut l, e, s, s.a == n.n.id, u) } }
     for m in n.n.muebles { mueble_plano(mut l, e, m, u) }
     for q in n.celdas {
         if q.clase is .Muro && q.solidos.len() > 0 {
@@ -119,7 +126,21 @@ pub fn plano(c: Compilada, k: u64, hallazgos: [Hallazgo], ids: bool, ancho: u64)
             l.rellena(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), if entero { TINTA } else { v3(255.0, 255.0, 255.0) }, 1.0)
         }
     }
-    for q in n.huecos { hueco_plano(mut l, e, q, u) }
+    for q in n.huecos { hueco_plano(mut l, e, q, a_la_calle(n.n, q), u) }
+    for r in barandillas(c, k) { l.rellena(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), v3(150.0, 92.0, 40.0), 1.0) }
+    for o in c.casa.obstaculos {
+        if o.z0 > n.n.z + 1.2 || o.z1 < n.n.z + 0.3 { continue }
+        l.rellena(e.px(o.r.x0), e.py(o.r.y1), e.px(o.r.x1), e.py(o.r.y0), SUAVE, 1.0)
+        if ids { rotulo(mut l, e.px(o.r.cx()), e.py(o.r.y0) + u * 8.0, u, o.id, SUAVE) }
+    }
+    // Aleros, a trazos.
+    for f in n.n.faldones {
+        if f.oculto { continue }
+        trazos(mut l, e.px(f.r.x0), e.py(f.r.y0), e.px(f.r.x1), e.py(f.r.y0), u)
+        trazos(mut l, e.px(f.r.x0), e.py(f.r.y1), e.px(f.r.x1), e.py(f.r.y1), u)
+        trazos(mut l, e.px(f.r.x0), e.py(f.r.y0), e.px(f.r.x0), e.py(f.r.y1), u)
+        trazos(mut l, e.px(f.r.x1), e.py(f.r.y0), e.px(f.r.x1), e.py(f.r.y1), u)
+    }
     if ids {
         for q in n.huecos { rotulo(mut l, e.px(q.r.cx()), e.py(q.r.cy()), u * 1.0, q.id, v3(20.0, 92.0, 140.0)) }
         for m in n.n.muebles {
@@ -131,15 +152,16 @@ pub fn plano(c: Compilada, k: u64, hallazgos: [Hallazgo], ids: bool, ancho: u64)
     for i in 0..n.n.estancias.len() {
         let q = n.n.estancias[i]
         if q.vacio { continue }
-        let r = q.r.rs[0]
-        for z in q.r.rs { if z.area() > r.area() { r = z } }
         let a = nombre(q)
         let b = if ids { "${q.id} - ${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" } else { "${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" }
+        let r = q.r.rs[0]
+        for z in q.r.rs { if z.area() > r.area() { r = z } }
         let hueco = r.ancho() * esc * 0.94
-        let p1 = (hueco / ancho_texto(a, 1.0)).min(u * 2.6).max(u * 1.1)
-        let p2 = (hueco / ancho_texto(b, 1.0)).min(u * 1.6).max(u * 1.0)
-        let x = e.px(r.cx())
-        let y = e.py(r.cy())
+        let p1 = (hueco / ancho_texto(a, 1.0)).min(u * 1.9).max(u * 1.1)
+        let p2 = (hueco / ancho_texto(b, 1.0)).min(u * 1.3).max(u * 1.0)
+        let sitio = sitio_libre(n, q, ancho_texto(a, p1).max(ancho_texto(b, p2)) / esc, (p1 * 10.0 + p2 * 11.0) / esc)
+        let x = e.px(sitio.0)
+        let y = e.py(sitio.1)
         rotulo(mut l, x, y - p1 * 5.0, p1, a, TINTA)
         rotulo(mut l, x, y + p2 * 6.0, p2, b, v3(90.0, 94.0, 102.0))
     }
@@ -156,14 +178,61 @@ pub fn plano(c: Compilada, k: u64, hallazgos: [Hallazgo], ids: bool, ancho: u64)
     encoger(l, ss)
 }
 
-priv fn rotulo(mut l: Lienzo, x: f64, y: f64, p: f64, s: str, c: V3) {
+/// Una cota que se pisa desde el nivel sin cambiar de planta.
+priv fn a_mano(n: Nivel, z: f64) -> bool { !n.enterrado && (z - n.z).abs() < 1.3 }
+
+/// Dónde cabe el nombre de una estancia tapando lo menos posible muebles, puertas y escaleras.
+priv fn sitio_libre(n: NivelC, q: Estancia, w: f64, h: f64) -> (f64, f64) {
+    let tapa: Vec<Rect> = []
+    for m in n.n.muebles { if catalogo(m.t) is .Some(f) && !f.suelto { tapa.push(m.r()) } }
+    for x in n.huecos {
+        if barrido(x) is .Some(g) {
+            let ax = g.cx + g.hx * g.radio + g.ax * g.radio
+            let ay = g.cy + g.hy * g.radio + g.ay * g.radio
+            tapa.push(rect(g.cx.min(ax), g.cy.min(ay), g.cx.max(ax), g.cy.max(ay)))
+        }
+    }
+    let mejor = TECHO
+    let sale = (q.r.rs[0].cx(), q.r.rs[0].cy())
+    for r in q.r.rs {
+        for i in 0..=14 {
+            for j in 0..=14 {
+                let x = r.x0 + r.ancho() * i.to_f64() / 14.0
+                let y = r.y0 + r.fondo() * j.to_f64() / 14.0
+                let caja = rect(x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
+                // Salirse de la estancia molesta más que tapar un mueble.
+                let coste = 0.02 * ((x - r.cx()).abs() + (y - r.cy()).abs())
+                for f in restar([caja], q.r.rs) { coste += f.area() * 3.0 }
+                for t in tapa { coste += caja.solape(t) }
+                if coste < mejor {
+                    mejor = coste
+                    sale = (x, y)
+                }
+            }
+        }
+    }
+    sale
+}
+
+priv fn trazos(mut l: Lienzo, x0: f64, y0: f64, x1: f64, y1: f64, u: f64) {
+    let largo = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()
+    let t: f64 = 0.0
+    while t < largo {
+        let a = t / largo
+        let b = ((t + u * 10.0) / largo).min(1.0)
+        l.linea(x0 + (x1 - x0) * a, y0 + (y1 - y0) * a, x0 + (x1 - x0) * b, y0 + (y1 - y0) * b, u * 1.2, v3(190.0, 120.0, 96.0))
+        t += u * 18.0
+    }
+}
+
+fn rotulo(mut l: Lienzo, x: f64, y: f64, p: f64, s: str, c: V3) {
     let w = ancho_texto(s, p)
     l.rellena(x - w / 2.0 - p * 1.5, y - p * 5.0, x + w / 2.0 + p * 1.5, y + p * 5.0, v3(255.0, 255.0, 255.0), 0.72)
     l.texto(x - w / 2.0, y - p * 3.5, p, s, c)
 }
 
 /// Reglas con las coordenadas de la casa cada metro, para poder leer posiciones en la imagen.
-priv fn reglas(mut l: Lienzo, e: Escala, g: Rect, w: f64, h: f64, u: f64) {
+fn reglas(mut l: Lienzo, e: Escala, g: Rect, w: f64, h: f64, u: f64) {
     let gris = v3(232.0, 234.0, 238.0)
     let m = (e.x).ceil()
     while e.px(m) < w {
@@ -188,8 +257,10 @@ priv fn reglas(mut l: Lienzo, e: Escala, g: Rect, w: f64, h: f64, u: f64) {
     l.texto(x - u * 5.0, u * 4.0, u * 2.0, "N", TINTA)
 }
 
-priv fn peldanos(mut l: Lienzo, e: Escala, s: Escalera, u: f64) {
-    for t in s.tramos {
+priv fn peldanos(mut l: Lienzo, e: Escala, s: Escalera, desde_arriba: bool, u: f64) {
+    let puesto = false
+    for k in 0..s.tramos.len() {
+        let t = s.tramos[if desde_arriba { s.tramos.len() - 1 - k } else { k }]
         let r = t.r
         l.marco(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), u * 1.2, SUAVE)
         if t.rellano { continue }
@@ -203,14 +274,17 @@ priv fn peldanos(mut l: Lienzo, e: Escala, s: Escalera, u: f64) {
                 l.linea(e.px(r.x0), y, e.px(r.x1), y, u, SUAVE)
             }
         }
-        // Flecha en el sentido de subida.
-        let dx: f64 = match t.sube { "+x" => 1.0, "-x" => -1.0, _ => 0.0 }
-        let dy: f64 = match t.sube { "+y" => 1.0, "-y" => -1.0, _ => 0.0 }
+        // Flecha en el sentido en que se anda desde este piso.
+        let s0: f64 = if desde_arriba { -1.0 } else { 1.0 }
+        let dx: f64 = match t.sube { "+x" => s0, "-x" => -s0, _ => 0.0 }
+        let dy: f64 = match t.sube { "+y" => s0, "-y" => -s0, _ => 0.0 }
         let ax = e.px(r.cx() + dx * r.ancho() * 0.42)
         let ay = e.py(r.cy() + dy * r.fondo() * 0.42)
         l.linea(e.px(r.cx() - dx * r.ancho() * 0.42), e.py(r.cy() - dy * r.fondo() * 0.42), ax, ay, u * 1.8, TINTA)
         l.linea(ax, ay, ax - (dx * 9.0 + dy * 5.0) * u, ay + (dy * 9.0 - dx * 5.0) * u, u * 1.8, TINTA)
         l.linea(ax, ay, ax - (dx * 9.0 - dy * 5.0) * u, ay + (dy * 9.0 + dx * 5.0) * u, u * 1.8, TINTA)
+        if !puesto { rotulo(mut l, e.px(r.cx() - dx * r.ancho() * 0.3), e.py(r.cy() - dy * r.fondo() * 0.3), u * 1.3, if desde_arriba { "BAJA" } else { "SUBE" }, TINTA) }
+        puesto = true
     }
 }
 
@@ -233,9 +307,9 @@ priv fn mueble_plano(mut l: Lienzo, e: Escala, m: Mueble, u: f64) {
     }
 }
 
-priv fn hueco_plano(mut l: Lienzo, e: Escala, h: HuecoC, u: f64) {
+priv fn hueco_plano(mut l: Lienzo, e: Escala, h: HuecoC, aire: bool, u: f64) {
     let r = h.r
-    if h.tipo == "ventana" || h.tipo == "balconera" {
+    if h.tipo == "ventana" || h.tipo == "balconera" || (h.tipo == "corredera" && aire) {
         let azul = v3(64.0, 134.0, 178.0)
         l.rellena(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), v3(222.0, 238.0, 247.0), 1.0)
         l.marco(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), u * 1.4, azul)
@@ -259,7 +333,7 @@ priv fn hueco_plano(mut l: Lienzo, e: Escala, h: HuecoC, u: f64) {
     l.linea(e.px(g.cx), e.py(g.cy), e.px(px), e.py(py), u * 2.6, v3(140.0, 100.0, 66.0))
 }
 
-priv fn encoger(l: Lienzo, ss: u64) -> image.Image {
+fn encoger(l: Lienzo, ss: u64) -> image.Image {
     let w = l.w / ss
     let h = l.h / ss
     let px: Vec<u8> = Vec.filled(w * h * 4, 255)

@@ -104,6 +104,11 @@ pub fn comprobar(c: Compilada, m: Medidas) -> Informe {
         }
     }
     revisar_paso_por_dormitorio(c, mut v)
+    for q in caidas(c) {
+        let h = fallo("caida", q.nivel, [q.id.clone()], "Desde ${q.id} hay una caída de ${dec(q.alto)} m sin proteger.", "Pon una barandilla o un murete con un `obstaculo` de 1 m de alto en ese borde, o escalones, o sube el terreno con una `plataforma`.")
+        h.nivel_gravedad = "aviso"
+        apunta(mut v, con_punto(con_medida(move h, q.alto, 0.55), q.x, q.y))
+    }
     Informe { hallazgos: v, recorrido, cuentas, alero, pisadas: pisadas.len() }
 }
 
@@ -248,12 +253,8 @@ priv fn revisar_estancias(k: NivelC, mut v: Vec<Hallazgo>) {
         if e.uso == "paso" && ancho < 0.9 - EPS { apunta(mut v, con_medida(fallo("paso_estrecho", n.id, [e.id.clone()], "${nombre(e)} tiene ${dec(ancho)} m de ancho.", "Ensánchalo hasta 0.90 m."), ancho, 0.9)) }
         if duerme && ancho < 2.0 - EPS { apunta(mut v, con_medida(fallo("dormitorio_estrecho", n.id, [e.id.clone()], "${nombre(e)} solo tiene ${dec(ancho)} m en su lado corto.", "Dale al menos 2 m."), ancho, 2.0)) }
         if duerme || e.uso == "dia" || e.uso == "despacho" {
-            let luz = 0.0
-            for h in k.huecos {
-                let suyo = (h.lado0 == e.id && h.lado1 == "exterior") || (h.lado1 == e.id && h.lado0 == "exterior")
-                if suyo && (h.tipo == "ventana" || h.tipo == "balconera") { luz += h.ancho * h.alto }
-            }
-            if luz < k.m2[i] * 0.1 { apunta(mut v, con_medida(fallo("poca_luz", n.id, [e.id.clone()], "${nombre(e)} tiene ${dec(luz)} m² de ventana para ${dec(k.m2[i])} m² de suelo.", "Pon ventanas al exterior que sumen el 10 % del suelo."), luz, cm(k.m2[i] * 0.1))) }
+            let luz = cristal(k, e.id)
+            if luz < k.m2[i] * 0.1 { apunta(mut v, con_medida(fallo("poca_luz", n.id, [e.id.clone()], "${nombre(e)} tiene ${dec(luz)} m² de ventana para ${dec(k.m2[i])} m² de suelo.", "Pon ventanas, balconeras o correderas al exterior o a un porche que sumen el 10 % del suelo."), luz, cm(k.m2[i] * 0.1))) }
         }
     }
 }
@@ -311,6 +312,19 @@ priv fn golpea(g: Barrido, r: Rect) -> bool {
     false
 }
 
+/// Dice cuánto falta y el movimiento más corto que lo arregla.
+priv fn tapa_puerta(n: Nivel, m: Mueble, r: Rect, h: HuecoC, z: Rect) -> Hallazgo {
+    let ms: [(f64, str); 4] = [(z.x1 - r.x0, "dx"), (r.x1 - z.x0, "dx -"), (z.y1 - r.y0, "dy"), (r.y1 - z.y0, "dy -")]
+    // Alejarse del muro por el lado en el que está el mueble, o apartarse a lo largo de él.
+    let lejos: u64 = if h.horizontal { if r.cy() > h.r.cy() { 2 } else { 3 } } else { if r.cx() > h.r.cx() { 0 } else { 1 } }
+    let mejor = lejos
+    let lados: [u64; 2] = if h.horizontal { [0, 1] } else { [2, 3] }
+    for i in lados { if ms[i].0 < ms[mejor].0 { mejor = i } }
+    let hacia: [str; 4] = ["este", "oeste", "norte", "sur"]
+    let libre = (0.55 - ms[lejos].0).max(0.0)
+    con_punto(con_medida(fallo("tapa_puerta", n.id, [m.id.clone(), h.id.clone()], "${m.id} tapa el paso de ${h.id}: delante solo quedan ${dec(libre)} m.", "Mueve ${m.id} ${dec(ms[mejor].0)} m hacia el ${hacia[mejor]}, o cambia la puerta de sitio."), libre, 0.55), h.ex, h.ey)
+}
+
 priv fn revisar_muebles(k: NivelC, mut v: Vec<Hallazgo>) {
     let n = k.n
     for i in 0..n.muebles.len() {
@@ -334,7 +348,7 @@ priv fn revisar_muebles(k: NivelC, mut v: Vec<Hallazgo>) {
         for h in k.huecos {
             if !es_paso(h.tipo) { continue }
             let z = if h.horizontal { rect(h.r.x0, h.r.y0 - 0.55, h.r.x1, h.r.y1 + 0.55) } else { rect(h.r.x0 - 0.55, h.r.y0, h.r.x1 + 0.55, h.r.y1) }
-            if h.tipo != "balconera" && h.tipo != "garaje" && !h.amplio && z.solape(r) > 0.002 { apunta(mut v, con_punto(fallo("tapa_puerta", n.id, [m.id.clone(), h.id.clone()], "${m.id} tapa el paso de ${h.id}.", "Deja 55 cm libres delante de la puerta."), h.ex, h.ey)) }
+            if h.tipo != "balconera" && h.tipo != "garaje" && !h.amplio && z.solape(r) > 0.002 { apunta(mut v, tapa_puerta(n, m, r, h, z)) }
             if barrido(h) is .Some(g) && golpea(g, r) { apunta(mut v, con_punto(fallo("puerta_golpea", n.id, [h.id.clone(), m.id.clone()], "La puerta ${h.id} golpea ${m.id} al abrirse.", "Aparta el mueble o cambia `abre` o `bis` de la puerta."), g.cx, g.cy)) }
         }
     }
@@ -407,6 +421,8 @@ priv fn revisar_paso_por_dormitorio(c: Compilada, mut v: Vec<Hallazgo>) {
         for e in n.n.estancias {
             nodos.push("${n.n.id}/${e.id}")
             corta.push(e.uso == "doble" || e.uso == "individual" || e.uso == "bano" || e.uso == "despacho")
+            // Un porche está abierto a la calle.
+            if e.uso == "porche" { aristas.push(("exterior", "${n.n.id}/${e.id}")) }
         }
         for h in n.huecos {
             if !es_paso(h.tipo) || h.tipo == "balconera" || h.tipo == "garaje" || h.interior { continue }
@@ -447,6 +463,18 @@ priv fn revisar_paso_por_dormitorio(c: Compilada, mut v: Vec<Hallazgo>) {
             }
         }
     }
+    let entra = false
+    let j: u64 = 1
+    for n in c.niveles {
+        for e in n.n.estancias {
+            if libre[j] && e.uso != "porche" { entra = true }
+            j += 1
+        }
+    }
+    if !entra {
+        apunta(mut v, fallo("sin_entrada", "", [], "Ninguna puerta une la calle con la casa.", "Pon un hueco `entrada` en un muro que dé al exterior o a una estancia de uso `porche`. Las balconeras y el garaje no cuentan como entrada."))
+        return
+    }
     let i: u64 = 1
     let banos: u64 = 0
     let comunes: u64 = 0
@@ -456,7 +484,7 @@ priv fn revisar_paso_por_dormitorio(c: Compilada, mut v: Vec<Hallazgo>) {
                 banos += 1
                 if libre[i] { comunes += 1 }
             }
-            if !e.vacio && !libre[i] && !e.propio { apunta(mut v, fallo("solo_por_dormitorio", n.n.id, [e.id.clone()], "A ${nombre(e)} solo se llega cruzando un dormitorio, un baño o un despacho, o no tiene entrada.", "Dale una puerta a un pasillo, o marca `propio` si es el baño de ese dormitorio.")) }
+            if !e.vacio && !libre[i] && !e.propio { apunta(mut v, fallo("solo_por_dormitorio", n.n.id, [e.id.clone()], "A ${nombre(e)} solo se llega cruzando un dormitorio, un baño o un despacho.", "Dale una puerta a un pasillo, o marca `propio` si es el baño de ese dormitorio.")) }
             i += 1
         }
     }

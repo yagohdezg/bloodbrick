@@ -112,12 +112,13 @@ priv fn suelo_de(uso: str) -> Material {
     }
 }
 
-/// Hay otro nivel justo encima: su forjado hace de tejado.
-priv fn tapado(c: Compilada, k: u64, x: f64, y: f64, top: f64) -> bool {
+/// Lo que cubren los niveles que apoyan justo encima: su forjado hace de tejado.
+priv fn tapas(c: Compilada, k: u64, top: f64) -> Vec<Rect> {
+    let v: Vec<Rect> = []
     for i in 0..c.niveles.len() {
-        if i != k && (c.niveles[i].n.z - top).abs() < 0.8 && en_alguno(c.niveles[i].huellas, x, y) { return true }
+        if i != k && (c.niveles[i].n.z - top).abs() < 0.8 { for r in c.niveles[i].huellas { v.push(r) } }
     }
-    false
+    v
 }
 
 /// Debajo hay otro nivel de la casa.
@@ -141,7 +142,11 @@ priv fn nivel_3d(mut d: Dibujo, c: Compilada, k: u64, e: Escena) {
             .Dentro(i) => if n.n.estancias[i].vacio { Option<Material>.None } else { Option<Material>.Some(suelo_de(n.n.estancias[i].uso)) },
             _ => Option<Material>.Some(.Piedra),
         }
-        if m is .Some(mat) { caja(mut d.t, r, z - 0.3, z, mat) }
+        if m is .Some(mat) {
+            caja(mut d.t, r, z - 0.3, z, mat)
+            // El forjado visto desde el piso de abajo es un techo.
+            if sobre_otro(c, k, cx, cy) { cara(mut d.t, v3(r.x0, r.y1, z - 0.304), v3(r.x1, r.y1, z - 0.304), v3(r.x1, r.y0, z - 0.304), v3(r.x0, r.y0, z - 0.304), .Techo) }
+        }
         let esq: [f64; 4] = [techo(n.n, r.x0, r.y0, cx, cy), techo(n.n, r.x1, r.y0, cx, cy), techo(n.n, r.x1, r.y1, cx, cy), techo(n.n, r.x0, r.y1, cx, cy)]
         // Zócalo: donde el terreno cae por debajo del suelo, el muro baja hasta la tierra.
         if q.clase is .Muro && !n.n.vuela && da_fuera(n, r) {
@@ -159,13 +164,17 @@ priv fn nivel_3d(mut d: Dibujo, c: Compilada, k: u64, e: Escena) {
         }
         // Tejado o techo.
         let medio = techo(n.n, cx, cy, cx, cy)
-        if d.corte < TECHO || tapado(c, k, cx, cy, medio) { continue }
+        if d.corte < TECHO { continue }
         let g = 0.26
-        let sup: [f64; 4] = [esq[0] + g, esq[1] + g, esq[2] + g, esq[3] + g]
-        let tejas = n.n.faldones.len() > 0
-        prisma(mut d.t, r, esq, sup, if tejas { .Tejado } else { .Fachada }, if tejas { .Tejado } else { .Piedra })
-        let pt: [V3; 4] = [v3(r.x0, r.y1, esq[3] - 0.004), v3(r.x1, r.y1, esq[2] - 0.004), v3(r.x1, r.y0, esq[1] - 0.004), v3(r.x0, r.y0, esq[0] - 0.004)]
-        cara(mut d.t, pt[0], pt[1], pt[2], pt[3], .Techo)
+        let tejas = false
+        for f in n.n.faldones { if f.r.dentro(cx, cy, 0.0) { tejas = true } }
+        // La planta de arriba puede tapar solo un trozo de la celda.
+        for w in restar([r], tapas(c, k, medio)) {
+            let q0: [f64; 4] = [techo(n.n, w.x0, w.y0, cx, cy), techo(n.n, w.x1, w.y0, cx, cy), techo(n.n, w.x1, w.y1, cx, cy), techo(n.n, w.x0, w.y1, cx, cy)]
+            let sup: [f64; 4] = [q0[0] + g, q0[1] + g, q0[2] + g, q0[3] + g]
+            prisma(mut d.t, w, q0, sup, if tejas { .Tejado } else { .Fachada }, if tejas { .Tejado } else { .Piedra })
+            cara(mut d.t, v3(w.x0, w.y1, q0[3] - 0.004), v3(w.x1, w.y1, q0[2] - 0.004), v3(w.x1, w.y0, q0[1] - 0.004), v3(w.x0, w.y0, q0[0] - 0.004), .Techo)
+        }
     }
     // Aleros: lo que el faldón vuela por fuera de los muros.
     if d.corte == TECHO {
@@ -178,7 +187,8 @@ priv fn nivel_3d(mut d: Dibujo, c: Compilada, k: u64, e: Escena) {
             }
         }
     }
-    for h in n.huecos { hueco_3d(mut d, h) }
+    for h in n.huecos { hueco_3d(mut d, h, a_la_calle(n.n, h)) }
+    for r in barandillas(c, k) { baranda_3d(mut d, r, z) }
     if e.muebles {
         for m in n.n.muebles { mueble_3d(mut d, m, z) }
     }
@@ -189,12 +199,28 @@ priv fn da_fuera(n: NivelC, r: Rect) -> bool {
     let x = r.cx()
     let y = r.cy()
     let ps: [(f64, f64); 4] = [(r.x0 - 0.02, y), (r.x1 + 0.02, y), (x, r.y0 - 0.02), (x, r.y1 + 0.02)]
-    for p in ps { if !en_alguno(n.huellas, p.0, p.1) { return true } }
+    for p in ps {
+        if !en_alguno(n.huellas, p.0, p.1) { return true }
+        if estancia_en(n.n, p.0, p.1) is .Some(e) && n.n.estancias[e].uso == "porche" { return true }
+    }
     false
 }
 
-priv fn hueco_3d(mut d: Dibujo, h: HuecoC) {
-    let fuera = h.lado0 == "exterior" || h.lado1 == "exterior"
+/// Pasamanos, pies cada metro y cristal.
+priv fn baranda_3d(mut d: Dibujo, r: Rect, z: f64) {
+    let z1 = (z + ALTO_BARANDA).min(d.corte)
+    if z >= d.corte { return }
+    caja(mut d.t, r, z1 - 0.05, z1, .Negro)
+    caja(mut d.t, if r.ancho() > r.fondo() { rect(r.x0, r.cy() - 0.008, r.x1, r.cy() + 0.008) } else { rect(r.cx() - 0.008, r.y0, r.cx() + 0.008, r.y1) }, z + 0.08, z1 - 0.08, .Cristal)
+    let largo = r.ancho().max(r.fondo())
+    let n = largo.ceil().max(1.0).to_u64()
+    for i in 0..=n {
+        let q = (largo - 0.04) * i.to_f64() / n.to_f64()
+        caja(mut d.t, if r.ancho() > r.fondo() { rect(r.x0 + q, r.y0, r.x0 + q + 0.04, r.y1) } else { rect(r.x0, r.y0 + q, r.x1, r.y0 + q + 0.04) }, z, z1, .Negro)
+    }
+}
+
+priv fn hueco_3d(mut d: Dibujo, h: HuecoC, fuera: bool) {
     let z1 = h.z1.min(d.corte)
     if h.z0 >= z1 || h.tipo == "paso" { return }
     let mx = h.r.cx()
@@ -210,7 +236,7 @@ priv fn hueco_3d(mut d: Dibujo, h: HuecoC) {
         }
         return
     }
-    if h.tipo == "puerta" || h.tipo == "entrada" || h.tipo == "garaje" || h.tipo == "corredera" {
+    if h.tipo == "puerta" || h.tipo == "entrada" || h.tipo == "garaje" || (h.tipo == "corredera" && !fuera) {
         caja(mut d.t, hoja, h.z0, z1, .Puerta)
         return
     }

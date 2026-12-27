@@ -19,7 +19,7 @@ Es un servidor MCP por entrada y salida estándar. La carpeta es la única en la
 | `comprobar` | Cada fallo con código, ids, medida, límite, punto y arreglo |
 | `medir` | Superficies, fachada, ventanas, tejado y tierras |
 | `presupuesto` | Precio por partidas, con IVA, honorarios e impuestos. `editar` dice cuánto sube o baja |
-| `ver` | PNG: `plano`, `exterior`, `corte` o `interior` |
+| `ver` | PNG: `plano`, `parcela`, `exterior`, `corte` o `interior` |
 | `exportar` | Modelo 3D `.glb` |
 
 ## Usarlo a mano
@@ -55,8 +55,8 @@ Blood es una versión muy temprana y cambia sin compatibilidad hacia atrás: al 
 
 ## Qué no hace
 
-Las reglas de cine y jacuzzi, la intimidad frente a vecinos, los coches, los árboles y el jardín siguen solo en `casas-interactivas`. Los muros curvos se aproximan con tiras rectas. Las comprobaciones son geometría y los límites que se escriban en `norma`; no sustituyen a un arquitecto ni al planeamiento municipal. Los precios son una estimación con referencias de España en 2026.
+Las reglas de cine y jacuzzi, la intimidad frente a vecinos, los coches, los árboles y el jardín siguen solo en `casas-interactivas`. Los muros curvos se aproximan con tiras rectas. Las comprobaciones son geometría y los límites que se escriban en `norma`; no miran la estructura ni sustituyen a un arquitecto ni al planeamiento municipal. Los precios son una estimación con referencias de España en 2026.
 
 ## Código
 
-`plano` rectángulos · `modelo` formato · `validar` · `compilar` muros y terreno · `medir` · `andar` recorrido · `comprobar` · `presupuesto` · `editar` lotes y deshacer · `malla` y `pintar` 3D · `dibujo` y `letra` plano · `glb` · `servidor` MCP · `main` órdenes
+`plano` rectángulos · `modelo` formato · `validar` · `compilar` muros y terreno · `medir` · `andar` recorrido · `comprobar` · `presupuesto` · `editar` lotes y deshacer · `malla` y `pintar` 3D · `barandas` protecciones · `dibujo`, `solar` y `letra` planos · `glb` · `servidor` MCP · `main` órdenes

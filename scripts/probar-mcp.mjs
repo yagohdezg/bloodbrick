@@ -25,7 +25,7 @@ try {
   assert.ok(r.structuredContent.nuevos.some(h => h.codigo === 'sin_acceso' && h.arreglo))
   r = await usa('editar', { cambios: [{ op: 'poner', tipo: 'mueble', id: 'sofa', datos: { ancho: 3 } }] }); assert.ok(r.isError); assert.match(r.content[0].text, /Cambio 1 de 1.*ancho/s)
   r = await usa('deshacer'); assert.equal(r.structuredContent.fallos, 0)
-  for (const a of [{}, { vista: 'exterior', giro: 30 }, { vista: 'corte' }, { vista: 'interior', desde: [5.5, 1], hacia: [1, 6] }]) {
+  for (const a of [{}, { vista: 'exterior', giro: 30 }, { vista: 'corte' }, { vista: 'parcela' }, { vista: 'interior', desde: [5.5, 1], hacia: [1, 6] }]) {
     r = await usa('ver', { ...a, ancho: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
     assert.equal(Buffer.from(r.content[0].data, 'base64').subarray(1, 4).toString(), 'PNG')
   }
