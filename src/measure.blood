@@ -14,6 +14,32 @@ pub struct LevelMeasures {
     pub rooms: Vec<RoomMeasures>
 }
 
+/// Net and gross area of one side of a room, with the finish material resolved for it.
+@derive(std.Json)
+pub struct WallFaceMeasure {
+    pub level: str
+    pub room: str
+    pub side: str
+    pub material: str
+    pub gross_m2: f64
+    pub net_m2: f64,
+}
+
+/// One material in the quantity takeoff: geometric net quantity, waste, packs and order quantity.
+@derive(std.Json)
+pub struct MaterialTakeoff {
+    pub material: str
+    pub unit: str,
+    pub net_qty: f64,
+    pub waste: f64,
+    pub with_waste: f64,
+    @std.Json(omit_empty)
+    pub pack_size: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub packs: Option<u64> = .None,
+    pub order_qty: f64,
+}
+
 @derive(std.Json)
 pub struct Measures {
     pub built: f64
@@ -31,9 +57,16 @@ pub struct Measures {
     pub bathrooms: u64
     pub toilets: u64
     pub levels: Vec<LevelMeasures>
+    @std.Json(omit_empty)
+    pub wall_faces: Vec<WallFaceMeasure> = []
+    @std.Json(omit_empty)
+    pub partition_area: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub takeoffs: Vec<MaterialTakeoff> = []
 }
 
 priv fn c2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+priv fn c4(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 }
 
 /// The same measures with two decimals, for display.
 pub fn Measures.rounded(m: Measures) -> Measures {
@@ -43,12 +76,320 @@ pub fn Measures.rounded(m: Measures) -> Measures {
         for e in n.rooms { es.push(RoomMeasures { id: e.id.clone(), name: e.name.clone(), use: e.use.clone(), m2: c2(e.m2), light: c2(e.light) }) }
         levels.push(LevelMeasures { id: n.id.clone(), name: n.name.clone(), built: c2(n.built), usable: c2(n.usable), rooms: es })
     }
+    let wall_faces: Vec<WallFaceMeasure> = []
+    for w in m.wall_faces {
+        wall_faces.push(WallFaceMeasure { level: w.level.clone(), room: w.room.clone(), side: w.side.clone(), material: w.material.clone(), gross_m2: c2(w.gross_m2), net_m2: c2(w.net_m2) })
+    }
+    let partition_area: Option<f64> = match m.partition_area { .Some(x) => .Some(c2(x)), .None => .None }
+    let takeoffs: Vec<MaterialTakeoff> = []
+    for t in m.takeoffs {
+        takeoffs.push(MaterialTakeoff {
+            material: t.material.clone(), unit: t.unit.clone(), net_qty: c2(t.net_qty), waste: c4(t.waste),
+            with_waste: c2(t.with_waste), pack_size: t.pack_size, packs: t.packs, order_qty: c2(t.order_qty),
+        })
+    }
     Measures {
         built: c2(m.built), above_ground: c2(m.above_ground), below_ground: c2(m.below_ground), usable: c2(m.usable),
         footprint: c2(m.footprint), facade: c2(m.facade), against_ground: c2(m.against_ground), windows: c2(m.windows),
         pitched_roof: c2(m.pitched_roof), excavation: c2(m.excavation), fill: c2(m.fill),
         bedrooms: m.bedrooms, bathrooms: m.bathrooms, toilets: m.toilets, levels,
+        wall_faces, partition_area, takeoffs,
     }
+}
+
+priv fn has_materials(h: House) -> bool {
+    if h.materials_catalog.len() > 0 || h.assemblies.len() > 0 || h.materials is .Some(_) { return true }
+    for n in h.levels {
+        if n.materials is .Some(_) { return true }
+        for r in n.rooms {
+            if !r.floor.is_empty() || !r.ceiling.is_empty() || !r.walls.is_empty() || r.wall_faces.len() > 0 { return true }
+        }
+        for o in n.openings { if !o.material.is_empty() { return true } }
+        for f in n.roof_planes { if !f.material.is_empty() { return true } }
+    }
+    for t in h.terraces { if !t.material.is_empty() { return true } }
+    false
+}
+
+priv fn cell_kind(k: BuiltLevel, i: i64, j: i64) -> CellKind {
+    if i < 0 || j < 0 || i >= k.nx().to_i64() || j >= k.ny().to_i64() { return .Outside }
+    k.cells[j.to_u64() * k.nx() + i.to_u64()].kind
+}
+
+priv fn inside_room(kind: CellKind) -> Option<u64> {
+    match kind { .Inside(r) => .Some(r), _ => .None }
+}
+
+/// One face of a wall cell that looks into a room, for measurements and takeoffs.
+priv struct FaceSeg {
+    level_i: u64,
+    level: str,
+    room: str,
+    side: str,
+    material: str,
+    gross: f64,
+    net: f64,
+    openings: Vec<f64>,
+    exterior: bool,
+    partition: bool,
+    thickness: f64,
+}
+
+priv fn wall_cell_openings(k: BuiltLevel, r: Rect) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for h in k.openings {
+        if r.inside(h.ex, h.ey, 0.0) { v.push(h.width * h.height) }
+    }
+    v
+}
+
+priv fn add_face(mut segs: Vec<FaceSeg>, house: House, k: BuiltLevel, level_i: u64, room: u64, side: str, length: f64, gross_h: f64, net_h: f64, openings: Vec<f64>, exterior: bool, partition: bool, thickness: f64) {
+    let gross = (gross_h * length).max(0.0)
+    let net = (net_h * length).max(0.0)
+    if gross <= EPS && net <= EPS { return }
+    let rid = k.n.rooms[room].id.clone()
+    let mat = resolve_wall_face_material(house, k.n, k.n.rooms[room], side)
+    segs.push(FaceSeg {
+        level_i, level: k.n.id.clone(), room: rid, side: side.clone(), material: mat,
+        gross, net, openings: openings.clone(), exterior, partition, thickness,
+    })
+}
+
+/// Every room-facing wall cell face, with gross and net areas from the compiled cells.
+priv fn wall_segments(c: Compiled) -> Vec<FaceSeg> {
+    let segs: Vec<FaceSeg> = []
+    for li in 0..c.levels.len() {
+        let k = c.levels[li]
+        let nx = k.nx()
+        let ny = k.ny()
+        for jj in 0..ny {
+            for ii in 0..nx {
+                let idx = jj * nx + ii
+                let kind = k.cells[idx].kind
+                if kind is .Wall {
+                    let cell = k.cells[idx].r
+                    let floor = k.n.z
+                    let top = ceiling(k.n, cell.cx(), cell.cy(), cell.cx(), cell.cy())
+                    let gross_h = (top - floor).max(0.0)
+                    let net_h = 0.0
+                    for s in k.cells[idx].solids {
+                        let hi = s.b.min(top)
+                        let lo = s.a.max(floor)
+                        if hi > lo { net_h += hi - lo }
+                    }
+                    let openings = wall_cell_openings(k, cell)
+                    let gi = ii.to_i64()
+                    let gj = jj.to_i64()
+                    let north = cell_kind(k, gi, gj + 1)
+                    let south = cell_kind(k, gi, gj - 1)
+                    let east = cell_kind(k, gi + 1, gj)
+                    let west = cell_kind(k, gi - 1, gj)
+                    if inside_room(north) is .Some(r) {
+                        let part = inside_room(south) is .Some(_)
+                        add_face(mut segs, c.house, k, li, r, "S", cell.width(), gross_h, net_h, openings.clone(), !part, part, cell.depth())
+                    }
+                    if inside_room(south) is .Some(r) {
+                        let part = inside_room(north) is .Some(_)
+                        add_face(mut segs, c.house, k, li, r, "N", cell.width(), gross_h, net_h, openings.clone(), !part, part, cell.depth())
+                    }
+                    if inside_room(east) is .Some(r) {
+                        let part = inside_room(west) is .Some(_)
+                        add_face(mut segs, c.house, k, li, r, "W", cell.depth(), gross_h, net_h, openings.clone(), !part, part, cell.width())
+                    }
+                    if inside_room(west) is .Some(r) {
+                        let part = inside_room(east) is .Some(_)
+                        add_face(mut segs, c.house, k, li, r, "E", cell.depth(), gross_h, net_h, openings.clone(), !part, part, cell.width())
+                    }
+                }
+            }
+        }
+    }
+    segs
+}
+
+/// Compiled wall thickness: exterior wall (true) or interior partition (false), averaged over the wall cells.
+pub fn wall_thickness(c: Compiled, exterior: bool) -> f64 {
+    let segs = wall_segments(c)
+    let total = 0.0
+    let n: u64 = 0
+    for s in segs {
+        if s.exterior == exterior {
+            total += s.thickness
+            n += 1
+        }
+    }
+    if n > 0 { total / n.to_f64() } else if exterior { 0.30 } else { 0.10 }
+}
+
+priv struct FaceAgg {
+    level: str,
+    room: str,
+    side: str,
+    material: str,
+    gross: f64,
+    net: f64,
+}
+
+priv fn measure_wall_faces(segs: [FaceSeg]) -> Vec<WallFaceMeasure> {
+    let aggs: Vec<FaceAgg> = []
+    for s in segs {
+        let at: Option<u64> = .None
+        for i in 0..aggs.len() {
+            if aggs[i].level == s.level && aggs[i].room == s.room && aggs[i].side == s.side { at = .Some(i) }
+        }
+        if at is .Some(i) {
+            aggs[i].gross += s.gross
+            aggs[i].net += s.net
+            if aggs[i].material.is_empty() { aggs[i].material = s.material.clone() }
+        } else {
+            aggs.push(FaceAgg {
+                level: s.level.clone(), room: s.room.clone(), side: s.side.clone(),
+                material: s.material.clone(), gross: s.gross, net: s.net,
+            })
+        }
+    }
+    let out: Vec<WallFaceMeasure> = []
+    for a in aggs {
+        out.push(WallFaceMeasure {
+            level: a.level.clone(), room: a.room.clone(), side: a.side.clone(), material: a.material.clone(),
+            gross_m2: a.gross, net_m2: a.net,
+        })
+    }
+    out
+}
+
+priv struct QtyAccum {
+    material: str,
+    qty: f64,
+}
+
+priv fn accumulate(mut acc: Vec<QtyAccum>, material: str, qty: f64) {
+    if qty <= 0.0 { return }
+    for i in 0..acc.len() {
+        if acc[i].material == material {
+            acc[i].qty += qty
+            return
+        }
+    }
+    acc.push(QtyAccum { material: material.clone(), qty })
+}
+
+priv fn add_leaf_qty(mut acc: Vec<QtyAccum>, house: House, id: str, area: f64, thickness: f64, depth: u64) {
+    if id.is_empty() || depth > 16 || area <= 0.0 { return }
+    if find_assembly(house, id) is .Some(a) {
+        for l in a.layers { add_leaf_qty(mut acc, house, l.material, area, l.thickness, depth + 1) }
+        return
+    }
+    let .Some(spec) = find_material(house, id) else { return }
+    if spec.kind == "assembly" && spec.components.len() > 0 {
+        for c in spec.components { add_leaf_qty(mut acc, house, c, area, thickness, depth + 1) }
+        return
+    }
+    let qty = match spec.consumption_per_m2 {
+        .Some(c) => area * c,
+        .None => if spec.unit == "m³" && thickness > 0.0 { area * thickness } else { area },
+    }
+    accumulate(mut acc, id, qty)
+}
+
+priv fn opening_adjusted(gross: f64, net: f64, openings: [f64], threshold: f64) -> f64 {
+    if threshold <= 0.0 { return net }
+    let back = 0.0
+    for a in openings {
+        if a <= threshold { back += a }
+    }
+    (net + back).min(gross)
+}
+
+priv fn add_surface(mut acc: Vec<QtyAccum>, house: House, id: str, gross: f64, net: f64, openings: [f64], thickness: f64, depth: u64) {
+    if id.is_empty() || depth > 16 || gross <= 0.0 { return }
+    if find_assembly(house, id) is .Some(a) {
+        let area = opening_adjusted(gross, net, openings, a.deduct_openings_over_m2)
+        for l in a.layers { add_leaf_qty(mut acc, house, l.material, area, l.thickness, depth + 1) }
+        return
+    }
+    if find_material(house, id) is .Some(spec) {
+        if spec.kind == "assembly" && spec.components.len() > 0 {
+            for c in spec.components { add_surface(mut acc, house, c, gross, net, openings, thickness, depth + 1) }
+            return
+        }
+        add_leaf_qty(mut acc, house, id, net, thickness, depth)
+    }
+}
+
+priv fn finish_takeoffs(house: House, acc: [QtyAccum]) -> Vec<MaterialTakeoff> {
+    let out: Vec<MaterialTakeoff> = []
+    for a in acc {
+        let .Some(spec) = find_material(house, a.material) else { continue }
+        let waste = spec.waste.max(0.0)
+        let with_waste = a.qty * (1.0 + waste)
+        let pack_size: Option<f64> = spec.pack_size
+        let packs: Option<u64> = match pack_size {
+            .Some(p) => {
+                if p <= 0.0 { .None } else {
+                    let n = if with_waste <= 0.0 { 0.0 } else { ((with_waste - 0.000000001) / p).ceil() }
+                    .Some(if n < 0.0 { 0 } else { n.to_u64() })
+                }
+            },
+            .None => .None,
+        }
+        let order_qty = match pack_size {
+            .Some(p) => match packs { .Some(k) => k.to_f64() * p, .None => with_waste },
+            .None => with_waste,
+        }
+        out.push(MaterialTakeoff {
+            material: a.material.clone(), unit: spec.unit.clone(), net_qty: a.qty, waste, with_waste,
+            pack_size, packs, order_qty,
+        })
+    }
+    out
+}
+
+priv fn level_flat_area(c: Compiled, idx: u64) -> f64 {
+    let n = c.levels[idx]
+    if n.n.underground { return 0.0 }
+    let covered: Vec<Rect> = []
+    for f in n.n.roof_planes { covered.push(f.r) }
+    for o in c.levels {
+        if o.n.z > n.n.z + 1.2 { for r in o.footings { covered.push(r) } }
+    }
+    area_union(subtract(n.footings, covered))
+}
+
+priv fn material_for_field(house: House, li: u64, field: str) -> str {
+    let lv = house.levels[li]
+    if lv.materials is .Some(m) {
+        let q = match field {
+            "facade" => m.facade.clone(),
+            "partition" => m.partition.clone(),
+            "roof" => m.roof.clone(),
+            "flat_roof" => m.flat_roof.clone(),
+            "terrace" => m.terrace.clone(),
+            "window" => m.window.clone(),
+            "door" => m.door.clone(),
+            "wall_finish" => m.wall_finish.clone(),
+            "floor" => m.floor.clone(),
+            "ceiling" => m.ceiling.clone(),
+            _ => "",
+        }
+        if !q.is_empty() { return q }
+    }
+    if house.materials is .Some(m) {
+        return match field {
+            "facade" => m.facade.clone(),
+            "partition" => m.partition.clone(),
+            "roof" => m.roof.clone(),
+            "flat_roof" => m.flat_roof.clone(),
+            "terrace" => m.terrace.clone(),
+            "window" => m.window.clone(),
+            "door" => m.door.clone(),
+            "wall_finish" => m.wall_finish.clone(),
+            "floor" => m.floor.clone(),
+            "ceiling" => m.ceiling.clone(),
+            _ => "",
+        }
+    }
+    ""
 }
 
 pub fn measure(c: Compiled) -> Measures {
@@ -130,10 +471,85 @@ pub fn measure(c: Compiled) -> Measures {
     let dug = 0.0
     let filled = 0.0
     earthworks(c, mut dug, mut filled)
+
+    let wall_faces_out: Vec<WallFaceMeasure> = []
+    let partition_area_out: Option<f64> = .None
+    let takeoffs_out: Vec<MaterialTakeoff> = []
+    if has_materials(c.house) {
+        let segs = wall_segments(c)
+        wall_faces_out = measure_wall_faces(segs)
+        let part = 0.0
+        for s in segs { if s.partition { part += s.net } }
+        partition_area_out = .Some(part)
+        let acc: Vec<QtyAccum> = []
+        let no_openings: Vec<f64> = []
+        for s in segs {
+            if !s.material.is_empty() {
+                add_surface(mut acc, c.house, s.material, s.gross, s.net, s.openings, 0.0, 0)
+            }
+            if s.exterior {
+                let m = material_for_field(c.house, s.level_i, "facade")
+                if !m.is_empty() { add_surface(mut acc, c.house, m, s.gross, s.net, s.openings, 0.0, 0) }
+            }
+            if s.partition {
+                let m = material_for_field(c.house, s.level_i, "partition")
+                if !m.is_empty() { add_surface(mut acc, c.house, m, s.gross, s.net, s.openings, 0.0, 0) }
+            }
+        }
+        for i in 0..c.levels.len() {
+            let k = c.levels[i]
+            for q in 0..k.n.rooms.len() {
+                let e = k.n.rooms[q]
+                let area = k.m2[q]
+                if area <= 0.0 { continue }
+                if !e.void {
+                    let fm = resolve_floor_material(c.house, k.n, e)
+                    if !fm.is_empty() { add_surface(mut acc, c.house, fm, area, area, no_openings, 0.0, 0) }
+                }
+                let cm = resolve_ceiling_material(c.house, k.n, e)
+                if !cm.is_empty() { add_surface(mut acc, c.house, cm, area, area, no_openings, 0.0, 0) }
+            }
+            for f in k.n.roof_planes {
+                if f.hidden { continue }
+                let rm = resolve_roof_material(c.house, k.n, f)
+                if !rm.is_empty() {
+                    let area = f.r.area() * (1.0 + f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt()
+                    add_surface(mut acc, c.house, rm, area, area, no_openings, 0.0, 0)
+                }
+            }
+            let flat_m = resolve_flat_roof_material(c.house, k.n)
+            if !flat_m.is_empty() {
+                let area = level_flat_area(c, i)
+                if area > 0.0 { add_surface(mut acc, c.house, flat_m, area, area, no_openings, 0.0, 0) }
+            }
+            for q in 0..k.n.openings.len() {
+                let om = resolve_opening_material(c.house, k.n, k.n.openings[q])
+                if om.is_empty() { continue }
+                let b = k.openings[q]
+                let pcs = if find_assembly(c.house, om) is .Some(_) { false } else {
+                    if find_material(c.house, om) is .Some(spec) { spec.unit == "pcs" } else { false }
+                }
+                let area = if pcs { 1.0 } else { b.width * b.height }
+                add_surface(mut acc, c.house, om, area, area, no_openings, 0.0, 0)
+            }
+        }
+        for t in c.house.terraces {
+            let tm = if !t.material.is_empty() { t.material.clone() } else {
+                if c.house.materials is .Some(m) && !m.terrace.is_empty() { m.terrace.clone() } else { "" }
+            }
+            if !tm.is_empty() {
+                let area = t.r.area()
+                add_surface(mut acc, c.house, tm, area, area, no_openings, 0.0, 0)
+            }
+        }
+        takeoffs_out = finish_takeoffs(c.house, acc)
+    }
+
     Measures {
         built: above + below, above_ground: above, below_ground: below, usable: usable_total, footprint: area_union(visible),
         facade: (facade - windows).max(0.0), against_ground: soil, windows, pitched_roof: roof,
         excavation: dug, fill: filled, bedrooms: beds, bathrooms, toilets, levels,
+        wall_faces: wall_faces_out, partition_area: partition_area_out, takeoffs: takeoffs_out,
     }
 }
 

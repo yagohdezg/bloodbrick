@@ -7,7 +7,8 @@ namespace bloodbrick
 @std.Json(deny_unknown_fields)
 pub struct Change {
     pub op: str
-    /// house, level, room, opening, furniture, roof_plane, stair, platform, terrace, obstacle, beam, column or bearing_wall.
+    /// house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle,
+    /// material, assembly, beam, column or bearing_wall.
     pub type: str
     pub level: str = ""
     pub id: str = ""
@@ -16,9 +17,32 @@ pub struct Change {
     pub dx: f64 = 0.0
     pub dy: f64 = 0.0
     /// For `stretch`: which wall, N, S, E or W, and how many meters it moves outwards.
+    /// For `wall_face`: the side of the room, N, S, E or W.
     @std.Json(omit_empty)
     pub side: str = ""
     pub by: f64 = 0.0
+    /// For `wall_face`: the room id, if it is not in `id`.
+    @std.Json(omit_empty)
+    pub room: str = ""
+    /// For `wall_face`: the finish material or assembly id.
+    @std.Json(omit_empty)
+    pub material: str = ""
+    @std.Json(omit_empty)
+    pub z0: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub z1: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub r: Option<Rect> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WallFaceData {
+    side: str = ""
+    material: str = ""
+    z0: Option<f64> = .None
+    z1: Option<f64> = .None
+    r: Option<Rect> = .None
 }
 
 pub struct Invalid { pub message: str }
@@ -87,6 +111,50 @@ priv fn change_in<T: std.Json>(mut v: Vec<T>, c: Change, ident: T -> str) fails 
 
 priv fn shifted(r: Rect, dx: f64, dy: f64) -> Rect { rect(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy) }
 
+priv fn parse_wall_face(data: str) -> WallFaceData fails { Invalid } {
+    if data.is_empty() { return WallFaceData {} }
+    std.json.decode<WallFaceData>(data) catch { e => fail Invalid { message: explain(e, data) } }
+}
+
+/// Set or clear one wall face finish without rewriting the room's whole list.
+priv fn wall_face(mut n: Level, c: Change) fails { Invalid } {
+    let rid = if !c.room.is_empty() { c.room.clone() } else { c.id.clone() }
+    if rid.is_empty() { fail Invalid { message: "wall_face needs `room` or `id` for the room" } }
+    let ri: Option<u64> = .None
+    for i in 0..n.rooms.len() { if n.rooms[i].id == rid { ri = .Some(i) } }
+    let .Some(ri) = ri else { fail Invalid { message: "there is no room \"$rid\" in ${n.id}" } }
+    let d = parse_wall_face(c.data)?
+    let side = if !c.side.is_empty() { c.side.clone() } else { d.side.clone() }
+    if !includes(WALL_SIDES, side) { fail Invalid { message: "wall_face side must be N, S, E or W" } }
+    if c.op == "remove" {
+        let kept: Vec<WallFaceFinish> = []
+        let removed = false
+        for f in n.rooms[ri].wall_faces {
+            if f.side == side { removed = true } else { kept.push(f.clone()) }
+        }
+        if !removed { fail Invalid { message: "room $rid has no wall face on side $side" } }
+        n.rooms[ri].wall_faces = kept
+        return
+    }
+    if c.op != "set" { fail Invalid { message: "op \"${c.op}\" is not valid for wall_face: use set or remove" } }
+    let material = if !c.material.is_empty() { c.material.clone() } else { d.material.clone() }
+    if material.is_empty() { fail Invalid { message: "wall_face set needs a material" } }
+    let at: Option<u64> = .None
+    for i in 0..n.rooms[ri].wall_faces.len() { if n.rooms[ri].wall_faces[i].side == side { at = .Some(i) } }
+    if at is .Some(i) {
+        let old = n.rooms[ri].wall_faces[i].clone()
+        let z0 = if c.z0 is .Some(_) { c.z0 } else if d.z0 is .Some(_) { d.z0 } else { old.z0 }
+        let z1 = if c.z1 is .Some(_) { c.z1 } else if d.z1 is .Some(_) { d.z1 } else { old.z1 }
+        let r = if c.r is .Some(_) { c.r } else if d.r is .Some(_) { d.r } else { old.r }
+        n.rooms[ri].wall_faces[i] = WallFaceFinish { side, material, z0, z1, r }
+    } else {
+        let z0 = if c.z0 is .Some(_) { c.z0 } else { d.z0 }
+        let z1 = if c.z1 is .Some(_) { c.z1 } else { d.z1 }
+        let r = if c.r is .Some(_) { c.r } else { d.r }
+        n.rooms[ri].wall_faces.push(WallFaceFinish { side, material, z0, z1, r })
+    }
+}
+
 priv fn shift(mut n: Level, c: Change) -> bool {
     match c.type {
         "room" => for e in mut n.rooms {
@@ -122,6 +190,7 @@ priv fn in_level(mut n: Level, c: Change) fails { Invalid } {
         "room" => change_in(mut n.rooms, c, { e => e.id.clone() })?,
         "opening" => change_in(mut n.openings, c, { e => e.id.clone() })?,
         "furniture" => change_in(mut n.furniture, c, { e => e.id.clone() })?,
+        "wall_face" => wall_face(mut n, c)?,
         _ => change_in(mut n.roof_planes, c, { e => e.id.clone() })?,
     }
 }
@@ -146,7 +215,9 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
             house.structure = .Some(s)
         }
         "obstacle" => change_in(mut house.obstacles, c, { e => e.id.clone() })?,
-        "room" | "opening" | "furniture" | "roof_plane" => {
+        "material" => change_in(mut house.materials_catalog, c, { e => e.id.clone() })?,
+        "assembly" => change_in(mut house.assemblies, c, { e => e.id.clone() })?,
+        "room" | "opening" | "furniture" | "roof_plane" | "wall_face" => {
             let k: Option<u64> = .None
             for i in 0..house.levels.len() {
                 if house.levels[i].id == c.level || (c.level.is_empty() && house.levels.len() == 1) { k = .Some(i) }
@@ -158,7 +229,7 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
             }
             in_level(mut house.levels[i], c)?
         }
-        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, stair, platform, terrace, obstacle, beam, column or bearing_wall" },
+        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle, material, assembly, beam, column or bearing_wall" },
     }
 }
 

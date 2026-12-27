@@ -125,7 +125,59 @@ pub fn check(c: Compiled, m: Measures) -> Report {
         for h in footing_findings(c, f.report.footings) { add(mut v, h.clone()) }
     }
     if known { for h in dig_findings(earth) { add(mut v, h.clone()) } }
+    check_assembly_thickness(c, mut v)
     Report { findings: v, reach, estimate, eave_height, steps: steps.len(), frame, earth: .Some(earth) }
+}
+
+priv fn assembly_thickness(a: Assembly) -> f64 {
+    let t = 0.0
+    for l in a.layers { t += l.thickness.max(0.0) }
+    t
+}
+
+priv fn warn_thickness(mut v: Vec<Finding>, level: str, id: str, total: f64, limit: f64) {
+    if total <= limit + 0.005 { return }
+    let h = failure("assembly_thickness_mismatch", level, [id.clone()], "Assembly ${id} is ${dec(total)} m thick and the wall is ${dec(limit)} m thick.", "Thin or remove a layer so the assembly fits inside the wall, or use a thinner wall assembly.")
+    h.severity = "warning"
+    add(mut v, with_measure(move h, total, limit))
+}
+
+priv fn check_assigned_assembly(mut v: Vec<Finding>, house: House, level: str, id: str, limit: f64) {
+    if id.is_empty() { return }
+    if find_assembly(house, id) is .Some(a) { warn_thickness(mut v, level, id, assembly_thickness(a), limit) }
+}
+
+priv fn check_wall_assembly(mut v: Vec<Finding>, house: House, level: str, id: str, ext: f64, part: f64) {
+    if id.is_empty() { return }
+    if find_assembly(house, id) is .Some(a) {
+        if a.applies_to == "exterior_wall" { warn_thickness(mut v, level, id, assembly_thickness(a), ext) }
+        else if a.applies_to == "partition" { warn_thickness(mut v, level, id, assembly_thickness(a), part) }
+    }
+}
+
+priv fn check_assembly_thickness(c: Compiled, mut v: Vec<Finding>) {
+    let ext = wall_thickness(c, true)
+    let part = wall_thickness(c, false)
+    for a in c.house.assemblies {
+        if a.applies_to == "exterior_wall" { warn_thickness(mut v, "", a.id.clone(), assembly_thickness(a), ext) }
+        else if a.applies_to == "partition" { warn_thickness(mut v, "", a.id.clone(), assembly_thickness(a), part) }
+    }
+    if c.house.materials is .Some(m) {
+        check_assigned_assembly(mut v, c.house, "", m.facade, ext)
+        check_assigned_assembly(mut v, c.house, "", m.partition, part)
+    }
+    for n in c.levels {
+        if n.n.materials is .Some(m) {
+            check_assigned_assembly(mut v, c.house, n.n.id, m.facade, ext)
+            check_assigned_assembly(mut v, c.house, n.n.id, m.partition, part)
+        }
+        for e in n.n.rooms {
+            check_wall_assembly(mut v, c.house, n.n.id, e.walls, ext, part)
+            for f in e.wall_faces {
+                check_wall_assembly(mut v, c.house, n.n.id, f.material, ext, part)
+            }
+        }
+    }
 }
 
 pub fn name(e: Room) -> str { if e.name.is_empty() { e.id.clone() } else { e.name.clone() } }
