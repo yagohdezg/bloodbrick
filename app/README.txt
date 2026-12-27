@@ -5,7 +5,7 @@ Windows:  run bloodbrick.exe
 
 Keep all the files of this folder together.
 
-Your houses are saved in the Bloodbrick folder of your home.
+Your houses are saved in the Bloodbrick folder of your home. If you leave without saving, the changes are kept there in a file ending in "unsaved".
 
 To ask for changes in your own words you need Claude Code, installed and signed in:
 https://claude.com/claude-code
