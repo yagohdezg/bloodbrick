@@ -1,0 +1,153 @@
+/// Where you can walk: floor, collisions and the route from the street.
+namespace bloodbrick
+
+pub const RADIUS: f64 = 0.2
+priv const MAX_STEP: f64 = 0.42
+priv const STRIDE: f64 = 0.1
+
+@derive(Copy)
+struct Body { r: Rect, a: f64, b: f64 }
+
+pub struct Walk {
+    walls: Vec<Body>
+    furniture: Vec<Body>
+    flights: Vec<Flight>
+}
+
+/// A point that can be reached, with the meters walked from the start.
+@derive(Copy)
+pub struct Step { pub x: f64, pub y: f64, pub z: f64, pub meters: f64, i: i64, j: i64 }
+
+pub fn Walk.new(c: Compiled) -> Walk {
+    let walls: Vec<Body> = []
+    let furniture: Vec<Body> = []
+    let flights: Vec<Flight> = []
+    for n in c.levels {
+        for q in n.cells {
+            for s in q.solids { walls.push(Body { r: q.r, a: s.a, b: s.b.min(ceiling(n.n, q.r.cx(), q.r.cy(), q.r.cx(), q.r.cy())) }) }
+        }
+        for m in n.n.furniture {
+            if catalog(m.t) is .Some(k) && !k.loose { furniture.push(Body { r: m.r(), a: n.n.z, b: n.n.z + k.h }) }
+        }
+    }
+    for o in c.house.obstacles { walls.push(Body { r: o.r, a: o.z0, b: o.z1 }) }
+    for e in c.house.stairs {
+        for t in e.flights { flights.push(t.clone()) }
+    }
+    Walk { walls, furniture, flights }
+}
+
+/// Height of a stair flight at (x, y).
+pub fn Flight.height_at(t: Flight, x: f64, y: f64) -> f64 {
+    if t.landing { return t.z }
+    let u = match t.up {
+        "+x" => (x - t.r.x0) / t.r.width(),
+        "-x" => (t.r.x1 - x) / t.r.width(),
+        "+y" => (y - t.r.y0) / t.r.depth(),
+        _ => (t.r.y1 - y) / t.r.depth(),
+    }
+    t.z0 + (t.z1 - t.z0) * u
+}
+
+priv fn try_step(h: f64, z: f64, mut best: Option<f64>) {
+    if (h - z).abs() > MAX_STEP { return }
+    if best is .Some(m) && m >= h { return }
+    best = .Some(h)
+}
+
+/// Floor under (x, y) for someone standing at height `z`. `.None` if there is nothing to step on.
+pub fn Walk.floor_z(p: Walk, c: Compiled, x: f64, y: f64, z: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    let in_house = false
+    for t in p.flights {
+        if t.r.touches(x, y) { try_step(t.height_at(x, y), z, mut best) }
+    }
+    for n in c.levels {
+        if !in_any(n.footings, x, y) { continue }
+        if !n.n.elevated { in_house = true }
+        if (n.n.z - z).abs() > MAX_STEP { continue }
+        if room_at(n.n, x, y) is .Some(e) {
+            if !n.n.rooms[e].void { try_step(n.n.z, z, mut best) }
+            continue
+        }
+        let steps_on = false
+        for h in n.openings {
+            if is_passable(h.type) && h.base == 0.0 && h.r.touches(x, y) { steps_on = true }
+        }
+        if !steps_on {
+            steps_on = true
+            for q in n.cells {
+                if q.kind is .Wall && q.r.inside(x, y, 0.0) {
+                    steps_on = false
+                    break
+                }
+            }
+        }
+        if steps_on { try_step(n.n.z, z, mut best) }
+    }
+    for t in c.house.terraces {
+        if t.r.touches(x, y) { try_step(t.z, z, mut best) }
+    }
+    if !in_house { try_step(c.ground_at_house(x, y), z, mut best) }
+    best
+}
+
+pub fn Walk.collides(p: Walk, x: f64, y: f64, z: f64) -> bool {
+    let a = z + 0.35
+    let b = z + 1.75
+    for m in p.walls {
+        if m.a < b && m.b > a && m.r.distance(x, y) < RADIUS { return true }
+    }
+    for m in p.furniture {
+        if m.a < z + 1.5 && m.b > z + 0.3 && m.r.distance(x, y) < RADIUS * 0.9 { return true }
+    }
+    for t in p.flights {
+        if t.r.distance(x, y) < RADIUS * 0.5 {
+            let h = t.height_at(x.max(t.r.x0).min(t.r.x1), y.max(t.r.y0).min(t.r.y1))
+            if h > z + MAX_STEP + 0.03 && h - 0.22 < b { return true }
+        }
+    }
+    false
+}
+
+priv fn key(i: i64, j: i64, z: f64) -> i64 {
+    ((i + 100000) * 1000000 + (j + 100000)) * 1000 + (z / 0.5 + 0.5).floor().to_i64() + 400
+}
+
+/// Everything reachable on foot from the start, in order of distance.
+pub fn flood(c: Compiled, p: Walk) -> Vec<Step> {
+    let px = c.house.start[0]
+    let py = c.house.start[1]
+    let o = c.frame.to_house(px, py)
+    let z0 = c.ground_at(px, py)
+    let seen: Set<i64> = Set.new()
+    let queue: Vec<Step> = [Step { x: o.x, y: o.y, z: z0, meters: 0.0, i: 0, j: 0 }]
+    let _ = seen.insert(key(0, 0, z0))
+    let k: u64 = 0
+    let sides: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    while k < queue.len() {
+        let q = queue[k]
+        k += 1
+        for l in sides {
+            let i = q.i + l.0
+            let j = q.j + l.1
+            let x = o.x + i.to_f64() * STRIDE
+            let y = o.y + j.to_f64() * STRIDE
+            if c.boundary_at_house(x, y) <= 0.25 { continue }
+            let .Some(h) = p.floor_z(c, x, y, q.z) else { continue }
+            let id = key(i, j, h)
+            if seen.contains(id) || p.collides(x, y, h) { continue }
+            let _ = seen.insert(id)
+            queue.push(Step { x, y, z: h, meters: q.meters + STRIDE, i, j })
+        }
+    }
+    queue
+}
+
+/// Meters walked to a room, or `.None` if it cannot be reached.
+pub fn meters_to(steps: [Step], n: Level, e: Room) -> Option<f64> {
+    for q in steps {
+        if (q.z - n.z).abs() < 0.3 && in_any(e.r.rs, q.x, q.y) { return .Some(q.meters) }
+    }
+    .None
+}

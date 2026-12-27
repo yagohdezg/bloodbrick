@@ -1,0 +1,403 @@
+/// From the description to the geometry: walls with real thickness, cut-out openings and terrain.
+/// The plan, the 3D model, the measurements and the checks all start here.
+namespace bloodbrick
+
+pub const SLAB: f64 = 0.35
+/// Height of a stretch of wall that reaches the ceiling.
+pub const UNBOUNDED: f64 = 1000000.0
+
+@derive(Copy)
+pub struct Frame { x: f64, y: f64, c: f64, s: f64 }
+
+@derive(Copy)
+pub struct Point { pub x: f64, pub y: f64 }
+
+pub fn Frame.to_plot(m: Frame, u: f64, v: f64) -> Point {
+    Point { x: m.x + u * m.c - v * m.s, y: m.y + u * m.s + v * m.c }
+}
+pub fn Frame.to_house(m: Frame, p: f64, q: f64) -> Point {
+    Point { x: (p - m.x) * m.c + (q - m.y) * m.s, y: (q - m.y) * m.c - (p - m.x) * m.s }
+}
+
+@derive(Copy)
+pub struct Solid { pub a: f64, pub b: f64 }
+
+@derive(Copy, Eq)
+pub enum CellKind { Outside, Inside { room: u64 }, Wall }
+
+pub struct Cell {
+    pub kind: CellKind
+    pub r: Rect
+    pub solids: Vec<Solid>
+}
+
+/// An opening already fitted to the faces of its wall.
+pub struct BuiltOpening {
+    pub id: str
+    pub type: str
+    pub ex: f64
+    pub ey: f64
+    /// Runs along x.
+    pub horizontal: bool
+    pub width: f64
+    pub height: f64
+    pub base: f64
+    pub r: Rect
+    pub depth: f64
+    pub in_wall: bool
+    pub side0: str
+    pub side1: str
+    pub z0: f64
+    pub z1: f64
+    pub opens: f64
+    pub hinge: f64
+    pub interior: bool
+    pub wide: bool
+}
+
+pub struct BuiltLevel {
+    pub n: Level
+    pub footings: Vec<Rect>
+    /// Usable area of each room, in the order of `n.rooms`.
+    pub m2: Vec<f64>
+    pub openings: Vec<BuiltOpening>
+    pub xs: Vec<f64>
+    pub ys: Vec<f64>
+    pub cells: Vec<Cell>
+}
+
+pub struct Compiled {
+    pub house: House
+    pub frame: Frame
+    pub levels: Vec<BuiltLevel>
+    /// Footings that touch the ground.
+    pub bearing: Vec<Rect>
+}
+
+pub fn is_passable(type: str) -> bool { type != "window" }
+
+priv fn default_height(type: str) -> f64 {
+    match type {
+        "door" | "sliding" => 2.05,
+        "passage" => 2.3,
+        "entrance" => 2.15,
+        "garage" | "patio_door" => 2.2,
+        _ => 1.2,
+    }
+}
+
+pub fn BuiltLevel.nx(n: BuiltLevel) -> u64 { if n.xs.len() == 0 { 0 } else { n.xs.len() - 1 } }
+pub fn BuiltLevel.ny(n: BuiltLevel) -> u64 { if n.ys.len() == 0 { 0 } else { n.ys.len() - 1 } }
+
+pub fn room_at(n: Level, x: f64, y: f64) -> Option<u64> {
+    for i in 0..n.rooms.len() {
+        if in_any(n.rooms[i].r.rs, x, y) { return .Some(i) }
+    }
+    .None
+}
+
+/// A side of an opening that faces the open air: the exterior or a porch.
+pub fn open_air(n: Level, side: str) -> bool {
+    if side == "exterior" { return true }
+    for e in n.rooms { if e.id == side { return e.use == "porch" } }
+    false
+}
+
+/// The opening connects the interior with the open air.
+pub fn opens_outside(n: Level, h: BuiltOpening) -> bool { open_air(n, h.side0) || open_air(n, h.side1) }
+
+/// Square meters of a room's glazing facing the open air.
+pub fn glazing(k: BuiltLevel, id: str) -> f64 {
+    let s: f64 = 0.0
+    for h in k.openings {
+        let mine = (h.side0 == id && open_air(k.n, h.side1)) || (h.side1 == id && open_air(k.n, h.side0))
+        if mine && (h.type == "window" || h.type == "patio_door" || h.type == "sliding") { s += h.width * h.height }
+    }
+    s
+}
+
+/// Height of the underside of the ceiling at (x, y). `cx`, `cy` decide which roof plane applies.
+pub fn ceiling(n: Level, x: f64, y: f64, cx: f64, cy: f64) -> f64 {
+    for f in n.roof_planes {
+        if f.r.inside(cx, cy, 0.0) { return f.p[0] + f.p[1] * x + f.p[2] * y }
+    }
+    for k in n.outline {
+        if k.r.inside(cx, cy, 0.0) { return n.z + (k.height ?? n.height) }
+    }
+    n.z + n.height
+}
+
+/// Natural ground height, in plot axes.
+pub fn natural_ground(t: Terrain, x: f64, y: f64) -> f64 {
+    if t.heights.len() == 0 { return t.z + t.dx * x + t.dy * y }
+    let a = ((x - t.x0) / t.step).max(0.0).min(t.nx.to_f64() - 1.001)
+    let b = ((y - t.y0) / t.step).max(0.0).min(t.ny.to_f64() - 1.001)
+    let i = a.floor()
+    let j = b.floor()
+    let u = a - i
+    let v = b - j
+    let k = j.to_u64() * t.nx + i.to_u64()
+    let south = t.heights[k] * (1.0 - u) + t.heights[k + 1] * u
+    let north = t.heights[k + t.nx] * (1.0 - u) + t.heights[k + t.nx + 1] * u
+    south * (1.0 - v) + north * v
+}
+
+pub fn in_plot(p: Plot, x: f64, y: f64) -> bool {
+    let c = false
+    let n = p.outline.len()
+    for i in 0..n {
+        let j = if i == 0 { n - 1 } else { i - 1 }
+        let ax = p.outline[i][0]
+        let ay = p.outline[i][1]
+        let bx = p.outline[j][0]
+        let by = p.outline[j][1]
+        if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax { c = !c }
+    }
+    c
+}
+
+pub fn boundary_distance(p: Plot, x: f64, y: f64) -> f64 {
+    let m = UNBOUNDED
+    let n = p.outline.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ax = p.outline[i][0]
+        let ay = p.outline[i][1]
+        let dx = p.outline[j][0] - ax
+        let dy = p.outline[j][1] - ay
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0 { (((x - ax) * dx + (y - ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+        let ex = x - ax - t * dx
+        let ey = y - ay - t * dy
+        m = m.min((ex * ex + ey * ey).sqrt())
+    }
+    m
+}
+
+/// Ground height after the platforms have changed it, in plot axes.
+pub fn Compiled.ground_at(c: Compiled, px: f64, py: f64) -> f64 {
+    let z = natural_ground(c.house.plot.terrain, px, py)
+    if c.house.platforms.len() == 0 { return z }
+    // The edge keeps its natural height: the step stays behind the fence.
+    if !in_plot(c.house.plot, px, py) || boundary_distance(c.house.plot, px, py) < 0.1 { return z }
+    let q = c.frame.to_house(px, py)
+    for p in c.house.platforms {
+        let x = if p.plot_axes { px } else { q.x }
+        let y = if p.plot_axes { py } else { q.y }
+        let d = p.r.distance(x, y)
+        let zp = if p.zx != 0.0 { p.z + p.zx * (x - p.r.x0) } else if p.zy != 0.0 { p.z + p.zy * (y - p.r.y0) } else { p.z }
+        z = z.max(zp - p.bank_slope * d).min(zp + p.bank_slope * d)
+    }
+    z
+}
+
+/// Ground height in house axes.
+pub fn Compiled.ground_at_house(c: Compiled, x: f64, y: f64) -> f64 {
+    let p = c.frame.to_plot(x, y)
+    c.ground_at(p.x, p.y)
+}
+
+pub fn Compiled.natural_at_house(c: Compiled, x: f64, y: f64) -> f64 {
+    let p = c.frame.to_plot(x, y)
+    natural_ground(c.house.plot.terrain, p.x, p.y)
+}
+
+pub fn Compiled.level(c: Compiled, id: str) -> Option<u64> {
+    for i in 0..c.levels.len() {
+        if c.levels[i].n.id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Compiled.boundary_at_house(c: Compiled, x: f64, y: f64) -> f64 {
+    let p = c.frame.to_plot(x, y)
+    if in_plot(c.house.plot, p.x, p.y) { boundary_distance(c.house.plot, p.x, p.y) } else { -1.0 }
+}
+
+priv fn is_wall(n: Level, footings: [Rect], x: f64, y: f64) -> bool {
+    in_any(footings, x, y) && room_at(n, x, y) is .None
+}
+
+/// How much wall there is from (x, y) towards one side, up to 80 cm.
+priv fn sweep(n: Level, footings: [Rect], x: f64, y: f64, dx: f64, dy: f64) -> f64 {
+    let d = 0.0
+    while d < 0.8 && is_wall(n, footings, x + dx * d, y + dy * d) { d += 0.005 }
+    d
+}
+
+priv fn nearest(faces: [f64], v: f64) -> f64 {
+    let m = UNBOUNDED
+    for q in faces {
+        if (q - v).abs() < (m - v).abs() { m = q }
+    }
+    m
+}
+
+priv fn side(n: Level, h: Opening, k: u64, x: f64, y: f64) -> str {
+    if h.exterior is .Some(e) && e == k { return "exterior" }
+    if room_at(n, x, y) is .Some(i) { return n.rooms[i].id.clone() }
+    if h.interior { "interior" } else { "exterior" }
+}
+
+priv fn resolve_opening(n: Level, footings: [Rect], h: Opening, faces_x: [f64], faces_y: [f64]) -> BuiltOpening {
+    let x = h.at[0]
+    let y = h.at[1]
+    let w = h.width / 2.0
+    let horiz = h.dir == "x"
+    let a = if horiz { sweep(n, footings, x, y, 0.0, -1.0) } else { sweep(n, footings, x, y, -1.0, 0.0) }
+    let b = if horiz { sweep(n, footings, x, y, 0.0, 1.0) } else { sweep(n, footings, x, y, 1.0, 0.0) }
+    let r = if horiz {
+        rect(x - w, nearest(faces_y, y - a), x + w, nearest(faces_y, y + b))
+    } else {
+        rect(nearest(faces_x, x - a), y - w, nearest(faces_x, x + b), y + w)
+    }
+    let side0 = if horiz { side(n, h, 0, x, r.y0 - 0.05) } else { side(n, h, 0, r.x0 - 0.05, y) }
+    let side1 = if horiz { side(n, h, 1, x, r.y1 + 0.05) } else { side(n, h, 1, r.x1 + 0.05, y) }
+    let base = h.base ?? (if h.type == "window" { 1.0 } else { 0.0 })
+    let height = h.height ?? default_height(h.type)
+    BuiltOpening {
+        id: h.id.clone(), type: h.type.clone(), ex: x, ey: y, horizontal: horiz, width: h.width, height, base, r,
+        depth: a + b, in_wall: a + b > 0.02 && a < 0.79 && b < 0.79, side0, side1,
+        z0: n.z + base, z1: n.z + base + height,
+        opens: if h.opens == "-" { -1.0 } else { 1.0 }, hinge: if h.hinge == "-" { 1.0 } else { -1.0 },
+        interior: h.interior, wide: h.wide,
+    }
+}
+
+/// Solid parts of a wall cell: below and above its openings.
+priv fn solid_parts(n: Level, openings: [BuiltOpening], x: f64, y: f64) -> Vec<Solid> {
+    let gaps: Vec<Solid> = []
+    for h in openings {
+        if h.r.inside(x, y, 0.0) { gaps.push(Solid { a: h.z0, b: h.z1 }) }
+    }
+    gaps.sort_by { p, q => if p.a < q.a { Ordering.Less } else if p.a > q.a { Ordering.Greater } else { Ordering.Equal } }
+    let s: Vec<Solid> = []
+    let z = n.z
+    for v in gaps {
+        if v.a > z + EPS { s.push(Solid { a: z, b: v.a }) }
+        z = z.max(v.b)
+    }
+    if z < ceiling(n, x, y, x, y) - EPS { s.push(Solid { a: z, b: UNBOUNDED }) }
+    for k in n.low_walls {
+        if k.r.inside(x, y, 0.0) {
+            let t: Vec<Solid> = []
+            for q in s {
+                let b = q.b.min(n.z + k.height)
+                if b > q.a { t.push(Solid { a: q.a, b }) }
+            }
+            return t
+        }
+    }
+    s
+}
+
+priv fn compile_level(n: Level) -> BuiltLevel {
+    let footings: Vec<Rect> = []
+    for k in n.outline { footings.push(k.r) }
+    let m2: Vec<f64> = []
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for r in footings {
+        xs.push(r.x0)
+        xs.push(r.x1)
+        ys.push(r.y0)
+        ys.push(r.y1)
+    }
+    for e in n.rooms {
+        m2.push(area_union(e.r.rs))
+        for r in e.r.rs {
+            xs.push(r.x0)
+            xs.push(r.x1)
+            ys.push(r.y0)
+            ys.push(r.y1)
+        }
+    }
+    let openings: Vec<BuiltOpening> = []
+    for h in n.openings { openings.push(resolve_opening(n, footings, h, xs, ys)) }
+    for h in openings {
+        xs.push(h.r.x0)
+        xs.push(h.r.x1)
+        ys.push(h.r.y0)
+        ys.push(h.r.y1)
+    }
+    for f in n.roof_planes {
+        xs.push(f.r.x0)
+        xs.push(f.r.x1)
+        ys.push(f.r.y0)
+        ys.push(f.r.y1)
+    }
+    let gx = cuts(move xs)
+    let gy = cuts(move ys)
+    let cells: Vec<Cell> = []
+    for j in 1..gy.len() {
+        for i in 1..gx.len() {
+            let r = rect(gx[i - 1], gy[j - 1], gx[i], gy[j])
+            let x = r.cx()
+            let y = r.cy()
+            if !in_any(footings, x, y) {
+                cells.push(Cell { kind: .Outside, r, solids: [] })
+            } else if room_at(n, x, y) is .Some(e) {
+                cells.push(Cell { kind: .Inside(e), r, solids: [] })
+            } else {
+                cells.push(Cell { kind: .Wall, r, solids: solid_parts(n, openings, x, y) })
+            }
+        }
+    }
+    BuiltLevel { n: n.clone(), footings, m2, openings, xs: gx, ys: gy, cells }
+}
+
+pub fn compile(house: House) -> Compiled {
+    let g = house.site.rotation * std.f64.PI / 180.0
+    let frame = Frame { x: house.site.x, y: house.site.y, c: g.cos(), s: g.sin() }
+    let levels: Vec<BuiltLevel> = []
+    let bearing: Vec<Rect> = []
+    for n in house.levels {
+        let k = compile_level(n)
+        if !n.elevated {
+            for r in k.footings { bearing.push(r) }
+        }
+        levels.push(move k)
+    }
+    Compiled { house: house.clone(), frame, levels, bearing }
+}
+
+/// A side of a cell that faces the exterior. (nx, ny) points outwards.
+@derive(Copy)
+pub struct Edge { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64, pub nx: f64, pub ny: f64 }
+
+priv fn is_outside(n: BuiltLevel, i: i64, j: i64) -> bool {
+    if i < 0 || j < 0 || i >= n.nx().to_i64() || j >= n.ny().to_i64() { return true }
+    n.cells[j.to_u64() * n.nx() + i.to_u64()].kind is .Outside
+}
+
+pub fn outer_edges(n: BuiltLevel) -> Vec<Edge> {
+    let s: Vec<Edge> = []
+    for j in 0..n.ny() {
+        for i in 0..n.nx() {
+            let c = n.cells[j * n.nx() + i].r
+            let a = i.to_i64()
+            let b = j.to_i64()
+            if is_outside(n, a, b) { continue }
+            if is_outside(n, a - 1, b) { s.push(Edge { x0: c.x0, y0: c.y1, x1: c.x0, y1: c.y0, nx: -1.0, ny: 0.0 }) }
+            if is_outside(n, a + 1, b) { s.push(Edge { x0: c.x1, y0: c.y0, x1: c.x1, y1: c.y1, nx: 1.0, ny: 0.0 }) }
+            if is_outside(n, a, b - 1) { s.push(Edge { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y0, nx: 0.0, ny: -1.0 }) }
+            if is_outside(n, a, b + 1) { s.push(Edge { x0: c.x1, y0: c.y1, x1: c.x0, y1: c.y1, nx: 0.0, ny: 1.0 }) }
+        }
+    }
+    s
+}
+
+/// Quarter circle swept by a hinged door: its center is the hinge.
+@derive(Copy)
+pub struct Swing { pub cx: f64, pub cy: f64, pub hx: f64, pub hy: f64, pub ax: f64, pub ay: f64, pub radius: f64 }
+
+pub fn swing(h: BuiltOpening) -> Option<Swing> {
+    if h.type != "door" && h.type != "entrance" { return .None }
+    let s = h.opens
+    let t = h.hinge
+    if h.horizontal {
+        .Some(Swing { cx: if t > 0.0 { h.r.x0 } else { h.r.x1 }, cy: if s > 0.0 { h.r.y1 } else { h.r.y0 }, hx: t, hy: 0.0, ax: 0.0, ay: s, radius: h.width })
+    } else {
+        .Some(Swing { cx: if s > 0.0 { h.r.x1 } else { h.r.x0 }, cy: if t > 0.0 { h.r.y0 } else { h.r.y1 }, hx: 0.0, hy: t, ax: s, ay: 0.0, radius: h.width })
+    }
+}

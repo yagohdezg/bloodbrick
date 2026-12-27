@@ -1,0 +1,174 @@
+/// Errors that prevent the house from being compiled. All are returned together so that they can be fixed at once.
+namespace bloodbrick
+
+priv fn includes(xs: [str], x: str) -> bool {
+    for q in xs {
+        if q == x { return true }
+    }
+    false
+}
+
+priv fn check_rect(r: Rect, place: str, mut bad: Vec<str>) {
+    if r.x1 - r.x0 < 0.001 || r.y1 - r.y0 < 0.001 { bad.push("$place: the rectangle must be [x0, y0, x1, y1] with x1 > x0 and y1 > y0") }
+    if r.x0.abs() > 500.0 || r.y0.abs() > 500.0 || r.x1.abs() > 500.0 || r.y1.abs() > 500.0 { bad.push("$place: coordinates beyond 500 m; measurements are in meters") }
+}
+
+priv fn check_ids(ids: [str], place: str, mut bad: Vec<str>) {
+    for i in 0..ids.len() {
+        for j in 0..i {
+            if ids[i] == ids[j] { bad.push("$place: repeated id \"${ids[i]}\"") }
+        }
+    }
+}
+
+priv fn number_level(mut n: Level) {
+    let used: Vec<str> = []
+    for e in n.rooms { used.push(e.id.clone()) }
+    for h in n.openings { used.push(h.id.clone()) }
+    for m in n.furniture { used.push(m.id.clone()) }
+    for f in n.roof_planes { used.push(f.id.clone()) }
+    for e in mut n.rooms { if e.id.is_empty() { e.id = clear(mut used, e.use) } }
+    for h in mut n.openings { if h.id.is_empty() { h.id = clear(mut used, h.type) } }
+    for m in mut n.furniture { if m.id.is_empty() { m.id = clear(mut used, m.t) } }
+    for f in mut n.roof_planes { if f.id.is_empty() { f.id = clear(mut used, "roof_plane") } }
+}
+
+/// Gives an id to anything without one. Existing ids never change.
+pub fn number(mut c: House) {
+    for n in mut c.levels { number_level(mut n) }
+    let used: Vec<str> = []
+    for e in c.stairs { used.push(e.id.clone()) }
+    for p in c.platforms { used.push(p.id.clone()) }
+    for t in c.terraces { used.push(t.id.clone()) }
+    for o in c.obstacles { used.push(o.id.clone()) }
+    for e in mut c.stairs { if e.id.is_empty() { e.id = clear(mut used, "stair") } }
+    for p in mut c.platforms { if p.id.is_empty() { p.id = clear(mut used, "platform") } }
+    for t in mut c.terraces { if t.id.is_empty() { t.id = clear(mut used, "terrace") } }
+    for o in mut c.obstacles { if o.id.is_empty() { o.id = clear(mut used, "obstacle") } }
+}
+
+priv fn clear(mut used: Vec<str>, root: str) -> str {
+    let k: u64 = 1
+    loop {
+        let id = "$root$k"
+        if !includes(used, id) {
+            used.push(id.clone())
+            return id
+        }
+        k += 1
+    }
+}
+
+pub fn validate(c: House) -> Vec<str> {
+    let bad: Vec<str> = []
+    if c.plot.outline.len() < 3 { bad.push("plot.outline needs at least 3 vertices") }
+    for v in c.plot.outline {
+        if v.len() != 2 { bad.push("plot.outline: each vertex is [x, y]") }
+    }
+    let t = c.plot.terrain
+    if t.heights.len() > 0 && (t.nx < 2 || t.ny < 2 || t.nx > 2000 || t.ny > 2000 || t.nx * t.ny != t.heights.len() || t.step <= 0.0) {
+        bad.push("plot.terrain: `heights` must have nx × ny values, with nx and ny of 2 or more and step greater than zero")
+    }
+    if c.start.len() != 2 { bad.push("start is a point [x, y] in plot axes") }
+    if bad.len() == 0 {
+        let k = plot_bounds(c.plot)
+        if k.width() > 300.0 || k.depth() > 300.0 { bad.push("plot: it is more than 300 m on one side; measurements are in meters") }
+        if !in_plot(c.plot, c.start[0], c.start[1]) { bad.push("start is outside the plot") }
+    }
+    let q = c.budget
+    if quality_factor(q.quality) is .None { bad.push("unknown budget.quality \"${q.quality}\": use basic, standard or high") }
+    if q.cap < 0.0 || q.retaining_wall < 0.0 || (q.stairs ?? 0.0) < 0.0 || (q.flat_roof ?? 0.0) < 0.0 { bad.push("budget: cap, retaining_wall, stairs and flat_roof cannot be negative") }
+    for id in q.unfinished {
+        let found = false
+        for n in c.levels { if n.id == id { found = true } }
+        if !found { bad.push("budget.unfinished: there is no level \"$id\"") }
+    }
+    if c.levels.len() == 0 { bad.push("the house needs at least one level") }
+    let ids: Vec<str> = []
+    for n in c.levels {
+        ids.push(n.id.clone())
+        validate_level(n, mut bad)
+    }
+    check_ids(ids, "levels", mut bad)
+    let site_ids: Vec<str> = []
+    for e in c.stairs {
+        site_ids.push(e.id.clone())
+        validate_stair(e, ids, mut bad)
+    }
+    for p in c.platforms {
+        site_ids.push(p.id.clone())
+        check_rect(p.r, "platform ${p.id}", mut bad)
+        if p.bank_slope <= 0.0 { bad.push("platform ${p.id}: bank_slope must be greater than zero") }
+    }
+    for p in c.terraces {
+        site_ids.push(p.id.clone())
+        check_rect(p.r, "terrace ${p.id}", mut bad)
+    }
+    for p in c.obstacles {
+        site_ids.push(p.id.clone())
+        check_rect(p.r, "obstacle ${p.id}", mut bad)
+    }
+    check_ids(site_ids, "stairs, platforms, terraces and obstacles", mut bad)
+    bad
+}
+
+priv fn validate_stair(e: Stair, levels: [str], mut bad: Vec<str>) {
+    let d = "stair ${e.id}"
+    if !includes(levels, e.from) { bad.push("$d: there is no level \"${e.from}\"") }
+    if !includes(levels, e.to) { bad.push("$d: there is no level \"${e.to}\"") }
+    if e.rooms.len() != 0 && e.rooms.len() != 2 { bad.push("$d: `rooms` is two ids, the one below and the one above") }
+    let straight: u64 = 0
+    for t in e.flights {
+        check_rect(t.r, d, mut bad)
+        if t.landing { continue }
+        straight += 1
+        if !includes(["+x", "-x", "+y", "-y"], t.up) { bad.push("$d: `up` is +x, -x, +y or -y") }
+        if t.n < 2 || t.n > 40 { bad.push("$d: `n` is the number of risers in the flight, from 2 to 40") }
+    }
+    if straight == 0 { bad.push("$d: it needs at least one flight that is not a landing") }
+}
+
+priv fn validate_level(n: Level, mut bad: Vec<str>) {
+    let d = "level ${n.id}"
+    if n.id.is_empty() || n.id.contains("/") { bad.push("each level needs an id without slashes") }
+    if n.outline.len() == 0 { bad.push("$d: the outline is missing, the rectangles it takes up including its walls") }
+    for k in n.outline { check_rect(k.r, "$d, outline", mut bad) }
+    let ids: Vec<str> = []
+    for e in n.rooms {
+        let q = "$d, room ${e.id}"
+        ids.push(e.id.clone())
+        if e.r.rs.len() == 0 { bad.push("$q: `r` is missing") }
+        for r in e.r.rs { check_rect(r, q, mut bad) }
+        if !includes(USES, e.use) { bad.push("$q: unknown use \"${e.use}\"; use one of ${std.text.join(list(USES), ", ")}") }
+    }
+    for h in n.openings {
+        let q = "$d, opening ${h.id}"
+        ids.push(h.id.clone())
+        if !includes(OPENING_TYPES, h.type) { bad.push("$q: unknown type \"${h.type}\"; use one of ${std.text.join(list(OPENING_TYPES), ", ")}") }
+        if h.at.len() != 2 { bad.push("$q: `at` is a point [x, y] inside the wall") }
+        if h.dir != "x" && h.dir != "y" { bad.push("$q: `dir` is x if the wall runs from west to east, or y if it runs from south to north") }
+        if h.width < 0.1 || h.width > 30.0 { bad.push("$q: the width is in meters, from 0.1 to 30") }
+        if (h.height ?? 1.0) <= 0.0 { bad.push("$q: the height must be greater than zero") }
+        if !includes(["+", "-"], h.opens) || !includes(["+", "-"], h.hinge) { bad.push("$q: `opens` and `hinge` are + or -") }
+    }
+    for m in n.furniture {
+        let q = "$d, furniture ${m.id}"
+        ids.push(m.id.clone())
+        if catalog(m.t) is .None { bad.push("$q: \"${m.t}\" is not in the catalog; see the guide") }
+        if !includes(["N", "S", "E", "W"], m.f) { bad.push("$q: `f` is N, S, E or W") }
+        if (m.w ?? 1.0) <= 0.0 || (m.d ?? 1.0) <= 0.0 { bad.push("$q: `w` and `d` must be greater than zero") }
+    }
+    for f in n.roof_planes {
+        ids.push(f.id.clone())
+        check_rect(f.r, "$d, roof plane ${f.id}", mut bad)
+        if f.p.len() != 3 { bad.push("$d, roof plane ${f.id}: `p` is three numbers [height, slope in x, slope in y]") }
+    }
+    for b in n.low_walls { check_rect(b.r, "$d, low_walls", mut bad) }
+    check_ids(ids, d, mut bad)
+}
+
+priv fn list(xs: [str]) -> Vec<str> {
+    let v: Vec<str> = []
+    for x in xs { v.push(x.clone()) }
+    v
+}

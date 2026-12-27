@@ -1,0 +1,353 @@
+/// Plan of a level: rooms, walls, openings, furniture, dimensions and ids. Red marks point to the findings.
+namespace bloodbrick
+
+pub struct Canvas { pub w: u64, pub h: u64, pub px: Vec<f32> }
+
+pub fn Canvas.new(w: u64, h: u64, c: V3) -> Canvas {
+    let l = Canvas { w, h, px: Vec.filled(w * h * 3, 0.0f32) }
+    for i in 0..(w * h) {
+        l.px[i * 3] = c.x.to_f32()
+        l.px[i * 3 + 1] = c.y.to_f32()
+        l.px[i * 3 + 2] = c.z.to_f32()
+    }
+    l
+}
+
+@inline
+fn Canvas.put(mut l: Canvas, x: u64, y: u64, c: V3, a: f64) {
+    let i = (y * l.w + x) * 3
+    l.px[i] = (l.px[i].to_f64() * (1.0 - a) + c.x * a).to_f32()
+    l.px[i + 1] = (l.px[i + 1].to_f64() * (1.0 - a) + c.y * a).to_f32()
+    l.px[i + 2] = (l.px[i + 2].to_f64() * (1.0 - a) + c.z * a).to_f32()
+}
+
+pub fn Canvas.fill_rect(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, c: V3, a: f64) {
+    let i0 = x0.round().max(0.0).to_u64()
+    let i1 = x1.round().max(0.0).min(l.w.to_f64()).to_u64()
+    let j0 = y0.round().max(0.0).to_u64()
+    let j1 = y1.round().max(0.0).min(l.h.to_f64()).to_u64()
+    for y in j0..j1 {
+        for x in i0..i1 { l.put(x, y, c, a) }
+    }
+}
+
+pub fn Canvas.line(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, c: V3) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let l2 = (dx * dx + dy * dy).max(0.000001)
+    let r = g / 2.0
+    let i0 = (x0.min(x1) - r).floor().max(0.0).to_u64()
+    let i1 = (x0.max(x1) + r).ceil().max(0.0).min(l.w.to_f64()).to_u64()
+    let j0 = (y0.min(y1) - r).floor().max(0.0).to_u64()
+    let j1 = (y0.max(y1) + r).ceil().max(0.0).min(l.h.to_f64()).to_u64()
+    for y in j0..j1 {
+        for x in i0..i1 {
+            let px = x.to_f64() + 0.5 - x0
+            let py = y.to_f64() + 0.5 - y0
+            let t = ((px * dx + py * dy) / l2).max(0.0).min(1.0)
+            let ex = px - dx * t
+            let ey = py - dy * t
+            if ex * ex + ey * ey <= r * r { l.put(x, y, c, 1.0) }
+        }
+    }
+}
+
+pub fn Canvas.disc(mut l: Canvas, x: f64, y: f64, r: f64, c: V3) { l.line(x, y, x, y, r * 2.0, c) }
+
+priv fn Canvas.frame(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, c: V3) {
+    l.line(x0, y0, x1, y0, g, c)
+    l.line(x1, y0, x1, y1, g, c)
+    l.line(x1, y1, x0, y1, g, c)
+    l.line(x0, y1, x0, y0, g, c)
+}
+
+/// Converts meters to pixels, with north at the top.
+@derive(Copy)
+struct Scale { x: f64, y: f64, k: f64 }
+fn Scale.px(e: Scale, x: f64) -> f64 { (x - e.x) * e.k }
+fn Scale.py(e: Scale, y: f64) -> f64 { (e.y - y) * e.k }
+
+const INK: V3 = V3 { x: 44.0, y: 47.0, z: 54.0 }
+const SOFT: V3 = V3 { x: 128.0, y: 132.0, z: 140.0 }
+const RED: V3 = V3 { x: 206.0, y: 44.0, z: 38.0 }
+
+priv fn use_color(use: str) -> V3 {
+    match use {
+        "living" | "cinema" => v3(253.0, 240.0, 214.0),
+        "double" | "single" => v3(222.0, 233.0, 246.0),
+        "bathroom" | "toilet" => v3(212.0, 238.0, 236.0),
+        "office" => v3(234.0, 226.0, 244.0),
+        "stair" => v3(236.0, 236.0, 232.0),
+        "porch" => v3(228.0, 236.0, 214.0),
+        _ => v3(245.0, 243.0, 238.0),
+    }
+}
+
+/// Draws level `k`. `findings` are marked with their number in the list, starting at 1.
+pub fn plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64) -> image.Image {
+    let n = c.levels[k]
+    let g = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    for r in n.footings { g = rect(g.x0.min(r.x0), g.y0.min(r.y0), g.x1.max(r.x1), g.y1.max(r.y1)) }
+    for h in findings { if h.level == n.n.id && h.at.len() == 2 { g = rect(g.x0.min(h.at[0]), g.y0.min(h.at[1]), g.x1.max(h.at[0]), g.y1.max(h.at[1])) } }
+    for t in c.house.terraces { if within_reach(n.n, t.z) { g = rect(g.x0.min(t.r.x0), g.y0.min(t.r.y0), g.x1.max(t.r.x1), g.y1.max(t.r.y1)) } }
+    g = g.grow(1.3)
+    let ss: u64 = 2
+    let w = width * ss
+    // A very tall plan is shrunk so that it does not exceed a 1:1.6 ratio.
+    let scale = (w.to_f64() / g.width()).min(w.to_f64() * 1.6 / g.depth())
+    let h = (g.depth() * scale).ceil().to_u64()
+    let h2 = h + h % 2
+    let e = Scale { x: g.x0 - (w.to_f64() / scale - g.width()) / 2.0, y: g.y1, k: scale }
+    let l = Canvas.new(w, h2, v3(255.0, 255.0, 255.0))
+    let u = w.to_f64() / 1200.0
+
+    rulers(mut l, e, g, w.to_f64(), h2.to_f64(), u)
+    for t in c.house.terraces {
+        if !within_reach(n.n, t.z) { continue }
+        l.fill_rect(e.px(t.r.x0), e.py(t.r.y1), e.px(t.r.x1), e.py(t.r.y0), v3(238.0, 234.0, 226.0), 1.0)
+        l.frame(e.px(t.r.x0), e.py(t.r.y1), e.px(t.r.x1), e.py(t.r.y0), u * 1.2, v3(190.0, 180.0, 164.0))
+        if ids && text_width(t.id, u) < t.r.width() * scale { label(mut l, e.px(t.r.cx()), e.py(t.r.cy()), u, "${t.id} ${dec(t.z)}", v3(130.0, 112.0, 84.0)) }
+    }
+    for q in n.n.rooms {
+        for r in q.r.rs {
+            l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), use_color(q.use), 1.0)
+            if q.void {
+                l.line(e.px(r.x0), e.py(r.y0), e.px(r.x1), e.py(r.y1), u * 1.2, SOFT)
+                l.line(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), u * 1.2, SOFT)
+            }
+        }
+    }
+    for s in c.house.stairs { if s.from == n.n.id || s.to == n.n.id { draw_stair(mut l, e, s, s.to == n.n.id, u) } }
+    for m in n.n.furniture { draw_furniture(mut l, e, m, u) }
+    for q in n.cells {
+        if q.kind is .Wall && q.solids.len() > 0 {
+            let r = q.r
+            let whole = q.solids.len() == 1 && q.solids[0].a <= n.n.z + EPS && q.solids[0].b == UNBOUNDED
+            l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), if whole { INK } else { v3(255.0, 255.0, 255.0) }, 1.0)
+        }
+    }
+    for q in n.openings { draw_opening(mut l, e, q, opens_outside(n.n, q), u) }
+    for r in railings(c, k) { l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), v3(150.0, 92.0, 40.0), 1.0) }
+    for o in c.house.obstacles {
+        if o.z0 > n.n.z + 1.2 || o.z1 < n.n.z + 0.3 { continue }
+        l.fill_rect(e.px(o.r.x0), e.py(o.r.y1), e.px(o.r.x1), e.py(o.r.y0), SOFT, 1.0)
+        if ids { label(mut l, e.px(o.r.cx()), e.py(o.r.y0) + u * 8.0, u, o.id, SOFT) }
+    }
+    // Eaves, dashed.
+    for f in n.n.roof_planes {
+        if f.hidden { continue }
+        dashes(mut l, e.px(f.r.x0), e.py(f.r.y0), e.px(f.r.x1), e.py(f.r.y0), u)
+        dashes(mut l, e.px(f.r.x0), e.py(f.r.y1), e.px(f.r.x1), e.py(f.r.y1), u)
+        dashes(mut l, e.px(f.r.x0), e.py(f.r.y0), e.px(f.r.x0), e.py(f.r.y1), u)
+        dashes(mut l, e.px(f.r.x1), e.py(f.r.y0), e.px(f.r.x1), e.py(f.r.y1), u)
+    }
+    if ids {
+        for q in n.openings { label(mut l, e.px(q.r.cx()), e.py(q.r.cy()), u * 1.0, q.id, v3(20.0, 92.0, 140.0)) }
+        for m in n.n.furniture {
+            let r = m.r()
+            if catalog(m.t) is .Some(f) && f.loose { continue }
+            if text_width(m.id, u) < r.width() * scale * 1.25 { label(mut l, e.px(r.cx()), e.py(r.cy()), u * 1.0, m.id, SOFT) }
+        }
+    }
+    for i in 0..n.n.rooms.len() {
+        let q = n.n.rooms[i]
+        if q.void { continue }
+        let a = name(q)
+        let b = if ids { "${q.id} - ${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" } else { "${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" }
+        let r = q.r.rs[0]
+        for z in q.r.rs { if z.area() > r.area() { r = z } }
+        let room_w = r.width() * scale * 0.94
+        let p1 = (room_w / text_width(a, 1.0)).min(u * 1.9).max(u * 1.1)
+        let p2 = (room_w / text_width(b, 1.0)).min(u * 1.3).max(u * 1.0)
+        let spot = free_spot(n, q, text_width(a, p1).max(text_width(b, p2)) / scale, (p1 * 10.0 + p2 * 11.0) / scale)
+        let x = e.px(spot.0)
+        let y = e.py(spot.1)
+        label(mut l, x, y - p1 * 5.0, p1, a, INK)
+        label(mut l, x, y + p2 * 6.0, p2, b, v3(90.0, 94.0, 102.0))
+    }
+    for i in 0..findings.len() {
+        let q = findings[i]
+        if q.level != n.n.id || q.at.len() != 2 { continue }
+        let x = e.px(q.at[0])
+        let y = e.py(q.at[1])
+        let t = "${i + 1}"
+        l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
+        l.disc(x, y, u * 13.0, RED)
+        l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
+    }
+    shrink(l, ss)
+}
+
+/// A height you can step onto from the level without changing floors.
+priv fn within_reach(n: Level, z: f64) -> bool { !n.underground && (z - n.z).abs() < 1.3 }
+
+/// Where a room's name fits while covering as little furniture, doors and stairs as possible.
+priv fn free_spot(n: BuiltLevel, q: Room, w: f64, h: f64) -> (f64, f64) {
+    let cover: Vec<Rect> = []
+    for m in n.n.furniture { if catalog(m.t) is .Some(f) && !f.loose { cover.push(m.r()) } }
+    for x in n.openings {
+        if swing(x) is .Some(g) {
+            let ax = g.cx + g.hx * g.radius + g.ax * g.radius
+            let ay = g.cy + g.hy * g.radius + g.ay * g.radius
+            cover.push(rect(g.cx.min(ax), g.cy.min(ay), g.cx.max(ax), g.cy.max(ay)))
+        }
+    }
+    let best = UNBOUNDED
+    let out = (q.r.rs[0].cx(), q.r.rs[0].cy())
+    for r in q.r.rs {
+        for i in 0..=14 {
+            for j in 0..=14 {
+                let x = r.x0 + r.width() * i.to_f64() / 14.0
+                let y = r.y0 + r.depth() * j.to_f64() / 14.0
+                let box = rect(x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0)
+                // Leaving the room is worse than covering a piece of furniture.
+                let cost = 0.02 * ((x - r.cx()).abs() + (y - r.cy()).abs())
+                for f in subtract([box], q.r.rs) { cost += f.area() * 3.0 }
+                for t in cover { cost += box.overlap(t) }
+                if cost < best {
+                    best = cost
+                    out = (x, y)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn dashes(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, u: f64) {
+    let length = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()
+    let t: f64 = 0.0
+    while t < length {
+        let a = t / length
+        let b = ((t + u * 10.0) / length).min(1.0)
+        l.line(x0 + (x1 - x0) * a, y0 + (y1 - y0) * a, x0 + (x1 - x0) * b, y0 + (y1 - y0) * b, u * 1.2, v3(190.0, 120.0, 96.0))
+        t += u * 18.0
+    }
+}
+
+fn label(mut l: Canvas, x: f64, y: f64, p: f64, s: str, c: V3) {
+    let w = text_width(s, p)
+    l.fill_rect(x - w / 2.0 - p * 1.5, y - p * 5.0, x + w / 2.0 + p * 1.5, y + p * 5.0, v3(255.0, 255.0, 255.0), 0.72)
+    l.text(x - w / 2.0, y - p * 3.5, p, s, c)
+}
+
+/// Rulers with the house coordinates every meter, so that positions can be read from the image.
+fn rulers(mut l: Canvas, e: Scale, g: Rect, w: f64, h: f64, u: f64) {
+    let gray = v3(232.0, 234.0, 238.0)
+    let m = (e.x).ceil()
+    while e.px(m) < w {
+        let x = e.px(m)
+        l.line(x, 0.0, x, h, u * 0.8, gray)
+        let t = "${m.to_i64()}"
+        l.text(x - text_width(t, u * 1.5) / 2.0, h - u * 16.0, u * 1.5, t, SOFT)
+        m += 1.0
+    }
+    let q = (g.y0).ceil()
+    while q < g.y1 {
+        let y = e.py(q)
+        l.line(0.0, y, w, y, u * 0.8, gray)
+        l.text(u * 6.0, y - u * 5.0, u * 1.5, "${q.to_i64()}", SOFT)
+        q += 1.0
+    }
+    // House north.
+    let x = w - u * 30.0
+    l.line(x, u * 58.0, x, u * 26.0, u * 2.5, INK)
+    l.line(x, u * 24.0, x - u * 8.0, u * 38.0, u * 2.5, INK)
+    l.line(x, u * 24.0, x + u * 8.0, u * 38.0, u * 2.5, INK)
+    l.text(x - u * 5.0, u * 4.0, u * 2.0, "N", INK)
+}
+
+priv fn draw_stair(mut l: Canvas, e: Scale, s: Stair, from_above: bool, u: f64) {
+    let placed = false
+    for k in 0..s.flights.len() {
+        let t = s.flights[if from_above { s.flights.len() - 1 - k } else { k }]
+        let r = t.r
+        l.frame(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), u * 1.2, SOFT)
+        if t.landing { continue }
+        for i in 1..(t.n - 1) {
+            let q = i.to_f64() / (t.n - 1).to_f64()
+            if t.up == "+x" || t.up == "-x" {
+                let x = e.px(r.x0 + r.width() * q)
+                l.line(x, e.py(r.y0), x, e.py(r.y1), u, SOFT)
+            } else {
+                let y = e.py(r.y0 + r.depth() * q)
+                l.line(e.px(r.x0), y, e.px(r.x1), y, u, SOFT)
+            }
+        }
+        // Arrow in the direction you walk from this floor.
+        let s0: f64 = if from_above { -1.0 } else { 1.0 }
+        let dx: f64 = match t.up { "+x" => s0, "-x" => -s0, _ => 0.0 }
+        let dy: f64 = match t.up { "+y" => s0, "-y" => -s0, _ => 0.0 }
+        let ax = e.px(r.cx() + dx * r.width() * 0.42)
+        let ay = e.py(r.cy() + dy * r.depth() * 0.42)
+        l.line(e.px(r.cx() - dx * r.width() * 0.42), e.py(r.cy() - dy * r.depth() * 0.42), ax, ay, u * 1.8, INK)
+        l.line(ax, ay, ax - (dx * 9.0 + dy * 5.0) * u, ay + (dy * 9.0 - dx * 5.0) * u, u * 1.8, INK)
+        l.line(ax, ay, ax - (dx * 9.0 - dy * 5.0) * u, ay + (dy * 9.0 + dx * 5.0) * u, u * 1.8, INK)
+        if !placed { label(mut l, e.px(r.cx() - dx * r.width() * 0.3), e.py(r.cy() - dy * r.depth() * 0.3), u * 1.3, if from_above { "DOWN" } else { "UP" }, INK) }
+        placed = true
+    }
+}
+
+priv fn draw_furniture(mut l: Canvas, e: Scale, m: Furniture, u: f64) {
+    let r = m.r()
+    let x0 = e.px(r.x0)
+    let x1 = e.px(r.x1)
+    let y0 = e.py(r.y1)
+    let y1 = e.py(r.y0)
+    let gray = v3(168.0, 170.0, 176.0)
+    l.fill_rect(x0, y0, x1, y1, v3(255.0, 255.0, 255.0), 0.6)
+    l.frame(x0, y0, x1, y1, u * 1.2, gray)
+    // A line along the back shows which way it faces.
+    let g = u * 5.0
+    match m.f {
+        "N" => l.line(x0, y1 - g, x1, y1 - g, u * 1.2, gray),
+        "S" => l.line(x0, y0 + g, x1, y0 + g, u * 1.2, gray),
+        "E" => l.line(x0 + g, y0, x0 + g, y1, u * 1.2, gray),
+        _ => l.line(x1 - g, y0, x1 - g, y1, u * 1.2, gray),
+    }
+}
+
+priv fn draw_opening(mut l: Canvas, e: Scale, h: BuiltOpening, open_air_side: bool, u: f64) {
+    let r = h.r
+    if h.type == "window" || h.type == "patio_door" || (h.type == "sliding" && open_air_side) {
+        let blue = v3(64.0, 134.0, 178.0)
+        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), v3(222.0, 238.0, 247.0), 1.0)
+        l.frame(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), u * 1.4, blue)
+        if h.horizontal { l.line(e.px(r.x0), e.py(r.cy()), e.px(r.x1), e.py(r.cy()), u * 1.6, blue) } else { l.line(e.px(r.cx()), e.py(r.y0), e.px(r.cx()), e.py(r.y1), u * 1.6, blue) }
+        return
+    }
+    if h.type == "sliding" || h.type == "garage" {
+        if h.horizontal { l.line(e.px(r.x0), e.py(r.cy()), e.px(r.x1), e.py(r.cy()), u * 3.0, SOFT) } else { l.line(e.px(r.cx()), e.py(r.y0), e.px(r.cx()), e.py(r.y1), u * 3.0, SOFT) }
+    }
+    let .Some(g) = swing(h) else { return }
+    let px = g.cx + g.hx * g.radius
+    let py = g.cy + g.hy * g.radius
+    for i in 1..=16 {
+        let t = i.to_f64() / 16.0 * std.f64.PI / 2.0
+        let x = g.cx + g.radius * (t.cos() * g.hx + t.sin() * g.ax)
+        let y = g.cy + g.radius * (t.cos() * g.hy + t.sin() * g.ay)
+        l.line(e.px(px), e.py(py), e.px(x), e.py(y), u * 1.2, SOFT)
+        px = x
+        py = y
+    }
+    l.line(e.px(g.cx), e.py(g.cy), e.px(px), e.py(py), u * 2.6, v3(140.0, 100.0, 66.0))
+}
+
+fn shrink(l: Canvas, ss: u64) -> image.Image {
+    let w = l.w / ss
+    let h = l.h / ss
+    let px: Vec<u8> = Vec.filled(w * h * 4, 255)
+    let k = (ss * ss).to_f64()
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                let s: f64 = 0.0
+                for j in 0..ss {
+                    for i in 0..ss { s += l.px[((y * ss + j) * l.w + x * ss + i) * 3 + c].to_f64() }
+                }
+                px[(y * w + x) * 4 + c] = (s / k).round().to_u8()
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+}

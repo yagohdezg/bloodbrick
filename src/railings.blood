@@ -1,0 +1,124 @@
+/// Fall protection: railings around interior voids, and drops from terraces and porches.
+namespace bloodbrick
+
+pub const RAILING_HEIGHT: f64 = 0.95
+/// From this height on, a drop needs protection.
+priv const MAX_DROP: f64 = 0.55
+
+priv fn has_obstacle(c: Compiled, x: f64, y: f64, z: f64) -> bool {
+    for o in c.house.obstacles {
+        if o.z0 < z + 0.5 && o.z1 >= z + 0.8 && o.r.distance(x, y) < 0.3 { return true }
+    }
+    false
+}
+
+/// You enter or leave a stair here at height `z`.
+priv fn stair_arrives(c: Compiled, x: f64, y: f64, z: f64) -> bool {
+    for e in c.house.stairs {
+        for t in e.flights {
+            if t.r.distance(x, y) < 0.06 && (t.height_at(x.max(t.r.x0).min(t.r.x1), y.max(t.r.y0).min(t.r.y1)) - z).abs() < 0.25 { return true }
+        }
+    }
+    false
+}
+
+/// Railings level `k` needs: edges between floor and void with no wall, except where the stair arrives.
+pub fn railings(c: Compiled, k: u64) -> Vec<Rect> {
+    let n = c.levels[k]
+    let v: Vec<Rect> = []
+    for q in n.cells {
+        let .Inside(e) = q.kind else { continue }
+        if !n.n.rooms[e].void { continue }
+        let r = q.r
+        for side in 0..4 {
+            let horiz = side < 2
+            let length = if horiz { r.width() } else { r.depth() }
+            let count = (length / 0.05).round().max(1.0).to_u64()
+            let from: Option<f64> = .None
+            for i in 0..=count {
+                let t = (i.to_f64() + 0.5) / count.to_f64() * length
+                let x = if horiz { r.x0 + t } else if side == 2 { r.x0 } else { r.x1 }
+                let y = if !horiz { r.y0 + t } else if side == 0 { r.y0 } else { r.y1 }
+                let fx = if horiz { x } else if side == 2 { x - 0.02 } else { x + 0.02 }
+                let fy = if !horiz { y } else if side == 0 { y - 0.02 } else { y + 0.02 }
+                let floor_z = false
+                if i < count && room_at(n.n, fx, fy) is .Some(o) { floor_z = !n.n.rooms[o].void }
+                let needed = floor_z && !stair_arrives(c, x, y, n.n.z) && !has_obstacle(c, x, y, n.n.z)
+                let edge = i.to_f64() / count.to_f64() * length
+                if needed {
+                    if from is .None { from = .Some(edge) }
+                } else if from is .Some(a) {
+                    if edge - a > 0.12 {
+                        v.push(match side {
+                            0 => rect(r.x0 + a, r.y0, r.x0 + edge, r.y0 + 0.05),
+                            1 => rect(r.x0 + a, r.y1 - 0.05, r.x0 + edge, r.y1),
+                            2 => rect(r.x0, r.y0 + a, r.x0 + 0.05, r.y0 + edge),
+                            _ => rect(r.x1 - 0.05, r.y0 + a, r.x1, r.y0 + edge),
+                        })
+                    }
+                    from = .None
+                }
+            }
+        }
+    }
+    v
+}
+
+pub struct Drop { pub level: str, pub id: str, pub x: f64, pub y: f64, pub height: f64 }
+
+/// How far you fall when stepping out at (x, y) from height `z`.
+priv fn falls(c: Compiled, x: f64, y: f64, z: f64) -> f64 {
+    let floor_z = c.ground_at_house(x, y)
+    for n in c.levels {
+        if !in_any(n.footings, x, y) { continue }
+        if !n.n.elevated && n.n.z > z - 0.1 { return 0.0 }
+        if n.n.z <= z + 0.1 { floor_z = floor_z.max(n.n.z) }
+    }
+    for t in c.house.terraces {
+        if t.r.touches(x, y) && t.z <= z + 0.45 { floor_z = floor_z.max(t.z) }
+    }
+    for e in c.house.stairs {
+        for t in e.flights { if t.r.touches(x, y) { floor_z = floor_z.max(t.height_at(x, y).min(z)) } }
+    }
+    z - floor_z
+}
+
+/// The worst unprotected drop of each terrace and each porch.
+pub fn drops(c: Compiled) -> Vec<Drop> {
+    let v: Vec<Drop> = []
+    for t in c.house.terraces {
+        if worst_drop(c, "", t.id, [t.r], t.z) is .Some(q) { v.push(q) }
+    }
+    for n in c.levels {
+        for e in n.n.rooms {
+            if e.use != "porch" { continue }
+            if worst_drop(c, n.n.id, e.id, e.r.rs, n.n.z) is .Some(q) { v.push(q) }
+        }
+    }
+    v
+}
+
+priv fn worst_drop(c: Compiled, level: str, id: str, rs: [Rect], z: f64) -> Option<Drop> {
+    let worst = MAX_DROP
+    let px = 0.0
+    let py = 0.0
+    for r in rs {
+        for side in 0..4 {
+            let horiz = side < 2
+            let length = if horiz { r.width() } else { r.depth() }
+            let t: f64 = 0.1
+            while t < length {
+                let x = if horiz { r.x0 + t } else if side == 2 { r.x0 - 0.15 } else { r.x1 + 0.15 }
+                let y = if !horiz { r.y0 + t } else if side == 0 { r.y0 - 0.15 } else { r.y1 + 0.15 }
+                let h = falls(c, x, y, z)
+                if h > worst && !has_obstacle(c, x, y, z) {
+                    worst = h
+                    px = x
+                    py = y
+                }
+                t += 0.2
+            }
+        }
+    }
+    if worst > MAX_DROP { .Some(Drop { level: level.clone(), id: id.clone(), x: px, y: py, height: worst }) } else { .None }
+}

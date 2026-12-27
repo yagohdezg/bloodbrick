@@ -1,114 +1,114 @@
-/// Línea de órdenes de Bloodbrick.
+/// Bloodbrick command line.
 namespace bloodbrick
 
 @derive(std.Json)
-struct HuecoCrudo { r: Rect, lados: Vec<str>, z0: f64, z1: f64 }
+struct RawOpening { r: Rect, sides: Vec<str>, z0: f64, z1: f64 }
 
 @derive(std.Json)
-struct Crudo {
-    medidas: Medidas
-    cuentas: Cuentas
-    celdas: Vec<u64>
-    muros: Vec<u64>
-    huecos: Vec<Vec<HuecoCrudo>>
-    pisadas: u64
-    alcanzadas: Vec<str>
-    alero: f64
-    hallazgos: Vec<Hallazgo>
+struct Raw {
+    measures: Measures
+    estimate: Estimate
+    cells: Vec<u64>
+    walls: Vec<u64>
+    openings: Vec<Vec<RawOpening>>
+    steps: u64
+    reached: Vec<str>
+    eave_height: f64
+    findings: Vec<Finding>
 }
 
-/// Todo sin redondear, para comparar con otro motor.
-priv fn crudo(c: Casa) -> Crudo {
-    let k = compilar(c)
-    let m = medir(k)
-    let i = comprobar(k, m)
-    let celdas: Vec<u64> = []
-    let muros: Vec<u64> = []
-    let huecos: Vec<Vec<HuecoCrudo>> = []
-    for n in k.niveles {
-        celdas.push(n.celdas.len())
+/// Everything unrounded, to compare with another engine.
+priv fn raw(c: House) -> Raw {
+    let k = compile(c)
+    let m = measure(k)
+    let i = check(k, m)
+    let cells: Vec<u64> = []
+    let walls: Vec<u64> = []
+    let openings: Vec<Vec<RawOpening>> = []
+    for n in k.levels {
+        cells.push(n.cells.len())
         let w: u64 = 0
-        for q in n.celdas { if q.clase is .Muro { w += 1 } }
-        muros.push(w)
-        let hs: Vec<HuecoCrudo> = []
-        for h in n.huecos { hs.push(HuecoCrudo { r: h.r, lados: [h.lado0.clone(), h.lado1.clone()], z0: h.z0, z1: h.z1 }) }
-        huecos.push(hs)
+        for q in n.cells { if q.kind is .Wall { w += 1 } }
+        walls.push(w)
+        let hs: Vec<RawOpening> = []
+        for h in n.openings { hs.push(RawOpening { r: h.r, sides: [h.side0.clone(), h.side1.clone()], z0: h.z0, z1: h.z1 }) }
+        openings.push(hs)
     }
-    let alcanzadas: Vec<str> = []
-    for r in i.recorrido { if r.metros is .Some(_) { alcanzadas.push("${r.nivel}/${r.id}") } }
-    Crudo { medidas: m, cuentas: i.cuentas, celdas, muros, huecos, pisadas: i.pisadas, alcanzadas, alero: i.alero, hallazgos: i.hallazgos }
+    let reached: Vec<str> = []
+    for r in i.reach { if r.meters is .Some(_) { reached.push("${r.level}/${r.id}") } }
+    Raw { measures: m, estimate: i.estimate, cells, walls, openings, steps: i.steps, reached, eave_height: i.eave_height, findings: i.findings }
 }
 
-priv const AYUDA: str = """
-    bloodbrick mcp [carpeta]                 servidor MCP para agentes; trabaja en esa carpeta
-    bloodbrick comprobar casa.json           fallos y avisos en JSON; sale con 1 si hay fallos
-    bloodbrick medir casa.json               superficies y volúmenes en JSON
-    bloodbrick presupuesto casa.json         precio desglosado en JSON
-    bloodbrick ver casa.json salida.png [opciones en JSON]
-                                         por ejemplo '{"vista":"exterior","giro":40}'
-    bloodbrick exportar casa.json salida.glb modelo 3D
-    bloodbrick ejemplo                       escribe una casa de ejemplo
-    bloodbrick guia                          formato de la casa
+priv const HELP: str = """
+    bloodbrick mcp [folder]                  MCP server for agents; works in that folder
+    bloodbrick check house.json              errors and warnings as JSON; exits with 1 if there are errors
+    bloodbrick measure house.json            areas and volumes as JSON
+    bloodbrick budget house.json             itemized price as JSON
+    bloodbrick view house.json output.png [options as JSON]
+                                             for example '{"view":"exterior","rotation":40}'
+    bloodbrick export house.json output.glb  3D model
+    bloodbrick example                       prints an example house
+    bloodbrick guide                         house format
     """
 
-priv fn di(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
 
-priv fn orden(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, NoVale, mcp.Error, mcp.stdio.Error } {
+priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid, mcp.Error, mcp.stdio.Error } {
     if a.len() == 0 {
-        di(AYUDA)?
+        say(HELP)?
         return 2
     }
     match a[0] {
         "mcp" => {
-            servir(if a.len() > 1 { a[1].clone() } else { "." })?
+            serve(if a.len() > 1 { a[1].clone() } else { "." })?
             return 0
         }
-        "guia" => {
-            di(guia())?
+        "guide" => {
+            say(guide())?
             return 0
         }
-        "ejemplo" => {
-            di(EJEMPLO)?
+        "example" => {
+            say(EXAMPLE)?
             return 0
         }
         _ => (),
     }
     if a.len() < 2 {
-        di(AYUDA)?
+        say(HELP)?
         return 2
     }
-    let texto = std.sys.Fs.read_text(a[1])?
-    let casa = std.json.decode<Casa>(texto) catch { e => fail NoVale { mensaje: explica(e, texto) } }
-    if a[0] == "crudo" {
-        numerar(mut casa)
-        di(std.json.encode(crudo(casa)))?
+    let text = std.sys.Fs.read_text(a[1])?
+    let house = std.json.decode<House>(text) catch { e => fail Invalid { message: explain(e, text) } }
+    if a[0] == "raw" {
+        number(mut house)
+        say(std.json.encode(raw(house)))?
         return 0
     }
-    let t = Taller.abrir(move casa)?
+    let t = Workspace.open(move house)?
     match a[0] {
-        "comprobar" => {
-            di(std.json.format_pretty(std.json.encode(comprobacion(t)))?)?
-            if t.informe.fallos() > 0 { 1 } else { 0 }
+        "check" => {
+            say(std.json.format_pretty(std.json.encode(check_result(t)))?)?
+            if t.report.errors() > 0 { 1 } else { 0 }
         }
-        "medir" => {
-            di(std.json.format_pretty(std.json.encode(t.medidas.redondas()))?)?
+        "measure" => {
+            say(std.json.format_pretty(std.json.encode(t.measures.rounded()))?)?
             0
         }
-        "presupuesto" => {
-            di(std.json.format_pretty(std.json.encode(t.informe.cuentas.redondas()))?)?
+        "budget" => {
+            say(std.json.format_pretty(std.json.encode(t.report.estimate.rounded()))?)?
             0
         }
-        "ver" if a.len() > 2 => {
-            let p = std.json.decode<PideVer>(if a.len() > 3 { a[3].clone() } else { "{}" })?
-            std.sys.Fs.write(a[2], png(ver(t, p)?)?)?
+        "view" if a.len() > 2 => {
+            let p = std.json.decode<ViewArgs>(if a.len() > 3 { a[3].clone() } else { "{}" })?
+            std.sys.Fs.write(a[2], png(view(t, p)?)?)?
             0
         }
-        "exportar" if a.len() > 2 => {
-            std.sys.Fs.write(a[2], glb(malla(t.c, Escena {})))?
+        "export" if a.len() > 2 => {
+            std.sys.Fs.write(a[2], glb(mesh(t.c, Scene {})))?
             0
         }
         _ => {
-            di(AYUDA)?
+            say(HELP)?
             2
         }
     }
@@ -116,11 +116,11 @@ priv fn orden(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let a = std.os.args()
-    try { orden(a)? } catch {
-        NoVale { mensaje } => { std.sys.Stdio.eprintln(mensaje); 2 }
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("No se puede leer o escribir $path"); 2 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("El fichero no es texto UTF-8"); 2 }
-        std.json.Bad { expected, .. } => { std.sys.Stdio.eprintln("JSON no válido: se espera $expected"); 2 }
+    try { run(a)? } catch {
+        Invalid { message } => { std.sys.Stdio.eprintln(message); 2 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read or write $path"); 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("The file is not UTF-8 text"); 2 }
+        std.json.Bad { expected, .. } => { std.sys.Stdio.eprintln("Invalid JSON: expected $expected"); 2 }
         mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 2 }
         mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 2 }
     }

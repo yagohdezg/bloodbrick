@@ -1,64 +1,68 @@
 # Bloodbrick
 
-Motor de casas para agentes, escrito en [Blood](https://github.com/anomalyco/blood). Un agente describe la casa en JSON; Bloodbrick levanta los muros, mide, comprueba que cumple la norma y que se puede recorrer a pie, y devuelve imágenes. Sigue el diseño del núcleo de `casas-interactivas`.
+House design engine for agents, written in [Blood](https://github.com/anomalyco/blood). An agent describes the house as JSON; Bloodbrick raises the walls, measures it, checks that it follows the rules and can be walked through, and returns images.
 
-El nombre es literal: un ladrillo hecho con Blood.
+The name is literal: a brick made with Blood.
 
-## Usarlo desde un agente
+![A house designed by an agent using only these tools](samples/agent-exterior.png)
 
-Es un servidor MCP por entrada y salida estándar. La carpeta es la única en la que lee y escribe.
+## Using it from an agent
+
+It is an MCP server over standard input and output. The folder is the only one it reads from and writes to.
 
 ```json
-{ "mcpServers": { "bloodbrick": { "command": "/home/t3/.local/bin/bloodbrick", "args": ["mcp", "/ruta/a/mis-casas"] } } }
+{ "mcpServers": { "bloodbrick": { "command": "/path/to/bloodbrick", "args": ["mcp", "/path/to/my-houses"] } } }
 ```
 
-| Herramienta | Qué hace |
+| Tool | What it does |
 |---|---|
-| `guia` | Formato de la casa y forma de trabajar |
-| `crear`, `abrir`, `guardar`, `leer` | La casa abierta |
-| `editar` | Lote de cambios, todos o ninguno. Dice qué fallos aparecen y cuáles se van |
-| `deshacer` | Hasta 50 pasos |
-| `comprobar` | Cada fallo con código, ids, medida, límite, punto y arreglo |
-| `medir` | Superficies, fachada, ventanas, tejado y tierras |
-| `presupuesto` | Precio por partidas, con IVA, honorarios e impuestos. `editar` dice cuánto sube o baja |
-| `ver` | PNG: `plano`, `parcela`, `exterior`, `corte` o `interior` |
-| `exportar` | Modelo 3D `.glb` |
+| `guide` | House format and how to work |
+| `create`, `open`, `save`, `read` | The open house |
+| `edit` | Batch of changes, all or none. Says which findings appear and which go away |
+| `undo` | Up to 50 steps |
+| `check` | Each finding with its code, ids, measured value, limit, point and fix |
+| `measure` | Areas, facade, windows, roof and earthworks |
+| `budget` | Itemized price, with VAT, fees and taxes. `edit` says how much it goes up or down |
+| `view` | PNG: `plan`, `plot`, `exterior`, `cutaway` or `interior` |
+| `export` | 3D model, `.glb` |
 
-## Usarlo a mano
+## Using it by hand
 
 ```sh
-build/bloodbrick ejemplo > casa.json
-build/bloodbrick comprobar casa.json
-build/bloodbrick presupuesto casa.json
-build/bloodbrick ver casa.json plano.png
-build/bloodbrick ver casa.json fuera.png '{"vista":"exterior","giro":40}'
-build/bloodbrick exportar casa.json casa.glb
+build/bloodbrick example > house.json
+build/bloodbrick check house.json
+build/bloodbrick budget house.json
+build/bloodbrick view house.json plan.png
+build/bloodbrick view house.json outside.png '{"view":"exterior","rotation":40}'
+build/bloodbrick export house.json house.glb
 ```
 
-## Compilar y probar
+## Building and testing
 
-`scripts/blood` descarga la primera vez Blood 0.0.25, comprueba su suma y usa Clang de nixpkgs. Lo guarda todo en `~/.local/state/bloodbrick/blood`.
+The first time, `scripts/blood` downloads Blood 0.0.25, verifies its checksum and uses Clang from nixpkgs. Everything is kept in `~/.local/state/bloodbrick/blood`.
 
 ```sh
 scripts/blood build -o build/bloodbrick
 scripts/blood test
-node scripts/probar-mcp.mjs build/bloodbrick
-scripts/instalar.sh        # compila, prueba y deja ~/.local/bin/bloodbrick, el que usan los agentes
+node scripts/test-mcp.mjs build/bloodbrick
+scripts/install.sh        # builds, tests and installs ~/.local/bin/bloodbrick, the one agents use
 ```
 
-Para comparar con el motor original (`privado/` no entra en git: lleva la parcela real):
+Bloodbrick follows the design of an earlier JavaScript engine. To compare them (`private/` is not in git: it holds a real plot):
 
 ```sh
-node scripts/exportar.mjs ~/.t3/projects/casas-interactivas privado
-node scripts/comparar.mjs build/bloodbrick privado
+node scripts/export.mjs /path/to/original-engine private
+node scripts/compare.mjs build/bloodbrick private
 ```
 
-Blood es una versión muy temprana y cambia sin compatibilidad hacia atrás: al actualizarlo, vuelve a pasar estas pruebas.
+One difference is expected: Bloodbrick counts windows that open onto a porch as exterior glazing, and the original engine does not.
 
-## Qué no hace
+Blood is at a very early stage and changes without backward compatibility: run these tests again after updating it.
 
-Las reglas de cine y jacuzzi, la intimidad frente a vecinos, los coches, los árboles y el jardín siguen solo en `casas-interactivas`. Los muros curvos se aproximan con tiras rectas. Las comprobaciones son geometría y los límites que se escriban en `norma`; no miran la estructura ni sustituyen a un arquitecto ni al planeamiento municipal. Los precios son una estimación con referencias de España en 2026.
+## What it does not do
 
-## Código
+It has no rules for cinemas, hot tubs, privacy from neighbors, cars, trees or gardens. Curved walls are approximated with straight strips. The checks cover geometry and the limits written in `rules`; they do not look at the structure or replace an architect or the municipal planning rules. Prices are an estimate based on Spanish references for 2026.
 
-`plano` rectángulos · `modelo` formato · `validar` · `compilar` muros y terreno · `medir` · `andar` recorrido · `comprobar` · `presupuesto` · `editar` lotes y deshacer · `malla` y `pintar` 3D · `barandas` protecciones · `dibujo`, `solar` y `letra` planos · `glb` · `servidor` MCP · `main` órdenes
+## Code
+
+`rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line

@@ -1,0 +1,242 @@
+/// What the house costs: items measured from the geometry, taxes and fees.
+namespace bloodbrick
+
+/// Euros without VAT, unless stated. Spanish reference prices for 2026; change them in `budget.prices`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Prices {
+    pub excavate: f64 = 8.0
+    pub haul_away: f64 = 16.0
+    pub backfill: f64 = 15.0
+    pub bring_soil: f64 = 12.0
+    pub earth_wall: f64 = 215.0
+    pub structure: f64 = 282.0
+    pub top_slab: f64 = 55.0
+    pub basement: f64 = 420.0
+    pub facade: f64 = 168.0
+    pub roof: f64 = 168.0
+    pub flat_roof: f64 = 145.0
+    pub window: f64 = 510.0
+    pub interior: f64 = 252.0
+    pub garage: f64 = 95.0
+    pub unfinished: f64 = 70.0
+    pub services: f64 = 122.0
+    pub bathroom: f64 = 5200.0
+    pub kitchen: f64 = 11500.0
+    pub stair: f64 = 5000.0
+    pub heating: f64 = 7800.0
+    pub heating_m2: f64 = 56.0
+    pub office_wiring: f64 = 650.0
+    /// Fractions: 0.1 is 10%.
+    pub contingency: f64 = 0.1
+    pub vat: f64 = 0.1
+    pub contractor_overhead: f64 = 0.19
+    pub architect: f64 = 0.085
+    pub building_engineer: f64 = 0.035
+    pub fees_vat: f64 = 0.21
+    pub building_tax: f64 = 0.038
+    pub permit_fee: f64 = 0.0025
+    pub new_build_deed: f64 = 0.015
+    /// With VAT.
+    pub building_engineer_insurance: f64 = 900.0
+    pub ground_survey: f64 = 1500.0
+    pub notary: f64 = 5200.0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Item {
+    pub group: str = "Plot"
+    pub text: str
+    pub amount: f64
+}
+
+/// What the price needs to know and cannot be seen in the geometry.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Budget {
+    /// `basic`, `standard` or `high`.
+    pub quality: str = "standard"
+    /// Maximum all-in price. A zero removes the limit.
+    pub cap: f64 = 0.0
+    pub timber_roof: bool = false
+    /// Levels delivered as an unfinished shell.
+    @std.Json(omit_empty)
+    pub unfinished: Vec<str> = []
+    /// How many stairs are paid for. If missing, as many as there are.
+    @std.Json(omit_empty)
+    pub stairs: Option<f64> = .None
+    /// Square meters of flat roof. If missing, whatever has no pitched roof or floor above.
+    @std.Json(omit_empty)
+    pub flat_roof: Option<f64> = .None
+    /// Square meters of retaining wall in the garden.
+    pub retaining_wall: f64 = 0.0
+    /// Work that is not measured automatically, without VAT: terraces, fence, pool.
+    @std.Json(omit_empty)
+    pub items: Vec<Item> = []
+    /// Things bought ready-made, with VAT.
+    @std.Json(omit_empty)
+    pub extras: Vec<Item> = []
+    /// The building engineer charges nothing: only their insurance and professional stamp are paid for.
+    pub own_building_engineer: bool = false
+    @std.Json(omit_empty)
+    pub prices: Option<Prices> = .None
+}
+
+@derive(std.Json)
+pub struct Row {
+    pub group: str
+    pub text: str
+    @std.Json(omit_empty)
+    pub quantity: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub unit: str = ""
+    @std.Json(omit_empty)
+    pub price: Option<f64> = .None
+    pub amount: f64
+}
+
+@derive(std.Json)
+pub struct Estimate {
+    pub rows: Vec<Row>
+    pub subtotal: f64
+    pub contingency: f64
+    pub vat: f64
+    /// What the contractor charges, with contingency and VAT.
+    pub construction: f64
+    pub per_m2: f64
+    /// Fees, taxes and paperwork.
+    pub fees: Vec<Row>
+    pub extras: Vec<Row>
+    pub all_in: f64
+    /// Reasonable range for `all_in` before there is a detailed design and quotes.
+    pub range: Vec<f64>
+    @std.Json(omit_empty)
+    pub notes: Vec<str> = []
+}
+
+pub fn quality_factor(c: str) -> Option<f64> {
+    match c {
+        "basic" => .Some(0.86),
+        "standard" => .Some(1.0),
+        "high" => .Some(1.22),
+        _ => .None,
+    }
+}
+
+priv fn fixed(group: str, text: str, amount: f64) -> Row { Row { group: group.clone(), text: text.clone(), amount: amount.round() } }
+
+priv fn priced(group: str, text: str, quantity: f64, unit: str, price: f64) -> Row {
+    Row { group: group.clone(), text: text.clone(), quantity: .Some(quantity), unit: unit.clone(), price: .Some(price), amount: (quantity * price).round() }
+}
+
+priv fn sum(fs: [Row]) -> f64 {
+    let s: f64 = 0.0
+    for f in fs { s += f.amount }
+    s
+}
+
+/// Roof area with no pitched roof and no other floor above.
+priv fn flat_area(c: Compiled) -> f64 {
+    let s: f64 = 0.0
+    for n in c.levels {
+        if n.n.underground { continue }
+        let covered: Vec<Rect> = []
+        for f in n.n.roof_planes { covered.push(f.r) }
+        for o in c.levels {
+            if o.n.z > n.n.z + 1.2 { for r in o.footings { covered.push(r) } }
+        }
+        s += area_union(subtract(n.footings, covered))
+    }
+    s
+}
+
+pub fn estimate_cost(c: Compiled, m: Measures) -> Estimate {
+    let q = c.house.budget
+    let p = match q.prices { .Some(x) => x.clone(), .None => Prices {} }
+    let k = quality_factor(q.quality) ?? 1.0
+    let garage: f64 = 0.0
+    let raw_area: f64 = 0.0
+    let porch: f64 = 0.0
+    for n in m.levels {
+        // The garage, with its walls: simple finish and no heating.
+        let g: f64 = 0.0
+        for e in n.rooms {
+            if e.use == "garage" { g += e.m2 * 1.12 }
+            if e.use == "porch" { porch += e.m2 }
+        }
+        garage += g
+        for id in q.unfinished { if id == n.id { raw_area += n.built - g } }
+    }
+    let desks: f64 = 0.0
+    for n in c.levels { for x in n.n.furniture { if x.t == "office_desk" { desks += 1.0 } } }
+    let habitable = (m.above_ground - garage - raw_area - porch).max(0.0)
+    let flat = match q.flat_roof { .Some(x) => x, .None => flat_area(c) }
+    let stairs = match q.stairs { .Some(x) => x, .None => c.house.stairs.len().to_f64() }
+    // Excavated soil fills the same plot, and 10% is lost when it is compacted. Only the surplus is taken away.
+    let own_soil = m.fill.min(m.excavation * 0.9)
+    let v: Vec<Row> = [
+        priced("Groundworks", "Excavation", m.excavation, "m³", p.excavate),
+        priced("Groundworks", "Take surplus soil to landfill", m.excavation - own_soil / 0.9, "m³", p.haul_away),
+        priced("Groundworks", "Backfill and compact with soil from the excavation", own_soil, "m³", p.backfill),
+        priced("Groundworks", "Backfill with purchased soil", m.fill - own_soil, "m³", p.backfill + p.bring_soil),
+        priced("Groundworks", "Walls against the ground, with drainage", m.against_ground + q.retaining_wall, "m²", p.earth_wall),
+        priced("Structure", "Foundations, structure and floor slabs", m.above_ground, "m²", p.structure),
+        priced("Structure", "Concrete slab saved by the timber roof", if q.timber_roof { m.pitched_roof } else { 0.0 }, "m²", -p.top_slab),
+        priced("Structure", "Basement: base slab, floor slab and simple finish", m.below_ground, "m²", p.basement),
+        priced("Building envelope", "Insulated facades", m.facade, "m²", p.facade * (0.6 + 0.4 * k)),
+        priced("Building envelope", "Insulated pitched roofs", m.pitched_roof, "m²", p.roof),
+        priced("Building envelope", "Flat roofs with insulation", flat, "m²", p.flat_roof),
+        priced("Building envelope", "Windows, shutters and front door", m.windows, "m²", p.window * k),
+        priced("Interior", "Partitions, flooring, doors and paint", habitable, "m²", p.interior * k),
+        priced("Interior", "Finish of the garage and utility rooms", garage, "m²", p.garage),
+        priced("Interior", "Unfinished area: concrete floor, ventilation and future connections", raw_area, "m²", p.unfinished),
+        fixed("Interior", "Kitchen units and appliances", p.kitchen * k),
+        fixed("Interior", "Stairs and railings", p.stair * stairs * (0.5 + 0.5 * k)),
+        priced("Services", "Electricity, water, drainage and ventilation", habitable + (garage + m.below_ground) * 0.5, "m²", p.services),
+        fixed("Services", "Heat pump and underfloor heating", p.heating + habitable * p.heating_m2),
+        priced("Services", "Complete bathrooms (a toilet counts as 0.55)", m.bathrooms.to_f64() + m.toilets.to_f64() * 0.55, "pcs", p.bathroom * k),
+        fixed("Services", "Sockets, network and task lighting in the offices", desks * p.office_wiring),
+    ]
+    for x in q.items { v.push(fixed(x.group, x.text, x.amount)) }
+    let rows: Vec<Row> = []
+    for f in v { if f.amount.abs() >= 50.0 { rows.push(f.clone()) } }
+    rows.push(fixed("Safety", "Site safety, waste and quality control", sum(rows) * 0.025))
+    let subtotal = sum(rows)
+    let contingency = (subtotal * p.contingency).round()
+    let vat = ((subtotal + contingency) * p.vat).round()
+    let construction = subtotal + contingency + vat
+    // Fees, building tax and permit fee are based on the works without the contractor's overhead and profit.
+    let pem = subtotal / (1.0 + p.contractor_overhead)
+    let fees: Vec<Row> = [
+        fixed("Fees", "Architect: design and site supervision", pem * p.architect * (1.0 + p.fees_vat)),
+        if q.own_building_engineer { fixed("Fees", "Building engineer: insurance and professional stamp", p.building_engineer_insurance) } else { fixed("Fees", "Building engineer: supervision and safety", pem * p.building_engineer * (1.0 + p.fees_vat)) },
+        fixed("Fees", "Municipal building tax", pem * p.building_tax),
+        fixed("Fees", "Permit fee", pem * p.permit_fee),
+        fixed("Fees", "Ground survey", p.ground_survey),
+        fixed("Fees", "Tax on the new-build deed", (subtotal + contingency) * p.new_build_deed),
+        fixed("Fees", "Notary, land registry, certificates and utility sign-up", p.notary),
+    ]
+    let extras: Vec<Row> = []
+    for x in q.extras { extras.push(fixed("Extras", x.text, x.amount)) }
+    let everything = construction + sum(fees) + sum(extras)
+    let notes: Vec<str> = ["The price of the plot is not included. This is an estimate to compare ideas, not a quote."]
+    if q.items.len() == 0 { notes.push("Nothing on the plot is counted: add the fence, utility connections, terraces and other outdoor work in `budget.items`.") }
+    Estimate {
+        rows, subtotal, contingency, vat, construction, per_m2: if m.built > 0.0 { construction / m.built } else { 0.0 },
+        fees, extras, all_in: everything, range: [(everything * 0.93 / 1000.0).round() * 1000.0, (everything * 1.12 / 1000.0).round() * 1000.0], notes,
+    }
+}
+
+priv fn c1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+/// The same estimate with short quantities, for display.
+pub fn Estimate.rounded(c: Estimate) -> Estimate {
+    let r = c.clone()
+    for f in mut r.rows {
+        f.quantity = match f.quantity { .Some(x) => .Some(c1(x)), .None => .None }
+        f.price = match f.price { .Some(x) => .Some(c1(x)), .None => .None }
+    }
+    r.per_m2 = r.per_m2.round()
+    r
+}

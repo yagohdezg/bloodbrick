@@ -1,0 +1,80 @@
+/// Plan of the plot: boundaries, setback, ground heights and the house in place. In plot axes.
+namespace bloodbrick
+
+pub fn site_plan(c: Compiled, width: u64) -> image.Image {
+    let g = plot_bounds(c.house.plot).grow(1.6)
+    let w = width.to_f64()
+    let scale = (w / g.width()).min(w * 1.4 / g.depth())
+    let height = (g.depth() * scale).ceil().to_u64()
+    let u = w / 1200.0
+    let e = Scale { x: g.x0 - (w / scale - g.width()) / 2.0, y: g.y1, k: scale }
+    let l = Canvas.new(width, height, v3(232.0, 232.0, 230.0))
+    let setback_m = c.house.rules.setback
+    let tiled: Vec<Rect> = []
+    let house: Vec<Rect> = []
+    for n in c.levels {
+        if n.n.underground { continue }
+        for r in n.footings { house.push(r) }
+        for f in n.n.roof_planes { if !f.hidden { tiled.push(f.r) } }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let px = e.x + (x.to_f64() + 0.5) / scale
+            let py = e.y - (y.to_f64() + 0.5) / scale
+            if !in_plot(c.house.plot, px, py) { continue }
+            let q = c.frame.to_house(px, py)
+            let color = v3(222.0, 234.0, 208.0)
+            if setback_m > 0.0 && boundary_distance(c.house.plot, px, py) < setback_m { color = v3(246.0, 226.0, 214.0) }
+            for t in c.house.terraces { if t.r.inside(q.x, q.y, 0.0) { color = v3(206.0, 198.0, 186.0) } }
+            for o in c.house.obstacles { if o.r.inside(q.x, q.y, 0.0) { color = SOFT } }
+            if in_any(tiled, q.x, q.y) { color = v3(222.0, 178.0, 160.0) }
+            if in_any(house, q.x, q.y) { color = v3(196.0, 122.0, 98.0) }
+            l.put(x, y, color, 1.0)
+        }
+    }
+    rulers(mut l, e, g, w, height.to_f64(), u)
+    let v = c.house.plot.outline
+    for i in 0..v.len() {
+        let b = v[(i + 1) % v.len()]
+        l.line(e.px(v[i][0]), e.py(v[i][1]), e.px(b[0]), e.py(b[1]), u * 3.0, INK)
+    }
+    for p in v { label(mut l, e.px(p[0]), e.py(p[1]), u * 1.4, "HEIGHT ${dec(c.ground_at(p[0], p[1]))}", INK) }
+    // The closest the house gets to each boundary, counting the eaves as the rules do.
+    let everything = house.clone()
+    for r in tiled { everything.push(r) }
+    for i in 0..v.len() {
+        let a = v[i]
+        let b = v[(i + 1) % v.len()]
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        let l2 = (dx * dx + dy * dy).max(0.000001)
+        let worst = UNBOUNDED
+        let best: [f64; 4] = [0.0; 4]
+        for r in everything {
+            let ps: [(f64, f64); 4] = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
+            for q in ps {
+                let p = c.frame.to_plot(q.0, q.1)
+                let t = (((p.x - a[0]) * dx + (p.y - a[1]) * dy) / l2).max(0.0).min(1.0)
+                let ex = a[0] + dx * t
+                let ey = a[1] + dy * t
+                let d = ((p.x - ex) * (p.x - ex) + (p.y - ey) * (p.y - ey)).sqrt()
+                if d < worst {
+                    worst = d
+                    best = [p.x, p.y, ex, ey]
+                }
+            }
+        }
+        if worst < UNBOUNDED {
+            l.line(e.px(best[0]), e.py(best[1]), e.px(best[2]), e.py(best[3]), u * 1.6, INK)
+            label(mut l, (e.px(best[0]) + e.px(best[2])) / 2.0, (e.py(best[1]) + e.py(best[3])) / 2.0, u * 1.5, "${dec(worst)} M", INK)
+        }
+    }
+    if house.len() > 0 {
+        let p = c.frame.to_plot(house[0].cx(), house[0].cy())
+        label(mut l, e.px(p.x), e.py(p.y), u * 2.0, "HOUSE, FLOOR AT ${dec(c.levels[0].n.z)}", INK)
+    }
+    let i = c.house.start
+    l.disc(e.px(i[0]), e.py(i[1]), u * 12.0, RED)
+    label(mut l, e.px(i[0]), e.py(i[1]) - u * 22.0, u * 1.5, "START", RED)
+    shrink(l, 1)
+}

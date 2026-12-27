@@ -1,0 +1,223 @@
+/// MCP server over standard input and output. Keeps one house open and only touches files in its folder.
+namespace bloodbrick
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CreateArgs { @std.Json(raw: true) house: str = "", example: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct FileArgs { file: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ReadArgs { level: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct EditArgs { changes: Vec<Change> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ViewArgs {
+    pub view: str = "plan"
+    pub level: str = ""
+    pub rotation: f64 = -35.0
+    pub elevation: f64 = 32.0
+    pub from: Vec<f64> = []
+    pub to: Vec<f64> = []
+    pub width: u64 = 1200
+    pub ids: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct NoArgs {}
+
+@derive(std.Json)
+struct CheckResult { errors: u64, warnings: u64, findings: Vec<Finding>, reach: Vec<Reach> }
+
+priv fn tool(name: str, title: str, text: str, schema: str, read_only: bool) -> mcp.Tool fails { mcp.Error } {
+    let t = mcp.Tool.new(name.clone(), text.clone(), mcp.Schema.parse(schema)?)
+    t.annotations = .Some(mcp.Tool.Annotations { title: .Some(title.clone()), read_only_hint: .Some(read_only), destructive_hint: .Some(false), open_world_hint: .Some(false) })
+    t
+}
+
+priv const NO_ARGS: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+priv const FILE_SCHEMA: str = r#"{"type":"object","properties":{"file":{"type":"string","description":"Name inside the working folder, without paths"}},"required":["file"],"additionalProperties":false}"#
+
+priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        tool("guide", "Format guide", "House format, furniture catalog and how to work. Read it before creating or editing.", NO_ARGS, true)?,
+        tool("create", "Create a house", "Opens a new house from its full JSON, or from the example house. Replaces any house that was open.", r#"{"type":"object","properties":{"house":{"type":"object","description":"The whole house, as the guide explains"},"example":{"type":"boolean"}},"additionalProperties":false}"#, false)?,
+        tool("open", "Open a file", "Opens a house saved in the working folder (.json).", FILE_SCHEMA, false)?,
+        tool("save", "Save", "Saves the open house in the working folder (.json).", FILE_SCHEMA, false)?,
+        tool("read", "Read the house", "Returns the JSON of the open house, or of just one level.", r#"{"type":"object","properties":{"level":{"type":"string"}},"additionalProperties":false}"#, true)?,
+        tool("edit", "Edit", "Applies a batch of changes: all or none. Returns the findings that appear and the ones that are resolved.", r#"{"type":"object","properties":{"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["set","remove","move"],"description":"set creates, or modifies only the fields present in data"},"type":{"enum":["house","level","room","opening","furniture","roof_plane","stair","platform","terrace","obstacle"]},"level":{"type":"string","description":"Level of the room, opening, furniture or roof plane"},"id":{"type":"string"},"data":{"type":"object","description":"Fields to set; null deletes one"},"dx":{"type":"number"},"dy":{"type":"number"}},"required":["op","type"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"#, false)?,
+        tool("undo", "Undo", "Goes back to the house before the last edit.", NO_ARGS, false)?,
+        tool("check", "Check", "Every error and warning, with the measured value, the limit and how to fix it, and the meters walked from the street to each room.", NO_ARGS, true)?,
+        tool("measure", "Measure", "Areas per room and level, facade, windows, roof and earthworks.", NO_ARGS, true)?,
+        tool("budget", "Budget", "Itemized price, with VAT, fees and taxes. Estimate with Spanish prices for 2026, which can be changed.", NO_ARGS, true)?,
+        tool("view", "View", "PNG image. plan: with coordinates, ids and numbered findings. plot: the house on its plot, with boundaries, setback and ground heights, in plot axes. exterior: the whole house. cutaway: one level opened from above. interior: at eye level, looking from `from` to `to` in house axes.", r#"{"type":"object","properties":{"view":{"enum":["plan","plot","exterior","cutaway","interior"]},"level":{"type":"string","description":"The first one by default"},"rotation":{"type":"number","description":"Where exterior and cutaway are seen from: 0 south, 90 east, 180 north, 270 west"},"elevation":{"type":"number","description":"Degrees above the horizon"},"from":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"to":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"width":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"}},"additionalProperties":false}"#, true)?,
+        tool("export", "Export 3D", "Writes the 3D model (.glb) to the working folder, for Blender or a web viewer.", FILE_SCHEMA, false)?,
+    ])?
+}
+
+/// A file name without folders and with the right extension.
+pub fn safe_path(folder: str, file: str, extension: str) -> str fails { Invalid } {
+    if file.contains("/") || file.contains("\\") || file.starts_with(".") || !file.ends_with(extension) || file.contains("\0") {
+        fail Invalid { message: "`file` is a name ending in $extension, without folders" }
+    }
+    std.path.join(folder, file)
+}
+
+pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
+    if p.width < 400 || p.width > 2000 { fail Invalid { message: "`width` goes from 400 to 2000 pixels" } }
+    let k: u64 = 0
+    if !p.level.is_empty() {
+        let .Some(i) = t.c.level(p.level) else { fail Invalid { message: "there is no level \"${p.level}\"" } }
+        k = i
+    }
+    let height = p.width * 5 / 8
+    let aspect = p.width.to_f64() / height.to_f64()
+    match p.view {
+        "plot" => site_plan(t.c, p.width),
+        "plan" => plan(t.c, k, t.report.findings, p.ids, p.width),
+        "exterior" => render(mesh(t.c, Scene {}), orbit_camera(t.c, .None, p.rotation, p.elevation, aspect), p.width, height),
+        "cutaway" => render(mesh(t.c, Scene { level: .Some(k), terrain: false }), orbit_camera(t.c, .Some(k), p.rotation, p.elevation.max(20.0), aspect), p.width, height),
+        "interior" => {
+            if p.from.len() != 2 || p.to.len() != 2 { fail Invalid { message: "the interior view needs `from` and `to`, two points [x, y] in house axes" } }
+            let dx = p.to[0] - p.from[0]
+            let dy = p.to[1] - p.from[1]
+            if dx * dx + dy * dy < 0.0001 { fail Invalid { message: "`from` and `to` cannot be the same point" } }
+            let z = t.c.levels[k].n.z + 1.55
+            let eye = v3(p.from[0], p.from[1], z)
+            render(mesh(t.c, Scene {}), Camera { eye, target: v3(p.to[0], p.to[1], z - 0.2), field: 62.0, interior: true }, p.width, height)
+        }
+        _ => fail Invalid { message: "unknown view \"${p.view}\": use plan, plot, exterior, cutaway or interior" },
+    }
+}
+
+pub fn png(i: image.Image) -> Vec<u8> fails { Invalid } {
+    image.png_encode(i) catch { _ => fail Invalid { message: "the image could not be encoded" } }
+}
+
+priv fn parse<T: std.Json>(text: str) -> T fails { Invalid } {
+    std.json.decode<T>(text) catch { e => fail Invalid { message: explain(e, text) } }
+}
+
+priv fn structured<T: std.Json>(x: T) -> mcp.Tool.Result fails { Invalid } {
+    mcp.Tool.Result.structured<T>(x) catch { e => fail Invalid { message: e.message.clone() } }
+}
+
+priv fn check_result(t: Workspace) -> CheckResult {
+    let f = t.report.errors()
+    CheckResult { errors: f, warnings: t.report.findings.len() - f, findings: t.report.findings.clone(), reach: t.report.reach.clone() }
+}
+
+priv fn require_open(t: Option<Workspace>) fails { Invalid } {
+    if t is .None { fail Invalid { message: "There is no open house. Use `create` or `open`." } }
+}
+
+/// Handles a call. Every error goes back to the agent as text it can act on.
+pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -> mcp.Tool.Result needs { std.sys.Fs } fails { Invalid } {
+    match name {
+        "guide" => {
+            let _: NoArgs = parse(data)?
+            return mcp.Tool.Result.text(guide())
+        }
+        "create" => {
+            let p: CreateArgs = parse(data)?
+            if p.example == !p.house.is_empty() { fail Invalid { message: "pass either `house` or `example: true`, not both" } }
+            let t = Workspace.open(parse<House>(if p.example { EXAMPLE } else { p.house })?)?
+            let r = structured(check_result(t))?
+            state = .Some(t)
+            return r
+        }
+        "open" => {
+            let p: FileArgs = parse(data)?
+            let path = safe_path(folder, p.file, ".json")?
+            let text = std.sys.Fs.read_text(path) catch { _ => fail Invalid { message: "cannot read ${p.file}" } }
+            let t = Workspace.open(parse<House>(text)?)?
+            let r = structured(check_result(t))?
+            state = .Some(t)
+            return r
+        }
+        _ => (),
+    }
+    require_open(state)?
+    let .Some(t) = std.mem.replace(mut state, .None) else { fail Invalid { message: "no house" } }
+    let r = try with_house(mut t, folder, name, data)
+    state = .Some(t)
+    match move r { .Ok(x) => x, .Err(e) => fail e }
+}
+
+priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.Tool.Result needs { std.sys.Fs } fails { Invalid } {
+    match name {
+        "save" => {
+            let p: FileArgs = parse(data)?
+            let path = safe_path(folder, p.file, ".json")?
+            let text = std.json.format_pretty(std.json.encode(t.house)) catch { _ => fail Invalid { message: "the JSON could not be written" } }
+            std.sys.write_text(path, text) catch { _ => fail Invalid { message: "cannot write ${p.file}" } }
+            mcp.Tool.Result.text("Saved to ${p.file}.")
+        }
+        "read" => {
+            let p: ReadArgs = parse(data)?
+            if p.level.is_empty() { return structured(t.house)? }
+            let .Some(i) = t.c.level(p.level) else { fail Invalid { message: "there is no level \"${p.level}\"" } }
+            structured(t.house.levels[i])?
+        }
+        "edit" => {
+            let p: EditArgs = parse(data)?
+            if p.changes.len() == 0 { fail Invalid { message: "`changes` is empty" } }
+            structured(t.edit(p.changes)?)?
+        }
+        "undo" => {
+            let _: NoArgs = parse(data)?
+            structured(t.undo()?)?
+        }
+        "check" => {
+            let _: NoArgs = parse(data)?
+            structured(check_result(t))?
+        }
+        "measure" => {
+            let _: NoArgs = parse(data)?
+            structured(t.measures.rounded())?
+        }
+        "budget" => {
+            let _: NoArgs = parse(data)?
+            structured(t.report.estimate.rounded())?
+        }
+        "view" => {
+            let p: ViewArgs = parse(data)?
+            let b = png(view(t, p)?)?
+            mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(b, .Standard), mime_type: "image/png" }] }
+        }
+        "export" => {
+            let p: FileArgs = parse(data)?
+            let path = safe_path(folder, p.file, ".glb")?
+            let b = glb(mesh(t.c, Scene {}))
+            let n = b.len()
+            std.sys.Fs.write(path, b) catch { _ => fail Invalid { message: "cannot write ${p.file}" } }
+            mcp.Tool.Result.text("3D model in ${p.file}, ${n / 1024} KB.")
+        }
+        _ => fail Invalid { message: "there is no tool \"$name\"" },
+    }
+}
+
+pub fn serve(folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
+    let conf = mcp.Session.Config.new("bloodbrick", "0.4.0")
+    conf.instructions = .Some("Design houses with checked geometry. Start with `guide`. Edit in batches with `edit`, look at the result with `view` and do not finish until `check` gives 0 errors.")
+    let s = mcp.Session.new(move conf, mcp_catalog()?)?
+    let r = mcp.stdio.Runner.new()
+    let state: Option<Workspace> = .None
+    while r.next(mut s)? is .Some(ev) {
+        match move ev {
+            .CallTool(q) => {
+                let res = handle(mut state, folder, q.name, q.arguments_raw) catch { Invalid { message } => mcp.Tool.Result.error(message) }
+                let _ = s.reply_tool(q.id, move res)
+            }
+            _ => (),
+        }
+    }
+}

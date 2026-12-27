@@ -1,0 +1,170 @@
+/// Areas and volumes, always from the compiled geometry.
+namespace bloodbrick
+
+/// `light`: open-air glazing divided by floor area; 0.1 is the minimum for a bedroom or a living room.
+@derive(std.Json)
+pub struct RoomMeasures { pub id: str, pub name: str, pub use: str, pub m2: f64, pub light: f64 }
+
+@derive(std.Json)
+pub struct LevelMeasures {
+    pub id: str
+    pub name: str
+    pub built: f64
+    pub usable: f64
+    pub rooms: Vec<RoomMeasures>
+}
+
+@derive(std.Json)
+pub struct Measures {
+    pub built: f64
+    pub above_ground: f64
+    pub below_ground: f64
+    pub usable: f64
+    pub footprint: f64
+    pub facade: f64
+    pub against_ground: f64
+    pub windows: f64
+    pub pitched_roof: f64
+    pub excavation: f64
+    pub fill: f64
+    pub bedrooms: u64
+    pub bathrooms: u64
+    pub toilets: u64
+    pub levels: Vec<LevelMeasures>
+}
+
+priv fn c2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+/// The same measures with two decimals, for display.
+pub fn Measures.rounded(m: Measures) -> Measures {
+    let levels: Vec<LevelMeasures> = []
+    for n in m.levels {
+        let es: Vec<RoomMeasures> = []
+        for e in n.rooms { es.push(RoomMeasures { id: e.id.clone(), name: e.name.clone(), use: e.use.clone(), m2: c2(e.m2), light: c2(e.light) }) }
+        levels.push(LevelMeasures { id: n.id.clone(), name: n.name.clone(), built: c2(n.built), usable: c2(n.usable), rooms: es })
+    }
+    Measures {
+        built: c2(m.built), above_ground: c2(m.above_ground), below_ground: c2(m.below_ground), usable: c2(m.usable),
+        footprint: c2(m.footprint), facade: c2(m.facade), against_ground: c2(m.against_ground), windows: c2(m.windows),
+        pitched_roof: c2(m.pitched_roof), excavation: c2(m.excavation), fill: c2(m.fill),
+        bedrooms: m.bedrooms, bathrooms: m.bathrooms, toilets: m.toilets, levels,
+    }
+}
+
+pub fn measure(c: Compiled) -> Measures {
+    let levels: Vec<LevelMeasures> = []
+    let above = 0.0
+    let below = 0.0
+    let usable_total = 0.0
+    let facade = 0.0
+    let soil = 0.0
+    let windows = 0.0
+    let roof = 0.0
+    let beds: u64 = 0
+    let bathrooms: u64 = 0
+    let toilets: u64 = 0
+    let visible: Vec<Rect> = []
+    for i in 0..c.levels.len() {
+        let k = c.levels[i]
+        let body: Vec<Rect> = []
+        let built = 0.0
+        for t in k.n.outline {
+            if t.link { built += t.r.area() * 0.5 } else { body.push(t.r) }
+        }
+        built += area_union(body)
+        let usable = 0.0
+        let es: Vec<RoomMeasures> = []
+        for q in 0..k.n.rooms.len() {
+            let e = k.n.rooms[q]
+            built -= e.double_height
+            if e.void { continue }
+            if e.use != "porch" { usable += k.m2[q] }
+            match e.use {
+                "double" | "single" => beds += 1,
+                "bathroom" => bathrooms += 1,
+                "toilet" => toilets += 1,
+                _ => (),
+            }
+            es.push(RoomMeasures { id: e.id.clone(), name: e.name.clone(), use: e.use.clone(), m2: k.m2[q], light: if k.m2[q] > 0.0 { glazing(k, e.id) / k.m2[q] } else { 0.0 } })
+        }
+        usable_total += usable
+        if k.n.underground { below += built } else {
+            above += built
+            for r in k.footings { visible.push(r) }
+        }
+        for h in k.openings {
+            let outside = opens_outside(k.n, h)
+            if (outside && h.type != "garage" && h.type != "passage") || h.type == "entrance" { windows += h.width * h.height }
+        }
+        for f in k.n.roof_planes {
+            if !f.hidden { roof += f.r.area() * (1.0 + f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt() }
+        }
+        for b in outer_edges(k) {
+            let dx = b.x1 - b.x0
+            let dy = b.y1 - b.y0
+            let length = (dx * dx + dy * dy).sqrt()
+            let x = (b.x0 + b.x1) / 2.0
+            let y = (b.y0 + b.y1) / 2.0
+            // Where two bodies of the house touch there is no facade.
+            let adjoining = false
+            for o in 0..c.levels.len() {
+                if o != i && (c.levels[o].n.z - k.n.z).abs() < 1.2 && in_any(c.levels[o].footings, x + b.nx * 0.05, y + b.ny * 0.05) { adjoining = true }
+            }
+            if adjoining { continue }
+            let ix = x - b.nx * 0.01
+            let iy = y - b.ny * 0.01
+            let link = false
+            for t in k.n.outline {
+                if t.r.inside(ix, iy, 0.0) {
+                    link = t.link
+                    break
+                }
+            }
+            let height = ceiling(k.n, ix, iy, ix, iy) - k.n.z + (if k.n.roof_planes.len() > 0 || link { 0.0 } else { SLAB })
+            let low = (c.natural_at_house(x, y) - k.n.z).max(0.0).min(height)
+            soil += length * low
+            facade += length * (height - low)
+        }
+        levels.push(LevelMeasures { id: k.n.id.clone(), name: k.n.name.clone(), built, usable, rooms: es })
+    }
+    let dug = 0.0
+    let filled = 0.0
+    earthworks(c, mut dug, mut filled)
+    Measures {
+        built: above + below, above_ground: above, below_ground: below, usable: usable_total, footprint: area_union(visible),
+        facade: (facade - windows).max(0.0), against_ground: soil, windows, pitched_roof: roof,
+        excavation: dug, fill: filled, bedrooms: beds, bathrooms, toilets, levels,
+    }
+}
+
+/// Soil going out and coming in, sampling the plot on a fixed 25 cm grid.
+priv fn earthworks(c: Compiled, mut dug: f64, mut filled: f64) {
+    let box = plot_bounds(c.house.plot)
+    let p = 0.25
+    let y = (box.y0 / p).floor() * p + p / 2.0
+    while y < box.y1 {
+        let x = (box.x0 / p).floor() * p + p / 2.0
+        while x < box.x1 {
+            if in_plot(c.house.plot, x, y) {
+                let q = c.frame.to_house(x, y)
+                let base = UNBOUNDED
+                for n in c.levels {
+                    if !n.n.elevated && in_any(n.footings, q.x, q.y) { base = base.min(n.n.z - 0.45) }
+                }
+                let found = base < UNBOUNDED
+                let d = natural_ground(c.house.plot.terrain, x, y) - (if found { base } else { c.ground_at(x, y) })
+                if d > 0.0 { dug += d * p * p } else if !found { filled -= d * p * p }
+            }
+            x += p
+        }
+        y += p
+    }
+}
+
+pub fn plot_bounds(p: Plot) -> Rect {
+    let r = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    for v in p.outline {
+        r = rect(r.x0.min(v[0]), r.y0.min(v[1]), r.x1.max(v[0]), r.y1.max(v[1]))
+    }
+    r
+}

@@ -1,0 +1,368 @@
+/// The description of a house: what is saved as JSON and what an agent edits.
+/// Meters. `x` grows towards the east and `y` towards the north of the house; `z` is the height.
+namespace bloodbrick
+
+pub const USES: [str; 13] = [
+    "living", "double", "single", "office", "bathroom", "toilet", "hallway", "stair", "utility", "garage", "basement", "porch", "cinema",
+]
+pub const OPENING_TYPES: [str; 7] = ["door", "sliding", "passage", "entrance", "garage", "patio_door", "window"]
+
+/// One or more rectangles. In JSON, either `[x0,y0,x1,y1]` or a list of them.
+pub struct Zone { pub rs: Vec<Rect> }
+
+impl std.Json for Zone {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(x.rs, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Zone fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Zone fails { std.json.Bad } {
+        let a = std.json.skip_ws(bytes, at)
+        if a < bytes.len() && bytes[a] == '[' {
+            let b = std.json.skip_ws(bytes, a + 1)
+            if b < bytes.len() && bytes[b] != '[' {
+                let r: Rect = std.Json.from_json_at(bytes, mut at, depth)?
+                return Zone { rs: [r] }
+            }
+        }
+        let rs: Vec<Rect> = std.Json.from_json_at(bytes, mut at, depth)?
+        Zone { rs }
+    }
+    fn absent() -> Zone fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a rectangle or a list of rectangles", found: .Missing }
+    }
+}
+
+/// A piece of a level's footprint. `link`: a body that only connects two others and counts as half.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct FootingJson {
+    pub r: Rect
+    @std.Json(omit_empty)
+    pub height: Option<f64> = .None
+    pub link: bool = false
+}
+
+pub struct Footing {
+    pub r: Rect
+    pub height: Option<f64>
+    pub link: bool
+}
+
+/// In JSON, either a plain rectangle or `{"r": [...], "height": 3.2}`.
+impl std.Json for Footing {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.height is .None && !x.link {
+            std.Json.to_json(x.r, mut out, mut at)
+        } else {
+            std.Json.to_json(FootingJson { r: x.r, height: x.height, link: x.link }, mut out, mut at)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Footing fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Footing fails { std.json.Bad } {
+        let a = std.json.skip_ws(bytes, at)
+        if a < bytes.len() && bytes[a] == '[' {
+            let r: Rect = std.Json.from_json_at(bytes, mut at, depth)?
+            return Footing { r, height: .None, link: false }
+        }
+        let t: FootingJson = std.Json.from_json_at(bytes, mut at, depth)?
+        Footing { r: t.r, height: t.height, link: t.link }
+    }
+    fn absent() -> Footing fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a rectangle", found: .Missing }
+    }
+}
+
+/// Natural ground: a plane `z + dx·x + dy·y`, or a height grid if `heights` is not empty.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Terrain {
+    pub z: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub step: f64 = 1.0
+    pub nx: u64 = 0
+    pub ny: u64 = 0
+    @std.Json(omit_empty)
+    pub heights: Vec<f64> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Plot {
+    /// Boundary vertices `[x, y]`, in order.
+    pub outline: Vec<Vec<f64>>
+    pub terrain: Terrain = Terrain {}
+}
+
+/// Where the house is placed on the plot. `rotation` in degrees.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Site {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub rotation: f64 = 0.0
+}
+
+/// Limits set by the planning rules. A zero removes that limit.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rules {
+    pub floor_area: f64 = 0.0
+    pub footprint: f64 = 0.0
+    pub setback: f64 = 3.0
+    pub eave_height: f64 = 7.5
+    pub clear_height: f64 = 2.5
+    pub roof_pitch: f64 = 0.35
+    pub grade_change: f64 = 1.5
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Room {
+    pub id: str = ""
+    pub name: str = ""
+    pub r: Zone
+    pub use: str
+    /// Stairwell or double-height space: there is no floor.
+    pub void: bool = false
+    /// Square meters that are not built because of the double height.
+    pub double_height: f64 = 0.0
+    /// A bedroom's own bathroom or dressing room: it may have no other access.
+    pub ensuite: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Opening {
+    pub id: str = ""
+    pub type: str
+    /// A point in the wall it goes through.
+    pub at: Vec<f64>
+    /// `x` if the wall runs from west to east; `y` if it runs from south to north.
+    pub dir: str
+    pub width: f64
+    @std.Json(omit_empty)
+    pub height: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub base: Option<f64> = .None
+    /// Which side of the wall the leaf opens to: `+` or `-`.
+    pub opens: str = "+"
+    /// Which end the hinge is at: `-` or `+`.
+    pub hinge: str = "-"
+    pub interior: bool = false
+    /// Side (0 or 1) treated as exterior even if it does not look like it.
+    @std.Json(omit_empty)
+    pub exterior: Option<u64> = .None
+    pub wide: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Furniture {
+    pub id: str = ""
+    pub t: str
+    pub x: f64
+    pub y: f64
+    /// Which way it faces: N, S, E or W.
+    pub f: str = "S"
+    @std.Json(omit_empty)
+    pub w: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub d: Option<f64> = .None
+}
+
+/// Pitched roof: its underside is at `p[0] + p[1]·x + p[2]·y`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RoofPlane {
+    pub id: str = ""
+    pub r: Rect
+    pub p: Vec<f64>
+    /// Counts for the height but not for the area, and is not drawn.
+    pub hidden: bool = false
+}
+
+/// Walls that do not reach the ceiling within a zone.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LowWall {
+    pub r: Rect
+    pub height: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Level {
+    pub id: str
+    pub name: str = ""
+    /// Height of the finished floor.
+    pub z: f64
+    /// Clear height.
+    pub height: f64 = 2.6
+    pub underground: bool = false
+    /// Raised above the ground: it neither excavates nor prevents walking underneath.
+    pub elevated: bool = false
+    pub outline: Vec<Footing>
+    pub rooms: Vec<Room> = []
+    pub openings: Vec<Opening> = []
+    pub furniture: Vec<Furniture> = []
+    @std.Json(omit_empty)
+    pub roof_planes: Vec<RoofPlane> = []
+    @std.Json(omit_empty)
+    pub low_walls: Vec<LowWall> = []
+}
+
+/// A straight flight of `n` risers, or a flat landing at height `z`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Flight {
+    pub r: Rect
+    /// Which way it goes up: `+x`, `-x`, `+y` or `-y`.
+    pub up: str = ""
+    pub z0: f64 = 0.0
+    pub z1: f64 = 0.0
+    pub n: u64 = 0
+    pub landing: bool = false
+    pub z: f64 = 0.0
+    /// Steps for sitting on: comfortable step sizes are not required.
+    pub seating: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Stair {
+    pub id: str = ""
+    pub from: str
+    pub to: str
+    /// Rooms it connects, below and above. If missing, those with use `stair`.
+    @std.Json(omit_empty)
+    pub rooms: Vec<str> = []
+    pub flights: Vec<Flight>
+}
+
+/// Levelled ground: height `z` in `r`, with an optional slope and a bank around it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Platform {
+    pub id: str = ""
+    pub r: Rect
+    pub z: f64
+    pub zx: f64 = 0.0
+    pub zy: f64 = 0.0
+    pub bank_slope: f64 = 0.6
+    /// `r` is in plot axes instead of house axes.
+    pub plot_axes: bool = false
+}
+
+/// Terrace or porch you can step on.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Terrace {
+    pub id: str = ""
+    pub r: Rect
+    pub z: f64
+}
+
+/// Solid body that blocks the way: a garden wall, a lattice, a hot tub.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Obstacle {
+    pub id: str = ""
+    pub r: Rect
+    pub z0: f64
+    pub z1: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct House {
+    pub name: str = ""
+    pub plot: Plot
+    pub site: Site = Site {}
+    pub rules: Rules = Rules {}
+    /// Reason why exceeding the floor area or footprint is accepted. Empty: not accepted.
+    pub excess_reason: str = ""
+    pub budget: Budget = Budget {}
+    /// Where you arrive on foot, in plot axes.
+    pub start: Vec<f64>
+    pub levels: Vec<Level>
+    pub stairs: Vec<Stair> = []
+    @std.Json(omit_empty)
+    pub platforms: Vec<Platform> = []
+    @std.Json(omit_empty)
+    pub terraces: Vec<Terrace> = []
+    @std.Json(omit_empty)
+    pub obstacles: Vec<Obstacle> = []
+}
+
+@derive(Copy)
+pub struct Spec {
+    pub w: f64
+    pub d: f64
+    pub h: f64
+    /// Collides with nothing: a rug, a projector on the ceiling.
+    pub loose: bool
+}
+
+priv fn spec(w: f64, d: f64, h: f64) -> Option<Spec> { .Some(Spec { w, d, h, loose: false }) }
+
+/// Size of each piece of furniture: width, depth and height.
+pub fn catalog(t: str) -> Option<Spec> {
+    match t {
+        "bed90" => spec(0.95, 2.0, 0.55),
+        "bed135" => spec(1.4, 2.0, 0.55),
+        "bed150" => spec(1.55, 2.05, 0.55),
+        "nightstand" => spec(0.42, 0.38, 0.5),
+        "wardrobe" => spec(1.8, 0.6, 2.35),
+        "desk" => spec(1.2, 0.6, 0.74),
+        "office_desk" => spec(1.6, 0.75, 0.74),
+        "chair" => spec(0.45, 0.45, 0.85),
+        "sofa" => spec(2.2, 0.92, 0.8),
+        "armchair" => spec(0.78, 0.8, 0.8),
+        "coffee_table" => spec(1.1, 0.6, 0.36),
+        "table" => spec(1.8, 1.9, 0.75),
+        "counter" => spec(3.0, 0.62, 0.9),
+        "island" => spec(2.2, 0.9, 0.9),
+        "stool" => spec(0.4, 0.4, 0.68),
+        "tall_unit" => spec(1.2, 0.62, 2.3),
+        "wc" => spec(0.38, 0.62, 0.8),
+        "washbasin" => spec(0.8, 0.47, 0.86),
+        "shower" => spec(1.2, 0.8, 2.0),
+        "bathtub" => spec(1.7, 0.75, 0.56),
+        "washer" => spec(0.62, 0.64, 1.75),
+        "heat_pump" => spec(0.62, 0.68, 1.95),
+        "fireplace" => spec(0.75, 0.75, 1.3),
+        "tv" => spec(1.8, 0.38, 0.48),
+        "cinema_screen" => spec(2.2, 0.1, 2.1),
+        "cinema_tv" => spec(1.9, 0.4, 1.9),
+        "projector" => .Some(Spec { w: 0.42, d: 0.36, h: 2.5, loose: true }),
+        "cinema_sofa" => spec(3.0, 1.5, 0.95),
+        "bookcase" => spec(1.2, 0.32, 2.1),
+        "shelves" => spec(1.6, 0.42, 2.0),
+        "bench" => spec(1.1, 0.36, 0.46),
+        "shoe_cabinet" => spec(0.9, 0.2, 1.2),
+        "umbrella_stand" => spec(0.2, 0.2, 0.85),
+        "lounger" => spec(0.7, 1.95, 0.8),
+        "sauna" => spec(1.5, 1.3, 2.1),
+        "treadmill" => spec(0.8, 1.7, 1.3),
+        "weights" => spec(1.6, 0.5, 0.9),
+        "large_mirror" => .Some(Spec { w: 2.0, d: 0.04, h: 2.0, loose: true }),
+        "car" => spec(1.82, 4.4, 1.5),
+        "bike" => spec(0.5, 1.75, 1.0),
+        "rug" => .Some(Spec { w: 2.0, d: 1.4, h: 0.012, loose: true }),
+        "plant" => spec(0.45, 0.45, 1.3),
+        _ => .None,
+    }
+}
+
+/// What a piece of furniture takes up in plan. `x`, `y` are its corner with the lowest coordinates.
+pub fn Furniture.r(m: Furniture) -> Rect {
+    let k = catalog(m.t) ?? Spec { w: 1.0, d: 1.0, h: 1.0, loose: false }
+    let w = m.w ?? k.w
+    let d = m.d ?? k.d
+    if m.f == "E" || m.f == "W" { rect(m.x, m.y, m.x + d, m.y + w) } else { rect(m.x, m.y, m.x + w, m.y + d) }
+}
