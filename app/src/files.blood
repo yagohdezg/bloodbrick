@@ -1,0 +1,45 @@
+/// Houses on disk. They live in the `Bloodbrick` folder of the person's home unless a file is given.
+namespace bloodbrick_app
+
+pub fn home_folder() -> str needs { std.sys.Env } { std.path.join(std.sys.home_dir() ?? ".", "Bloodbrick") }
+
+pub fn read_house(path: str) -> bloodbrick.Workspace needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $path" } }
+    parse_house(text)?
+}
+
+pub fn parse_house(text: str) -> bloodbrick.Workspace fails { bloodbrick.Invalid } {
+    bloodbrick.Workspace.open(std.json.decode<bloodbrick.House>(text) catch { e => fail bloodbrick.Invalid { message: bloodbrick.explain(e, text) } })?
+}
+
+pub fn write_house(path: str, h: bloodbrick.House) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    let text = std.json.format_pretty(std.json.encode(h)) catch { _ => fail bloodbrick.Invalid { message: "The house could not be written" } }
+    std.sys.Fs.write_atomic(path, text) catch { _ => fail bloodbrick.Invalid { message: "Cannot write $path" } }
+}
+
+/// Names of the houses in a folder, sorted.
+pub fn houses_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let v: Vec<str> = []
+    let found = std.sys.Fs.list(folder) catch { _ => return v }
+    for e in found { if e.kind == .File && !e.hidden && e.name.ends_with(".json") && !e.name.starts_with(".") { v.push(e.name.clone()) } }
+    v.sort_by { a, b => std.Ord.cmp(a, b) }
+    v
+}
+
+/// A file name for a house that has none yet, without replacing another one.
+pub fn free_path(folder: str, name: str) -> str needs { std.sys.Fs } {
+    let base = ""
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let k = b[i]
+        if (k >= 'a' && k <= 'z') || (k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9') { base.push(std.text.from_utf8_lossy(b[i..(i + 1)])) } else if !base.is_empty() && !base.ends_with("-") { base.push("-") }
+    }
+    if base.is_empty() { base = "house" }
+    let i: u64 = 1
+    loop {
+        let p = std.path.join(folder, if i == 1 { "$base.json" } else { "$base-$i.json" })
+        let taken = std.sys.Fs.exists(p) catch { _ => false }
+        if !taken { return p }
+        i += 1
+    }
+}

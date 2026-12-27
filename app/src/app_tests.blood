@@ -1,0 +1,118 @@
+namespace bloodbrick_app
+
+priv fn open() -> State fails { bloodbrick.Invalid } {
+    State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Plan, area: Spot { x: 900.0, y: 640.0 } }
+}
+
+priv fn send(mut s: State, move msg: Msg) { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
+
+/// Presses at one place of the house, drags to another and lets go.
+priv fn drag(mut s: State, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let f = s.fit()
+    let a = f.point(x0, y0)
+    let b = f.point(x1, y1)
+    send(mut s, .Press { x: a.0.to_f32(), y: a.1.to_f32() })
+    send(mut s, .Drag { x: b.0.to_f32(), y: b.1.to_f32() })
+    send(mut s, .Release)
+}
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
+
+test "screen and house coordinates are each other's inverse" {
+    let s = open()?
+    let f = s.fit()
+    let p = f.point(3.2, 5.7)
+    let q = f.house(p.0, p.1)
+    assert close(q.0, 3.2) && close(q.1, 5.7)
+    assert f.w <= 900.0 && f.h <= 641.0
+}
+
+test "clicking selects the piece, the opening or the room" {
+    let s = open()?
+    drag(mut s, 0.7, 2.4, 0.7, 2.4)
+    assert s.pick == .Some(Pick { kind: .Furniture, id: "sofa" })
+    drag(mut s, 7.7, 0.15, 7.7, 0.15)
+    assert s.pick == .Some(Pick { kind: .Opening, id: "w-bed1" })
+    drag(mut s, 5.5, 3.5, 5.5, 3.5)
+    assert s.pick == .Some(Pick { kind: .Room, id: "living" })
+    assert s.rev == 0 && !s.dirty
+}
+
+test "dragging moves furniture in steps of 5 cm, and it can be undone" {
+    let s = open()?
+    drag(mut s, 0.7, 2.4, 0.7, 2.61)
+    let m = s.ws.house.levels[0].furniture
+    for q in m { if q.id == "sofa" { assert close(q.x, 0.3) && close(q.y, 1.5) } }
+    assert s.dirty && s.rev == 1
+    send(mut s, .Undo)
+    for q in s.ws.house.levels[0].furniture { if q.id == "sofa" { assert close(q.y, 1.3) } }
+}
+
+test "openings only slide along their wall" {
+    let s = open()?
+    drag(mut s, 7.7, 0.15, 7.9, 1.4)
+    for q in s.ws.house.levels[0].openings { if q.id == "w-bed1" { assert close(q.at[0], 7.9) && close(q.at[1], 0.15) } }
+}
+
+test "dragging the edge of the selected room moves its wall" {
+    let s = open()?
+    drag(mut s, 5.5, 3.5, 5.5, 3.5)
+    drag(mut s, 6.0, 3.5, 6.3, 3.5)
+    let n = s.ws.house.levels[0]
+    assert close(n.rooms[0].r.rs[0].x1, 6.3) && close(n.rooms[1].r.rs[0].x0, 6.4)
+    assert s.ws.report.errors() == 0
+}
+
+test "an impossible change leaves the house as it was and says why" {
+    let s = open()?
+    drag(mut s, 5.5, 3.5, 5.5, 3.5)
+    drag(mut s, 6.0, 3.5, 10.0, 3.5)
+    assert s.rev == 0 && s.bad && !s.note.is_empty()
+}
+
+test "the agent's house enters as one edit" {
+    let s = open()?
+    let other = s.ws.house.clone()
+    other.name = "New"
+    s.answer("Done", .Some(std.json.encode(other)), false)
+    assert s.review && s.reply == "Done" && s.ws.house.name == "New"
+    send(mut s, .Undo)
+    assert !s.review && s.ws.house.name != "New"
+}
+
+test "a house changed meanwhile is not overwritten by the agent" {
+    let s = open()?
+    let old = std.json.encode(s.ws.house)
+    drag(mut s, 0.7, 2.4, 0.7, 2.6)
+    let mine = std.json.encode(s.ws.house)
+    s.answer("Done", .Some(old), false)
+    assert std.json.encode(s.ws.house) == mine && s.bad && !s.review
+}
+
+test "what is heard waits in the box until it is sent" {
+    let s = open()?
+    s.heard("make the hall wider")
+    assert s.command.value == "make the hall wider" && s.job is .None
+    send(mut s, .Ask)
+    assert s.job is .Some(.Ask(_))
+}
+
+test "money" {
+    assert thousands(411111.4) == "411,111" && thousands(999.0) == "999" && thousands(1000000.0) == "1,000,000" && thousands(-1500.0) == "-1,500"
+}
+
+test "the recording is a valid WAV" {
+    let b = wav(b"\x01\x02\x03\x04")
+    assert b.len() == 48 && b[4] == 40 && b[20] == 1 && b[22] == 1 && b[34] == 16 && b[40] == 4 && b[44] == 1
+    assert hex(std.crypto.sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "houses get a free file name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        assert free_path("/h", "La casa: 2") == "/h/La-casa-2.json"
+        write_house("/h/La-casa-2.json", open()?.ws.house)?
+        assert free_path("/h", "La casa: 2") == "/h/La-casa-2-2.json"
+        assert houses_in("/h").len() == 1 && read_house("/h/La-casa-2.json")?.report.errors() == 0
+    }
+}

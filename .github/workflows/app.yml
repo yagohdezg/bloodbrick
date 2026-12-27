@@ -12,20 +12,57 @@ jobs:
   windows:
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      WHISPER: 96ec4d9823e9d0211944172da35f9f29134af990
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
       - run: scripts/windows/setup.ps1
       - run: blood pkg fetch
-      - run: blood build bloodbrick_app.main -o bloodbrick-app.exe
-        env: { BLOOD_CPU: x86-64 }
-      - run: ./bloodbrick-app.exe --headless-render window.png --frames 20
+      - run: blood test
+      - run: blood build bloodbrick_app.main -o bloodbrick.exe
+        env: { BLOOD_CPU: x86-64-v3 }
+      - run: clang -O2 -Wall -Werror app/native/mic.c -o mic.exe -lwinmm
+      - uses: actions/cache@v4
+        id: whisper
+        with:
+          path: whisper-cli.exe
+          key: whisper-${{ env.WHISPER }}-static-avx2
+      - if: steps.whisper.outputs.cache-hit != 'true'
+        run: |
+          git init -q w; cd w
+          git fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp $env:WHISPER; git checkout -q FETCH_HEAD
+          cmake -B b -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_OPENMP=OFF -DWHISPER_BUILD_TESTS=OFF -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build b --config Release -j 4 --target whisper-cli
+          Copy-Item (Get-ChildItem b -Recurse -Filter whisper-cli.exe | Select-Object -First 1).FullName ../whisper-cli.exe
+      - name: Try it
+        run: |
+          New-Item -ItemType Directory pack/bloodbrick | Out-Null
+          Copy-Item bloodbrick.exe, mic.exe, whisper-cli.exe, app/README.txt pack/bloodbrick
+          cd pack/bloodbrick
+          ./bloodbrick.exe --headless-render "$env:RUNNER_TEMP/x.png" --shot ../../exterior.png
+          ./bloodbrick.exe --show plan --select living --headless-render "$env:RUNNER_TEMP/x.png" --shot ../../plan.png
+          # The agent is not installed here: the app has to say so and go on.
+          ./bloodbrick.exe --ask "test" --headless-render "$env:RUNNER_TEMP/x.png" --shot ../../no-agent.png
+          ./whisper-cli.exe --help 2>&1 | Select-Object -First 2
+      - run: Compress-Archive pack/bloodbrick bloodbrick-windows.zip
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: bloodbrick-windows
           path: |
-            bloodbrick-app.exe
-            window.png
-          if-no-files-found: warn
+            bloodbrick-windows.zip
+            *.png
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t bloodbrick-linux scripts/linux
+      - run: docker run --rm -v "$PWD:/src" -v "$RUNNER_TEMP/state:/state/bloodbrick" -e XDG_STATE_HOME=/state -e HOME=/tmp -w /src bloodbrick-linux bash -c 'git config --global --add safe.directory /src; scripts/linux/test.sh && scripts/linux/package.sh'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodbrick-linux
+          path: build/bloodbrick-linux.tar.gz
+          if-no-files-found: error

@@ -34,6 +34,11 @@ pub fn orbit_camera(c: Compiled, level: Option<u64>, rotation: f64, height: f64,
     Camera { eye: target.plus(dir.times(dist)), target, field }
 }
 
+/// The same view from nearer (`k` below 1) or farther.
+pub fn Camera.closer(c: Camera, k: f64) -> Camera {
+    Camera { eye: c.target.plus(c.eye.minus(c.target).times(k)), target: c.target, field: c.field, interior: c.interior }
+}
+
 @derive(Copy)
 struct Vertex { p: V3, x: f64, y: f64, z: f64 }
 
@@ -105,20 +110,10 @@ priv struct Canvas3 { w: u64, h: u64, z: Vec<f32>, rgb: Vec<f32>, face: Vec<u32>
 
 priv const NEAR: f64 = 0.06
 
-/// Renders the scene. `w` and `h` in pixels.
-pub fn render(ts: [Tri], cam: Camera, w: u64, h: u64) -> image.Image {
-    let ss: u64 = 2
-    let l = Canvas3 { w: w * ss, h: h * ss, z: Vec.filled(w * h * ss * ss, 0.0f32), rgb: Vec.filled(w * h * ss * ss * 3, 0.0f32), face: Vec.filled(w * h * ss * ss, 0) }
-    // Sky.
-    for y in 0..l.h {
-        let t = y.to_f64() / l.h.to_f64()
-        for x in 0..l.w {
-            let i = (y * l.w + x) * 3
-            l.rgb[i] = (206.0 + 34.0 * t).to_f32()
-            l.rgb[i + 1] = (221.0 + 20.0 * t).to_f32()
-            l.rgb[i + 2] = (234.0 + 6.0 * t).to_f32()
-        }
-    }
+/// A mesh with its sun shadow already computed, to draw it many times from different places.
+pub struct Stage { ts: Vec<Tri>, sun: Shadow }
+
+pub fn Stage.new(move ts: Vec<Tri>) -> Stage {
     let lo = v3(UNBOUNDED, UNBOUNDED, UNBOUNDED)
     let hi = v3(-UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
     for t in ts {
@@ -131,13 +126,32 @@ pub fn render(ts: [Tri], cam: Camera, w: u64, h: u64) -> image.Image {
     let center = lo.plus(hi).times(0.5)
     let diag = hi.minus(lo)
     let sun = shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0))
+    Stage { ts, sun }
+}
+
+/// Renders the mesh once. `w` and `h` in pixels.
+pub fn render(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image { Stage.new(move ts).paint(cam, w, h, 2) }
+
+/// Renders the scene. `w` and `h` in pixels; `ss` samples per side of each pixel, 1 for speed and 2 for quality.
+pub fn Stage.paint(st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image {
+    let l = Canvas3 { w: w * ss, h: h * ss, z: Vec.filled(w * h * ss * ss, 0.0f32), rgb: Vec.filled(w * h * ss * ss * 3, 0.0f32), face: Vec.filled(w * h * ss * ss, 0) }
+    // Sky.
+    for y in 0..l.h {
+        let t = y.to_f64() / l.h.to_f64()
+        for x in 0..l.w {
+            let i = (y * l.w + x) * 3
+            l.rgb[i] = (206.0 + 34.0 * t).to_f32()
+            l.rgb[i + 1] = (221.0 + 20.0 * t).to_f32()
+            l.rgb[i + 2] = (234.0 + 6.0 * t).to_f32()
+        }
+    }
     let f = cam.target.minus(cam.eye).unit()
     let right = f.cross(v3(0.0, 0.0, 1.0)).unit()
     let up_dir = right.cross(f)
     let focal = l.h.to_f64() / 2.0 / (cam.field * std.f64.PI / 360.0).tan()
     // Glass goes last, blended with what is behind it.
     for pass in 0..2 {
-        for t in ts {
+        for t in st.ts {
             if (t.m == .Glass) != (pass == 1) { continue }
             let ps: [V3; 3] = [t.a, t.b, t.c]
             let vs: Vec<Vertex> = []
@@ -154,7 +168,7 @@ pub fn render(ts: [Tri], cam: Camera, w: u64, h: u64) -> image.Image {
             }
             if vs.len() < 3 { continue }
             let n = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
-            for i in 2..vs.len() { triangle(mut l, vs[0], vs[i - 1], vs[i], n, t.m, sun, cam.eye, cam.interior) }
+            for i in 2..vs.len() { triangle(mut l, vs[0], vs[i - 1], vs[i], n, t.m, st.sun, cam.eye, cam.interior) }
         }
     }
     downsample(l, w, h, ss)

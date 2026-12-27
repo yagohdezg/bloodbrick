@@ -1,0 +1,395 @@
+/// What the window knows, and what each action does to it. No drawing, files or processes here.
+namespace bloodbrick_app
+
+@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot }
+@derive(Copy, Eq) pub enum Tab { Details, Problems, Price }
+@derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
+
+/// What is selected in the open level.
+@derive(Eq) pub struct Pick { pub kind: Kind, pub id: str }
+
+/// What the pointer is doing.
+@derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8) }
+
+/// Things that need files or processes. The main loop does them.
+pub enum Job { Save, Load(str), Example, Ask(str), Stop, Talk, Hush }
+
+/// What the voice is doing.
+@derive(Copy, Eq) pub enum Ear { Off, Download, Listen, Write }
+
+@derive(Copy, Eq) pub enum Where { N, S, E, W }
+
+pub enum Msg {
+    Show(Mode)
+    Level(u64)
+    Open(Tab)
+    Undo
+    Redo
+    Save
+    Houses
+    Load(u64)
+    Example
+    Press { x: f32, y: f32 }
+    Drag { x: f32, y: f32 }
+    Release
+    Cancel
+    Zoom(f32)
+    Finding(u64)
+    Nudge { dx: f64, dy: f64 }
+    Wall { side: Where, by: f64 }
+    Wider(f64)
+    Turn
+    Delete
+    Clear
+    Type(ui.FieldChange)
+    Ask
+    Stop
+    Keep
+    Talk
+    Quit
+}
+
+/// A point in the area, in points of the screen.
+@derive(Copy) pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+pub struct State {
+    pub ws: bloodbrick.Workspace
+    /// File the house is saved in. Empty while it has none.
+    pub path: str = ""
+    pub folder: str = ""
+    pub files: Vec<str> = []
+    pub choosing: bool = false
+    pub dirty: bool = false
+    pub mode: Mode = .Exterior
+    pub tab: Tab = .Details
+    pub level: u64 = 0
+    pub rotation: f64 = -35.0
+    pub elevation: f64 = 32.0
+    pub zoom: f64 = 1.0
+    pub pick: Option<Pick> = .None
+    pub grab: Grab = .None
+    pub from: Spot = Spot {}
+    pub to: Spot = Spot {}
+    pub note: str = ""
+    pub bad: bool = false
+    pub command: ui.TextField = ui.TextField {}
+    pub job: Option<Job> = .None
+    /// The agent is working, and what it last said.
+    pub busy: bool = false
+    pub reply: str = ""
+    /// Version of the house the agent is working on.
+    pub asked: u64 = 0
+    /// The agent changed the house and the person has not said whether to keep it.
+    pub review: bool = false
+    pub ear: Ear = .Off
+    /// The person was told that the voice needs a download.
+    pub warned: bool = false
+    /// Grows with every change to the house.
+    pub rev: u64 = 0
+    /// Size of the drawing area, in points.
+    pub area: Spot = Spot {}
+}
+
+/// Where the plan is drawn inside the area: its corner and size in points, and the scale from meters to points.
+@derive(Copy)
+pub struct Fit { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub s: bloodbrick.Scale }
+
+pub fn State.fit(s: State) -> Fit {
+    let g = if s.mode == .Plot { bloodbrick.plot_bounds(s.ws.house.plot).grow(1.6) } else { bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings) }
+    let w = s.area.x.min(s.area.y * g.width() / g.depth()).max(50.0).floor()
+    let (e, h) = bloodbrick.plan_scale(g, w.to_u64())
+    Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e }
+}
+
+/// From a point of the area to meters in the house.
+pub fn Fit.house(f: Fit, x: f64, y: f64) -> (f64, f64) { (f.s.x + (x - f.x) / f.s.k, f.s.y - (y - f.y) / f.s.k) }
+pub fn Fit.point(f: Fit, x: f64, y: f64) -> (f64, f64) { (f.x + f.s.px(x), f.y + f.s.py(y)) }
+
+priv fn snap(x: f64) -> f64 { (x * 20.0).round() / 20.0 }
+
+pub fn letter(w: Where) -> str { match w { .N => "N", .S => "S", .E => "E", .W => "W" } }
+priv fn side(k: u8) -> Where { match k { 0 => .N, 1 => .S, 2 => .E, _ => .W } }
+
+pub fn State.now_level(s: State) -> bloodbrick.Level { s.ws.house.levels[s.level].clone() }
+
+/// Outline of what is selected, in house axes. A room can have several rectangles.
+pub fn State.shape(s: State) -> Vec<bloodbrick.Rect> {
+    let .Some(p) = s.pick else { return [] }
+    let k = s.ws.c.levels[s.level]
+    match p.kind {
+        .Room => for e in k.n.rooms { if e.id == p.id { return e.r.rs.clone() } },
+        .Opening => for h in k.openings { if h.id == p.id { return [h.r] } },
+        .Furniture => for m in k.n.furniture { if m.id == p.id { return [m.r()] } },
+    }
+    []
+}
+
+/// How far the pointer has dragged, in meters, rounded to 5 cm.
+pub fn State.dragged(s: State) -> (f64, f64) {
+    let f = s.fit()
+    let dx = snap((s.to.x - s.from.x) / f.s.k)
+    let dy = snap((s.from.y - s.to.y) / f.s.k)
+    match s.grab {
+        .Wall(k) => if k < 2 { (0.0, dy) } else { (dx, 0.0) },
+        .Move => {
+            // Openings only slide along their wall.
+            if s.pick is .Some(p) && p.kind == .Opening {
+                for h in s.ws.c.levels[s.level].openings { if h.id == p.id { return if h.horizontal { (dx, 0.0) } else { (0.0, dy) } } }
+            }
+            (dx, dy)
+        }
+        _ => (0.0, 0.0),
+    }
+}
+
+priv fn find(s: State, x: f64, y: f64) -> Option<Pick> {
+    let k = s.ws.c.levels[s.level]
+    for h in k.openings { if h.r.grow(0.08).touches(x, y) { return .Some(Pick { kind: .Opening, id: h.id.clone() }) } }
+    let best = 1000000.0
+    let found: Option<Pick> = .None
+    for m in k.n.furniture {
+        let r = m.r()
+        if r.touches(x, y) && r.area() < best {
+            best = r.area()
+            found = .Some(Pick { kind: .Furniture, id: m.id.clone() })
+        }
+    }
+    if found is .Some(_) { return found }
+    if bloodbrick.room_at(k.n, x, y) is .Some(i) { return .Some(Pick { kind: .Room, id: k.n.rooms[i].id.clone() }) }
+    .None
+}
+
+/// The wall of the selected room under the pointer: 0 north, 1 south, 2 east, 3 west.
+priv fn wall_at(s: State, x: f64, y: f64) -> Option<u8> {
+    let .Some(p) = s.pick else { return .None }
+    if p.kind != .Room { return .None }
+    let near = (7.0 / s.fit().s.k).max(0.06)
+    for r in s.shape() {
+        let along_x = x > r.x0 && x < r.x1
+        let along_y = y > r.y0 && y < r.y1
+        if along_x && (y - r.y1).abs() < near { return .Some(0) }
+        if along_x && (y - r.y0).abs() < near { return .Some(1) }
+        if along_y && (x - r.x1).abs() < near { return .Some(2) }
+        if along_y && (x - r.x0).abs() < near { return .Some(3) }
+    }
+    .None
+}
+
+pub fn State.say(mut s: State, note: str, bad: bool) {
+    s.note = note.clone()
+    s.bad = bad
+}
+
+priv fn signed(x: f64) -> str { if x > 0.0 { "+€${thousands(x)}" } else { "-€${thousands(-x)}" } }
+
+/// `411111` as `411,111`.
+pub fn thousands(x: f64) -> str {
+    let t = "${x.round().to_i64()}"
+    let n = t.len()
+    let out = ""
+    let bytes: [u8] = t
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 && out != "-" { out.push(",") }
+        out.push(std.text.from_utf8_lossy(bytes[i..(i + 1)]))
+    }
+    out
+}
+
+/// After any change: keeps the level and the selection valid, and says what changed.
+pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
+    s.rev += 1
+    s.dirty = true
+    if s.level >= s.ws.house.levels.len() { s.level = 0 }
+    if s.shape().len() == 0 { s.pick = .None }
+    let t = what.clone()
+    if r.difference.abs() >= 1.0 { t.push(" · ${signed(r.difference)}") }
+    if r.introduced.len() > 0 { t.push(" · ${r.introduced[0].message}") } else if r.resolved.len() > 0 { t.push(" · ${r.resolved.len()} fixed") }
+    s.say(t, r.introduced.len() > 0)
+}
+
+/// Opens another house.
+pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
+    s.ws = ws
+    s.path = path.clone()
+    s.level = 0
+    s.pick = .None
+    s.dirty = path.is_empty()
+    s.choosing = false
+    s.review = false
+    s.rev += 1
+    s.say("", false)
+}
+
+/// What was heard goes to the command box, to be read before sending it.
+pub fn State.heard(mut s: State, text: str) {
+    s.command = ui.TextField {}
+    s.command.set(text)
+    s.say(if text.is_empty() { "Nothing was understood. Try again." } else { "Check what was heard and press Enter to send it." }, text.is_empty())
+}
+
+/// Names of this house, which help to understand speech about it.
+pub fn State.names(s: State) -> str {
+    let v: Vec<str> = []
+    for n in s.ws.house.levels { for e in n.rooms { if v.len() < 24 { v.push(bloodbrick.name(e)) } } }
+    std.text.join(v, ", ")
+}
+
+/// What the agent said, and the house it leaves. It enters as one edit, so it can be undone.
+pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) {
+    if failed { s.say(said, true); return }
+    s.command = ui.TextField {}
+    let .Some(text) = house else { s.say(said, false); return }
+    if s.asked != s.rev { s.say("You changed the house while the agent was working, so its version was not used. Ask again.", true); return }
+    let h: Option<bloodbrick.House> = try std.json.decode<bloodbrick.House>(text)
+    let .Some(new) = h else { s.say("The agent left a house that cannot be read.", true); return }
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(new)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) {
+        s.changed(q, "The agent changed the house")
+        s.reply = said.clone()
+        s.review = true
+    }
+}
+
+pub fn State.apply(mut s: State, changes: [bloodbrick.Change], what: str) {
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.edit(changes)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) {
+        s.review = false
+        s.changed(q, what)
+    }
+}
+
+priv fn State.change(s: State, op: str) -> Option<bloodbrick.Change> {
+    let .Some(p) = s.pick else { return .None }
+    let type = match p.kind { .Room => "room", .Opening => "opening", .Furniture => "furniture" }
+    .Some(bloodbrick.Change { op: op.clone(), type, level: s.ws.house.levels[s.level].id.clone(), id: p.id.clone() })
+}
+
+priv fn State.move_by(mut s: State, dx: f64, dy: f64) {
+    if dx == 0.0 && dy == 0.0 { return }
+    if s.change("move") is .Some(c) {
+        let q = c.clone()
+        q.dx = dx
+        q.dy = dy
+        s.apply([q], "Moved ${c.id}")
+    }
+}
+
+priv fn State.stretch(mut s: State, w: Where, by: f64) {
+    if by == 0.0 { return }
+    if s.change("stretch") is .Some(c) {
+        let q = c.clone()
+        q.side = letter(w)
+        q.by = by
+        s.apply([q], "Moved the wall of ${c.id} ${bloodbrick.dec(by)} m")
+    }
+}
+
+priv fn State.set(mut s: State, data: str, what: str) {
+    if s.change("set") is .Some(c) {
+        let q = c.clone()
+        q.data = data.clone()
+        s.apply([q], what)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Show(m) => s.mode = m
+        .Level(i) => {
+            s.level = i
+            s.pick = .None
+            if s.mode == .Exterior || s.mode == .Plot { s.mode = .Plan }
+        }
+        .Open(t) => s.tab = t
+        .Undo => {
+            let r: Option<bloodbrick.Summary> = try { .Some(s.ws.undo()?) } catch { bloodbrick.Invalid { message } => { s.say(message, false); .None } }
+            if r is .Some(q) { s.review = false; s.changed(q, "Undone") }
+        }
+        .Redo => {
+            let r: Option<bloodbrick.Summary> = try { .Some(s.ws.redo()?) } catch { bloodbrick.Invalid { message } => { s.say(message, false); .None } }
+            if r is .Some(q) { s.changed(q, "Redone") }
+        }
+        .Save => s.job = .Some(.Save)
+        .Houses => s.choosing = !s.choosing
+        .Load(i) => if i < s.files.len() { s.job = .Some(.Load(s.files[i].clone())) }
+        .Example => s.job = .Some(.Example)
+        .Press { x, y } => {
+            s.from = Spot { x: x.to_f64(), y: y.to_f64() }
+            s.to = s.from
+            if s.mode == .Plan {
+                let (hx, hy) = s.fit().house(s.from.x, s.from.y)
+                if wall_at(s, hx, hy) is .Some(k) { s.grab = .Wall(k) } else {
+                    s.pick = find(s, hx, hy)
+                    s.tab = if s.pick is .Some(_) { .Details } else { s.tab }
+                    s.grab = if s.pick is .Some(p) && p.kind != .Room { .Move } else { .None }
+                }
+            } else if s.mode != .Plot { s.grab = .Orbit }
+        }
+        .Drag { x, y } => {
+            let p = Spot { x: x.to_f64(), y: y.to_f64() }
+            if s.grab == .Orbit {
+                s.rotation -= (p.x - s.to.x) * 0.4
+                s.elevation = (s.elevation + (p.y - s.to.y) * 0.3).max(4.0).min(86.0)
+            }
+            s.to = p
+        }
+        .Release => {
+            let d = s.dragged()
+            let g = s.grab
+            s.grab = .None
+            match g {
+                .Move => s.move_by(d.0, d.1),
+                .Wall(k) => s.stretch(side(k), match k { 0 => d.1, 1 => -d.1, 2 => d.0, _ => -d.0 }),
+                _ => (),
+            }
+        }
+        .Cancel => s.grab = .None
+        .Zoom(k) => s.zoom = (s.zoom * (1.0 + k.to_f64() * 0.002)).max(0.25).min(3.0)
+        .Finding(i) => if i < s.ws.report.findings.len() {
+            let h = s.ws.report.findings[i].clone()
+            if s.ws.c.level(h.level) is .Some(k) {
+                s.level = k
+                s.mode = .Plan
+                s.pick = .None
+                let n = s.ws.house.levels[k].clone()
+                for id in h.ids {
+                    if s.pick is .Some(_) { break }
+                    for q in n.rooms { if q.id == id { s.pick = .Some(Pick { kind: .Room, id: id.clone() }) } }
+                    for q in n.openings { if q.id == id { s.pick = .Some(Pick { kind: .Opening, id: id.clone() }) } }
+                    for q in n.furniture { if q.id == id { s.pick = .Some(Pick { kind: .Furniture, id: id.clone() }) } }
+                }
+            }
+        }
+        .Nudge { dx, dy } => if s.mode == .Plan { s.move_by(dx, dy) }
+        .Wall { side, by } => s.stretch(side, by)
+        .Wider(by) => if s.pick.clone() is .Some(p) {
+            for h in s.now_level().openings { if h.id == p.id { s.set("{\"width\":${h.width + by}}", "Resized ${p.id}") } }
+        }
+        .Turn => if s.pick.clone() is .Some(p) {
+            for m in s.now_level().furniture {
+                if m.id == p.id {
+                    let f = match m.f { "S" => "W", "W" => "N", "N" => "E", _ => "S" }
+                    s.set("{\"f\":\"$f\"}", "Turned ${p.id}")
+                }
+            }
+        }
+        .Delete => if s.mode == .Plan && s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
+        .Clear => {
+            s.pick = .None
+            s.choosing = false
+        }
+        .Type(c) => { let _ = s.command.apply_change(c) }
+        .Ask => {
+            let t = s.command.value.trim()
+            if !t.is_empty() && !s.busy { s.job = .Some(.Ask(t)) }
+        }
+        .Stop => s.job = .Some(.Stop)
+        .Keep => {
+            s.review = false
+            s.reply = ""
+        }
+        .Talk => s.job = .Some(if s.ear == .Off || s.ear == .Listen { .Talk } else { .Hush })
+        .Quit => cmds.quit()
+    }
+    move cmds
+}

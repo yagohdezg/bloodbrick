@@ -1,0 +1,45 @@
+/// The image of the house in the middle of the window. It is only drawn again when something it depends on changes.
+namespace bloodbrick_app
+
+@derive(Copy, Eq)
+priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool }
+
+pub struct Picture {
+    pub id: ui.ImageId = ui.ImageId.none()
+    shot: Option<Shot> = .None
+    stage: Option<bloodbrick.Stage> = .None
+    staged: Option<(u64, Mode, u64)> = .None
+}
+
+/// Draws it again if needed, and says whether it did. `scale` is pixels per point.
+pub fn Picture.update(mut p: Picture, s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost } {
+    let fast = s.grab == .Orbit
+    let flat = s.mode == .Plan || s.mode == .Plot
+    let f = if flat { s.fit() } else { Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
+    let q = if fast { 0.5 } else { 1.0 }
+    let w = (f.w * scale * q).round().max(64.0).to_u64()
+    let h = (f.h * scale * q).round().max(64.0).to_u64()
+    let turn = if flat { 0.0 } else { 1.0 }
+    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast }
+    if p.shot is .Some(x) && x == want { return false }
+    p.shot = .Some(want)
+    let i = match s.mode {
+        .Plan => bloodbrick.plan(s.ws.c, s.level, s.ws.report.findings, true, w),
+        .Plot => bloodbrick.site_plan(s.ws.c, w),
+        _ => {
+            let cut = s.mode == .Cutaway
+            let key = (s.rev, s.mode, if cut { s.level } else { 0 })
+            let ready = p.staged is .Some(x) && x.0 == key.0 && x.1 == key.1 && x.2 == key.2
+            if !ready {
+                let e = if cut { bloodbrick.Scene { level: .Some(s.level), terrain: false } } else { bloodbrick.Scene {} }
+                p.stage = .Some(bloodbrick.Stage.new(bloodbrick.mesh(s.ws.c, e)))
+                p.staged = .Some(key)
+            }
+            let aspect = w.to_f64() / h.to_f64()
+            let cam = bloodbrick.orbit_camera(s.ws.c, if cut { .Some(s.level) } else { .None }, s.rotation, if cut { s.elevation.max(20.0) } else { s.elevation }, aspect).closer(s.zoom)
+            if p.stage is .Some(g) { g.paint(cam, w, h, if fast { 1 } else { 2 }) } else { return false }
+        }
+    }
+    p.id = sh.replace_image(p.id, i.pixels, i.w.to_u64(), i.h.to_u64())
+    true
+}

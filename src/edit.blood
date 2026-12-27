@@ -2,6 +2,7 @@
 namespace bloodbrick
 
 /// `set` creates or modifies (it only changes the fields present in `data`), `remove` deletes and `move` shifts.
+/// `stretch` moves one wall of a room, with everything that depends on it.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Change {
@@ -14,6 +15,10 @@ pub struct Change {
     pub data: str = ""
     pub dx: f64 = 0.0
     pub dy: f64 = 0.0
+    /// For `stretch`: which wall, N, S, E or W, and how many meters it moves outwards.
+    @std.Json(omit_empty)
+    pub side: str = ""
+    pub by: f64 = 0.0
 }
 
 pub struct Invalid { pub message: str }
@@ -72,7 +77,7 @@ priv fn change_in<T: std.Json>(mut v: Vec<T>, c: Change, ident: T -> str) fails 
         let _ = try v.remove(i)
         return
     }
-    if c.op != "set" { fail Invalid { message: "op \"${c.op}\" is not valid for ${c.type}: use set, remove or move" } }
+    if c.op != "set" { fail Invalid { message: "op \"${c.op}\" is not valid for ${c.type}: use set, remove, move or stretch" } }
     if k is .Some(i) {
         v[i] = merged<T>(.Some(std.json.encode<T>(v[i])), c.id, c.data)?
     } else {
@@ -138,6 +143,10 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
                 if house.levels[i].id == c.level || (c.level.is_empty() && house.levels.len() == 1) { k = .Some(i) }
             }
             let .Some(i) = k else { fail Invalid { message: "there is no level \"${c.level}\"" } }
+            if c.op == "stretch" {
+                if c.type != "room" { fail Invalid { message: "only a room can be stretched" } }
+                return stretch(mut house.levels[i], mut house.terraces, c.id, c.side, c.by)?
+            }
             in_level(mut house.levels[i], c)?
         }
         _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, stair, platform, terrace or obstacle" },
@@ -162,6 +171,7 @@ pub struct Workspace {
     pub measures: Measures
     pub report: Report
     history: Vec<House>
+    future: Vec<House>
 }
 
 priv fn prepare(move house: House) -> Workspace fails { Invalid } {
@@ -171,7 +181,7 @@ priv fn prepare(move house: House) -> Workspace fails { Invalid } {
     let c = compile(house)
     let measures = measure(c)
     let report = check(c, measures)
-    Workspace { house, c, measures, report, history: [] }
+    Workspace { house, c, measures, report, history: [], future: [] }
 }
 
 pub fn Workspace.open(move house: House) -> Workspace fails { Invalid } { prepare(move house)? }
@@ -219,10 +229,35 @@ pub fn Workspace.edit(mut t: Workspace, changes: [Change]) -> Summary fails { In
     t.replace_with(move other)
 }
 
+/// Replaces the whole house as one edit, for example with what an agent has designed.
+pub fn Workspace.adopt(mut t: Workspace, move house: House) -> Summary fails { Invalid } {
+    let other = prepare(move house)?
+    other.history = t.history.clone()
+    other.history.push(t.house.clone())
+    if other.history.len() > MAX_HISTORY { let _ = try other.history.remove(0) }
+    t.replace_with(move other)
+}
+
 pub fn Workspace.undo(mut t: Workspace) -> Summary fails { Invalid } {
     let history = t.history.clone()
     let before = history.pop() catch { NotFound { .. } => fail Invalid { message: "There is nothing to undo." } }
     let other = prepare(move before)?
     other.history = history
+    other.future = t.future.clone()
+    other.future.push(t.house.clone())
     t.replace_with(move other)
 }
+
+/// Brings back the last undone edit. A new edit discards them.
+pub fn Workspace.redo(mut t: Workspace) -> Summary fails { Invalid } {
+    let future = t.future.clone()
+    let next = future.pop() catch { NotFound { .. } => fail Invalid { message: "There is nothing to redo." } }
+    let other = prepare(move next)?
+    other.history = t.history.clone()
+    other.history.push(t.house.clone())
+    other.future = future
+    t.replace_with(move other)
+}
+
+pub fn Workspace.can_undo(t: Workspace) -> bool { t.history.len() > 0 }
+pub fn Workspace.can_redo(t: Workspace) -> bool { t.future.len() > 0 }

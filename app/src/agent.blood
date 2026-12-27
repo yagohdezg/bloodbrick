@@ -1,0 +1,67 @@
+/// Runs an agent (Claude Code) on a copy of the house. It only gets Bloodbrick's own tools: no shell and no other files.
+namespace bloodbrick_app
+
+priv const TASK: str = """
+    You change the design of a house inside the Bloodbrick desktop app. The person sees the result in the app when you finish.
+    Steps: call `guide` if you need the format, `open` the file "house.json", make the change with `edit`, use `check` to make sure you have not introduced errors, and `save` it as "result.json". Always save, unless you changed nothing.
+    To make a room bigger or smaller, use the `stretch` operation.
+    Change only what was asked. If it cannot be done without breaking something, do the closest valid thing and say so.
+    Finish with one or two short sentences in the language of the request, saying what changed. No Markdown, no file names, no tool names.
+    """
+
+pub linear struct Agent { run: Run, folder: str }
+
+@derive(std.Json)
+priv struct Server { command: str, args: Vec<str> }
+@derive(std.Json)
+priv struct Servers { bloodbrick: Server }
+@derive(std.Json)
+priv struct Config { mcpServers: Servers }
+
+/// How it ended: what it said, and the new house if it changed it.
+pub struct Outcome { pub said: str, pub house: Option<str>, pub failed: bool }
+
+/// `program` is this same app, which is also the MCP server.
+pub fn Agent.start(ws: bloodbrick.Workspace, level: str, pick: str, request: str, program: str) -> Agent needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+    let folder = std.path.join(std.path.join(std.sys.cache_dir() ?? ".", "bloodbrick"), "agent")
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $folder" } }
+    write_house(std.path.join(folder, "house.json"), ws.house)?
+    let result = std.path.join(folder, "result.json")
+    let _ = try std.sys.Fs.remove(result)
+    let config = std.json.encode(Config { mcpServers: Servers { bloodbrick: Server { command: program.clone(), args: ["mcp", folder.clone()] } } })
+    std.sys.write_text(std.path.join(folder, "tools.json"), config) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+    std.sys.write_text(std.path.join(folder, "task.txt"), TASK) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+    let cmd = std.sys.command("claude")
+    cmd.cwd = folder.clone()
+    let args: [str; 14] = ["-p", "--mcp-config", "tools.json", "--strict-mcp-config", "--tools", "", "--allowedTools", "mcp__bloodbrick__*", "--append-system-prompt-file", "task.txt", "--no-session-persistence", "--setting-sources", "", "--output-format=text"]
+    for a in args { std.sys.arg(mut cmd, a) }
+    let selected = if pick.is_empty() { "Nothing is selected." } else { "\"$pick\" is selected." }
+    let context = "The person is looking at level \"$level\". $selected"
+    // The request goes through standard input, so nothing in it can be taken for an option.
+    let run = Run.start(cmd, "$context\n\nRequest: $request\n", "Claude Code was not found. Install it and sign in, then ask again. Everything else works without it.")?
+    Agent { run, folder }
+}
+
+pub fn Agent.done(mut a: Agent) -> bool { a.run.done() }
+
+pub fn Agent.finish(move a: Agent) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    let Agent { run, folder } = move a
+    let (ok, said) = run.finish()
+    if !ok { return Outcome { said: if said.is_empty() { "The agent stopped without an answer." } else { said }, house: .None, failed: true } }
+    let house: Option<str> = try std.sys.Fs.read_text(std.path.join(folder, "result.json"))
+    Outcome { said, house, failed: false }
+}
+
+pub fn Agent.stop(move a: Agent) needs { std.sys.Process } {
+    let Agent { run, .. } = move a
+    run.stop()
+}
+
+/// The file of this program, which the agent starts again as its MCP server.
+pub fn own_path() -> str needs { std.sys.Fs, std.sys.Env } fails { bloodbrick.Invalid } {
+    if std.os.target_os() == 0u8 {
+        return std.sys.Fs.read_link("/proc/self/exe") catch { _ => fail bloodbrick.Invalid { message: "Cannot find the program's own file" } }
+    }
+    let a = std.sys.Env.arg(0) ?? "bloodbrick-app.exe"
+    std.sys.Fs.resolve(a) catch { _ => a }
+}

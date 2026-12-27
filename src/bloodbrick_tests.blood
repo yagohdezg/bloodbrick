@@ -213,3 +213,35 @@ test "with no door to the street there is a single entrance error" {
     let r = batch(mut t, r#"[{"op":"remove","type":"opening","id":"entrance"}]"#)?
     assert out(r, "no_entrance") && !out(r, "only_through_bedroom")
 }
+
+test "stretching a room moves the whole wall" {
+    let t = example()?
+    let r = batch(mut t, r#"[{"op":"stretch","type":"room","id":"living","side":"E","by":0.3}]"#)?
+    assert r.errors == 0
+    let n = t.house.levels[0]
+    assert (n.rooms[0].r.rs[0].x1 - 6.3).abs() < 0.000001 && (n.rooms[1].r.rs[0].x0 - 6.4).abs() < 0.000001
+    assert (t.measures.built - 102.0).abs() < 0.0001
+    let _ = t.undo()?
+    let q = batch(mut t, r#"[{"op":"stretch","type":"room","id":"living","side":"S","by":1}]"#)?
+    assert q.errors == 0
+    assert (t.measures.built - 114.0).abs() < 0.0001 && (t.house.terraces[0].r.y1 + 1.0).abs() < 0.0001
+    // The way back leaves the same areas.
+    let _ = batch(mut t, r#"[{"op":"stretch","type":"room","id":"living","side":"S","by":-1}]"#)?
+    assert (t.measures.built - 102.0).abs() < 0.0001 && (t.measures.usable - example()?.measures.usable).abs() < 0.0001
+    let bad: Option<Summary> = try batch(mut t, r#"[{"op":"stretch","type":"room","id":"living","side":"E","by":4}]"#)
+    assert bad is .None
+}
+
+test "undo and redo" {
+    let t = example()?
+    let before = std.json.encode(t.house)
+    let _ = batch(mut t, r#"[{"op":"move","type":"furniture","id":"sofa","dx":0.1}]"#)?
+    let after = std.json.encode(t.house)
+    let _ = t.undo()?
+    assert std.json.encode(t.house) == before && t.can_redo()
+    let _ = t.redo()?
+    assert std.json.encode(t.house) == after && !t.can_redo()
+    let _ = t.undo()?
+    let _ = batch(mut t, r#"[{"op":"move","type":"furniture","id":"sofa","dx":0.2}]"#)?
+    assert !t.can_redo()
+}

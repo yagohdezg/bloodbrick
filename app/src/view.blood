@@ -1,0 +1,297 @@
+/// How the window looks. It only reads the state.
+namespace bloodbrick_app
+
+pub const SIDE: f32 = 340.0
+pub const TOP: f32 = 56.0
+pub const BOTTOM: f32 = 108.0
+
+priv fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv const T: ui.tokens.Theme = .Light
+
+/// Colors and text styles of this frame.
+@derive(Copy)
+priv struct Look {
+    ink: ui.StyleId
+    soft: ui.StyleId
+    small: ui.StyleId
+    strong: ui.StyleId
+    title: ui.StyleId
+    big: ui.StyleId
+    red: ui.StyleId
+}
+
+priv fn look<M>(mut v: ui.View<M>) -> Look {
+    let ink = c(0x22252b)
+    let soft = c(0x6b7079)
+    Look {
+        ink: v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        soft: v.style(ui.Style { color: .Some(soft), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        small: v.style(ui.Style { color: .Some(soft), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+        strong: v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+        title: v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+        big: v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) })
+        red: v.style(ui.Style { color: .Some(c(0xb3261e)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    }
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.ButtonKind, off: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind, disabled: off }, T, move msg)
+}
+
+pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
+    let k = look(mut v)
+    let line = c(0xdfe1e5)
+    let page = v.style(ui.Style { bg: .Some(c(0xf4f5f7)) })
+    let bar = v.style(ui.Style { bg: .Some(c(0xffffff)), pad: ui.Insets.xy(16.0, 10.0), border_w: 1.0, border: .Some(line) })
+    keys(mut v, s)
+    v.col("root", ui.Box { h: .Fill, style: page }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, style: bar }) { mut v => top(mut v, s, k) }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("left", ui.Box { h: .Fill }) { mut v =>
+                stage(mut v, s, p)
+                v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: bar }) { mut v => ask(mut v, s, k) }
+            }
+            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else { panel(mut v, s, k) } }
+        }
+    }
+}
+
+priv fn keys(mut v: ui.View<Msg>, s: State) {
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(ui.KeyIn.Char { ch: 'y' }, ui.Mods { cmd: true }, .Redo)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Houses)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
+    if s.pick is .Some(_) {
+        v.key(ui.KeyIn.Delete, ui.Mods {}, .Delete)
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Nudge { dx: -0.05, dy: 0.0 })
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Nudge { dx: 0.05, dy: 0.0 })
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Nudge { dx: 0.0, dy: 0.05 })
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Nudge { dx: 0.0, dy: -0.05 })
+    }
+}
+
+priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
+    let name = if !s.ws.house.name.is_empty() { s.ws.house.name.clone() } else if !s.path.is_empty() { std.path.normalize(std.path.relative(s.folder, s.path)) } else { "Untitled house" }
+    v.text("name", if s.dirty { "$name •" } else { name }, k.title)
+    v.spacer("gap", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+    button(mut v, "houses", "Houses", .Secondary, false, .Houses)
+    button(mut v, "save", "Save", .Secondary, !s.dirty, .Save)
+    button(mut v, "undo", "Undo", .Ghost, !s.ws.can_undo(), .Undo)
+    button(mut v, "redo", "Redo", .Ghost, !s.ws.can_redo(), .Redo)
+    v.space()
+    if s.mode == .Plan || s.mode == .Cutaway {
+        let names: Vec<str> = []
+        for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
+        if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, 92.0 * names.len().to_f32(), T) { i => .Level(i) } }
+    }
+    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3 }
+    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot"], at, 320.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, _ => .Plot }) }
+}
+
+priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
+    let flat = s.mode == .Plan || s.mode == .Plot
+    let f = s.fit()
+    let (w, h) = (s.area.x.to_f32(), s.area.y.to_f32())
+    let back = v.style(ui.Style { bg: .Some(if flat { c(0xffffff) } else { c(0xe9edf1) }), clip_children: true })
+    v.stack("stage", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: back }) { mut v =>
+        let pad = if flat { ui.Insets { left: f.x.to_f32(), top: f.y.to_f32() } } else { ui.Insets.zero() }
+        v.col("frame", ui.Box { h: .Fill, pad }) { mut v =>
+            if !p.is_none() { v.image("house", if flat { ui.Size { w: f.w.to_f32(), h: f.h.to_f32() } } else { ui.Size { w, h } }, p) }
+        }
+        if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
+    }
+    let held = s.grab != .None
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button, .. } => if button == .Left { .Send(.Press { x: e.x, y: e.y }) } else { .Pass },
+            .Move => if held { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
+            .Up { .. } => .Send(.Release),
+            .Cancel => .Send(.Cancel),
+            .Wheel { dy, .. } => .Send(.Zoom(dy)),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn marks(s: State, f: Fit, mut c: ui.canvas.Ctx) {
+    let ink = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0x1f6feb, 1.0) }
+    let ghost = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0xe8710a, 1.0) }
+    let d = s.dragged()
+    for r in s.shape() {
+        box(mut c, f, r, ink)
+        if d.0 == 0.0 && d.1 == 0.0 { continue }
+        let q = match s.grab {
+            .Move => bloodbrick.rect(r.x0 + d.0, r.y0 + d.1, r.x1 + d.0, r.y1 + d.1),
+            .Wall(k) => match k {
+                0 => bloodbrick.rect(r.x0, r.y0, r.x1, r.y1 + d.1),
+                1 => bloodbrick.rect(r.x0, r.y0 + d.1, r.x1, r.y1),
+                2 => bloodbrick.rect(r.x0, r.y0, r.x1 + d.0, r.y1),
+                _ => bloodbrick.rect(r.x0 + d.0, r.y0, r.x1, r.y1),
+            },
+            _ => r,
+        }
+        box(mut c, f, q, ghost)
+    }
+}
+
+priv fn box(mut c: ui.canvas.Ctx, f: Fit, r: bloodbrick.Rect, st: ui.canvas.StrokeStyle) {
+    let a = f.point(r.x0, r.y1)
+    let b = f.point(r.x1, r.y0)
+    let ps: [ui.canvas.Pt; 4] = [ui.canvas.Pt.new(a.0.to_f32(), a.1.to_f32()), ui.canvas.Pt.new(b.0.to_f32(), a.1.to_f32()), ui.canvas.Pt.new(b.0.to_f32(), b.1.to_f32()), ui.canvas.Pt.new(a.0.to_f32(), b.1.to_f32())]
+    for i in 0..4 { c.line(ps[i], ps[(i + 1) % 4], st) }
+}
+
+priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        ui.kit.field(mut v, "command", "Tell the agent what to change, for example: make the living room 1 m longer", s.command, T) { move change => .Type(move change) }
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Ask)
+        button(mut v, "talk", match s.ear { .Off => "Speak", .Listen => "Done speaking", _ => "Cancel" }, .Secondary, s.busy, .Talk)
+        if s.busy { button(mut v, "stop", "Stop", .Secondary, false, .Stop) } else { button(mut v, "go", "Ask", .Primary, s.command.value.is_empty(), .Ask) }
+    }
+    v.row("note", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if s.busy || s.ear != .Off { ui.kit.spinner(mut v, "wait", 14.0, c(0x1f6feb)) }
+        let text = if s.busy { "The agent is working on a copy of the house…" } else if s.ear == .Listen { "Listening. Say what you want to change, in any language, and press Done speaking." } else if s.ear == .Write { "Writing down what you said…" } else if s.review && !s.reply.is_empty() { s.reply.clone() } else { s.note.clone() }
+        v.text_box("say", text, .Fill, .Hug, if s.bad && !s.review { k.red } else { k.soft })
+        if s.review && !s.busy {
+            button(mut v, "revert", "Undo it", .Ghost, false, .Undo)
+            button(mut v, "keep", "Keep it", .Secondary, false, .Keep)
+        }
+    }
+}
+
+priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.text("h", "Houses", k.title)
+    v.text_box("where", s.folder, .Fill, .Hug, k.small)
+    v.scroll("list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        for i in 0..s.files.len() {
+            v.col_ix(i, ui.Box {}) { mut v => ui.kit.button(mut v, "open", s.files[i], ui.kit.ButtonStyle { kind: .Ghost, fill: true }, T, .Load(i)) }
+        }
+        if s.files.len() == 0 { v.text_box("none", "No houses saved yet.", .Fill, .Hug, k.soft) }
+    }
+    button(mut v, "example", "New house from the example", .Secondary, false, .Example)
+    button(mut v, "back", "Back", .Ghost, false, .Houses)
+}
+
+priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    let m = s.ws.measures
+    let e = s.ws.report.estimate
+    let errors = s.ws.report.errors()
+    let warnings = s.ws.report.findings.len() - errors
+    v.col("sum", ui.Box { gap: 2.0 }) { mut v =>
+        v.text("price", "€${thousands(e.all_in)}", k.big)
+        v.text("range", "All in, without the plot. Likely €${thousands(e.range[0])} to €${thousands(e.range[1])}", k.small)
+        v.text("areas", "${bloodbrick.dec(m.built)} m² built · ${bloodbrick.dec(m.usable)} m² usable", k.ink)
+        v.text("state", if errors == 0 && warnings == 0 { "No errors or warnings" } else { "$errors errors · $warnings warnings" }, if errors > 0 { k.red } else { k.soft })
+    }
+    let at: u64 = match s.tab { .Details => 0, .Problems => 1, .Price => 2 }
+    ui.kit.segments(mut v, "tabs", ["Details", "Problems", "Price"], at, SIDE - 32.0, T) { i => .Open(match i { 0 => .Details, 1 => .Problems, _ => .Price }) }
+    v.scroll("page", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        match s.tab { .Details => details(mut v, s, k), .Problems => problems(mut v, s, k), .Price => price(mut v, s, k) }
+    }
+}
+
+priv fn pair(mut v: ui.View<Msg>, key: str, a: str, b: str, k: Look) {
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("a", a, .Fill, .Hug, k.soft)
+        v.text("b", b, k.ink)
+    }
+}
+
+priv fn step(mut v: ui.View<Msg>, key: str, text: str, k: Look, move less: Msg, move more: Msg) {
+    v.row(key, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("t", text, .Fill, .Hug, k.soft)
+        button(mut v, "less", "−", .Secondary, false, move less)
+        button(mut v, "more", "+", .Secondary, false, move more)
+    }
+}
+
+priv fn details(mut v: ui.View<Msg>, s: State, k: Look) {
+    let .Some(p) = s.pick else {
+        v.text_box("help", if s.mode == .Plan { "Click a room, a door, a window or a piece of furniture. Drag furniture and openings to move them, and the edges of a selected room to move its walls." } else { "Drag to turn the house and use the wheel to get closer. Open the plan to change it." }, .Fill, .Hug, k.soft)
+        return
+    }
+    let n = s.ws.house.levels[s.level]
+    match p.kind {
+        .Room => for i in 0..n.rooms.len() {
+            let r = n.rooms[i]
+            if r.id != p.id { continue }
+            v.text("title", bloodbrick.name(r), k.title)
+            pair(mut v, "use", "Use", r.use, k)
+            pair(mut v, "m2", "Floor area", "${bloodbrick.dec(s.ws.c.levels[s.level].m2[i])} m²", k)
+            let glass = bloodbrick.glazing(s.ws.c.levels[s.level], r.id)
+            if glass > 0.0 { pair(mut v, "glass", "Glazing", "${bloodbrick.dec(glass)} m² · ${bloodbrick.dec(glass / s.ws.c.levels[s.level].m2[i] * 100.0)}%", k) }
+            for q in s.ws.report.reach { if q.id == r.id && q.level == n.id && q.meters is .Some(x) { pair(mut v, "walk", "From the street", "${bloodbrick.dec(x)} m", k) } }
+            v.text("walls", "Move a wall by 10 cm", k.strong)
+            step(mut v, "n", "North", k, .Wall { side: .N, by: -0.1 }, .Wall { side: .N, by: 0.1 })
+            step(mut v, "s", "South", k, .Wall { side: .S, by: -0.1 }, .Wall { side: .S, by: 0.1 })
+            step(mut v, "e", "East", k, .Wall { side: .E, by: -0.1 }, .Wall { side: .E, by: 0.1 })
+            step(mut v, "w", "West", k, .Wall { side: .W, by: -0.1 }, .Wall { side: .W, by: 0.1 })
+        },
+        .Opening => for h in s.ws.c.levels[s.level].openings {
+            if h.id != p.id { continue }
+            v.text("title", h.id, k.title)
+            pair(mut v, "type", "Type", h.type, k)
+            pair(mut v, "size", "Width × height", "${bloodbrick.dec(h.width)} × ${bloodbrick.dec(h.height)} m", k)
+            pair(mut v, "join", "Between", "${h.side0} and ${h.side1}", k)
+            step(mut v, "w", "Width", k, .Wider(-0.1), .Wider(0.1))
+            button(mut v, "del", "Remove", .Danger, false, .Delete)
+        },
+        .Furniture => for m in n.furniture {
+            if m.id != p.id { continue }
+            let r = m.r()
+            v.text("title", m.id, k.title)
+            pair(mut v, "type", "Type", m.t, k)
+            pair(mut v, "size", "Size in plan", "${bloodbrick.dec(r.width())} × ${bloodbrick.dec(r.depth())} m", k)
+            v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, "turn", "Turn", .Secondary, false, .Turn)
+                button(mut v, "del", "Remove", .Danger, false, .Delete)
+            }
+        },
+    }
+    for h in s.ws.report.findings {
+        for id in h.ids { if id == p.id { v.label_styled(h.message, k.red) } }
+    }
+}
+
+priv fn problems(mut v: ui.View<Msg>, s: State, k: Look) {
+    let card = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 8.0, bg: .Some(c(0xf7f8fa)), hover_bg: .Some(c(0xeef1f5)), border_w: 1.0, border: .Some(c(0xe3e5e9)) })
+    if s.ws.report.findings.len() == 0 { v.text_box("ok", "Everything that is checked is fine. The structure is not checked yet.", .Fill, .Hug, k.soft) }
+    for i in 0..s.ws.report.findings.len() {
+        let h = s.ws.report.findings[i]
+        v.col_ix(i, ui.Box { gap: 4.0, style: card }) { mut v =>
+            v.on_click(.Finding(i))
+            v.text_box("m", "${i + 1}. ${h.message}", .Fill, .Hug, if h.is_error() { k.red } else { k.ink })
+            v.text_box("f", h.fix, .Fill, .Hug, k.small)
+        }
+    }
+}
+
+priv fn price(mut v: ui.View<Msg>, s: State, k: Look) {
+    let e = s.ws.report.estimate
+    let group = ""
+    let i: u64 = 0
+    for r in e.rows {
+        if r.group != group {
+            group = r.group.clone()
+            v.text("g$i", group, k.strong)
+        }
+        pair(mut v, "r$i", r.text, "€${thousands(r.amount)}", k)
+        i += 1
+    }
+    v.text("sum", "Totals", k.strong)
+    pair(mut v, "t1", "Contingency", "€${thousands(e.contingency)}", k)
+    pair(mut v, "t2", "VAT", "€${thousands(e.vat)}", k)
+    pair(mut v, "t3", "Construction", "€${thousands(e.construction)}", k)
+    v.text("fees", "Fees and taxes", k.strong)
+    for r in e.fees {
+        pair(mut v, "f$i", r.text, "€${thousands(r.amount)}", k)
+        i += 1
+    }
+    for r in e.extras {
+        pair(mut v, "x$i", r.text, "€${thousands(r.amount)}", k)
+        i += 1
+    }
+    for t in e.notes { v.label_styled(t, k.small) }
+}

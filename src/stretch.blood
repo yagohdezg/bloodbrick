@@ -1,0 +1,123 @@
+/// Moves a wall and everything that depends on it: the rooms on both sides, the outline, the roof and what is attached.
+namespace bloodbrick
+
+/// The edges of a rectangle seen from the side being moved. For E and W the wall is at a given x; for N and S, at a given y.
+@derive(Copy)
+priv struct Axis { x: bool, plus: bool }
+
+priv fn Axis.sign(a: Axis) -> f64 { if a.plus { 1.0 } else { -1.0 } }
+/// The edge that faces the moving wall from inside the room.
+priv fn Axis.near(a: Axis, r: Rect) -> f64 { if a.x { if a.plus { r.x1 } else { r.x0 } } else { if a.plus { r.y1 } else { r.y0 } } }
+/// The edge that faces it from the other side.
+priv fn Axis.far(a: Axis, r: Rect) -> f64 { if a.x { if a.plus { r.x0 } else { r.x1 } } else { if a.plus { r.y0 } else { r.y1 } } }
+/// How much two rectangles face each other along the wall.
+priv fn Axis.facing(a: Axis, p: Rect, q: Rect) -> f64 { if a.x { p.y1.min(q.y1) - p.y0.max(q.y0) } else { p.x1.min(q.x1) - p.x0.max(q.x0) } }
+
+priv fn Axis.shift_near(a: Axis, r: Rect, d: f64) -> Rect {
+    if a.x { if a.plus { rect(r.x0, r.y0, r.x1 + d, r.y1) } else { rect(r.x0 + d, r.y0, r.x1, r.y1) } } else { if a.plus { rect(r.x0, r.y0, r.x1, r.y1 + d) } else { rect(r.x0, r.y0 + d, r.x1, r.y1) } }
+}
+priv fn Axis.shift_far(a: Axis, r: Rect, d: f64) -> Rect { Axis { x: a.x, plus: !a.plus }.shift_near(r, d) }
+
+priv fn faces_any(a: Axis, r: Rect, qs: [Rect]) -> bool {
+    for q in qs { if a.facing(r, q) > 0.02 { return true } }
+    false
+}
+
+/// Moves the `side` wall of room `id` outwards by `by` meters (inwards if negative). The whole straight wall moves,
+/// and the terraces next to it follow.
+pub fn stretch(mut n: Level, mut terraces: Vec<Terrace>, id: str, side: str, by: f64) fails { Invalid } {
+    let a = match side {
+        "E" => Axis { x: true, plus: true },
+        "W" => Axis { x: true, plus: false },
+        "N" => Axis { x: false, plus: true },
+        "S" => Axis { x: false, plus: false },
+        _ => fail Invalid { message: "`side` is N, S, E or W" },
+    }
+    if by.abs() < 0.001 || by.abs() > 50.0 { fail Invalid { message: "`by` is how many meters the wall moves, up to 50" } }
+    let s = a.sign()
+    let d = by * s
+    let wall: f64 = -UNBOUNDED
+    let found = false
+    for e in n.rooms {
+        if e.id != id { continue }
+        found = true
+        for r in e.r.rs { wall = wall.max(a.near(r) * s) }
+    }
+    if !found { fail Invalid { message: "there is no room with id \"$id\" in ${n.id}" } }
+
+    // Rectangles on each side of the wall, growing until nothing new touches the moving stretch.
+    let mine: Vec<Rect> = []
+    let theirs: Vec<Rect> = []
+    for e in n.rooms { if e.id == id { for r in e.r.rs { if (a.near(r) * s - wall).abs() < 0.02 { mine.push(r) } } } }
+    let edges: Vec<Rect> = []
+    loop {
+        let before = mine.len() + theirs.len() + edges.len()
+        for e in n.rooms {
+            for r in e.r.rs {
+                let gap = a.far(r) * s - wall
+                if gap > -0.001 && gap < 0.26 && faces_any(a, r, mine) && !holds(theirs, r) { theirs.push(r) }
+                if (a.near(r) * s - wall).abs() < 0.02 && (faces_any(a, r, theirs) || faces_any(a, r, edges)) && !holds(mine, r) { mine.push(r) }
+            }
+        }
+        for k in n.outline {
+            let gap = a.near(k.r) * s - wall
+            if gap > -0.001 && gap < 0.61 && faces_any(a, k.r, mine) && !holds(edges, k.r) { edges.push(k.r) }
+        }
+        if mine.len() + theirs.len() + edges.len() == before { break }
+    }
+
+    // The band the wall takes up, to find what is inside it.
+    let outer = wall
+    for r in theirs { outer = outer.max(a.far(r) * s) }
+    for r in edges { outer = outer.max(a.near(r) * s) }
+    for h in mut n.openings {
+        if h.at.len() != 2 || (h.dir == "y") != a.x { continue }
+        let k: u64 = if a.x { 0 } else { 1 }
+        let v = h.at[k] * s
+        let p = rect(h.at[0] - 0.05, h.at[1] - 0.05, h.at[0] + 0.05, h.at[1] + 0.05)
+        if v > wall - 0.01 && v < outer + 0.01 && faces_any(a, p, mine) { h.at[k] = h.at[k] + d }
+    }
+    // Furniture against the wall goes with it.
+    for m in mut n.furniture {
+        let r = m.r()
+        let touches = ((a.near(r) * s - wall).abs() < 0.06 && within(r, mine)) || within_far(a, r, theirs)
+        if touches { if a.x { m.x += d } else { m.y += d } }
+    }
+    for f in mut n.roof_planes {
+        for r in edges {
+            let gap = (a.near(f.r) - a.near(r)) * s
+            if gap > -0.05 && gap < 1.21 && a.facing(f.r, r) > 0.02 {
+                f.r = a.shift_near(f.r, d)
+                break
+            }
+        }
+    }
+    for t in mut terraces {
+        for r in edges {
+            if (t.z - n.z).abs() < 0.6 && ((a.far(t.r) - a.near(r)) * s).abs() < 0.06 && a.facing(t.r, r) > 0.02 {
+                t.r = if a.x { rect(t.r.x0 + d, t.r.y0, t.r.x1 + d, t.r.y1) } else { rect(t.r.x0, t.r.y0 + d, t.r.x1, t.r.y1 + d) }
+                break
+            }
+        }
+    }
+    for k in mut n.outline { if holds(edges, k.r) { k.r = a.shift_near(k.r, d) } }
+    for e in mut n.rooms {
+        for r in mut e.r.rs {
+            let q = if holds(mine, r) { a.shift_near(r, d) } else if holds(theirs, r) { a.shift_far(r, d) } else { r }
+            if q.x1 - q.x0 < 0.3 || q.y1 - q.y0 < 0.3 { fail Invalid { message: "the wall cannot move ${dec(by)} m: ${name(e)} would be left with no space" } }
+            r = q
+        }
+    }
+}
+
+priv fn holds(rs: [Rect], r: Rect) -> bool {
+    for q in rs { if q == r { return true } }
+    false
+}
+
+priv fn within(r: Rect, rs: [Rect]) -> bool { in_any(rs, r.cx(), r.cy()) }
+
+priv fn within_far(a: Axis, r: Rect, rs: [Rect]) -> bool {
+    for q in rs { if q.inside(r.cx(), r.cy(), 0.0) && (a.far(r) - a.far(q)).abs() < 0.06 { return true } }
+    false
+}

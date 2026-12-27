@@ -1,0 +1,136 @@
+/// Voice to text on this computer. The sound never leaves it: only the text goes to the agent, once the person sends it.
+namespace bloodbrick_app
+
+/// Whisper's small multilingual model. Downloaded once.
+priv const MODEL: str = "ggml-small-q5_1.bin"
+priv const MODEL_URL: str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
+priv const MODEL_SUM: str = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
+priv const MODEL_SIZE: f64 = 190085487.0
+/// 16 kHz, 16 bits, mono.
+priv const RATE: u64 = 16000
+
+@derive(Copy, Eq) priv enum Stage { Download, Listen, Write }
+
+pub linear struct Voice { run: Run, stage: Stage, folder: str }
+
+priv fn tool(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodbrick.Invalid } {
+    let file = if std.os.target_os() == 2u8 { "$name.exe" } else { name.clone() }
+    std.path.join(std.path.parent(own_path()?) ?? ".", file)
+}
+
+priv fn models() -> str needs { std.sys.Env } { std.path.join(std.sys.cache_dir() ?? ".", "bloodbrick") }
+
+pub fn has_model() -> bool needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.exists(std.path.join(models(), MODEL)) ?? false }
+
+/// Fetches the model. The only time the voice uses the internet.
+pub fn Voice.download() -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+    let folder = models()
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $folder" } }
+    let cmd = std.sys.command("curl")
+    let args: [str; 8] = ["-fsSL", "--retry", "3", "-C", "-", "-o", "$MODEL.part", MODEL_URL]
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = folder.clone()
+    Voice { run: Run.start(cmd, "", "The voice model could not be downloaded: curl was not found.")?, stage: .Download, folder }
+}
+
+pub fn Voice.listen() -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+    let none = "No program to record sound was found. Install pipewire, pulseaudio-utils or alsa-utils."
+    if std.os.target_os() == 2u8 { return Voice { run: Run.start(std.sys.command(tool("mic")?), "", "The recorder is missing next to the app.")?, stage: .Listen, folder: models() } }
+    // Each Linux sound system has its own recorder. All of them write raw sound to standard output.
+    let ways: [str; 3] = ["pw-record --rate 16000 --channels 1 --format s16 -", "parecord --raw --rate=16000 --channels=1 --format=s16le", "arecord -q -t raw -f S16_LE -r 16000 -c 1"]
+    for w in ways {
+        let words = std.text.split(w, " ")
+        let cmd = std.sys.command(words[0])
+        for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+        let r: Option<Run> = try Run.start(cmd, "", none)
+        if move r is .Some(run) { return Voice { run, stage: .Listen, folder: models() } }
+    }
+    fail bloodbrick.Invalid { message: none }
+}
+
+/// A WAV file with the raw sound inside.
+pub fn wav(sound: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let n = sound.len().to_u32()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + n)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    // Format 1 (uncompressed) and one channel, then the rate, bytes per second, bytes per sample and bits.
+    b.push_u32_le(0x00010001)
+    b.push_u32_le(RATE.to_u32())
+    b.push_u32_le((RATE * 2).to_u32())
+    b.push_u32_le(0x00100002)
+    b.push_str("data")
+    b.push_u32_le(n)
+    b.push_bytes(sound)
+    b.into_vec()
+}
+
+/// Stops listening and starts writing down what was heard. `names` are words of this house that help to hear it right.
+pub fn Voice.write_down(move v: Voice, names: str) -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+    let Voice { run, folder, .. } = move v
+    run.drain()
+    let sound = wav(run.out.view_of())
+    run.stop()
+    if sound.len() < 44 + RATE { fail bloodbrick.Invalid { message: "Nothing was heard. Check the microphone and speak for a moment longer." } }
+    Voice.transcribe(sound, folder, names)?
+}
+
+pub fn Voice.transcribe(sound: Vec<u8>, folder: str, names: str) -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+    std.sys.Fs.write(std.path.join(folder, "said.wav"), sound) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+    let cmd = std.sys.command(tool("whisper-cli")?)
+    cmd.cwd = folder.clone()
+    let args: [str; 12] = ["-m", MODEL, "-f", "said.wav", "-l", "auto", "-nt", "-np", "-t", "6", "--prompt", names.clone()]
+    for a in args { std.sys.arg(mut cmd, a) }
+    Voice { run: Run.start(cmd, "", "The program that understands speech is missing next to the app.")?, stage: .Write, folder: folder.clone() }
+}
+
+pub fn Voice.done(mut v: Voice) -> bool { v.run.done() }
+
+/// How much of the model has been downloaded, from 0 to 100.
+pub fn Voice.progress(v: Voice) -> Option<u64> needs { std.sys.Fs } {
+    if v.stage != .Download { return .None }
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(v.folder, "$MODEL.part"))
+    if s is .Some(x) { .Some((x.len.to_f64() / MODEL_SIZE * 100.0).min(100.0).to_u64()) } else { .Some(0) }
+}
+
+/// The text heard, or `.None` after downloading the model.
+pub fn Voice.finish(move v: Voice) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { bloodbrick.Invalid } {
+    let Voice { run, stage, folder } = move v
+    let (ok, said) = run.finish()
+    match stage {
+        .Download => {
+            let part = std.path.join(folder, "$MODEL.part")
+            if !ok { fail bloodbrick.Invalid { message: "The voice model could not be downloaded. $said" } }
+            let bytes = std.sys.Fs.read(part) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $part" } }
+            if hex(std.crypto.sha256(bytes)) != MODEL_SUM {
+                let _ = try std.sys.Fs.remove(part)
+                fail bloodbrick.Invalid { message: "The voice model arrived damaged. Try again." }
+            }
+            std.sys.Fs.rename(part, std.path.join(folder, MODEL)) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+            .None
+        }
+        .Listen => fail bloodbrick.Invalid { message: if said.is_empty() { "The microphone stopped." } else { said } },
+        .Write => {
+            let _ = try std.sys.Fs.remove(std.path.join(folder, "said.wav"))
+            if !ok { fail bloodbrick.Invalid { message: "What you said could not be written down. $said" } }
+            .Some(said)
+        }
+    }
+}
+
+pub fn Voice.stop(move v: Voice) needs { std.sys.Process } {
+    let Voice { run, .. } = move v
+    run.stop()
+}
+
+priv fn hex(b: [u8; 32]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let s = std.bytes.Bytes.new()
+    for i in 0..32u64 {
+        s.push_byte(digits[(b[i] >> 4u8).to_u64()])
+        s.push_byte(digits[(b[i] & 15u8).to_u64()])
+    }
+    s.to_str() ?? ""
+}
