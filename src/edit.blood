@@ -8,7 +8,7 @@ namespace bloodbrick
 pub struct Change {
     pub op: str
     /// house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle,
-    /// material, assembly, beam, column or bearing_wall.
+    /// material, assembly, price, beam, column or bearing_wall.
     pub type: str
     pub level: str = ""
     pub id: str = ""
@@ -217,6 +217,11 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
         "obstacle" => change_in(mut house.obstacles, c, { e => e.id.clone() })?,
         "material" => change_in(mut house.materials_catalog, c, { e => e.id.clone() })?,
         "assembly" => change_in(mut house.assemblies, c, { e => e.id.clone() })?,
+        "price" => {
+            let table = house.budget.price_table.clone()
+            change_in(mut table, c, { e => e.id.clone() })?
+            house.budget.price_table = table
+        },
         "room" | "opening" | "furniture" | "roof_plane" | "wall_face" => {
             let k: Option<u64> = .None
             for i in 0..house.levels.len() {
@@ -229,7 +234,7 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
             }
             in_level(mut house.levels[i], c)?
         }
-        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle, material, assembly, beam, column or bearing_wall" },
+        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle, material, assembly, price, beam, column or bearing_wall" },
     }
 }
 
@@ -251,24 +256,31 @@ pub struct Workspace {
     pub c: Compiled
     pub measures: Measures
     pub report: Report
+    /// Date used by stale quote warnings. `.None` keeps checks deterministic.
+    pub today: Option<std.time.Date>
     history: Vec<House>
     future: Vec<House>
 }
 
-priv fn prepare(move house: House) -> Workspace fails { Invalid } {
+priv fn prepare(move house: House, today: Option<std.time.Date>) -> Workspace fails { Invalid } {
     number(mut house)
     let bad = validate(house)
     if bad.len() > 0 { fail Invalid { message: "The house cannot be built like this:\n- ${std.text.join(bad, "\n- ")}" } }
     let c = compile(house)
     let measures = measure(c)
-    let report = check(c, measures)
-    Workspace { house, c, measures, report, history: [], future: [] }
+    let report = check_on(c, measures, today)
+    Workspace { house, c, measures, report, today, history: [], future: [] }
 }
 
 /// The digging plan, also when the ground has not been described.
 pub fn Workspace.earth(t: Workspace) -> EarthPlan { match t.report.earth { .Some(e) => e.clone(), .None => earth_plan(t.c, t.report.frame) } }
 
-pub fn Workspace.open(move house: House) -> Workspace fails { Invalid } { prepare(move house)? }
+pub fn Workspace.open(move house: House) -> Workspace fails { Invalid } { prepare(move house, .None)? }
+
+/// Opens a house with a date for stale quote warnings.
+pub fn Workspace.open_on(move house: House, today: Option<std.time.Date>) -> Workspace fails { Invalid } {
+    prepare(move house, today)?
+}
 
 /// What changed: errors that appear and errors that go away.
 @derive(std.Json)
@@ -306,7 +318,7 @@ priv fn Workspace.replace_with(mut t: Workspace, move other: Workspace) -> Summa
 }
 
 pub fn Workspace.edit(mut t: Workspace, changes: [Change]) -> Summary fails { Invalid } {
-    let other = prepare(apply(t.house, changes)?)?
+    let other = prepare(apply(t.house, changes)?, t.today)?
     other.history = t.history.clone()
     other.history.push(t.house.clone())
     if other.history.len() > MAX_HISTORY { let _ = try other.history.remove(0) }
@@ -315,7 +327,7 @@ pub fn Workspace.edit(mut t: Workspace, changes: [Change]) -> Summary fails { In
 
 /// Replaces the whole house as one edit, for example with what an agent has designed.
 pub fn Workspace.adopt(mut t: Workspace, move house: House) -> Summary fails { Invalid } {
-    let other = prepare(move house)?
+    let other = prepare(move house, t.today)?
     other.history = t.history.clone()
     other.history.push(t.house.clone())
     if other.history.len() > MAX_HISTORY { let _ = try other.history.remove(0) }
@@ -325,7 +337,7 @@ pub fn Workspace.adopt(mut t: Workspace, move house: House) -> Summary fails { I
 pub fn Workspace.undo(mut t: Workspace) -> Summary fails { Invalid } {
     let history = t.history.clone()
     let before = history.pop() catch { NotFound { .. } => fail Invalid { message: "There is nothing to undo." } }
-    let other = prepare(move before)?
+    let other = prepare(move before, t.today)?
     other.history = history
     other.future = t.future.clone()
     other.future.push(t.house.clone())
@@ -336,7 +348,7 @@ pub fn Workspace.undo(mut t: Workspace) -> Summary fails { Invalid } {
 pub fn Workspace.redo(mut t: Workspace) -> Summary fails { Invalid } {
     let future = t.future.clone()
     let next = future.pop() catch { NotFound { .. } => fail Invalid { message: "There is nothing to redo." } }
-    let other = prepare(move next)?
+    let other = prepare(move next, t.today)?
     other.history = t.history.clone()
     other.history.push(t.house.clone())
     other.future = future

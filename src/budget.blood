@@ -51,6 +51,42 @@ pub struct Item {
     pub amount: f64
 }
 
+/// One quoted or reference price. `material` is a catalog material, an assembly,
+/// a budget row key (for example `facade`, `porcelain_tile`, `window`) or a custom key.
+/// `covers` is `installed` (material and labor together) or `material` (shop purchase only;
+/// reference labor is added separately at the contractor VAT rate).
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PriceEntry {
+    pub id: str = ""
+    pub material: str
+    @std.Json(omit_empty)
+    pub label: str = ""
+    pub unit: str
+    pub price: f64
+    pub covers: str
+    pub vat_rate: f64 = 0.21
+    pub includes_vat: bool = false
+    @std.Json(omit_empty)
+    pub supplier: str = ""
+    @std.Json(omit_empty)
+    pub date: str = ""
+    pub source: str = "ours"
+    @std.Json(omit_empty)
+    pub waste: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub pack_size: Option<f64> = .None
+    pub active: bool = true
+}
+
+/// Net base and VAT for one rate in the estimate breakdown.
+@derive(std.Json)
+pub struct VatLine {
+    pub rate: f64
+    pub base: f64
+    pub vat: f64
+}
+
 /// What the price needs to know and cannot be seen in the geometry.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -81,6 +117,9 @@ pub struct Budget {
     pub own_building_engineer: bool = false
     @std.Json(omit_empty)
     pub prices: Option<Prices> = .None
+    /// Quoted and reference prices by material, assembly or budget row key.
+    @std.Json(omit_empty)
+    pub price_table: Vec<PriceEntry> = []
 }
 
 @derive(std.Json)
@@ -94,6 +133,28 @@ pub struct Row {
     @std.Json(omit_empty)
     pub price: Option<f64> = .None
     pub amount: f64
+    /// Price table key that set or replaced this row.
+    @std.Json(omit_empty)
+    pub material: str = ""
+    /// `ours`, `reference` or `mixed`.
+    @std.Json(omit_empty)
+    pub source: str = ""
+    /// `installed`, `material` or empty for a default row.
+    @std.Json(omit_empty)
+    pub covers: str = ""
+    @std.Json(omit_empty)
+    pub supplier: str = ""
+    @std.Json(omit_empty)
+    pub date: str = ""
+    @std.Json(omit_empty)
+    pub vat_rate: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub waste: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub packs: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub labor_amount: Option<f64> = .None
+    pub incomplete: bool = false
 }
 
 @derive(std.Json)
@@ -113,6 +174,15 @@ pub struct Estimate {
     pub range: Vec<f64>
     @std.Json(omit_empty)
     pub notes: Vec<str> = []
+    /// One line per VAT rate when a price table is used.
+    @std.Json(omit_empty)
+    pub vat_breakdown: Vec<VatLine> = []
+    @std.Json(omit_empty)
+    pub ours_amount: Option<f64> = .None
+    /// Fraction of the construction net subtotal backed by `ours` prices (reference labor excluded).
+    @std.Json(omit_empty)
+    pub ours_share: Option<f64> = .None
+    pub incomplete_rows: u64 = 0
 }
 
 pub fn quality_factor(c: str) -> Option<f64> {
@@ -136,6 +206,181 @@ priv fn sum(fs: [Row]) -> f64 {
     s
 }
 
+/// The row being priced, with its internal key and exact net pieces for VAT buckets.
+priv struct CalcRow {
+    row: Row,
+    key: str,
+    /// Priced rows stay even when their amount is below the default 50 euro filter.
+    keep: bool,
+    exact_material: Option<f64>,
+    exact_labor: Option<f64>,
+}
+
+priv fn calc_priced(key: str, group: str, text: str, quantity: f64, unit: str, price: f64) -> CalcRow {
+    CalcRow {
+        row: Row { group: group.clone(), text: text.clone(), quantity: .Some(quantity), unit: unit.clone(), price: .Some(price), amount: (quantity * price).round() },
+        key: key.clone(), keep: false, exact_material: .None, exact_labor: .None,
+    }
+}
+
+priv fn calc_fixed(key: str, group: str, text: str, amount: f64) -> CalcRow {
+    CalcRow {
+        row: Row { group: group.clone(), text: text.clone(), amount: amount.round() },
+        key: key.clone(), keep: false, exact_material: .None, exact_labor: .None,
+    }
+}
+
+priv fn in_keys(keys: [str], k: str) -> bool {
+    for x in keys { if x == k { return true } }
+    false
+}
+
+/// Normalizes unit aliases to the catalog's canonical units.
+pub fn canonical_unit(unit: str) -> str {
+    let s = ascii_lower(unit.trim())
+    match s {
+        "m2" | "m^2" | "sqm" | "sq_m" => "m²",
+        "m3" | "m^3" | "mq" => "m³",
+        "ml" | "metro" | "metros" => "m",
+        "ud" | "uds" | "u" | "un" | "unit" | "units" | "pza" | "pzas" => "pcs",
+        "kgs" | "kilo" | "kilos" => "kg",
+        "lt" | "lts" | "litro" | "litros" => "l",
+        "lote" | "global" | "gl" | "sum" => "lump",
+        _ => s,
+    }
+}
+
+/// ASCII lowercase applied to a string, without changing UTF-8 bytes above 127.
+pub fn ascii_lower(s: str) -> str {
+    let out = s.clone()
+    let b: [u8] = out
+    let v: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { v.push(c + 32) } else { v.push(c) }
+    }
+    std.text.from_utf8_slice(v.view_of()) catch { _ => s.clone() }
+}
+
+/// Maps aliases of budget row keys and assembly ids to the canonical key.
+pub fn budget_key_for(material: str) -> str {
+    match material {
+        "pitched_roof" => "roof",
+        "facade_sate" => "facade",
+        "partitions" => "interior",
+        "flooring" => "interior",
+        "bathrooms" => "bathroom",
+        "stairs" => "stair",
+        "heat_pump" => "heating",
+        "electrical" => "services",
+        "foundations" => "structure",
+        _ => material.clone(),
+    }
+}
+
+/// The default macro budget row that a takeoff material's category belongs to.
+pub fn macro_for_category(category: str) -> str {
+    match category {
+        "facade" | "insulation" => "facade",
+        "roof" => "roof",
+        "flat_roof" => "flat_roof",
+        "window" => "window",
+        "floor" | "partition" | "wall_finish" | "ceiling" | "door" => "interior",
+        "pipe" | "cable" => "services",
+        _ => "",
+    }
+}
+
+
+/// True when an installed price on `parent` would also contain `child`: a catalog descendant,
+/// the same normalized budget key, or a material belonging to the parent macro row's category.
+pub fn price_parent_conflict(house: House, parent: str, child: str) -> bool {
+    if parent == child { return false }
+    if is_descendant_of(house, parent, child) { return true }
+    let pk = budget_key_for(parent)
+    let ck = budget_key_for(child)
+    if pk == ck { return true }
+    let mk = macro_for_category(material_row_hint(house, child))
+    !mk.is_empty() && pk == mk
+}
+
+/// Expected unit for a price table key: catalog unit, or the default budget row unit.
+pub fn expected_price_unit(house: House, material: str) -> Option<str> {
+    let key = budget_key_for(material)
+    if find_material(house, material) is .Some(m) { return .Some(m.unit.clone()) }
+    if find_material(house, key) is .Some(m) { return .Some(m.unit.clone()) }
+    if find_assembly(house, material) is .Some(a) {
+        if a.applies_to == "window" { return .Some("m²") }
+        if a.applies_to == "door" { return .Some("pcs") }
+        return .Some("m²")
+    }
+    match key {
+        "excavate" | "haul_away" | "backfill" | "bring_soil" => .Some("m³"),
+        "earth_wall" | "structure" | "top_slab" | "basement" | "garage" | "unfinished" | "services" => .Some("m²"),
+        "kitchen" | "stair" | "heating" => .Some("lump"),
+        "bathroom" | "office_wiring" => .Some("pcs"),
+        _ => .None,
+    }
+}
+
+/// Reference labor rate, net of VAT, per unit of the material or macro row key.
+pub fn price_reference_labor(house: House, material: str) -> Option<f64> {
+    if find_material(house, material) is .Some(m) {
+        if m.ref_labor is .Some(r) { return .Some(r) }
+    }
+    for m in builtin_materials() {
+        if m.id == material && m.ref_labor is .Some(r) { return .Some(r) }
+    }
+    let key = budget_key_for(material)
+    for m in builtin_materials() {
+        if m.id == key && m.ref_labor is .Some(r) { return .Some(r) }
+    }
+    match key {
+        "excavate" => .Some(4.0),
+        "haul_away" => .Some(7.0),
+        "backfill" => .Some(6.0),
+        "bring_soil" => .Some(5.0),
+        "earth_wall" => .Some(90.0),
+        "structure" => .Some(110.0),
+        "top_slab" => .Some(10.0),
+        "basement" => .Some(150.0),
+        "garage" => .Some(30.0),
+        "unfinished" => .Some(25.0),
+        "kitchen" => .Some(1800.0),
+        "stair" => .Some(1500.0),
+        "services" => .Some(55.0),
+        "heating" => .Some(1200.0),
+        "bathroom" => .Some(900.0),
+        "office_wiring" => .Some(120.0),
+        _ => .None,
+    }
+}
+
+priv fn unit_price_net(e: PriceEntry) -> f64 {
+    if e.includes_vat { e.price / (1.0 + e.vat_rate) } else { e.price }
+}
+
+priv fn material_group(category: str) -> str {
+    match category {
+        "facade" | "insulation" | "roof" | "flat_roof" | "window" => "Building envelope",
+        "floor" | "partition" | "wall_finish" | "ceiling" | "door" => "Interior",
+        "pipe" | "cable" => "Services",
+        "terrace" => "Exterior",
+        _ => "Materials",
+    }
+}
+
+priv fn row_label(e: PriceEntry, house: House) -> str {
+    if !e.label.is_empty() { return e.label.clone() }
+    if find_material(house, e.material) is .Some(s) && !s.name.is_empty() { return s.name.clone() }
+    e.material.clone()
+}
+
+priv fn material_row_hint(house: House, material: str) -> str {
+    if find_material(house, material) is .Some(s) { return s.category.clone() }
+    ""
+}
+
 /// Roof area with no pitched roof and no other floor above.
 priv fn flat_area(c: Compiled) -> f64 {
     let s: f64 = 0.0
@@ -149,6 +394,17 @@ priv fn flat_area(c: Compiled) -> f64 {
         s += area_union(subtract(n.footings, covered))
     }
     s
+}
+
+priv fn add_bucket(mut rates: Vec<f64>, mut nets: Vec<f64>, rate: f64, net: f64) {
+    for i in 0..rates.len() {
+        if (rates[i] - rate).abs() < 0.000000001 {
+            nets[i] += net
+            return
+        }
+    }
+    rates.push(rate)
+    nets.push(net)
 }
 
 /// `earth` is the digging plan, when the ground is known: then its volumes count instead of the quick ones.
@@ -179,36 +435,209 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
     let dug = match earth { .Some(e) => e.topsoil + e.dig + e.trenches, .None => m.excavation }
     let gone = match earth { .Some(e) => e.leaves, .None => m.excavation - own_soil / 0.9 }
     let bought = match earth { .Some(e) => e.bought, .None => m.fill - own_soil }
-    let v: Vec<Row> = [
-        priced("Groundworks", "Excavation", dug, "m³", p.excavate),
-        priced("Groundworks", "Take surplus soil to landfill", gone, "m³", p.haul_away),
-        priced("Groundworks", "Backfill and compact with soil from the excavation", own_soil, "m³", p.backfill),
-        priced("Groundworks", "Backfill with purchased soil", bought, "m³", p.backfill + p.bring_soil),
-        priced("Groundworks", "Walls against the ground, with drainage", m.against_ground + q.retaining_wall, "m²", p.earth_wall),
-        priced("Structure", "Foundations, structure and floor slabs", m.above_ground, "m²", p.structure),
-        priced("Structure", "Concrete slab saved by the timber roof", if q.timber_roof { m.pitched_roof } else { 0.0 }, "m²", -p.top_slab),
-        priced("Structure", "Basement: base slab, floor slab and simple finish", m.below_ground, "m²", p.basement),
-        priced("Building envelope", "Insulated facades", m.facade, "m²", p.facade * (0.6 + 0.4 * k)),
-        priced("Building envelope", "Insulated pitched roofs", m.pitched_roof, "m²", p.roof),
-        priced("Building envelope", "Flat roofs with insulation", flat, "m²", p.flat_roof),
-        priced("Building envelope", "Windows, shutters and front door", m.windows, "m²", p.window * k),
-        priced("Interior", "Partitions, flooring, doors and paint", habitable, "m²", p.interior * k),
-        priced("Interior", "Finish of the garage and utility rooms", garage, "m²", p.garage),
-        priced("Interior", "Unfinished area: concrete floor, ventilation and future connections", raw_area, "m²", p.unfinished),
-        fixed("Interior", "Kitchen units and appliances", p.kitchen * k),
-        fixed("Interior", "Stairs and railings", p.stair * stairs * (0.5 + 0.5 * k)),
-        priced("Services", "Electricity, water, drainage and ventilation", habitable + (garage + m.below_ground) * 0.5, "m²", p.services),
-        fixed("Services", "Heat pump and underfloor heating", p.heating + habitable * p.heating_m2),
-        priced("Services", "Complete bathrooms (a toilet counts as 0.55)", m.bathrooms.to_f64() + m.toilets.to_f64() * 0.55, "pcs", p.bathroom * k),
-        fixed("Services", "Sockets, network and task lighting in the offices", desks * p.office_wiring),
+    let v: Vec<CalcRow> = [
+        calc_priced("excavate", "Groundworks", "Excavation", dug, "m³", p.excavate),
+        calc_priced("haul_away", "Groundworks", "Take surplus soil to landfill", gone, "m³", p.haul_away),
+        calc_priced("backfill", "Groundworks", "Backfill and compact with soil from the excavation", own_soil, "m³", p.backfill),
+        calc_priced("bring_soil", "Groundworks", "Backfill with purchased soil", bought, "m³", p.backfill + p.bring_soil),
+        calc_priced("earth_wall", "Groundworks", "Walls against the ground, with drainage", m.against_ground + q.retaining_wall, "m²", p.earth_wall),
+        calc_priced("structure", "Structure", "Foundations, structure and floor slabs", m.above_ground, "m²", p.structure),
+        calc_priced("top_slab", "Structure", "Concrete slab saved by the timber roof", if q.timber_roof { m.pitched_roof } else { 0.0 }, "m²", -p.top_slab),
+        calc_priced("basement", "Structure", "Basement: base slab, floor slab and simple finish", m.below_ground, "m²", p.basement),
+        calc_priced("facade", "Building envelope", "Insulated facades", m.facade, "m²", p.facade * (0.6 + 0.4 * k)),
+        calc_priced("roof", "Building envelope", "Insulated pitched roofs", m.pitched_roof, "m²", p.roof),
+        calc_priced("flat_roof", "Building envelope", "Flat roofs with insulation", flat, "m²", p.flat_roof),
+        calc_priced("window", "Building envelope", "Windows, shutters and front door", m.windows, "m²", p.window * k),
+        calc_priced("interior", "Interior", "Partitions, flooring, doors and paint", habitable, "m²", p.interior * k),
+        calc_priced("garage", "Interior", "Finish of the garage and utility rooms", garage, "m²", p.garage),
+        calc_priced("unfinished", "Interior", "Unfinished area: concrete floor, ventilation and future connections", raw_area, "m²", p.unfinished),
+        calc_fixed("kitchen", "Interior", "Kitchen units and appliances", p.kitchen * k),
+        calc_fixed("stair", "Interior", "Stairs and railings", p.stair * stairs * (0.5 + 0.5 * k)),
+        calc_priced("services", "Services", "Electricity, water, drainage and ventilation", habitable + (garage + m.below_ground) * 0.5, "m²", p.services),
+        calc_fixed("heating", "Services", "Heat pump and underfloor heating", p.heating + habitable * p.heating_m2),
+        calc_priced("bathroom", "Services", "Complete bathrooms (a toilet counts as 0.55)", m.bathrooms.to_f64() + m.toilets.to_f64() * 0.55, "pcs", p.bathroom * k),
+        calc_fixed("office_wiring", "Services", "Sockets, network and task lighting in the offices", desks * p.office_wiring),
     ]
-    for x in q.items { v.push(fixed(x.group, x.text, x.amount)) }
+    for x in q.items { v.push(calc_fixed("", x.group, x.text, x.amount)) }
+
+    // Price table: installed prices replace a whole work row; material prices replace only the material
+    // and add reference labor at the contractor VAT rate (`prices.vat`).
+    let applied_any = false
+    let active: Vec<PriceEntry> = []
+    for e in q.price_table { if e.active { active.push(e.clone()) } }
+    let installed_keys: Vec<str> = []
+    for e in active { if e.covers == "installed" { installed_keys.push(e.material.clone()) } }
+    // If a takeoff constituent material is priced and the macro row is not installed, replace the macro row.
+    let suppressed: Vec<str> = []
+    for e in active {
+        if e.covers != "material" && e.covers != "installed" { continue }
+        let bk = budget_key_for(e.material)
+        let has_base = false
+        for r in v { if r.key == bk { has_base = true } }
+        if has_base { continue }
+        let is_takeoff = false
+        for t in m.takeoffs { if t.material == e.material { is_takeoff = true } }
+        if !is_takeoff { continue }
+        let mk = macro_for_category(material_row_hint(c.house, e.material))
+        if mk.is_empty() { continue }
+        let macro_installed = false
+        for x in installed_keys { if budget_key_for(x) == mk { macro_installed = true } }
+        if macro_installed { continue }
+        if !in_keys(suppressed, mk) { suppressed.push(mk) }
+    }
+    if suppressed.len() > 0 {
+        let remaining: Vec<CalcRow> = []
+        for r in v { if !in_keys(suppressed, r.key) { remaining.push(r.clone()) } }
+        v = remaining
+    }
+    let ours_total: f64 = 0.0
+    let incomplete_count: u64 = 0
+    let incomplete_notes: Vec<str> = []
+    let seen_keys: Vec<str> = []
+    for e in active {
+        if in_keys(seen_keys, e.material) { continue }
+        seen_keys.push(e.material.clone())
+        let bk = budget_key_for(e.material)
+        let bi: Option<u64> = .None
+        for i in 0..v.len() { if v[i].key == bk { bi = .Some(i) } }
+        let ti: Option<u64> = .None
+        for i in 0..m.takeoffs.len() { if m.takeoffs[i].material == e.material { ti = .Some(i) } }
+        let unit_net = unit_price_net(e)
+        if e.covers == "installed" {
+            if bi is .Some(i) {
+                let old = v[i].row.clone()
+                let qty = old.quantity ?? 1.0
+                let unit = if old.unit.is_empty() { e.unit.clone() } else { old.unit.clone() }
+                let amount = (qty * unit_net).round()
+                let row = Row {
+                    group: old.group.clone(), text: old.text.clone(), quantity: .Some(qty), unit, price: .Some(unit_net), amount,
+                    material: e.material.clone(), source: e.source.clone(), covers: "installed".clone(), supplier: e.supplier.clone(),
+                    date: e.date.clone(), vat_rate: .Some(e.vat_rate),
+                }
+                v[i] = CalcRow { row, key: bk, keep: true, exact_material: .None, exact_labor: .None }
+                applied_any = true
+                if e.source == "ours" { ours_total += amount }
+            } else if ti is .Some(ti_i) {
+                let blocked = false
+                for ik in installed_keys { if price_parent_conflict(c.house, ik, e.material) { blocked = true } }
+                if blocked { continue }
+                let t = m.takeoffs[ti_i]
+                let qty = t.net_qty
+                let amount = (qty * unit_net).round()
+                let spec = find_material(c.house, e.material)
+                let cat = match spec { .Some(s) => s.category.clone(), .None => "" }
+                let unit = if e.unit.is_empty() { t.unit.clone() } else { e.unit.clone() }
+                let row = Row {
+                    group: material_group(cat), text: row_label(e, c.house), quantity: .Some(qty), unit, price: .Some(unit_net), amount,
+                    material: e.material.clone(), source: e.source.clone(), covers: "installed".clone(), supplier: e.supplier.clone(),
+                    date: e.date.clone(), vat_rate: .Some(e.vat_rate),
+                }
+                v.push(CalcRow { row, key: bk, keep: true, exact_material: .None, exact_labor: .None })
+                applied_any = true
+                if e.source == "ours" { ours_total += amount }
+            }
+        } else if e.covers == "material" {
+            let found = false
+            let target: Option<u64> = .None
+            let qty = 0.0
+            let base_group = ""
+            let base_text = ""
+            let base_unit = ""
+            if bi is .Some(i) {
+                let old = v[i].row.clone()
+                qty = old.quantity ?? 1.0
+                base_group = old.group.clone()
+                base_text = old.text.clone()
+                base_unit = old.unit.clone()
+                target = .Some(i)
+                found = true
+            } else if ti is .Some(ti_i) {
+                let t = m.takeoffs[ti_i]
+                qty = t.net_qty
+                let spec = find_material(c.house, e.material)
+                let cat = match spec { .Some(s) => s.category.clone(), .None => "" }
+                base_group = material_group(cat)
+                base_text = row_label(e, c.house)
+                base_unit = if e.unit.is_empty() { t.unit.clone() } else { e.unit.clone() }
+                found = true
+            }
+            if !found { continue }
+            let spec = find_material(c.house, e.material)
+            let waste = match e.waste { .Some(w) => w, .None => match spec { .Some(s) => s.waste, .None => 0.0 } }
+            let pack_size: Option<f64> = match e.pack_size { .Some(ps) => .Some(ps), .None => match spec { .Some(s) => s.pack_size, .None => .None } }
+            let gross = qty * (1.0 + waste)
+            let packs: Option<u64> = match pack_size {
+                .Some(ps) => if ps > 0.0 {
+                    let n = ((gross - 0.000000001) / ps).ceil().max(0.0)
+                    .Some(n.to_u64())
+                } else { .None },
+                .None => .None,
+            }
+            let billed = match packs {
+                .Some(n) => match pack_size { .Some(ps) => n.to_f64() * ps, .None => gross },
+                .None => gross,
+            }
+            let material_net = billed * unit_net
+            let rl = price_reference_labor(c.house, e.material)
+            let labor_net: Option<f64> = match rl { .Some(r) => .Some(qty * r), .None => .None }
+            let known = labor_net is .Some(_)
+            let amount = (material_net + (labor_net ?? 0.0)).round()
+            let source = if known { if e.source == "ours" { "mixed".clone() } else { "reference".clone() } } else { e.source.clone() }
+            let unit = if base_unit.is_empty() { e.unit.clone() } else { base_unit }
+            let row = Row {
+                group: base_group, text: base_text, quantity: .Some(qty), unit, price: .Some(unit_net), amount,
+                material: e.material.clone(), source, covers: "material".clone(), supplier: e.supplier.clone(), date: e.date.clone(),
+                vat_rate: .Some(e.vat_rate), waste: .Some(waste), packs, labor_amount: labor_net, incomplete: !known,
+            }
+            let cr = CalcRow { row, key: bk, keep: true, exact_material: .Some(material_net), exact_labor: labor_net }
+            if target is .Some(i) { v[i] = cr } else { v.push(cr) }
+            applied_any = true
+            if e.source == "ours" { ours_total += material_net }
+            if !known {
+                incomplete_count += 1
+                incomplete_notes.push("Price for \"${e.material}\" covers material only and has no reference labor: add a labor price or quote the work installed.")
+            }
+        }
+    }
+
+    let lines: Vec<CalcRow> = []
+    for f in v { if f.keep || f.row.amount.abs() >= 50.0 { lines.push(f.clone()) } }
     let rows: Vec<Row> = []
-    for f in v { if f.amount.abs() >= 50.0 { rows.push(f.clone()) } }
-    rows.push(fixed("Safety", "Site safety, waste and quality control", sum(rows) * 0.025))
-    let subtotal = sum(rows)
+    let pre = 0.0
+    for f in lines {
+        rows.push(f.row.clone())
+        pre += f.row.amount
+    }
+    let safety_row = fixed("Safety", "Site safety, waste and quality control", pre * 0.025)
+    rows.push(safety_row.clone())
+    let subtotal = pre + safety_row.amount
     let contingency = (subtotal * p.contingency).round()
-    let vat = ((subtotal + contingency) * p.vat).round()
+    let vat: f64 = 0.0
+    let vat_breakdown: Vec<VatLine> = []
+    if !applied_any {
+        vat = ((subtotal + contingency) * p.vat).round()
+    } else {
+        let rates: Vec<f64> = []
+        let nets: Vec<f64> = []
+        for f in lines {
+            if f.exact_material is .Some(mnet) && f.row.covers == "material" {
+                let mr = f.row.vat_rate ?? p.vat
+                add_bucket(mut rates, mut nets, mr, mnet)
+                if f.exact_labor is .Some(lnet) { add_bucket(mut rates, mut nets, p.vat, lnet) }
+            } else {
+                add_bucket(mut rates, mut nets, f.row.vat_rate ?? p.vat, f.row.amount)
+            }
+        }
+        add_bucket(mut rates, mut nets, p.vat, safety_row.amount)
+        let built: Vec<VatLine> = []
+        for i in 0..rates.len() {
+            let base = nets[i] * (1.0 + p.contingency)
+            let tax = (base * rates[i]).round()
+            vat_breakdown.push(VatLine { rate: rates[i], base, vat: tax })
+            vat += tax
+        }
+        vat_breakdown.sort_by { a, b => std.Ord.cmp(a.rate, b.rate) }
+    }
     let construction = subtotal + contingency + vat
     // Fees, building tax and permit fee are based on the works without the contractor's overhead and profit.
     let pem = subtotal / (1.0 + p.contractor_overhead)
@@ -226,13 +655,17 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
     let everything = construction + sum(fees) + sum(extras)
     let notes: Vec<str> = ["The price of the plot is not included. This is an estimate to compare ideas, not a quote."]
     if q.items.len() == 0 { notes.push("Nothing on the plot is counted: add the fence, utility connections, terraces and other outdoor work in `budget.items`.") }
+    for n in incomplete_notes { notes.push(n.clone()) }
     if earth is .Some(e) {
         for s in e.sides { if s.how == "shoring" { notes.push("Shoring for the dig is not priced: ask for a quote and add it to `budget.items`."); break } }
         for s in e.soils { if s.soil.ends_with("rock") { notes.push("Digging rock costs much more than soil: raise `prices.excavate`."); break } }
     }
+    let ours_amount: Option<f64> = if applied_any { .Some(ours_total) } else { .None }
+    let ours_share: Option<f64> = if applied_any { .Some(if subtotal > 0.0 { ours_total / subtotal } else { 0.0 }) } else { .None }
     Estimate {
         rows, subtotal, contingency, vat, construction, per_m2: if m.built > 0.0 { construction / m.built } else { 0.0 },
         fees, extras, all_in: everything, range: [(everything * 0.93 / 1000.0).round() * 1000.0, (everything * 1.12 / 1000.0).round() * 1000.0], notes,
+        vat_breakdown, ours_amount, ours_share, incomplete_rows: incomplete_count,
     }
 }
 

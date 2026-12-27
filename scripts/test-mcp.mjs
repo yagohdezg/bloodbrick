@@ -16,7 +16,7 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'structure', 'survey', 'ground', 'view', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'export'])
   const none = await use('check'); assert.ok(none.isError); assert.match(none.content[0].text, /create/)
   // A survey opens the bare plot; a house can be put on it and dug.
   const field = []; for (let x = 0; x <= 30; x += 3) for (let y = 0; y <= 24; y += 3) field.push([440000 + x, 4470000 + y, 650 + x * 0.1].join(';'))
@@ -66,6 +66,17 @@ try {
   r = await use('edit', { changes: [{ op: 'set', type: 'house', data: { budget: { cap: 1000, extras: [{ text: 'Solar panels', amount: 6500 }] } } }] })
   assert.equal(r.structuredContent.difference, 6500); assert.ok(r.structuredContent.introduced.some(h => h.code === 'budget'))
   await use('undo')
+  // Prices: catalog, non-mutating CSV preview, apply with undo, list and export.
+  r = await use('prices', { action: 'catalog' }); assert.ok(r.structuredContent.materials.some(m => m.id === 'porcelain_tile'))
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
+  const priceCsv = 'material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nfacade,Facade quote,m²,100,installed,0.10,false,Acme,2026-01-01,ours,,\n'
+  r = await use('prices', { action: 'import_csv', csv: priceCsv }); assert.ok(!r.isError); assert.equal(r.structuredContent.added, 1); assert.ok(r.structuredContent.delta_all_in < 0); assert.equal(r.structuredContent.errors.length, 0)
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
+  r = await use('prices', { action: 'import_csv', csv: priceCsv, apply: true }); assert.ok(!r.isError); assert.ok(r.structuredContent.difference < 0)
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 1)
+  r = await use('prices', { action: 'export_csv' }); assert.match(r.content[0].text, /^material,label,unit,price,covers/)
+  await use('undo')
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
   r = await use('create', { house: { name: 'x' } }); assert.ok(r.isError); assert.match(r.content[0].text, /plot/)
   r = await use('check'); assert.equal(r.structuredContent.errors, 0)
   console.log('MCP OK')

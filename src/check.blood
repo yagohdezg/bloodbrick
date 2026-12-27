@@ -81,10 +81,16 @@ priv fn add(mut v: Vec<Finding>, move h: Finding) {
 /// The digging plan, with the footings if there is a structure.
 pub fn earth_plan(c: Compiled, frame: Option<Skeleton>) -> EarthPlan { plan_dig(c, subsoil(c.house), match frame { .Some(f) => .Some(f.report.footings.clone()), .None => .None }) }
 
-pub fn check(c: Compiled, m: Measures) -> Report {
+pub fn check(c: Compiled, m: Measures) -> Report { check_on(c, m, .None) }
+
+/// Checks with an optional date for stale quote warnings.
+pub fn check_on(c: Compiled, m: Measures, today: Option<std.time.Date>) -> Report {
     let v: Vec<Finding> = []
     // Only the plot: there is nothing to check or to pay for yet.
-    if c.levels.len() == 0 { return Report { findings: v, reach: [], estimate: Estimate { rows: [], subtotal: 0.0, contingency: 0.0, vat: 0.0, construction: 0.0, per_m2: 0.0, fees: [], extras: [], all_in: 0.0, range: [0.0, 0.0] }, eave_height: 0.0, steps: 0, frame: .None, earth: .None } }
+    if c.levels.len() == 0 {
+        price_findings(c.house, today, mut v)
+        return Report { findings: v, reach: [], estimate: Estimate { rows: [], subtotal: 0.0, contingency: 0.0, vat: 0.0, construction: 0.0, per_m2: 0.0, fees: [], extras: [], all_in: 0.0, range: [0.0, 0.0] }, eave_height: 0.0, steps: 0, frame: .None, earth: .None }
+    }
     let eave_height = check_rules(c, m, mut v)
     for n in c.levels {
         check_rooms(n, mut v)
@@ -126,7 +132,57 @@ pub fn check(c: Compiled, m: Measures) -> Report {
     }
     if known { for h in dig_findings(earth) { add(mut v, h.clone()) } }
     check_assembly_thickness(c, mut v)
+    price_findings(c.house, today, mut v)
     Report { findings: v, reach, estimate, eave_height, steps: steps.len(), frame, earth: .Some(earth) }
+}
+
+priv fn price_warning(code: str, move ids: Vec<str>, move message: str, move fix: str) -> Finding {
+    Finding { code: code.clone(), severity: "warning", ids, message, fix }
+}
+
+/// Price table checks: double counting, unit mismatch, unknown reference labor and stale quotes.
+priv fn price_findings(house: House, today: Option<std.time.Date>, mut v: Vec<Finding>) {
+    let active: Vec<PriceEntry> = []
+    for e in house.budget.price_table { if e.active { active.push(e.clone()) } }
+    for i in 0..active.len() {
+        for j in (i + 1)..active.len() {
+            if active[i].material == active[j].material {
+                add(mut v, failure("price_double_count", "", [active[i].material.clone()], "There are two active prices for \"${active[i].material}\".", "Keep one active entry for that material, or set the other `active: false`."))
+            }
+        }
+    }
+    for i in 0..active.len() {
+        if active[i].covers != "installed" { continue }
+        for j in 0..active.len() {
+            if i == j { continue }
+            if active[j].material == active[i].material { continue }
+            if price_parent_conflict(house, active[i].material, active[j].material) {
+                add(mut v, failure("price_double_count", "", [active[i].material.clone(), active[j].material.clone()], "Installed price for \"${active[i].material}\" also contains the priced \"${active[j].material}\".", "Remove the child price or set the parent price `active: false`."))
+            }
+        }
+    }
+    for e in active {
+        if expected_price_unit(house, e.material) is .Some(want) {
+            if canonical_unit(e.unit) != canonical_unit(want) {
+                add(mut v, failure("price_unit_mismatch", "", [e.material.clone()], "Price for \"${e.material}\" is in \"${e.unit}\" and the catalog uses \"$want\".", "Use unit \"$want\" and the price for one $want."))
+            }
+        }
+        if e.covers == "material" && price_reference_labor(house, e.material) is .None {
+            add(mut v, price_warning("incomplete_price", [e.material.clone()], "Price for \"${e.material}\" covers the material only and there is no reference labor for it.", "Use an installed price, or add a catalog material with `ref_labor`, so labor is counted too."))
+        }
+        if e.source == "ours" && !e.date.is_empty() && valid_date_text(e.date) {
+            if today is .Some(t) {
+                let d = std.time.parse_date(e.date) ?? t
+                let age = std.time.days_from_civil(t) - std.time.days_from_civil(d)
+                if age > 90 {
+                    let h = price_warning("stale_price", [e.material.clone()], "The quote for \"${e.material}\" from ${e.date} is $age days old; quotes go stale after 90 days.", "Ask the supplier for an updated price and edit the date or amount.")
+                    h.measured = .Some(age.to_f64())
+                    h.limit = .Some(90.0)
+                    add(mut v, move h)
+                }
+            }
+        }
+    }
 }
 
 priv fn assembly_thickness(a: Assembly) -> f64 {
