@@ -5,13 +5,41 @@ pub const RADIUS: f64 = 0.2
 priv const MAX_STEP: f64 = 0.42
 priv const STRIDE: f64 = 0.1
 
+pub const DEFAULT_EYE_HEIGHT: f64 = 1.60
+pub const WALK_SPEED: f64 = 1.8
+pub const SPRINT_SPEED: f64 = 3.6
+pub const GRAVITY: f64 = 9.81
+pub const DOOR_AUTO_OPEN_DIST: f64 = 1.2
+pub const DOOR_OPEN_SPEED: f64 = 2.5
+pub const DOOR_OPEN_PASS_THRESHOLD: f64 = 0.6
+pub const MAX_SUBSTEP_DIST: f64 = 0.05
+
 @derive(Copy)
 struct Body { r: Rect, a: f64, b: f64 }
+
+/// A door or opening fitted in a wall, for first-person movement.
+pub struct DoorBody {
+    pub id: str
+    pub level: u64
+    pub r: Rect
+    pub z0: f64
+    pub z1: f64
+    pub center_x: f64
+    pub center_y: f64
+    /// True for an actual door leaf; false for an open passage.
+    pub passable: bool
+}
+
+priv fn has_door_leaf(t: str) -> bool {
+    is_passable(t) && t != "passage" && t != "arch" && t != "opening"
+}
 
 pub struct Walk {
     walls: Vec<Body>
     furniture: Vec<Body>
     flights: Vec<Flight>
+    pub railings: Vec<Body>
+    pub doors: Vec<DoorBody>
 }
 
 /// A point that can be reached, with the meters walked from the start.
@@ -37,7 +65,23 @@ pub fn Walk.new(c: Compiled) -> Walk {
     for e in c.house.stairs {
         for t in e.flights { flights.push(t.clone()) }
     }
-    Walk { walls, furniture, flights }
+    let rails: Vec<Body> = []
+    let doors: Vec<DoorBody> = []
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        for rr in railings(c, k) {
+            rails.push(Body { r: rr, a: n.n.z, b: n.n.z + RAILING_HEIGHT })
+        }
+        for h in n.openings {
+            if is_passable(h.type) {
+                doors.push(DoorBody {
+                    id: h.id.clone(), level: k, r: h.r, z0: h.z0, z1: h.z1,
+                    center_x: h.r.cx(), center_y: h.r.cy(), passable: has_door_leaf(h.type),
+                })
+            }
+        }
+    }
+    Walk { walls, furniture, flights, railings: rails, doors }
 }
 
 /// Height of a stair flight at (x, y).
@@ -153,4 +197,459 @@ pub fn meters_to(steps: [Step], n: Level, e: Room) -> Option<f64> {
         if (q.z - n.z).abs() < 0.3 && in_any(e.r.rs, q.x, q.y) { return .Some(q.meters) }
     }
     .None
+}
+
+/// State of one dynamic door.
+pub struct DoorState {
+    pub id: str
+    /// Opening fraction from 0 (closed) to 1 (fully open).
+    pub open: f64
+    pub manual_open: bool
+}
+
+/// Player input for one walker tick.
+pub struct WalkInput {
+    pub forward: f64 = 0.0
+    pub strafe: f64 = 0.0
+    pub sprint: bool = false
+    pub turn_yaw: f64 = 0.0
+    pub turn_pitch: f64 = 0.0
+    pub interact: bool = false
+    pub auto_open_doors: bool = true
+}
+
+/// First-person walker in house coordinates. `yaw` is measured from +x towards +y:
+/// forward is `(cos(yaw), sin(yaw))` and right is `(sin(yaw), -cos(yaw))`.
+pub struct Walker {
+    pub x: f64
+    pub y: f64
+    /// Height of the feet.
+    pub z: f64
+    pub vz: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub eye_height: f64 = 1.60
+    pub grounded: bool = true
+    pub doors: Vec<DoorState> = []
+}
+
+pub fn Walker.eye(w: Walker) -> V3 { v3(w.x, w.y, w.z + w.eye_height) }
+
+pub fn Walker.set_eye_height(w: Walker, h: f64) -> Walker {
+    Walker {
+        x: w.x, y: w.y, z: w.z, vz: w.vz, yaw: w.yaw, pitch: w.pitch,
+        eye_height: h.clamp(0.8, 2.2), grounded: w.grounded, doors: w.doors.clone(),
+    }
+}
+
+pub fn Walker.forward_dir(w: Walker) -> V3 {
+    let p = w.pitch.clamp(-1.45, 1.45)
+    let c = p.cos()
+    v3(c * w.yaw.cos(), c * w.yaw.sin(), p.sin())
+}
+
+priv fn fresh_doors(w: Walk) -> Vec<DoorState> {
+    let v: Vec<DoorState> = []
+    for d in w.doors {
+        if d.passable { v.push(DoorState { id: d.id.clone(), open: 0.0, manual_open: false }) }
+    }
+    v
+}
+
+priv fn find_door_state(doors: [DoorState], id: str) -> Option<u64> {
+    for i in 0..doors.len() {
+        if doors[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn door_open(doors: [DoorState], id: str) -> f64 {
+    for d in doors {
+        if d.id == id { return d.open }
+    }
+    0.0
+}
+
+priv fn door_body_overlap(d: DoorBody, z: f64) -> bool {
+    d.z0 < z + 1.75 && d.z1 > z + 0.35
+}
+
+priv fn dist2(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    dx * dx + dy * dy
+}
+
+priv fn has_floor(p: Walk, c: Compiled, x: f64, y: f64, z: f64) -> bool {
+    match p.floor_z(c, x, y, z) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Push a circle out of an axis-aligned rectangle. Returns (hit, new_x, new_y).
+priv fn push_out(x: f64, y: f64, r: Rect, radius: f64) -> (bool, f64, f64) {
+    let qx = x.max(r.x0).min(r.x1)
+    let qy = y.max(r.y0).min(r.y1)
+    let dx = x - qx
+    let dy = y - qy
+    let d2 = dx * dx + dy * dy
+    if d2 >= radius * radius { return (false, x, y) }
+    if d2 > 0.0000000001 {
+        let d = d2.sqrt()
+        let push = radius - d
+        return (true, x + dx / d * push, y + dy / d * push)
+    }
+    let dl = x - r.x0
+    let dr = r.x1 - x
+    let db = y - r.y0
+    let dt = r.y1 - y
+    if dl <= dr && dl <= db && dl <= dt { return (true, r.x0 - radius, y) }
+    if dr <= db && dr <= dt { return (true, r.x1 + radius, y) }
+    if db <= dt { return (true, x, r.y0 - radius) }
+    (true, x, r.y1 + radius)
+}
+
+priv fn collides_point(world: Walk, doors: [DoorState], x: f64, y: f64, z: f64) -> bool {
+    let a = z + 0.35
+    let b = z + 1.75
+    for m in world.walls {
+        if m.a < b && m.b > a && m.r.distance(x, y) < RADIUS { return true }
+    }
+    for m in world.furniture {
+        if m.a < z + 1.5 && m.b > z + 0.3 && m.r.distance(x, y) < RADIUS * 0.9 { return true }
+    }
+    for m in world.railings {
+        if m.a < b && m.b > a && m.r.distance(x, y) < RADIUS { return true }
+    }
+    for d in world.doors {
+        if !d.passable { continue }
+        if d.z0 < b && d.z1 > a && door_open(doors, d.id) < DOOR_OPEN_PASS_THRESHOLD && d.r.distance(x, y) < RADIUS { return true }
+    }
+    for t in world.flights {
+        if t.r.distance(x, y) < RADIUS {
+            let qx = x.max(t.r.x0).min(t.r.x1)
+            let qy = y.max(t.r.y0).min(t.r.y1)
+            let h = t.height_at(qx, qy)
+            if h > z + MAX_STEP + 0.03 && h - 0.22 < b { return true }
+        }
+    }
+    false
+}
+
+/// Move horizontally with circle-vs-rectangle push-out. Falls back to the old position if stuck.
+priv fn resolve_substep(world: Walk, doors: [DoorState], x0: f64, y0: f64, z: f64, tx: f64, ty: f64) -> (bool, f64, f64) {
+    let cx = tx
+    let cy = ty
+    let a = z + 0.35
+    let b = z + 1.75
+    let iter: u64 = 0
+    let again = true
+    while iter < 5 && again {
+        again = false
+        for m in world.walls {
+            if m.a < b && m.b > a {
+                let (hit, nx, ny) = push_out(cx, cy, m.r, RADIUS)
+                if hit { cx = nx; cy = ny; again = true }
+            }
+        }
+        for m in world.furniture {
+            if m.a < z + 1.5 && m.b > z + 0.3 {
+                let (hit, nx, ny) = push_out(cx, cy, m.r, RADIUS * 0.9)
+                if hit { cx = nx; cy = ny; again = true }
+            }
+        }
+        for m in world.railings {
+            if m.a < b && m.b > a {
+                let (hit, nx, ny) = push_out(cx, cy, m.r, RADIUS)
+                if hit { cx = nx; cy = ny; again = true }
+            }
+        }
+        for d in world.doors {
+            if !d.passable { continue }
+            if d.z0 < b && d.z1 > a && door_open(doors, d.id) < DOOR_OPEN_PASS_THRESHOLD {
+                let (hit, nx, ny) = push_out(cx, cy, d.r, RADIUS)
+                if hit { cx = nx; cy = ny; again = true }
+            }
+        }
+        for t in world.flights {
+            if t.r.distance(cx, cy) < RADIUS {
+                let qx = cx.max(t.r.x0).min(t.r.x1)
+                let qy = cy.max(t.r.y0).min(t.r.y1)
+                let h = t.height_at(qx, qy)
+                if h > z + MAX_STEP + 0.03 && h - 0.22 < b {
+                    let (hit, nx, ny) = push_out(cx, cy, t.r, RADIUS)
+                    if hit { cx = nx; cy = ny; again = true }
+                }
+            }
+        }
+        iter += 1
+    }
+    if collides_point(world, doors, cx, cy, z) { return (false, x0, y0) }
+    (true, cx, cy)
+}
+
+/// Highest walkable surface at or below `z`.
+priv fn surface_below(world: Walk, c: Compiled, x: f64, y: f64, z: f64) -> f64 {
+    let best = -50.0
+    for t in world.flights {
+        if t.r.touches(x, y) {
+            let h = t.height_at(x, y)
+            if h <= z + 0.0001 && h > best { best = h }
+        }
+    }
+    for n in c.levels {
+        if !in_any(n.footings, x, y) { continue }
+        if n.n.z > z + 0.0001 { continue }
+        let floor_here = false
+        if room_at(n.n, x, y) is .Some(e) {
+            if !n.n.rooms[e].void { floor_here = true }
+        } else {
+            let steps_on = false
+            for h in n.openings {
+                if is_passable(h.type) && h.base == 0.0 && h.r.touches(x, y) { steps_on = true }
+            }
+            if !steps_on {
+                steps_on = true
+                for q in n.cells {
+                    if q.kind is .Wall && q.r.inside(x, y, 0.0) {
+                        steps_on = false
+                        break
+                    }
+                }
+            }
+            floor_here = steps_on
+        }
+        if floor_here && n.n.z > best { best = n.n.z }
+    }
+    for t in c.house.terraces {
+        if t.r.touches(x, y) && t.z <= z + 0.0001 && t.z > best { best = t.z }
+    }
+    let g = c.ground_at_house(x, y)
+    if g <= z + 0.0001 && g > best { best = g }
+    best
+}
+
+pub fn spawn_in_room(c: Compiled, w: Walk, level_id: str, room_id: str) -> Option<Walker> {
+    let .Some(k) = c.level(level_id) else { return .None }
+    let n = c.levels[k]
+    let ri: Option<u64> = .None
+    for i in 0..n.n.rooms.len() {
+        if n.n.rooms[i].id == room_id { ri = .Some(i) }
+    }
+    let .Some(room_index) = ri else { return .None }
+    let room = n.n.rooms[room_index]
+    if room.void { return .None }
+    let doors = fresh_doors(w)
+    let margin = RADIUS + 0.05
+    let found = false
+    let fx = 0.0
+    let fy = 0.0
+    for r in room.r.rs {
+        if found { break }
+        let cx = r.cx()
+        let cy = r.cy()
+        if r.inside(cx, cy, margin) && !collides_point(w, doors, cx, cy, n.n.z) && has_floor(w, c, cx, cy, n.n.z) {
+            fx = cx
+            fy = cy
+            found = true
+        } else {
+            let y = r.y0 + margin
+            while !found && y <= r.y1 - margin {
+                let x = r.x0 + margin
+                while !found && x <= r.x1 - margin {
+                    if !collides_point(w, doors, x, y, n.n.z) && has_floor(w, c, x, y, n.n.z) {
+                        fx = x
+                        fy = y
+                        found = true
+                    }
+                    x += 0.1
+                }
+                y += 0.1
+            }
+        }
+    }
+    if !found { return .None }
+    let z = match w.floor_z(c, fx, fy, n.n.z) {
+        .Some(h) => h,
+        .None => n.n.z,
+    }
+    .Some(Walker {
+        x: fx, y: fy, z, vz: 0.0, yaw: 0.0, pitch: 0.0,
+        eye_height: DEFAULT_EYE_HEIGHT, grounded: true, doors,
+    })
+}
+
+pub fn spawn_at_entrance(c: Compiled, w: Walk) -> Walker {
+    let doors = fresh_doors(w)
+    let found = false
+    let fx = 0.0
+    let fy = 0.0
+    let fz = 0.0
+    let fyaw = 0.0
+    for k in 0..c.levels.len() {
+        if found { break }
+        let n = c.levels[k]
+        for h in n.openings {
+            if found { break }
+            if h.type != "entrance" { continue }
+            let outside0 = h.side0 == "exterior" || open_air(n.n, h.side0)
+            let outside1 = h.side1 == "exterior" || open_air(n.n, h.side1)
+            let on_side0 = if outside0 { true } else if outside1 { false } else { true }
+            let offs: [f64; 6] = [0.65, 0.85, 1.05, 1.25, 1.5, 0.5]
+            for off in offs {
+                if found { break }
+                let px = if h.horizontal { h.r.cx() } else if on_side0 { h.r.x0 - off } else { h.r.x1 + off }
+                let py = if !h.horizontal { h.r.cy() } else if on_side0 { h.r.y0 - off } else { h.r.y1 + off }
+                let g = c.ground_at_house(px, py)
+                let zz = match w.floor_z(c, px, py, g) {
+                    .Some(zzv) => zzv,
+                    .None => g,
+                }
+                if !collides_point(w, doors, px, py, zz) {
+                    fx = px
+                    fy = py
+                    fz = zz
+                    fyaw = if h.horizontal {
+                        if on_side0 { std.f64.PI / 2.0 } else { -std.f64.PI / 2.0 }
+                    } else {
+                        if on_side0 { 0.0 } else { std.f64.PI }
+                    }
+                    found = true
+                }
+            }
+        }
+    }
+    if found {
+        return Walker {
+            x: fx, y: fy, z: fz, vz: 0.0, yaw: fyaw, pitch: 0.0,
+            eye_height: DEFAULT_EYE_HEIGHT, grounded: true, doors,
+        }
+    }
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        for e in n.n.rooms {
+            if e.void { continue }
+            let lid = n.n.id.clone()
+            let rid = e.id.clone()
+            if spawn_in_room(c, w, lid, rid) is .Some(s) { return s }
+        }
+    }
+    let px = if c.house.start.len() >= 2 { c.house.start[0] } else { 0.0 }
+    let py = if c.house.start.len() >= 2 { c.house.start[1] } else { 0.0 }
+    let o = c.frame.to_house(px, py)
+    let g = c.ground_at_house(o.x, o.y)
+    let z = match w.floor_z(c, o.x, o.y, g) {
+        .Some(h) => h,
+        .None => g,
+    }
+    Walker {
+        x: o.x, y: o.y, z, vz: 0.0, yaw: 0.0, pitch: 0.0,
+        eye_height: DEFAULT_EYE_HEIGHT, grounded: true, doors,
+    }
+}
+
+pub fn Walker.step(w: Walker, c: Compiled, world: Walk, dt: f64, inp: WalkInput) -> Walker {
+    let step_dt = dt.max(0.0)
+    let yaw = w.yaw + inp.turn_yaw
+    let pitch = (w.pitch + inp.turn_pitch).clamp(-1.45, 1.45)
+    let doors = w.doors.clone()
+    for d in world.doors {
+        if d.passable && find_door_state(doors, d.id) is .None {
+            doors.push(DoorState { id: d.id.clone(), open: 0.0, manual_open: false })
+        }
+    }
+    if inp.interact {
+        let best_index: Option<u64> = .None
+        let best_dist = 4.000001
+        for d in world.doors {
+            if !d.passable || !door_body_overlap(d, w.z) { continue }
+            let dd = dist2(w.x, w.y, d.center_x, d.center_y)
+            if dd <= 4.0 && dd < best_dist {
+                best_dist = dd
+                best_index = find_door_state(doors, d.id)
+            }
+        }
+        if best_index is .Some(i) { doors[i].manual_open = !doors[i].manual_open }
+    }
+    for d in world.doors {
+        if !d.passable { continue }
+        if find_door_state(doors, d.id) is .Some(di) {
+            let open = doors[di].open
+            let in_range = inp.auto_open_doors && door_body_overlap(d, w.z) && dist2(w.x, w.y, d.center_x, d.center_y) <= DOOR_AUTO_OPEN_DIST * DOOR_AUTO_OPEN_DIST
+            let want = doors[di].manual_open || in_range
+            let inside = door_body_overlap(d, w.z) && d.r.distance(w.x, w.y) < RADIUS + 0.05
+            if want {
+                if open < 1.0 { doors[di].open = (open + DOOR_OPEN_SPEED * step_dt).min(1.0) }
+            } else if !inside && open > 0.0 {
+                doors[di].open = (open - DOOR_OPEN_SPEED * step_dt).max(0.0)
+            }
+        }
+    }
+    let forward = inp.forward.clamp(-1.0, 1.0)
+    let strafe = inp.strafe.clamp(-1.0, 1.0)
+    let mag = (forward * forward + strafe * strafe).sqrt()
+    let f = if mag > 1.0 { forward / mag } else { forward }
+    let s = if mag > 1.0 { strafe / mag } else { strafe }
+    let cy = yaw.cos()
+    let sy = yaw.sin()
+    let vx = cy * f + sy * s
+    let vy = sy * f - cy * s
+    let speed = if inp.sprint { SPRINT_SPEED } else { WALK_SPEED }
+    let dx = vx * speed * step_dt
+    let dy = vy * speed * step_dt
+    let dist = (dx * dx + dy * dy).sqrt()
+    let px = w.x
+    let py = w.y
+    if dist > 0.0 {
+        let count = (dist / MAX_SUBSTEP_DIST).ceil().max(1.0).to_u64()
+        let sx = dx / count.to_f64()
+        let sy2 = dy / count.to_f64()
+        let sub: u64 = 0
+        while sub < count {
+            let (ok, nx, ny) = resolve_substep(world, doors, px, py, w.z, px + sx, py + sy2)
+            if ok {
+                px = nx
+                py = ny
+            }
+            sub += 1
+        }
+    }
+    let z = w.z
+    let vz = w.vz
+    let grounded = w.grounded
+    if grounded {
+        if world.floor_z(c, px, py, z) is .Some(h) {
+            z = h
+            vz = 0.0
+            grounded = true
+        } else {
+            grounded = false
+            vz = vz - GRAVITY * step_dt
+            z = z + vz * step_dt
+            let land = surface_below(world, c, px, py, w.z + 0.05)
+            if z <= land {
+                z = land
+                vz = 0.0
+                grounded = true
+            }
+        }
+    } else {
+        vz = vz - GRAVITY * step_dt
+        z = z + vz * step_dt
+        let land = surface_below(world, c, px, py, w.z + 0.05)
+        if z <= land {
+            z = land
+            vz = 0.0
+            grounded = true
+        }
+    }
+    if z < -50.0 {
+        z = -50.0
+        vz = 0.0
+    }
+    Walker {
+        x: px, y: py, z, vz, yaw, pitch,
+        eye_height: w.eye_height, grounded, doors,
+    }
 }
