@@ -7,7 +7,7 @@ namespace bloodbrick_app
 @derive(Copy, Eq) pub enum Tab { Details, Problems, Price }
 @derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
 /// A walk-mode key or action.
-@derive(Copy, Eq) pub enum WalkKey { Forward, Back, Left, Right, Shift, Interact, Pin, Talk }
+@derive(Copy, Eq) pub enum WalkKey { Forward, Back, Left, Right, Shift, Interact, Pin }
 
 /// A reference locked in walk mode: what the center dot pointed at, and the camera at that moment.
 pub struct WalkPin {
@@ -28,7 +28,6 @@ pub struct WalkKeyState {
     pub left: bool = false,
     pub right: bool = false,
     pub shift: bool = false,
-    pub talk: bool = false,
     pub mouse_captured: bool = false,
     pub dragging_look: bool = false,
     pub last_x: f64 = 0.0,
@@ -37,7 +36,6 @@ pub struct WalkKeyState {
     back_until: u64 = 0u64,
     left_until: u64 = 0u64,
     right_until: u64 = 0u64,
-    talk_until: u64 = 0u64,
     interact_until: u64 = 0u64,
     pin_until: u64 = 0u64,
 }
@@ -46,7 +44,7 @@ pub struct WalkKeyState {
 @derive(Copy)
 pub struct WalkHeld {
     pub forward: bool = false, pub back: bool = false, pub left: bool = false, pub right: bool = false
-    pub shift: bool = false, pub interact: bool = false, pub pin: bool = false, pub talk: bool = false
+    pub shift: bool = false, pub interact: bool = false, pub pin: bool = false
 }
 
 /// How much a step of the mouse turns the head, against dragging one point.
@@ -55,7 +53,6 @@ priv const MOUSE_TURN: f64 = 0.3
 priv const FREED_NS: u64 = 1_000_000_000u64
 
 priv const WALK_MOVE_HOLD_NS: u64 = 650_000_000u64
-priv const WALK_TALK_HOLD_NS: u64 = 1_200_000_000u64
 priv const WALK_ACTION_NS: u64 = 220_000_000u64
 
 /// What is selected in the open level.
@@ -65,10 +62,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8) }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Talk, TalkStart, TalkStop, Hush, Update }
-
-/// What the voice is doing.
-@derive(Copy, Eq) pub enum Ear { Off, Download, Listen, Write }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -98,7 +92,6 @@ pub enum Msg {
     Ask
     Stop
     Keep
-    Talk
     /// Structure: see it over the plan, design it, change its sections, and test it.
     Flat(bool)
     Propose(u64)
@@ -125,7 +118,7 @@ pub enum Msg {
     SetOpeningMaterial { id: str, value: str }
     SetMaterial { id: str, field: str, value: str }
     SetSelectedMaterial { field: str, value: str }
-    /// Walk mode: keys, mouse look, pins and hold-to-talk.
+    /// Walk mode: keys, mouse look, pins and Hex dictation.
     WalkKey { key: WalkKey, down: bool }
     WalkLook { dx: f64, dy: f64 }
     WalkDown { x: f64, y: f64 }
@@ -133,8 +126,9 @@ pub enum Msg {
     WalkRelease
     WalkMods { shift: bool }
     WalkBlur
+    WalkFocusPrompt
+    WalkPasteSend(bool)
     Pin
-    HoldTalk(bool)
     EyeUp
     EyeDown
     EyeHeight(f64)
@@ -202,9 +196,8 @@ pub struct State {
     pub asked: u64 = 0
     /// The agent changed the house and the person has not said whether to keep it.
     pub review: bool = false
-    pub ear: Ear = .Off
-    /// The person was told that the voice needs a download.
-    pub warned: bool = false
+    /// A dictation target was locked and the command box should take keyboard focus.
+    pub focus_command: bool = false
     /// The structure is shown over the plan instead of in 3D.
     pub flat: bool = false
     /// Piece of the structure whose checks are shown, by its place in the list.
@@ -229,7 +222,8 @@ pub struct State {
     pub walk_pins: Vec<WalkPin> = []
     pub walk_talk_locked: Option<WalkPin> = .None
     pub walk_keys: WalkKeyState = WalkKeyState {}
-    pub walk_auto_send: bool = false
+    /// A Hex dictation paste sends the request automatically when true.
+    pub walk_paste_send: bool = true
     pub walk_interact: bool = false
     /// The mouse can be captured to look around without holding a button.
     pub mouse_look: bool = false
@@ -237,6 +231,7 @@ pub struct State {
     pub look: bool = false
     pub mouse_held: bool = false
     mouse_moved: bool = false
+    mouse_release: bool = false
     freed_ns: u64 = 0
     held_before: WalkHeld = WalkHeld {}
     /// The graphics card draws the 3D under the interface, which leaves a hole for it.
@@ -384,17 +379,12 @@ priv fn State.sync_walk_world(mut s: State) {
     }
 }
 
-/// Stops any movement, look capture or voice hold and clears walk references.
+/// Stops any movement, look capture and clears walk references.
 pub fn State.clear_walk(mut s: State) {
     s.look = false
-    let k = s.walk_keys
     s.walk_keys = WalkKeyState {}
     s.walk_keys.mouse_captured = false
     s.walk_keys.dragging_look = false
-    if k.talk {
-        if s.ear == .Listen { s.job = .Some(.TalkStop) }
-        s.walk_auto_send = false
-    }
     s.walk_interact = false
     s.walk_pins = []
     s.walk_talk_locked = .None
@@ -418,7 +408,6 @@ pub fn State.enter_walk(mut s: State) {
     s.walk_pins = []
     s.walk_talk_locked = .None
     s.walk_keys = WalkKeyState {}
-    s.walk_auto_send = false
     s.walk_interact = false
     s.look = s.mouse_look
 }
@@ -426,6 +415,7 @@ pub fn State.enter_walk(mut s: State) {
 /// The mouse has been captured.
 pub fn State.mouse_taken(mut s: State) {
     s.mouse_held = true
+    s.mouse_release = false
     s.held_before = WalkHeld {}
     let k = s.walk_keys
     k.mouse_captured = true
@@ -436,11 +426,12 @@ pub fn State.mouse_taken(mut s: State) {
 /// The mouse has been let go: the person stops, and what was pinned stays.
 pub fn State.mouse_freed(mut s: State, now: u64) {
     s.mouse_held = false
+    s.mouse_release = false
     s.look = false
     s.mouse_moved = false
     s.freed_ns = now
     let k = s.walk_keys
-    s.walk_keys = WalkKeyState { talk: k.talk, talk_until: k.talk_until, interact_until: k.interact_until, pin_until: k.pin_until }
+    s.walk_keys = WalkKeyState { interact_until: k.interact_until, pin_until: k.pin_until }
 }
 
 /// Looks around by what the mouse has moved.
@@ -460,7 +451,6 @@ pub fn State.walk_held(mut s: State, h: WalkHeld, now: u64) {
     s.walk_key_at(.Shift, h.shift, now)
     if h.interact && !b.interact { s.walk_key_at(.Interact, true, now) }
     if h.pin && !b.pin { s.walk_key_at(.Pin, true, now) }
-    if h.talk || b.talk { s.walk_key_at(.Talk, h.talk, now) }
 }
 
 /// Sets the eye height, clamped by the walker to a sensible range.
@@ -504,31 +494,27 @@ priv fn State.lock_talk_target(mut s: State) {
     s.walk_talk_locked = .Some(WalkPin { hit, cam })
 }
 
-/// Press or release the hold-to-talk control.
-pub fn State.walk_hold_talk(mut s: State, down: bool, now: u64) {
-    if down {
-        if s.walk_keys.talk {
-            s.walk_keys.talk_until = now + WALK_TALK_HOLD_NS
-            return
-        }
-        let k = s.walk_keys
-        k.talk = true
-        k.talk_until = now + WALK_TALK_HOLD_NS
-        s.walk_keys = k
-        if s.mode == .Walk { s.lock_talk_target() }
-        s.walk_auto_send = false
-        if s.ear == .Off && !s.busy { s.job = .Some(.TalkStart) }
-    } else {
-        if !s.walk_keys.talk { return }
-        let k = s.walk_keys
-        k.talk = false
-        k.talk_until = 0u64
-        s.walk_keys = k
-        if s.ear == .Listen {
-            if s.mode == .Walk { s.walk_auto_send = true }
-            s.job = .Some(.TalkStop)
-        }
+priv fn State.release_capture(mut s: State) {
+    s.look = false
+    if s.mouse_held {
+        s.mouse_held = false
+        s.mouse_release = true
     }
+    s.walk_keys = WalkKeyState {}
+    s.walk_interact = false
+}
+
+/// Locks the target in the center dot and prepares the command box for Hex dictation or typing.
+pub fn State.walk_focus_prompt(mut s: State) {
+    if s.mode != .Walk { return }
+    s.lock_talk_target()
+    s.release_capture()
+    s.focus_command = true
+    let text = match s.walk_talk_locked {
+        .Some(q) => "Target locked (${surface_label(q.hit.tag)}) — dictate with Hex or type, then press Enter",
+        .None => if s.walk_pins.len() > 0 { "Pinned references (${s.walk_pins.len()}) — dictate with Hex or type, then press Enter" } else { "Command ready — dictate with Hex or type, then press Enter" },
+    }
+    s.say(text, false)
 }
 
 /// A key press/release in walk mode. Action keys are throttled to ignore host auto-repeat.
@@ -558,7 +544,6 @@ pub fn State.walk_key_at(mut s: State, key: WalkKey, down: bool, now: u64) {
             s.walk_keys = k
             return
         }
-        .Talk => { s.walk_keys = k; s.walk_hold_talk(down, now); return },
     }
     s.walk_keys = k
 }
@@ -587,7 +572,6 @@ pub fn State.walk_tick(mut s: State, dt: f64, now: u64) {
     if k.left && k.left_until != 0u64 && now > k.left_until { k.left = false; k.left_until = 0u64 }
     if k.right && k.right_until != 0u64 && now > k.right_until { k.right = false; k.right_until = 0u64 }
     s.walk_keys = k
-    if k.talk && k.talk_until != 0u64 && now > k.talk_until { s.walk_hold_talk(false, now) }
     let w = match s.walker { .Some(x) => x.clone(), .None => return }
     let f = (if k.forward { 1.0 } else { 0.0 }) - (if k.back { 1.0 } else { 0.0 })
     let st = (if k.right { 1.0 } else { 0.0 }) - (if k.left { 1.0 } else { 0.0 })
@@ -598,8 +582,8 @@ pub fn State.walk_tick(mut s: State, dt: f64, now: u64) {
     s.walker = .Some(next)
 }
 
-/// The references sent to the agent in Walk mode: pins in order, then the target locked while
-/// talking, or the current center target if nothing was pinned.
+/// The references sent to the agent in Walk mode: pins in order, then the target locked for
+/// dictation, or the current center target if nothing was pinned.
 pub fn State.walk_targets(s: State) -> Vec<WalkPin> {
     let v: Vec<WalkPin> = []
     for p in s.walk_pins { v.push(WalkPin { hit: p.hit.clone(), cam: p.cam }) }
@@ -614,12 +598,7 @@ pub fn State.walk_targets(s: State) -> Vec<WalkPin> {
 /// Window lost focus: let go of keys and mouse look, but keep pinned references.
 pub fn State.walk_blur(mut s: State) {
     s.look = false
-    let k = s.walk_keys
     s.walk_keys = WalkKeyState {}
-    if k.talk {
-        s.walk_auto_send = false
-        if s.ear == .Listen { s.job = .Some(.TalkStop) }
-    }
     s.walk_interact = false
 }
 
@@ -785,24 +764,14 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.walk_pins = []
     s.walk_talk_locked = .None
     s.walk_keys = WalkKeyState {}
-    s.walk_auto_send = false
     s.walk_interact = false
     if s.mode == .Walk { s.mode = .Exterior }
     s.say("", false)
 }
 
-/// What was heard goes to the command box, to be read before sending it.
-pub fn State.heard(mut s: State, text: str) {
-    s.command = ui.TextField {}
-    s.command.set(text)
-    s.say(if text.is_empty() { "Nothing was understood. Try again." } else { "Check what was heard and press Enter to send it." }, text.is_empty())
-}
-
-/// Names of this house, which help to understand speech about it.
-pub fn State.names(s: State) -> str {
-    let v: Vec<str> = []
-    for n in s.ws.house.levels { for e in n.rooms { if v.len() < 24 { v.push(bloodbrick.name(e)) } } }
-    std.text.join(v, ", ")
+/// The field id of the command box in `view.draw`, so Walk dictation can focus it.
+pub fn command_field_id() -> ui.Id {
+    ui.key("page_stack").child("root").child("body").child("left").child("ask").child("line").child("command")
 }
 
 /// What the agent said, and the house it leaves. It enters as one edit, so it can be undone.
@@ -1326,7 +1295,21 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Type(c) => {
             s.look = false
+            let was_empty = s.command.value.trim().is_empty()
+            let old_len = s.command.value.len()
             let _ = s.command.apply_change(c)
+            let new_len = s.command.value.len()
+            let delta_len = if new_len > old_len { new_len - old_len } else { 0u64 }
+            let text = s.command.value.trim()
+            if s.mode == .Walk && s.walk_paste_send && was_empty && delta_len >= 4u64 && !text.is_empty()
+                && (s.walk_talk_locked is .Some(_) || s.walk_pins.len() > 0) && !s.busy
+            {
+                let request = text.clone()
+                s.command = ui.TextField {}
+                s.walk_talk_locked = .None
+                s.say("", false)
+                s.job = .Some(.Ask(request))
+            }
         }
         .Ask => {
             let t = s.command.value.trim()
@@ -1410,7 +1393,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .DismissUpdate => s.update_dismissed = true
-        .Talk => s.job = .Some(if s.ear == .Off || s.ear == .Listen { .Talk } else { .Hush })
         // With the mouse captured, the keys are read directly.
         .WalkKey { key, down } => if !s.mouse_held {
             let now = std.perf.now_ns()
@@ -1446,11 +1428,12 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.walk_keys = k
         }
         .WalkBlur => if s.mode == .Walk { s.walk_blur() }
-        .Pin => s.pin_walk()
-        .HoldTalk(down) => {
-            let now = std.perf.now_ns()
-            s.walk_hold_talk(down, now)
+        .WalkFocusPrompt => {
+            s.walk_focus_prompt()
+            cmds.focus(command_field_id())
         }
+        .WalkPasteSend(on) => s.walk_paste_send = on
+        .Pin => s.pin_walk()
         .EyeUp => s.walk_eye_up()
         .EyeDown => s.walk_eye_down()
         .EyeHeight(h) => s.set_eye_height(h)

@@ -11,7 +11,8 @@ To ask for changes in your own words you need Claude Code, installed and signed 
 https://claude.com/claude-code
 It works through the internet and receives the house you have open and your request.
 
-Speaking works on your own computer. The first time it downloads a 190 MB file.
+Dictation works with Hex (https://github.com/anomalyco/hex) or any system dictation tool; no extra download is needed.
+In Walk mode, press T or V to lock the target and focus the command box, then dictate.
 
 Everything else works without internet.
 

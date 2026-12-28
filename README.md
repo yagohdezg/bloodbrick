@@ -16,9 +16,9 @@ It can be used as a desktop app for Linux and Windows, from any agent through MC
 - **Ground**: contour map before and after, dig and fill, footings and a section, with the steps to dig and the soil that moves. It reads the surveyor's file from the houses folder.
 - The price, the areas and the problems are updated with each change.
 - Write or say what you want to change. An agent (Claude Code, installed separately) works on a copy with Bloodbrick's tools only, and you keep the result or undo it.
-- Speech is turned into text on your computer with Whisper. What it heard waits in the box until you send it.
+- Dictation works with [Hex](https://github.com/anomalyco/hex) or any system dictation tool: in Walk mode, lock the target with T or V to focus the command box, then dictate. With auto-send on, a paste from Hex sends the request right away; otherwise the text waits until Enter.
 
-Everything works without internet except the agent and the one-time download of the voice model. The agent receives the open house and your request.
+Everything works without internet except the agent and any network your dictation tool needs. The agent receives the open house and your request.
 
 Each change on GitHub builds the app for both systems: Actions, last run of `app`, Artifacts. To build it on Linux with Podman:
 
@@ -128,4 +128,4 @@ It has no rules for cinemas, hot tubs, privacy from neighbors, cars, trees or ga
 
 `rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `stretch` moving walls · `sections`, `beam`, `structure` load paths, `design` checks, `propose` layouts and `frame` views of the structure · `soils` layers, `survey` import, `excavation` dig, `footings` and `ground_view` maps · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
 
-The desktop app is in `app/`: `state` what each action does · `view` how it looks · `picture` the house image · `agent` and `voice` · `run` other programs · `files` · `main` window loop
+The desktop app is in `app/`: `state` what each action does · `view` how it looks · `picture` the house image · `agent` · `run` other programs · `files` · `main` window loop

@@ -80,6 +80,13 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Houses)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
+    if s.mode == .Walk {
+        let dictate: [ui.KeyIn; 4] = [ui.KeyIn.Char { ch: 't' }, ui.KeyIn.Char { ch: 'T' }, ui.KeyIn.Char { ch: 'v' }, ui.KeyIn.Char { ch: 'V' }]
+        for key in dictate {
+            v.key(key, ui.Mods {}, .WalkFocusPrompt)
+            v.key(key, ui.Mods { shift: true }, .WalkFocusPrompt)
+        }
+    }
     if s.pick is .Some(_) {
         v.key(ui.KeyIn.Delete, ui.Mods {}, .Delete)
         v.key(ui.KeyIn.Left, ui.Mods {}, .Nudge { dx: -0.05, dy: 0.0 })
@@ -293,13 +300,13 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
                 .Down { button, .. } => match button {
                     .Left => .Send(.WalkDown { x: e.x.to_f64(), y: e.y.to_f64() }),
                     .Right => .Send(.Pin),
-                    _ => .Send(.HoldTalk(true)),
+                    _ => .Pass,
                 },
                 .Move => .Send(.WalkMove { x: e.x.to_f64(), y: e.y.to_f64() }),
                 .Up { button } => match button {
                     .Left => .Send(.WalkRelease),
                     .Right => .Take,
-                    _ => .Send(.HoldTalk(false)),
+                    _ => .Pass,
                 },
                 .Cancel => .Send(.WalkBlur),
                 .Wheel { dy, .. } => if dy > 0.0 { .Send(.EyeDown) } else if dy < 0.0 { .Send(.EyeUp) } else { .Pass },
@@ -336,10 +343,16 @@ priv fn walk_key_for(key: ui.KeyIn) -> Option<WalkKey> {
             else if ch == 'd' || ch == 'D' { .Some(.Right) }
             else if ch == 'e' || ch == 'E' { .Some(.Interact) }
             else if ch == 'p' || ch == 'P' { .Some(.Pin) }
-            else if ch == 'v' || ch == 'V' { .Some(.Talk) }
             else { .None }
         },
         _ => .None,
+    }
+}
+
+priv fn dictate_key(key: ui.KeyIn) -> bool {
+    match key {
+        .Char { ch } => ch == 't' || ch == 'T' || ch == 'v' || ch == 'V',
+        _ => false,
     }
 }
 
@@ -349,6 +362,10 @@ priv fn walk_key_event(key: ui.KeyIn, down: bool, repeat: bool, mods: ui.Mods) -
         return .Take
     }
     if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    if dictate_key(key) {
+        if down && !repeat { return .Send(.WalkFocusPrompt) }
+        return .Take
+    }
     match walk_key_for(key) {
         .Some(k) => .Send(.WalkKey { key: k, down }),
         .None => .Pass,
@@ -357,13 +374,13 @@ priv fn walk_key_event(key: ui.KeyIn, down: bool, repeat: bool, mods: ui.Mods) -
 
 priv fn walk_text_event(text: str, mods: ui.Mods) -> ui.Reply<Msg> {
     if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    if text == "t" || text == "T" || text == "v" || text == "V" { return .Send(.WalkFocusPrompt) }
     let k: Option<WalkKey> = if text == "w" || text == "W" { .Some(.Forward) }
         else if text == "s" || text == "S" { .Some(.Back) }
         else if text == "a" || text == "A" { .Some(.Left) }
         else if text == "d" || text == "D" { .Some(.Right) }
         else if text == "e" || text == "E" { .Some(.Interact) }
         else if text == "p" || text == "P" { .Some(.Pin) }
-        else if text == "v" || text == "V" { .Some(.Talk) }
         else { .None }
     match k {
         .Some(wk) => .Send(.WalkKey { key: wk, down: true }),
@@ -419,23 +436,13 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
         ui.kit.field(mut v, "command", if s.mode == .Walk { "Ask the agent about what you see, for example: put wallpaper on this wall" } else { "Tell the agent what to change, for example: make the living room 1 m longer" }, s.command, T) { move change => .Type(move change) }
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Ask)
         if s.mode == .Walk {
-            let hold_label = if s.ear == .Listen { "Release to send" } else if s.ear == .Write { "Writing…" } else if s.ear == .Download { "Downloading…" } else { "Hold to talk (V)" }
-            let off = s.busy || s.ear == .Write || s.ear == .Download
-            ui.kit.button(mut v, "holdtalk", hold_label, ui.kit.ButtonStyle { kind: .Secondary, disabled: off }, T, .Nop)
-            v.on_input() { move e => match e.kind {
-                .Down { button: .Left, .. } => if off { .Pass } else { .Send(.HoldTalk(true)) },
-                .Up { button: .Left } => if off { .Pass } else { .Send(.HoldTalk(false)) },
-                .Cancel => .Send(.HoldTalk(false)),
-                _ => .Pass,
-            } }
-        } else {
-            button(mut v, "talk", match s.ear { .Off => "Speak", .Listen => "Done speaking", _ => "Cancel" }, .Secondary, s.busy, .Talk)
+            button(mut v, "dictate", "Dictate / Ask (T)", .Secondary, false, .WalkFocusPrompt)
         }
-        if s.busy { button(mut v, "stop", "Stop", .Secondary, false, .Stop) } else { button(mut v, "go", "Ask", .Primary, s.command.value.is_empty(), .Ask) }
+        if s.busy { button(mut v, "stop", "Stop", .Secondary, false, .Stop) } else { button(mut v, "go", if s.mode == .Walk { "Send" } else { "Ask" }, .Primary, s.command.value.is_empty(), .Ask) }
     }
     v.row("note", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        if s.busy || s.ear != .Off { ui.kit.spinner(mut v, "wait", 14.0, c(0x1f6feb)) }
-        let text = if s.busy { "The agent is working on a copy of the house…" } else if s.ear == .Listen { "Listening. Say what you want to change, in any language, and press Done speaking." } else if s.ear == .Write { "Writing down what you said…" } else if s.review && !s.reply.is_empty() { s.reply.clone() } else { s.note.clone() }
+        if s.busy { ui.kit.spinner(mut v, "wait", 14.0, c(0x1f6feb)) }
+        let text = if s.busy { "The agent is working on a copy of the house…" } else if s.review && !s.reply.is_empty() { s.reply.clone() } else { s.note.clone() }
         v.text_box("say", text, .Fill, .Hug, if s.bad && !s.review { k.red } else { k.soft })
         if !s.update_dismissed {
             if s.update_available is .Some(rel) {
@@ -485,13 +492,14 @@ priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
             v.text_box("pin$i", "#${i + 1} ${surface_label(s.walk_pins[i].hit.tag)} · h = ${bloodbrick.dec(s.walk_pins[i].hit.height_above_floor)} m", .Fill, .Hug, k.ink)
         }
         if s.walk_talk_locked is .Some(q) {
-            v.text_box("locked", "Spoken target: ${surface_label(q.hit.tag)}", .Fill, .Hug, k.soft)
+            v.text_box("locked", "Locked target: ${surface_label(q.hit.tag)}", .Fill, .Hug, k.soft)
         }
     }
     v.row("pinbtns", ui.Box { gap: 6.0 }) { mut v =>
         button(mut v, "pin", "Pin (P)", .Secondary, s.walk_hovered is .None, .WalkKey { key: .Pin, down: true })
         button(mut v, "clearpins", "Clear", .Ghost, s.walk_pins.len() == 0 && s.walk_talk_locked is .None, .Clear)
     }
+    ui.kit.checkbox(mut v, "autosend", "Auto-send paste", if s.walk_paste_send { .Checked } else { .Unchecked }, .WalkPasteSend(!s.walk_paste_send), T)
     v.text("eye", "Eye height", k.strong)
     v.row("eyebtns", ui.Box { gap: 6.0, align: .Center }) { mut v =>
         button(mut v, "eyedown", "−", .Secondary, false, .EyeDown)
@@ -503,7 +511,7 @@ priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
         button(mut v, "interact", "Interact (E)", .Secondary, false, .WalkKey { key: .Interact, down: true })
     }
     let look = if s.mouse_look { "Move the mouse to look around. Esc frees it, and a click on the view takes it again." } else { "Drag on the view to look around." }
-    v.text_box("hints", "$look W/A/S/D move, Shift runs, E opens doors, P pins the target, V (or the button below) holds to talk.", .Fill, .Hug, k.small)
+    v.text_box("hints", "$look W/A/S/D move, Shift runs, E opens doors, P pins the target. T or V locks the target and focuses the command box for Hex dictation or typing.", .Fill, .Hug, k.small)
 }
 
 priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
