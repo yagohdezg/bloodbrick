@@ -297,9 +297,26 @@ test "materials: built-in assembly weights match hand calculations" {
     let win = assembly_weight(t.house, "window")
     assert (win.weight - 0.25).abs() < 0.0001 && (win.thickness - 0.07).abs() < 0.0001 && win.unknown.len() == 0
 
-    // A single material with only density has no thickness: it is reported, not taken as zero.
+    // Alone, a brick has its nominal 14 cm: 15.0 × 0.14 = 2.1 kN/m².
     let brick = assembly_weight(t.house, "brick_14")
-    assert brick.weight.abs() < 0.0001 && brick.unknown.len() == 1 && m_has_text(brick.unknown, "brick_14")
+    assert (brick.weight - 2.1).abs() < 0.0001 && (brick.thickness - 0.14).abs() < 0.0001 && brick.unknown.len() == 0
+    // Without a layer or a nominal thickness, a density is reported, not taken as zero.
+    let stone = assembly_weight(t.house, "stone_cladding")
+    assert stone.weight == 0.0 && stone.unknown.len() == 1 && m_has_text(stone.unknown, "stone_cladding")
+}
+
+test "materials: weight follows the thickness of the layer" {
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"assembly","id":"thick_x","data":{"applies_to":"partition","layers":[{"material":"plasterboard","thickness":0.03}]}},
+      {"op":"set","type":"assembly","id":"bare_y","data":{"applies_to":"partition","layers":[{"material":"xps_100","thickness":0.0},{"material":"stone_cladding","thickness":0.0}]}}
+    ]"##)?
+    // Two boards of 15 mm in one layer of 30 mm: 2 × 0.130 = 0.260 kN/m².
+    let thick = assembly_weight(t.house, "thick_x")
+    assert (thick.weight - 0.26).abs() < 0.0001 && (thick.thickness - 0.03).abs() < 0.0001 && thick.unknown.len() == 0
+    // Without thickness, XPS takes its nominal 0.10 m, 0.0318 kN/m², and stone has none, so it is unknown.
+    let bare = assembly_weight(t.house, "bare_y")
+    assert (bare.weight - 0.0318).abs() < 0.0001 && bare.unknown.len() == 1 && m_has_text(bare.unknown, "stone_cladding")
 }
 
 test "materials: nested assemblies report unknown layers and stop at the depth limit" {
@@ -344,6 +361,11 @@ test "materials: validation refuses bad density and weight" {
     h.materials_catalog.push(MaterialSpec { id: "both_values", density: .Some(15.0), weight: .Some(0.5), weight_source: "test" })
     let bad = validate(h)
     assert m_has_bad(bad, "either density or weight")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "thick_neg", weight: .Some(0.5), nominal_thickness: .Some(-0.1), weight_source: "test" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "nominal_thickness")
 }
 
 test "materials: weight fields round-trip and old files stay unchanged" {
