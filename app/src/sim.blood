@@ -1,0 +1,375 @@
+/// What the Simulate section of the Structure tab holds, and the work it runs away from the window.
+namespace bloodbrick_app
+
+/// Scenarios in the order the choices are shown.
+pub const SIM_KINDS: [str; 6] = ["all", "people", "snow", "storage", "lost", "soil"]
+/// Plain words over the scenarios.
+pub const SIM_LABELS: [str; 6] = ["Everything", "More people", "Heavy snow", "Full storage room", "Lose a piece", "Weaker ground"]
+
+/// The controls and answer of the Simulate section.
+pub struct SimUi {
+    pub kind: str = "all"
+    pub room: str = ""
+    pub soil: f64 = 0.5
+    pub running: bool = false
+    pub result: Option<bloodbrick.Simulation> = .None
+    /// `None` is Before; `Some(i)` is step `i` starting at zero.
+    pub step: Option<u64> = .None
+    pub error: str = ""
+    /// Changes with every result, so stale work is ignored.
+    pub seq: u64 = 0
+    /// Counts changes of what the panel shows.
+    pub ver: u64 = 0
+}
+
+/// A running request, handed from the window to the worker.
+pub struct SimRequest {
+    pub seq: u64,
+    pub rev: u64,
+    pub scenario: bloodbrick.Scenario,
+}
+
+/// What the worker receives.
+pub struct SimJob {
+    pub seq: u64,
+    pub compiled: bloodbrick.Compiled,
+    pub structure: bloodbrick.Structure,
+    pub scenario: bloodbrick.Scenario,
+}
+
+/// What the worker returns.
+pub struct SimDone {
+    pub seq: u64,
+    pub result: Option<bloodbrick.Simulation>,
+    pub error: str,
+}
+
+pub fn sim_choice_index(kind: str) -> u64 {
+    for i in 0..SIM_KINDS.len() { if SIM_KINDS[i] == kind { return i } }
+    0u64
+}
+
+/// The piece chosen in the list, when it is one that can be taken away.
+pub fn sim_lost_piece(s: State) -> Option<bloodbrick.Member> {
+    let .Some(i) = s.piece else { return .None }
+    let ms = s.members()
+    if i >= ms.len() { return .None }
+    let m = ms[i]
+    if m.kind == "beam" || m.kind == "column" || m.kind == "wall" { .Some(m.clone()) } else { .None }
+}
+
+/// The scenario that the controls describe, or why it cannot run.
+pub fn sim_scenario_of(s: State) -> (Option<bloodbrick.Scenario>, str) {
+    let kind = s.sim.kind.clone()
+    if kind != "all" && kind != "people" && kind != "snow" && kind != "storage" && kind != "lost" && kind != "soil" {
+        return (.None, "Choose a scenario first.")
+    }
+    let room = if kind == "storage" { s.sim.room.clone() } else { "" }
+    if kind == "lost" {
+        let .Some(m) = sim_lost_piece(s) else {
+            return (.None, "Choose a beam, column or wall in the pieces list first.")
+        }
+        return (.Some(bloodbrick.Scenario { kind: "lost".clone(), room, without: m.id.clone(), soil: s.sim.soil }), "")
+    }
+    return (.Some(bloodbrick.Scenario { kind, room, without: "", soil: s.sim.soil }), "")
+}
+
+/// Drops the result and makes any work still running stale.
+pub fn State.drop_sim(mut s: State) {
+    s.sim_req = .None
+    s.sim.running = false
+    s.sim.result = .None
+    s.sim.step = .None
+    s.sim.error = ""
+    s.sim.seq += 1
+    s.sim.ver += 1
+}
+
+/// Starts the scenario chosen in the panel. The work itself is done by a worker, or by `sim_run_now`.
+pub fn State.start_sim(mut s: State) {
+    if s.sim.running { return }
+    if s.ws.house.structure is .None {
+        let msg = "Design a structure first."
+        s.sim.error = msg.clone()
+        s.say(msg, true)
+        s.sim.ver += 1
+        return
+    }
+    let (maybe, message) = sim_scenario_of(s)
+    if message != "" {
+        s.sim.error = message.clone()
+        s.say(message, true)
+        s.sim.ver += 1
+        return
+    }
+    let .Some(scenario) = maybe else { return }
+    s.trial = .None
+    s.live = 1.0
+    s.without = ""
+    s.say("", false)
+    s.sim.seq += 1
+    s.sim.running = true
+    s.sim.result = .None
+    s.sim.step = .None
+    s.sim.error = ""
+    s.sim.ver += 1
+    s.sim_req = .Some(SimRequest { seq: s.sim.seq, rev: s.rev, scenario })
+    s.tests += 1
+}
+
+/// Stops waiting for a result and discards it.
+pub fn State.stop_sim(mut s: State) {
+    let was = s.sim.running
+    s.drop_sim()
+    if was { s.say("Simulation stopped.", false) }
+}
+
+/// Runs one job and returns what it produced, catching validation errors.
+pub fn sim_compute(seq: u64, c: bloodbrick.Compiled, structure: bloodbrick.Structure, scenario: bloodbrick.Scenario) -> SimDone {
+    let done: SimDone = try {
+        let sim = bloodbrick.simulate(c, structure, scenario)?
+        SimDone { seq, result: .Some(sim), error: "" }
+    } catch { bloodbrick.Invalid { message } => SimDone { seq, result: .None, error: message } }
+    done
+}
+
+/// Does the pending request at once, for tests and screenshots.
+pub fn State.sim_run_now(mut s: State) {
+    let req = std.mem.replace(mut s.sim_req, .None)
+    let .Some(r) = req else { return }
+    if r.rev != s.rev || !s.sim.running || r.seq != s.sim.seq { return }
+    let structure: Option<bloodbrick.Structure> = match s.ws.house.structure { .Some(x) => .Some(x.clone()), .None => .None }
+    let .Some(st) = structure else {
+        s.sim_done(SimDone { seq: r.seq, result: .None, error: "The house has no structure." })
+        return
+    }
+    let done = sim_compute(r.seq, s.ws.c, st, r.scenario)
+    s.sim_done(done)
+}
+
+/// Takes the answer of a job when it is still the one the window wants.
+pub fn State.sim_done(mut s: State, move done: SimDone) {
+    if !s.sim.running || done.seq != s.sim.seq { return }
+    s.sim.running = false
+    s.sim.ver += 1
+    match move done.result {
+        .Some(sim) => {
+            let n = sim.steps.len()
+            s.sim.step = if n > 0 { .Some(0) } else { .None }
+            s.sim.result = .Some(sim)
+            s.sim.error = ""
+            s.tests += 1
+        },
+        .None => {
+            s.sim.result = .None
+            s.sim.step = .None
+            s.sim.error = done.error.clone()
+            s.say(done.error, true)
+        },
+    }
+}
+
+/// Chooses the step shown: -1 is Before, 0 and up are failures.
+pub fn State.pick_step(mut s: State, step: i64) {
+    let n = match s.sim.result { .Some(sim) => sim.steps.len(), .None => return }
+    if step < 0 {
+        s.sim.step = .None
+        s.sim.ver += 1
+        return
+    }
+    let i = step.to_u64()
+    if i < n {
+        s.sim.step = .Some(i)
+        s.sim.ver += 1
+    }
+}
+
+/// Picture state of the chosen step, if there is one.
+pub fn State.sim_shown(s: State) -> Option<bloodbrick.FrameState> {
+    let .Some(sim) = s.sim.result else { return .None }
+    let .Some(i) = s.sim.step else { return .None }
+    bloodbrick.frame_state(sim, i)
+}
+
+/// Picture code: -1 without a result, 0 for Before, 1 up for step 0 and on.
+pub fn State.sim_code(s: State) -> i64 {
+    if s.sim.result is .None { return -1 }
+    match s.sim.step { .Some(i) => (i + 1).to_i64(), .None => 0 }
+}
+
+/// Number of the result, so a new one redraws even at the same step.
+pub fn State.sim_seq(s: State) -> u64 {
+    if s.sim.result is .None { return 0 }
+    s.sim.seq
+}
+
+/// The line floating over a simulation picture, taken from the frame state.
+pub fn State.sim_label(s: State) -> str {
+    if s.sim_shown() is .Some(state) { return state.label.clone() }
+    if s.sim.result is .Some(_) && s.sim.step is .None { return "Before: the house as built" }
+    ""
+}
+
+/// Applies a section suggestion as one edit, and drops the result with the house change.
+pub fn State.try_suggestion(mut s: State) {
+    let sug: Option<bloodbrick.Suggestion> = match s.sim.result {
+        .Some(sim) => match sim.suggestion { .Some(q) => .Some(q.clone()), .None => .None },
+        .None => .None,
+    }
+    let .Some(q) = sug else { return }
+    if q.new_section.is_empty() || q.pieces.len() == 0 { return }
+    let house = s.ws.house.clone()
+    let now: Option<bloodbrick.Structure> = match house.structure { .Some(x) => .Some(x.clone()), .None => .None }
+    let .Some(st) = now else { return }
+    let next = st.clone()
+    for p in q.pieces {
+        if p.kind == "beam" {
+            for i in 0..next.beams.len() {
+                if next.beams[i].id == p.id && (p.level.is_empty() || next.beams[i].level == p.level) { next.beams[i].section = q.new_section.clone() }
+            }
+        } else if p.kind == "column" {
+            for i in 0..next.columns.len() {
+                if next.columns[i].id == p.id && (p.level.is_empty() || next.columns[i].level == p.level) { next.columns[i].section = q.new_section.clone() }
+            }
+        }
+    }
+    house.structure = .Some(next)
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(sum) {
+        let count = q.pieces.len()
+        let what = if count == 1 { "Changed ${q.pieces[0].id} to ${q.new_section}" } else { "Changed ${count} pieces to ${q.new_section}" }
+        s.changed(sum, what)
+    }
+}
+
+/// The rooms of the house to choose for a full storage room.
+pub struct SimRoom { pub id: str, pub label: str }
+
+pub fn sim_rooms(s: State) -> Vec<SimRoom> {
+    let out: Vec<SimRoom> = []
+    for lv in s.ws.house.levels {
+        let multi = s.ws.house.levels.len() > 1
+        for r in lv.rooms {
+            if r.void { continue }
+            let label = if multi { "${r.id} · ${lv.id}" } else { r.id.clone() }
+            out.push(SimRoom { id: r.id.clone(), label })
+        }
+    }
+    out
+}
+
+/// A piece in plain words, without saying its kind twice.
+pub fn sim_named(kind: str, id: str, level: str) -> str {
+    if kind == "slab" {
+        if level.is_empty() { return "the slab".clone() }
+        return "the slab over $level"
+    }
+    if kind == "ground" { return "the ground".clone() }
+    if id.starts_with(kind) { id.clone() } else { "$kind $id" }
+}
+
+/// The piece a failure names, in plain words.
+pub fn sim_piece_name(f: bloodbrick.Failed) -> str { sim_named(f.kind, f.id, f.level) }
+
+/// Why a check stopped a piece, in plain words.
+pub fn sim_failure_reason(f: bloodbrick.Failed) -> str {
+    match f.check {
+        "bending" => "it bends too much".clone(),
+        "shear" => "the shear is too much".clone(),
+        "compression with buckling" => "it buckles".clone(),
+        "compression with bending" => "it is crushed and bent too much".clone(),
+        "compression" => "it is crushed".clone(),
+        "slenderness" => "it is too slender".clone(),
+        "bearing" => "the ground gives way under it".clone(),
+        "support" => if f.kind == "slab" { "it loses its support".clone() } else { "it loses its support and falls".clone() },
+        "settlement" => "the ground settles too much".clone(),
+        _ => "the limit of ${f.check} is crossed".clone(),
+    }
+}
+
+fn sim_factor_phrase(sim: bloodbrick.Simulation, factor: f64) -> str {
+    let n = bloodbrick.dec(factor)
+    match sim.scenario {
+        "people" => "with $n times the use of the rules".clone(),
+        "snow" => "with $n times the snow of the rules".clone(),
+        "storage" => if sim.room.is_empty() { "with $n times the rules, with the storage room full".clone() } else { "with $n times the rules, with room ${sim.room} full".clone() },
+        "soil" => "with $n times the use and snow of the rules, on weaker ground".clone(),
+        "lost" => if sim.without.is_empty() { "with $n times the rules".clone() } else { "with $n times the rules, after losing ${sim.without}".clone() },
+        _ => "with $n times the use and snow of the rules".clone(),
+    }
+}
+
+fn sim_load_phrase(sim: bloodbrick.Simulation, factor: f64) -> str {
+    let n = bloodbrick.dec(factor)
+    match sim.scenario {
+        "people" => "$n times the use of the rules".clone(),
+        "snow" => "$n times the snow of the rules".clone(),
+        "storage" => if sim.room.is_empty() { "$n times the rules, with the storage room full".clone() } else { "$n times the rules, with room ${sim.room} full".clone() },
+        "soil" => "$n times the use and snow of the rules, on weaker ground".clone(),
+        "lost" => "$n times the rules".clone(),
+        _ => "$n times the use and snow of the rules".clone(),
+    }
+}
+
+/// The short answer in human words, before the timeline.
+pub fn sim_summary(sim: bloodbrick.Simulation) -> str {
+    if sim.steps.len() == 0 {
+        let load = sim_load_phrase(sim, 20.0)
+        if sim.scenario == "lost" && !sim.without.is_empty() {
+            return "With ${sim.without} lost, nothing fails up to $load; the house holds.".clone()
+        }
+        return "Nothing fails up to $load; the house holds.".clone()
+    }
+    let first = sim.steps[0]
+    let f = first.failure
+    "The first to fail is ${sim_piece_name(f)}, ${sim_factor_phrase(sim, first.factor)}: ${sim_failure_reason(f)}.".clone()
+}
+
+/// Area that fell in one step, in square meters.
+pub fn sim_step_area(step: bloodbrick.SimStep) -> f64 {
+    let area = step.failure.area_m2
+    for q in step.dragged { area += q.area_m2 }
+    area
+}
+
+/// What a step dragged along, as a short list.
+pub fn sim_dragged_text(step: bloodbrick.SimStep) -> str {
+    let names: Vec<str> = []
+    for q in step.dragged {
+        if q.kind == "slab" { continue }
+        names.push(sim_piece_name(q))
+    }
+    if names.len() == 0 { return "".clone() }
+    std.text.join(names, ", ")
+}
+
+/// One quiet line for damage that removed nothing.
+pub fn sim_damage_text(d: bloodbrick.Damage) -> str {
+    let unit = if d.unit.is_empty() { "" } else { " ${d.unit}" }
+    let who = sim_named(d.kind, d.id, d.level)
+    if d.kind == "slab" || d.kind == "wall" || d.kind == "beam" || d.kind == "column" || d.kind == "lintel" {
+        return "$who: ${d.check} ${bloodbrick.dec(d.value)} of ${bloodbrick.dec(d.limit)}$unit reaches its limit; nothing is removed".clone()
+    }
+    "$who: ${d.check} ${bloodbrick.dec(d.value)} of ${bloodbrick.dec(d.limit)}$unit".clone()
+}
+
+/// The suggestion card, built from the pieces and section of the suggestion.
+pub fn sim_suggestion_text(sim: bloodbrick.Simulation, sug: bloodbrick.Suggestion) -> str {
+    if sug.fix == "none" { return sug.note.clone() }
+    let from = bloodbrick.dec(sim.first_factor)
+    let to = bloodbrick.dec(sug.new_factor)
+    if !sug.new_section.is_empty() && sug.pieces.len() > 0 {
+        let old = sug.old_section.clone()
+        let first = sug.pieces[0]
+        if sug.pieces.len() == 1 {
+            return "Use ${sug.new_section} instead of $old in ${sim_named(first.kind, first.id, first.level)}: the first failure goes from $from to $to.".clone()
+        }
+        let noun = if first.kind == "column" { "columns" } else if first.kind == "beam" { "beams" } else { "${first.kind}s" }
+        return "Use ${sug.new_section} instead of $old in the ${sug.pieces.len()} $noun: the first failure goes from $from to $to.".clone()
+    }
+    "${sug.fix}. The first failure goes from $from to $to.".clone()
+}
+
+pub fn sim_suggestion_can_try(sug: bloodbrick.Suggestion) -> bool {
+    sug.fix != "none" && !sug.new_section.is_empty() && sug.pieces.len() > 0
+}
