@@ -980,6 +980,17 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
         }
         if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
         if s.mode == .Plan && (s.plan_zoom > 1.01 || s.plan_pan_x.abs() > 0.001 || s.plan_pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
+        if s.mode == .Frame && s.sim_label() != "" {
+            let st = toolpill_st(mut v, BG_CARD, BORDER_STRONG, true)
+            let text = s.sim_label()
+            v.col("sim_over", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(PAD_PANEL), justify: .End, align: .Start }) { mut v =>
+                v.row("sim_pill", ui.Box { style: st, w: .Hug, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                    v.text("sim_label", text, k.ink)
+                    // The style keeps the right side for a button, and here there is none.
+                    v.col("end", ui.Box { w: .Fixed { pt: SP_2 }, h: .Fixed { pt: SP_2 } }) { mut v => }
+                }
+            }
+        }
         if walking && !s.photo.active {
             v.canvas_static("reticle", ui.Size { w, h }) { mut c => reticle(mut c, w, h) }
             hud(mut v, s, k)
@@ -1714,34 +1725,11 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
         pills(mut v, "colour", ["Strength used", "Load carried"], if s.load_colors { 1 } else { 0 }, SIDE_INNER, |i| .ColorLoad(i == 1))
         colour_legend(mut v, s, k)
         if s.flat { level_picker(mut v, s, SIDE_INNER) }
+        simulate_section(mut v, s, k)
         section(mut v, "loads_h", "LOADS", k)
         loads_card(mut v, s, k)
         section(mut v, "weight_h", "WEIGHT OF THE HOUSE", k)
         weight_card(mut v, s, k)
-        section(mut v, "test", "STRESS TEST", k)
-        let tst = card(mut v)
-        v.col("stress", ui.Box { style: tst, gap: SP_8 }) { mut v =>
-            v.row("live", ui.Box { gap: SP_8, align: .Center }) { mut v =>
-                v.text_box("t", "Use and snow × ${bloodbrick.dec(s.live)}", .Fill, .Hug, k.ink)
-                sign_button(mut v, "less", .Minus, "Less", .Secondary, s.live <= 0.0, .Live(-0.25))
-                sign_button(mut v, "more", .Plus, "More", .Secondary, false, .Live(0.25))
-            }
-            if s.trial is .Some(t) {
-                if !t.without.is_empty() { v.text_box("gone", "Without ${t.without}, with the reduced loads of an accident. The footings take the full loads.", .Fill, .Hug, k.soft) }
-                v.text_box("said", t.said, .Fill, .Hug, if t.failing.len() > 0 { k.red } else { k.ink })
-                for i in 0..t.failing.len() { if i < 6 { v.text_box("f$i", "· ${t.failing[i]}", .Fill, .Hug, k.small) } }
-                let high: f64 = 0.0
-                let deep: f64 = 0.0
-                for f in t.footings.items {
-                    high = high.max(if f.allowed > 0.0 { f.pressure / f.allowed } else if f.pressure > 0.0 { 99.0 } else { 0.0 })
-                    deep = deep.max(f.settles)
-                }
-                let feet = if t.footings.ok { "The footings hold: pressure up to ${(high * 100.0).round().to_u64()}% of what the ground takes, settlement up to ${bloodbrick.dec(deep)} mm." } else { "The footings fail: pressure up to ${(high * 100.0).round().to_u64()}% of what the ground takes, settlement up to ${bloodbrick.dec(deep)} mm." }
-                v.text_box("feet_stress", feet, .Fill, .Hug, if t.footings.ok { k.small } else { k.red })
-                for i in 0..t.assumed.len() { v.text_box("tassumed_$i", t.assumed[i], .Fill, .Hug, k.small) }
-                button(mut v, "end", "Back to normal", .Secondary, false, .EndTest)
-            }
-        }
         section(mut v, "pieces_h", "PIECES", k)
         let v0 = s.members()
         for i in 0..v0.len() { piece(mut v, s, k, i, v0[i]) }
@@ -1768,6 +1756,172 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
             for t in r.not_checked { v.label_styled(t, k.small) }
         }
     }
+}
+
+priv fn sim_row_st(mut v: ui.View<Msg>, open: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: row_pad()
+        radius: R_CARD
+        bg: .Some(if open { c(ACCENT_SOFT) } else { c(BG_CARD) })
+        hover_bg: .Some(if open { c(ACCENT_SOFT_HOVER) } else { c(HOVER) })
+        border_w: LINE
+        border: .Some(if open { c(ACCENT_EDGE) } else { c(BORDER) })
+    })
+}
+
+priv fn sim_controls(mut v: ui.View<Msg>, s: State, k: Look) {
+    let st = card(mut v)
+    v.col("sim_controls", ui.Box { style: st, gap: SP_8 }) { mut v =>
+        let at = sim_choice_index(s.sim.kind)
+        let r0: u64 = if at == 0u64 { 0u64 } else if at == 1u64 { 1u64 } else { 2u64 }
+        pills_h(mut v, "sim_row0", ["Everything", "More people"], r0, CARD_INNER, H_CONTROL_SM, |i| .SimKind(i))
+        let r1: u64 = if at == 2u64 { 0u64 } else if at == 3u64 { 1u64 } else { 2u64 }
+        pills_h(mut v, "sim_row1", ["Heavy snow", "Full storage room"], r1, CARD_INNER, H_CONTROL_SM, |i| .SimKind(i + 2u64))
+        let r2: u64 = if at == 4u64 { 0u64 } else if at == 5u64 { 1u64 } else { 2u64 }
+        pills_h(mut v, "sim_row2", ["Lose a piece", "Weaker ground"], r2, CARD_INNER, H_CONTROL_SM, |i| .SimKind(i + 4u64))
+        if s.sim.kind == "storage" {
+            let labels: Vec<str> = ["Largest room on the frame"]
+            let values: Vec<str> = [""]
+            for q in sim_rooms(s) { labels.push(q.label.clone()); values.push(q.id.clone()) }
+            let selected: Option<u64> = if s.sim.room.is_empty() { .Some(0u64) } else {
+                let found: Option<u64> = .None
+                for i in 0..values.len() { if values[i] == s.sim.room { found = .Some(i) } }
+                found
+            }
+            let vals = values.clone()
+            let menu_key = "sim_room".clone()
+            v.col("sim_room_box", ui.Box { gap: SP_4 }) { mut v =>
+                v.text("sim_room_lbl", "Room", k.small)
+                ui.kit.select(mut v, "sim_room_sel", "Room", labels, selected, s.menu == "sim_room", T, .Menu(menu_key.clone())) { i => .SimRoom(vals[i].clone()) }
+            }
+        }
+        if s.sim.kind == "lost" {
+            if sim_lost_piece(s) is .Some(m) {
+                v.text_box("sim_lost", "Lose ${m.kind} ${m.id} in ${m.level}", .Fill, .Hug, k.soft)
+            } else {
+                v.text_box("sim_lost", "Choose a beam, column or wall in the pieces list first.", .Fill, .Hug, k.small)
+            }
+        }
+        if s.sim.kind == "soil" {
+            v.row("sim_soil_top", ui.Box { gap: SP_8, align: .Center, w: .Fill, h: .Hug }) { mut v =>
+                v.text_box("sim_soil_lbl", "Ground strength left", .Fill, .Hug, k.small)
+                v.text("sim_soil_pct", "${(s.sim.soil * 100.0).round().to_u64()}%", k.num)
+            }
+            slider(mut v, "sim_soil", "Ground strength left", s.sim.soil.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: CARD_INNER }, |x| .SimSoil(x.to_f64()))
+        }
+        if !s.sim.error.is_empty() { v.text_box("sim_error", s.sim.error.clone(), .Fill, .Hug, k.red) }
+        if s.sim.running {
+            v.row("sim_working", ui.Box { gap: SP_8, align: .Center, w: .Fill, h: .Hug }) { mut v =>
+                chip(mut v, "sim_work", "WORKING", ACCENT_SOFT, ACCENT)
+                v.space()
+                small_button(mut v, "sim_stop", "Stop", .Secondary, false, .SimStop)
+            }
+            v.text_box("sim_work_note", "Working out what fails first. You can leave this tab; the window keeps responding.", .Fill, .Hug, k.small)
+        } else {
+            wide_button(mut v, "sim_run", "Load it until it fails", .Primary, false, .Simulate)
+        }
+    }
+}
+
+priv fn sim_result_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    let .Some(sim) = s.sim.result else { return }
+    let sum_st = card(mut v)
+    v.col("sim_answer", ui.Box { style: sum_st, gap: SP_8 }) { mut v =>
+        v.text_box("sim_summary", sim_summary(sim), .Fill, .Hug, k.ink)
+        if sim.steps.len() > 0 {
+            let local = if sim.local { "the damage stays local" } else { "the damage spreads" }
+            v.text_box("sim_area", "Floor and roof area lost: ${bloodbrick.dec(sim.floor_area_lost)} of ${bloodbrick.dec(sim.floor_area_total)} m²; $local.", .Fill, .Hug, k.small)
+        }
+    }
+    let steps = sim.steps
+    let pos: i64 = match s.sim.step { .Some(i) => i.to_i64(), .None => -1i64 }
+    v.col("sim_timeline", ui.Box { gap: SP_4 }) { mut v =>
+        let bst = sim_row_st(mut v, pos < 0)
+        v.col("sim_before", ui.Box { style: bst, gap: SP_4 }) { mut v =>
+            v.on_click(.SimStep(-1))
+            v.text_box("t", "Before: the house as built", .Fill, .Hug, if pos < 0 { k.strong } else { k.ink })
+        }
+        for i in 0..steps.len() {
+            let step = steps[i]
+            let f = step.failure
+            let reason = sim_failure_reason(f)
+            let what = if f.kind == "slab" { "${sim_piece_name(f)} falls: $reason" } else { "${sim_piece_name(f)} fails: $reason" }
+            let selected = pos == i.to_i64()
+            let row_st = sim_row_st(mut v, selected)
+            v.col("sim_step_$i", ui.Box { style: row_st, gap: SP_4 }) { mut v =>
+                v.on_click(.SimStep(i.to_i64()))
+                v.row("top", ui.Box { gap: SP_8, align: .Center, w: .Fill, h: .Hug }) { mut v =>
+                    v.text("factor", "${bloodbrick.dec(step.factor)}×", k.num)
+                    v.text_box("what", what, .Fill, .Hug, if selected { k.strong } else { k.ink })
+                }
+                let dragged = sim_dragged_text(step)
+                if !dragged.is_empty() { v.text_box("dragged", "Dragged: $dragged", .Fill, .Hug, k.small) }
+                let area = sim_step_area(step)
+                if area > 0.0001 { v.text_box("area", "${bloodbrick.dec(area)} m² fell", .Fill, .Hug, k.small) }
+                for j in 0..step.damage.len() { v.text_box("damage_$j", sim_damage_text(step.damage[j]), .Fill, .Hug, k.faint) }
+            }
+        }
+    }
+    let count = steps.len().to_i64()
+    v.row("sim_nav", ui.Box { gap: SP_8, align: .Center, w: .Fill, h: .Hug }) { mut v =>
+        small_button(mut v, "sim_prev", "Previous", .Secondary, pos <= -1, .SimStep(pos - 1))
+        v.space()
+        let where = if pos < 0 { "Before".clone() } else { "Step ${pos + 1} of ${steps.len()}" }
+        v.text("sim_count", where, k.small)
+        v.space()
+        small_button(mut v, "sim_next", "Next", .Secondary, pos + 1 >= count, .SimStep(pos + 1))
+    }
+    if sim.suggestion is .Some(sug) {
+        let sst = card(mut v)
+        v.col("sim_suggestion", ui.Box { style: sst, gap: SP_8 }) { mut v =>
+            v.text("cap", "SUGGESTION", k.eyebrow)
+            v.text_box("txt", sim_suggestion_text(sim, sug), .Fill, .Hug, k.ink)
+            if sim_suggestion_can_try(sug) { button(mut v, "sim_try", "Try it", .Secondary, false, .SimTry) }
+            if sug.fix != "none" && !sug.note.is_empty() { v.text_box("note", sug.note, .Fill, .Hug, k.small) }
+        }
+    }
+    let qst = soft(mut v)
+    v.col("sim_quiet", ui.Box { style: qst, gap: SP_4 }) { mut v =>
+        v.text_box("sim_method", sim.method, .Fill, .Hug, k.faint)
+        if sim.dynamic_factor > 1.0 && !sim.dynamic_source.is_empty() {
+            v.text_box("sim_dynamic", "Dynamic factor ${bloodbrick.dec(sim.dynamic_factor)} for the lost piece: ${sim.dynamic_source}", .Fill, .Hug, k.faint)
+        }
+        for i in 0..sim.assumed.len() { v.text_box("sim_assumed_$i", sim.assumed[i], .Fill, .Hug, k.faint) }
+    }
+}
+
+priv fn sim_manual(mut v: ui.View<Msg>, s: State, k: Look) {
+    let tst = card(mut v)
+    v.col("stress", ui.Box { style: tst, gap: SP_8 }) { mut v =>
+        v.text("cap", "BY HAND", k.eyebrow)
+        v.row("live", ui.Box { gap: SP_8, align: .Center }) { mut v =>
+            v.text_box("t", "Use and snow × ${bloodbrick.dec(s.live)}", .Fill, .Hug, k.ink)
+            sign_button(mut v, "less", .Minus, "Less", .Secondary, s.live <= 0.0, .Live(-0.25))
+            sign_button(mut v, "more", .Plus, "More", .Secondary, false, .Live(0.25))
+        }
+        if s.trial is .Some(t) {
+            if !t.without.is_empty() { v.text_box("gone", "Without ${t.without}, with the reduced loads of an accident. The footings take the full loads.", .Fill, .Hug, k.soft) }
+            v.text_box("said", t.said, .Fill, .Hug, if t.failing.len() > 0 { k.red } else { k.ink })
+            for i in 0..t.failing.len() { if i < 6 { v.text_box("f$i", "· ${t.failing[i]}", .Fill, .Hug, k.small) } }
+            let high: f64 = 0.0
+            let deep: f64 = 0.0
+            for f in t.footings.items {
+                high = high.max(if f.allowed > 0.0 { f.pressure / f.allowed } else if f.pressure > 0.0 { 99.0 } else { 0.0 })
+                deep = deep.max(f.settles)
+            }
+            let feet = if t.footings.ok { "The footings hold: pressure up to ${(high * 100.0).round().to_u64()}% of what the ground takes, settlement up to ${bloodbrick.dec(deep)} mm." } else { "The footings fail: pressure up to ${(high * 100.0).round().to_u64()}% of what the ground takes, settlement up to ${bloodbrick.dec(deep)} mm." }
+            v.text_box("feet_stress", feet, .Fill, .Hug, if t.footings.ok { k.small } else { k.red })
+            for i in 0..t.assumed.len() { v.text_box("tassumed_$i", t.assumed[i], .Fill, .Hug, k.small) }
+            button(mut v, "end", "Back to normal", .Secondary, false, .EndTest)
+        }
+    }
+}
+
+priv fn simulate_section(mut v: ui.View<Msg>, s: State, k: Look) {
+    section(mut v, "simulate", "SIMULATE", k)
+    sim_controls(mut v, s, k)
+    if s.sim.result is .Some(_) { sim_result_card(mut v, s, k) }
+    sim_manual(mut v, s, k)
 }
 
 priv fn loads_card(mut v: ui.View<Msg>, s: State, k: Look) {

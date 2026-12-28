@@ -3,4 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export BLOOD_CC=clang
-scripts/blood test 2>&1 | grep -vE 'advice|\(depth|^query' | cut -c1-600
+quiet() { grep -vE 'advice|\(depth|^query' | cut -c1-600; }
+scripts/blood test --skip-tag alone 2>&1 | quiet
+# Those that measure time, with nothing beside them.
+scripts/blood test --tag alone 2>&1 | quiet

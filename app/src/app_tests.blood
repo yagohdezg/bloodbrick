@@ -257,6 +257,166 @@ test "structure breakdown follows the selected piece and color choice" {
     }
 }
 
+test "simulate: a scenario runs as a job, shows its steps and labels the bending factor" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        send(mut s, .Propose(0))
+        send(mut s, .Show(.Frame))
+        send(mut s, .SimKind(0))
+        send(mut s, .Simulate)
+        assert s.sim.running && s.sim_req is .Some(_) && s.sim.result is .None
+        // Leaving the Structure tab while it works does not block it.
+        send(mut s, .Show(.Plan))
+        assert s.sim.running
+        send(mut s, .Show(.Frame))
+        s.sim_run_now()
+        assert !s.sim.running && s.sim.result is .Some(_) && s.sim_req is .None
+        let sim: bloodbrick.Simulation = match s.sim.result { .Some(x) => x.clone(), .None => { assert false; return } }
+        assert sim.steps.len() >= 2 && s.sim.step == .Some(0u64)
+        let text = sim_summary(sim)
+        assert text.starts_with("The first to fail is") && text.contains("times the use and snow of the rules") && text.contains("bending breaks it")
+        let step = sim.steps[0]
+        assert sim_step_area(step) >= 0.0 && sim_failure_reason(step.failure) == "bending breaks it"
+        // The floating label is the one of the frame state of the chosen step.
+        let .Some(frame) = s.sim_shown() else { assert false; return }
+        assert s.sim_label() == "${frame.label}. Red has fallen" && frame.label.contains("Bending drawn") && frame.label.contains("times larger")
+        // Moving between steps changes the scene key and makes a new shot.
+        s.area = Spot { x: 420.0, y: 300.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        let k0 = scene_key(s)
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        let shot0 = p.shot
+        assert shot0 is .Some(_)
+        send(mut s, .SimStep(1))
+        assert s.sim.step == .Some(1u64)
+        let k1 = scene_key(s)
+        assert k0 != k1
+        assert p.update(mut s, mut sh, 1.0)
+        let shot1 = p.shot
+        assert shot0 != shot1
+        assert !p.update(mut s, mut sh, 1.0)
+        // Before shows the house whole with its own label.
+        send(mut s, .SimStep(-1))
+        assert s.sim.step is .None && s.sim_label() == "Before: the house as built"
+        assert scene_key(s) != k1 && p.update(mut s, mut sh, 1.0)
+    }
+}
+
+test "simulate: changing the house, undo or loading drops the result and ignores late work" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .Propose(0))
+        send(mut s, .Show(.Frame))
+        send(mut s, .Simulate)
+        s.sim_run_now()
+        let old_sim: bloodbrick.Simulation = match s.sim.result { .Some(x) => x.clone(), .None => { assert false; return } }
+        let old_seq = s.sim.seq
+        // A different design clears it.
+        send(mut s, .Propose(0))
+        assert s.sim.result is .None && !s.sim.running && s.sim_req is .None
+        // Late work for the older design is ignored.
+        s.sim_done(SimDone { seq: old_seq, result: .Some(old_sim.clone()), error: "" })
+        assert s.sim.result is .None && !s.sim.running
+        // Undo clears it too.
+        send(mut s, .Simulate)
+        s.sim_run_now()
+        assert s.sim.result is .Some(_)
+        send(mut s, .Undo)
+        assert s.sim.result is .None && !s.sim.running && s.sim_req is .None
+        // Loading another house clears it, including one still pending.
+        send(mut s, .Simulate)
+        assert s.sim.running && s.sim_req is .Some(_)
+        let house = s.ws.house.clone()
+        s.enter(bloodbrick.Workspace.open(house)?, "")
+        assert s.sim.result is .None && !s.sim.running && s.sim_req is .None
+    }
+}
+
+test "simulate: trying a section suggestion is one undo step and raises the first failure" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .Propose(0))
+        send(mut s, .Show(.Frame))
+        send(mut s, .Simulate)
+        s.sim_run_now()
+        let sim0: bloodbrick.Simulation = match s.sim.result { .Some(x) => x.clone(), .None => { assert false; return } }
+        let sug: bloodbrick.Suggestion = match sim0.suggestion { .Some(x) => x.clone(), .None => { assert false; return } }
+        assert sug.pieces.len() > 0 && !sug.new_section.is_empty() && sim_suggestion_can_try(sug)
+        let text = sim_suggestion_text(sim0, sug)
+        assert text.starts_with("Use ${sug.new_section} instead of") && text.contains("the first failure goes from")
+        let piece = sug.pieces[0]
+        let old = sug.old_section.clone()
+        let new = sug.new_section.clone()
+        let old_first = sim0.first_factor
+        let found = false
+        if s.ws.house.structure is .Some(st) {
+            for b in st.beams { if b.id == piece.id && b.level == piece.level { assert b.section == old; found = true } }
+        }
+        assert found
+        send(mut s, .SimTry)
+        assert s.sim.result is .None && s.sim.step is .None
+        let changed = false
+        if s.ws.house.structure is .Some(st) {
+            for b in st.beams { if b.id == piece.id && b.level == piece.level { assert b.section == new; changed = true } }
+        }
+        assert changed && s.ws.can_undo()
+        // With the change in place, running again shows the first failure happens later.
+        send(mut s, .Simulate)
+        s.sim_run_now()
+        let sim1: bloodbrick.Simulation = match s.sim.result { .Some(x) => x.clone(), .None => { assert false; return } }
+        assert sim1.first_factor > old_first + 0.01
+        // One undo brings the section back and drops the result.
+        send(mut s, .Undo)
+        assert s.sim.result is .None
+        let back = false
+        if s.ws.house.structure is .Some(st) {
+            for b in st.beams { if b.id == piece.id && b.level == piece.level { assert b.section == old; back = true } }
+        }
+        assert back
+    }
+}
+
+test "simulate: losing a piece without one chosen does nothing but says to choose one" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .Propose(0))
+        assert s.piece is .None
+        let rev = s.rev
+        send(mut s, .SimKind(4))
+        send(mut s, .Simulate)
+        assert !s.sim.running && s.sim_req is .None && s.sim.result is .None && s.sim.step is .None
+        assert s.rev == rev && s.bad && s.note.contains("Choose a beam, column or wall") && s.sim.error.contains("Choose a beam, column or wall")
+        // With a piece chosen, it runs.
+        let ms = s.members()
+        let at: Option<u64> = .None
+        for i in 0..ms.len() { if ms[i].kind == "beam" && at is .None { at = .Some(i) } }
+        let .Some(i) = at else { assert false; return }
+        send(mut s, .Piece(i))
+        send(mut s, .Simulate)
+        assert s.sim.running && s.sim_req is .Some(_) && !s.bad
+        s.sim_run_now()
+        if s.sim.result is .Some(sim) { assert sim.scenario == "lost" && sim.without == ms[i].id } else { assert false }
+    }
+}
+
+test "plan: the plan can still be dragged without starting a simulation" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .Show(.Plan))
+        let rev = s.rev
+        let f = s.fit()
+        let q = f.point(-1.0, -3.0)
+        send(mut s, .Press { x: q.0.to_f32(), y: q.1.to_f32() })
+        assert s.plan_panning && s.grab == .Pan
+        send(mut s, .Drag { x: (q.0 + 64.0).to_f32(), y: (q.1 + 36.0).to_f32() })
+        send(mut s, .Release)
+        assert !s.plan_panning && (s.plan_pan_x.abs() + s.plan_pan_y.abs()) > 0.001
+        assert s.rev == rev && !s.sim.running && s.sim_req is .None && s.sim.result is .None && s.sim.step is .None
+    }
+}
+
 test "loads change between materials and flat numbers with a preview and undo" {
     provide { std.sys.MemFs } {
         let s = open()?
@@ -1905,5 +2065,36 @@ test "materials: a bearing wall counts as a use, and gets the replacement" {
         assert st.walls[0].material == "brick_14" && !catalog_has(s.ws.house, id)
         send(mut s, .Undo)
         assert m_house(s) == before
+    }
+}
+
+test "simulate: the worker answers through its thread, and a stopped run is not taken" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = open()?
+        send(mut s, .Propose(0))
+        let jobs = std.sync.Channel.new<SimJob>(8)
+        let results = std.sync.Channel.new<SimDone>(8)
+        scope {
+            let task = fork { sim_worker(jobs, results) }
+            send(mut s, .Simulate)
+            sim_tick(mut s, jobs, results)
+            assert s.sim.running
+            // Stopped and started again: only the second answer counts.
+            send(mut s, .SimStop)
+            assert !s.sim.running
+            send(mut s, .Simulate)
+            let wanted = s.sim.seq
+            for _ in 0..4000 {
+                sim_tick(mut s, jobs, results)
+                if !s.sim.running { break }
+                std.tasks.sleep(std.time.millis(5)) catch { _ => () }
+            }
+            assert !s.sim.running && s.sim.seq == wanted && s.sim.result is .Some(_)
+            std.sync.Channel.close(jobs)
+            task.join_ok()
+        }
+        std.sync.Channel.close(results)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move results)
     }
 }

@@ -3,7 +3,7 @@ namespace bloodbrick_app
 
 /// Command line options: a file to open, and for tests and screenshots which view and selection to start with.
 /// `--houses closed` hides the list on the left, and `--sun 355,16.5` lights the 3D with the sun of that day of the year and hour.
-struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", colour: str = "", headless: bool = false }
+struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", colour: str = "", simulate: str = "", sim_room: str = "", sim_soil: f64 = 0.5, sim_step: i64 = 0, headless: bool = false }
 
 priv fn options(a: [str]) -> Options {
     let o = Options {}
@@ -28,6 +28,18 @@ priv fn options(a: [str]) -> Options {
             "--size" => { o.size = next; i += 1 }
             "--select" => { o.pick = next; i += 1 }
             "--ask" => { o.ask = next; i += 1 }
+            "--simulate" => { o.simulate = next; i += 1 }
+            "--step" => {
+                let v: Option<i64> = if next == "before" { .Some(-1i64) } else { try std.num.parse_i64(next) }
+                if v is .Some(x) { o.sim_step = x }
+                i += 1
+            }
+            "--sim-room" => { o.sim_room = next; i += 1 }
+            "--sim-soil" => {
+                let v: Option<f64> = try std.num.parse_f64(next)
+                if v is .Some(x) { o.sim_soil = x }
+                i += 1
+            }
             // Read by the window library.
             "--headless-render" => { o.headless = true; i += 1 }
             "--frames" => i += 1
@@ -165,6 +177,22 @@ priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.
                 }
                 break
             }
+        }
+    }
+    if !o.simulate.is_empty() {
+        s.sim.kind = o.simulate.clone()
+        if !o.sim_room.is_empty() { s.sim.room = o.sim_room.clone() }
+        s.sim.soil = o.sim_soil.clamp(0.0, 1.0)
+        s.start_sim()
+        s.sim_run_now()
+        let n: u64 = match s.sim.result { .Some(sim) => sim.steps.len(), .None => 0u64 }
+        if n > 0u64 {
+            if o.sim_step < 0 { s.sim.step = .None }
+            else {
+                let i = o.sim_step.to_u64()
+                s.sim.step = .Some(if i < n { i } else { 0u64 })
+            }
+            s.sim.ver += 1
         }
     }
     if s.mode == .Walk { s.enter_walk() }
@@ -441,6 +469,39 @@ priv fn swatch_worker(jobs: std.sync.Channel<SwatchJob>, results: std.sync.Chann
     }
 }
 
+/// Runs simulations one at a time, away from the window.
+priv fn sim_worker(jobs: std.sync.Channel<SimJob>, results: std.sync.Channel<SimDone>) needs { std.tasks.Tasks } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let done = sim_compute(job.seq, job.compiled, job.structure, job.scenario)
+        let _ = results.send(done)
+    }
+}
+
+/// Passes a pending request to the worker and takes in any finished result.
+priv fn sim_tick(mut s: State, jobs: std.sync.Channel<SimJob>, results: std.sync.Channel<SimDone>) {
+    let req = std.mem.replace(mut s.sim_req, .None)
+    if req is .Some(r) {
+        if r.rev == s.rev && s.sim.running && r.seq == s.sim.seq {
+            let structure: Option<bloodbrick.Structure> = match s.ws.house.structure { .Some(x) => .Some(x.clone()), .None => .None }
+            match structure {
+                .Some(st) => {
+                    let job = SimJob { seq: r.seq, compiled: s.ws.c.clone(), structure: st, scenario: r.scenario.clone() }
+                    // Many runs stopped in a row can fill the queue.
+                    if jobs.try_send(job) is .Err(_) { s.sim_done(SimDone { seq: r.seq, result: .None, error: "The stopped simulations are still finishing. Try again in a moment." }) }
+                },
+                .None => s.sim_done(SimDone { seq: r.seq, result: .None, error: "The house has no structure." }),
+            }
+        }
+    }
+    loop {
+        match results.try_recv() {
+            .Ok(done) => s.sim_done(done),
+            .Err(_) => break,
+        }
+    }
+}
+
 /// Gives the state the size of the window, and draws the interface again if it is another.
 /// By itself the window library only moves what it had, which was made for the old size.
 pub fn fit_window(mut s: State, mut w: ui.Scene<Msg>) {
@@ -497,11 +558,14 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
     let swatch_results = std.sync.Channel.new<SwatchDone>(64)
     let swatch_pending: Vec<SwatchPending> = []
     let swatch_seq = 0u64
+    let sim_jobs = std.sync.Channel.new<SimJob>(8)
+    let sim_results = std.sync.Channel.new<SimDone>(8)
     scope {
     let swatch_task = fork { swatch_worker(swatch_jobs, swatch_results) }
+    let sim_task = fork { sim_worker(sim_jobs, sim_results) }
     let last_ns = std.perf.now_ns()
     loop {
-        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.focus_command, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.walk_paste_send, app.s.claude_connected, app.s.disk_changed, app.s.claude_login_needed)
+        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.focus_command, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.walk_paste_send, app.s.claude_connected, app.s.disk_changed, app.s.claude_login_needed, app.s.sim.ver)
         let now = std.perf.now_ns()
         let dt = (now - last_ns).to_f64() / 1_000_000_000.0
         last_ns = now
@@ -512,6 +576,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         if app.s.mode == .Walk && !app.s.photo.active { app.s.walk_tick(dt, now) }
         work(mut app.s, mut agent, mut updater, mut p)
         collect(mut app.s, mut agent)
+        sim_tick(mut app.s, sim_jobs, sim_results)
         if update_tick(mut app.s, mut updater) { break }
         let watched = false
         if live && !app.s.busy { watched = watch_tick(mut app.s, now) }
@@ -529,7 +594,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         app.plan = p.plan_rendered
         let id = app.id
         let plan = app.plan
-        if watched || painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send || before.9 != app.s.claude_connected || before.10 != app.s.disk_changed || before.11 != app.s.claude_login_needed { w.invalidate() }
+        if watched || painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send || before.9 != app.s.claude_connected || before.10 != app.s.disk_changed || before.11 != app.s.claude_login_needed || before.12 != app.s.sim.ver { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw_with_plan(q, id, plan, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
         // Take the swatches the worker has finished and ask it for the ones now on the screen.
@@ -563,7 +628,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         turns += 1
         if !o.shot.is_empty() {
             // For screenshots: no input, and once the agent is done the frame goes to a file.
-            if turns < 4 || app.s.busy || swatched { continue }
+            if turns < 4 || app.s.busy || app.s.sim.running || swatched { continue }
             if swatches_pending(app.s) {
                 std.tasks.sleep(std.time.millis(1)) catch { _ => () }
                 continue
@@ -573,7 +638,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
             break
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
-        let active = app.s.busy || app.s.photo.running || w.wants_frame()
+        let active = app.s.busy || app.s.photo.running || app.s.sim.running || w.wants_frame()
         let wait: u64 = if drawn == .Unseen { 100 } else if drawn == .Shown {
             // Showing it has already waited for the screen.
             0
@@ -609,9 +674,14 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
     std.sync.Channel.close(swatch_jobs)
     swatch_task.join_ok()
     std.sync.Channel.close(swatch_results)
+    std.sync.Channel.close(sim_jobs)
+    sim_task.join_ok()
+    std.sync.Channel.close(sim_results)
     }
     std.sync.Channel.release(move swatch_jobs)
     std.sync.Channel.release(move swatch_results)
+    std.sync.Channel.release(move sim_jobs)
+    std.sync.Channel.release(move sim_results)
     let _ = MouseFfi.set_capture(0, 0.0, 0.0)
     GpuFfi.close()
     if live { let _ = rescue(app.s) }
