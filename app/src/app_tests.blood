@@ -1092,3 +1092,51 @@ test "mcp arguments take flags in any position" {
     assert parse_mcp_args(["mcp", "/houses", "--nope"]).is_none()
     assert parse_mcp_args(["mcp", "/one", "/two"]).is_none()
 }
+
+test "photo mode renders progressively, can be stopped and gives a PNG" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Exterior
+        s.area = Spot { x: 120.0, y: 80.0 }
+        s.photo.quality = .Draft
+        send(mut s, .Photo)
+        assert s.photo.active && s.photo.running
+        let sh = ui.Window.headless(.Dark)
+        let p = Picture {}
+        let steps = 0u64
+        while s.photo.samples < s.photo.target && steps < 300u64 {
+            let _ = p.update(mut s, mut sh, 2.0)
+            steps += 1u64
+        }
+        assert s.photo.samples > 0u64 && s.photo.samples >= s.photo.target
+        assert Picture.photo_png(p) is .Some(_)
+        send(mut s, .PhotoRun(false))
+        assert s.photo.active && !s.photo.running
+        send(mut s, .PhotoQuality(1))
+        assert s.photo.quality == .Good && s.photo.samples == 0u64 && s.photo.running
+        send(mut s, .PhotoClose)
+        assert !s.photo.active && !s.photo.running
+    }
+}
+
+test "photo mode works from Walk" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let s = open()?
+        s.area = Spot { x: 120.0, y: 80.0 }
+        s.photo.quality = .Draft
+        send(mut s, .Show(.Walk))
+        assert s.mode == .Walk
+        send(mut s, .Photo)
+        assert s.photo.active && s.photo.running
+        let sh = ui.Window.headless(.Dark)
+        let p = Picture {}
+        let steps = 0u64
+        while s.photo.samples == 0u64 && steps < 200u64 {
+            let _ = p.update(mut s, mut sh, 2.0)
+            steps += 1u64
+        }
+        assert s.photo.samples > 0u64 && Picture.photo_png(p) is .Some(_)
+        send(mut s, .PhotoClose)
+        assert s.mode == .Walk && !s.photo.active
+    }
+}

@@ -1,0 +1,1224 @@
+/// Photo mode: a progressive path tracer on the processor, over the same triangles as the live view.
+namespace bloodbrick
+
+@derive(Copy, Eq)
+pub enum Quality { Draft, Good, Best }
+
+pub fn Quality.samples(q: Quality) -> u64 {
+    match q { .Draft => 16u64, .Good => 64u64, .Best => 256u64 }
+}
+
+pub fn Quality.bounces(q: Quality) -> u64 {
+    match q { .Draft => 4u64, .Good => 6u64, .Best => 8u64 }
+}
+
+pub fn parse_quality(s: str) -> Option<Quality> {
+    match s {
+        "draft" => .Some(.Draft),
+        "good" => .Some(.Good),
+        "best" => .Some(.Best),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct PhotoSettings {
+    pub quality: Quality = .Good
+    pub seed: u64 = 1u64
+    /// Multiplies the exposure that suits the picture: 1 leaves it as it is, 2 is one stop brighter.
+    pub exposure: f64 = 1.0
+    pub filter: bool = true
+}
+
+/// A camera looking down its axes, with the tangent of half the vertical field of view.
+@derive(Copy)
+pub struct PhotoCamera {
+    pub eye: V3
+    pub right: V3
+    pub up: V3
+    pub forward: V3
+    pub tan_half_y: f64
+}
+
+pub fn photo_camera(cam: Camera) -> PhotoCamera {
+    let f = cam.target.minus(cam.eye).unit()
+    let side = f.cross(v3(0.0, 0.0, 1.0))
+    let r = if side.dot(side) < 0.000000001 { v3(1.0, 0.0, 0.0) } else { side.unit() }
+    let u = r.cross(f)
+    PhotoCamera { eye: cam.eye, right: r, up: u, forward: f, tan_half_y: (cam.field * std.f64.PI / 360.0).tan() }
+}
+
+pub fn walk_photo_camera(cam: WalkCamera) -> PhotoCamera {
+    let f = cam.forward()
+    let r = cam.right()
+    let u = r.cross(f)
+    PhotoCamera { eye: cam.eye, right: r, up: u, forward: f, tan_half_y: (cam.fov_deg * std.f64.PI / 360.0).tan() }
+}
+
+@derive(Copy)
+pub struct PhotoLight {
+    pub pos: V3
+    pub color: V3
+}
+
+/// The sun, sky and lamps that light a photo.
+pub struct PhotoEnv {
+    pub sun_dir: V3
+    /// Direct sun irradiance on a surface normal to the sun, in linear W/m².
+    pub sun: V3
+    pub sky_zenith: V3
+    pub sky_horizon: V3
+    pub sky_ground: V3
+    pub lights: Vec<PhotoLight>
+}
+
+/// A uniform white environment with no lamps: for furnace tests.
+pub fn uniform_env(radiance: V3) -> PhotoEnv {
+    PhotoEnv {
+        sun_dir: v3(0.0, 0.0, 1.0), sun: v3(0.0, 0.0, 0.0),
+        sky_zenith: radiance, sky_horizon: radiance, sky_ground: radiance, lights: [],
+    }
+}
+
+/// Clear-sky sun and sky for the house location, day and hour, with the house lamps on at night.
+pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
+    let loc = house_location(c.house)
+    let pos = sun_position(loc, day, hour)
+    let irr = clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
+    let sun = if pos.above_horizon {
+        let low = (1.0 - pos.elevation_deg / 20.0).clamp(0.0, 1.0)
+        v3(1.06, 1.0 - 0.25 * low, 0.86 - 0.45 * low).times(irr.dni_wm2)
+    } else { v3(0.0, 0.0, 0.0) }
+    // A blue sky, paler towards the horizon. Its weighted average is 1, so that it gives the diffuse light of the model.
+    let base = irr.dhi_wm2 / std.f64.PI
+    let sky_zenith = v3(0.55, 0.93, 1.80).times(base)
+    let sky_horizon = v3(1.20, 1.36, 1.64).times(base)
+    // The land beyond the plot gives back a fifth of all the light it gets. Without it, rooms lose half of theirs.
+    let sky_ground = v3(1.05, 1.0, 0.82).times(irr.ghi_wm2 * 0.20 / std.f64.PI)
+    let lights: Vec<PhotoLight> = []
+    if !pos.above_horizon {
+        if c.house.systems is .Some(sys) {
+            for n in sys.nodes {
+                if n.kind != "light" { continue }
+                let q = node_pos(c, n)
+                lights.push(PhotoLight { pos: v3(q[0], q[1], q[2]), color: v3(1.0, 0.82, 0.60).times(1800.0) })
+            }
+        }
+    }
+    PhotoEnv { sun_dir: pos.dir, sun, sky_zenith, sky_horizon, sky_ground, lights }
+}
+
+pub fn srgb_to_linear_value(c: f64) -> f64 {
+    let x = (c / 255.0).clamp(0.0, 1.0)
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+pub fn srgb_to_linear(c: V3) -> V3 {
+    v3(srgb_to_linear_value(c.x), srgb_to_linear_value(c.y), srgb_to_linear_value(c.z))
+}
+
+/// Brightness of a color.
+@inline(always)
+fn light_of(c: V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+@inline(always)
+fn v_mul(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+@inline(always)
+fn v_lerp(a: V3, b: V3, t: f64) -> V3 { a.times(1.0 - t).plus(b.times(t)) }
+@inline(always)
+fn v_max0(a: V3) -> V3 { v3(a.x.max(0.0), a.y.max(0.0), a.z.max(0.0)) }
+@inline(always)
+fn v_min1(a: V3) -> V3 { v3(a.x.min(1.0), a.y.min(1.0), a.z.min(1.0)) }
+
+@derive(Copy)
+priv struct PMat {
+    albedo: V3
+    rough: f64
+    pat: u8
+    glass: bool
+    tint: V3
+}
+
+@derive(Copy)
+priv struct PTri {
+    a: V3
+    b: V3
+    c: V3
+    n: V3
+    ua: f64
+    va: f64
+    ub: f64
+    vb: f64
+    uc: f64
+    vc: f64
+    lo: V3
+    hi: V3
+    cent: V3
+    mat: u16
+    room: u32
+}
+
+@derive(Copy)
+priv struct BvhNode {
+    lo: V3
+    hi: V3
+    left: u32
+    right: u32
+    start: u32
+    count: u32
+    /// Axis that splits it: the left side has the lower coordinates.
+    axis: u32
+}
+
+/// A ray hit on the photo mesh.
+@derive(Copy)
+pub struct PhotoHit {
+    pub t: f64
+    pub tri: u32
+    pub u: f64
+    pub v: f64
+}
+
+@derive(Copy)
+priv struct SampleOut {
+    rad: V3
+    normal: V3
+    pos: V3
+    albedo: V3
+}
+
+/// What is added up for each pixel: light, light squared, and the normal, place and color of what is seen first.
+priv const PSTRIDE: u64 = 13u64
+/// Brightness given to the average of the picture, and the darkest average that is still made bright: a night stays a night.
+priv const MIDDLE: f64 = 0.25
+priv const DARKEST: f64 = 0.6
+/// Half the angle of the sun, a bit larger than the real one, for the soft edge of its shadows.
+priv const SUN_SPREAD: f64 = 0.006
+priv const PHOTO_EPS: f64 = 0.0001
+
+@derive(Copy)
+priv struct Portal {
+    tri: u32
+    area: f64
+    cent: V3
+    room: u32
+}
+
+/// A scene that can be sampled progressively. Stored samples are linear radiance sums.
+pub struct Photo {
+    pub w: u64
+    pub h: u64
+    pub samples: u64
+    pub target: u64
+    pub bounces: u64
+    pub seed: u64
+    pub exposure: f64
+    pub filter: bool
+    cam: PhotoCamera
+    env: PhotoEnv
+    tris: Vec<PTri>
+    mats: Vec<PMat>
+    nodes: Vec<BvhNode>
+    order: Vec<u32>
+    portals: Vec<Portal>
+    /// Area of the windows of each room, by its number.
+    room_glass: Vec<f64>
+    /// Most light that one bounced ray can bring, against isolated bright dots.
+    brightest: f64
+    buf: Vec<f64>
+    row_cursor: u64
+}
+
+priv fn intern_room(mut rooms: Vec<str>, s: str) -> u32 {
+    for i in 0..rooms.len() { if rooms[i] == s { return i.to_u32() } }
+    rooms.push(s.clone())
+    (rooms.len() - 1u64).to_u32()
+}
+
+pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: PhotoSettings) -> Photo {
+    let mats: Vec<PMat> = []
+    for sh in m.palette.shades {
+        let lin = srgb_to_linear(sh.color)
+        let glass = sh.opacity < 0.999
+        let tint = if glass { v_lerp(v3(1.0, 1.0, 1.0), lin, 0.05).times(0.98) } else { v3(1.0, 1.0, 1.0) }
+        // Grass and pavement give back less light than their drawing colors say.
+        let own = if sh.is_terrain { lin.times(0.55) } else { lin }
+        mats.push(PMat { albedo: v_min1(v_max0(own)), rough: sh.roughness.clamp(0.0, 1.0), pat: pattern_code(sh.pattern), glass, tint })
+    }
+    let tris: Vec<PTri> = []
+    let rooms: Vec<str> = []
+    for t in m.tris {
+        let mi = t.mat.to_u64()
+        if mi >= mats.len() { continue }
+        let room_s = if t.tag.to_u64() < m.tags.len() { m.tags[t.tag].room.clone() } else { "" }
+        let room = intern_room(mut rooms, room_s)
+        let n = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
+        let lo = v3(t.a.x.min(t.b.x).min(t.c.x), t.a.y.min(t.b.y).min(t.c.y), t.a.z.min(t.b.z).min(t.c.z))
+        let hi = v3(t.a.x.max(t.b.x).max(t.c.x), t.a.y.max(t.b.y).max(t.c.y), t.a.z.max(t.b.z).max(t.c.z))
+        let cent = lo.plus(hi).times(0.5)
+        tris.push(PTri {
+            a: t.a, b: t.b, c: t.c, n,
+            ua: t.ua.to_f64(), va: t.va.to_f64(), ub: t.ub.to_f64(), vb: t.vb.to_f64(), uc: t.uc.to_f64(), vc: t.vc.to_f64(),
+            lo, hi, cent, mat: t.mat, room,
+        })
+    }
+    let nodes: Vec<BvhNode> = []
+    let order: Vec<u32> = []
+    let ids: Vec<u32> = []
+    for i in 0..tris.len() { ids.push(i.to_u32()) }
+    if ids.len() > 0 { let _ = build_node(tris, move ids, mut nodes, mut order) }
+    let portals: Vec<Portal> = []
+    let room_glass: Vec<f64> = Vec.filled(rooms.len(), 0.0)
+    for i in 0..tris.len() {
+        let t = tris[i]
+        if !mats[t.mat.to_u64()].glass { continue }
+        let cross = t.b.minus(t.a).cross(t.c.minus(t.a))
+        let area = cross.dot(cross).sqrt() * 0.5
+        if area <= 0.05 { continue }
+        let nx = t.n.x.abs()
+        let ny = t.n.y.abs()
+        let nz = t.n.z.abs()
+        let keep = if nx >= ny && nx >= nz { t.n.x > 0.0 } else if ny >= nz { t.n.y > 0.0 } else { t.n.z > 0.0 }
+        if !keep || rooms[t.room.to_u64()].is_empty() { continue }
+        room_glass[t.room.to_u64()] += area
+        portals.push(Portal { tri: i.to_u32(), area, cent: t.a.plus(t.b).plus(t.c).times(1.0 / 3.0), room: t.room })
+    }
+    let brightest = 4.0 * (light_of(env.sun) / std.f64.PI + light_of(env.sky_zenith).max(light_of(env.sky_ground)))
+    for l in env.lights { brightest += light_of(l.color) }
+    Photo {
+        w: 0, h: 0, samples: 0, target: settings.quality.samples(), bounces: settings.quality.bounces(),
+        seed: settings.seed, exposure: settings.exposure, filter: settings.filter,
+        cam, env: env.clone(), tris, mats, nodes, order, portals, room_glass, brightest,
+        buf: [], row_cursor: 0,
+    }
+}
+
+/// Sets the picture size. It can only be called before any sample is taken.
+pub fn Photo.resize(mut p: Photo, w: u64, h: u64) {
+    p.w = w
+    p.h = h
+    p.samples = 0
+    p.row_cursor = 0
+    p.buf = Vec.filled(w * h * PSTRIDE, 0.0)
+}
+
+fn ptri_min(a: V3, b: V3) -> V3 { v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+fn ptri_max(a: V3, b: V3) -> V3 { v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+
+priv fn cent_axis(t: PTri, axis: u64) -> f64 {
+    if axis == 0 { t.cent.x } else if axis == 1 { t.cent.y } else { t.cent.z }
+}
+
+priv fn bin_of(t: PTri, axis: u64, from: f64, wide: f64) -> u64 { ((cent_axis(t, axis) - from) / wide * 16.0).floor().clamp(0.0, 15.0).to_u64() }
+
+priv fn box_area(lo: V3, hi: V3) -> f64 {
+    let d = hi.minus(lo)
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+priv fn build_node(tris: [PTri], move ids: Vec<u32>, mut nodes: Vec<BvhNode>, mut leaf: Vec<u32>) -> u32 {
+    let lo = v3(1.0e30, 1.0e30, 1.0e30)
+    let hi = v3(-1.0e30, -1.0e30, -1.0e30)
+    let clo = v3(1.0e30, 1.0e30, 1.0e30)
+    let chi = v3(-1.0e30, -1.0e30, -1.0e30)
+    for id in ids {
+        let t = tris[id.to_u64()]
+        lo = ptri_min(lo, t.lo)
+        hi = ptri_max(hi, t.hi)
+        clo = ptri_min(clo, t.cent)
+        chi = ptri_max(chi, t.cent)
+    }
+    let idx = nodes.len().to_u32()
+    nodes.push(BvhNode { lo, hi, left: 0, right: 0, start: 0, count: 0, axis: 0 })
+    let n = ids.len()
+    let dx = chi.x - clo.x
+    let dy = chi.y - clo.y
+    let dz = chi.z - clo.z
+    if n <= 4u64 || dx.max(dy).max(dz) < 0.0000000001 {
+        let start = leaf.len().to_u32()
+        for id in ids { leaf.push(id) }
+        nodes[idx] = BvhNode { lo, hi, left: 0, right: 0, start, count: n.to_u32(), axis: 0 }
+        return idx
+    }
+    let axis = if dx >= dy && dx >= dz { 0u64 } else if dy >= dz { 1u64 } else { 2u64 }
+    let from = if axis == 0 { clo.x } else if axis == 1 { clo.y } else { clo.z }
+    let wide = dx.max(dy).max(dz)
+    // Of 15 places to split, the one with the least area to visit on both sides.
+    let blo: [V3; 16] = [v3(1.0e30, 1.0e30, 1.0e30); 16]
+    let bhi: [V3; 16] = [v3(-1.0e30, -1.0e30, -1.0e30); 16]
+    let many: [u64; 16] = [0u64; 16]
+    for id in ids {
+        let t = tris[id.to_u64()]
+        let b = bin_of(t, axis, from, wide)
+        blo[b] = ptri_min(blo[b], t.lo)
+        bhi[b] = ptri_max(bhi[b], t.hi)
+        many[b] += 1u64
+    }
+    let best = 0u64
+    let least = 1.0e300
+    for cut in 1..16u64 {
+        let l0 = v3(1.0e30, 1.0e30, 1.0e30)
+        let l1 = v3(-1.0e30, -1.0e30, -1.0e30)
+        let r0 = l0
+        let r1 = l1
+        let nl = 0u64
+        for b in 0..16u64 {
+            if many[b] == 0u64 { continue }
+            if b < cut {
+                l0 = ptri_min(l0, blo[b])
+                l1 = ptri_max(l1, bhi[b])
+                nl += many[b]
+            } else {
+                r0 = ptri_min(r0, blo[b])
+                r1 = ptri_max(r1, bhi[b])
+            }
+        }
+        if nl == 0u64 || nl == n { continue }
+        let cost = box_area(l0, l1) * nl.to_f64() + box_area(r0, r1) * (n - nl).to_f64()
+        if cost < least {
+            least = cost
+            best = cut
+        }
+    }
+    let left: Vec<u32> = []
+    let right: Vec<u32> = []
+    if best > 0u64 {
+        for id in ids { if bin_of(tris[id.to_u64()], axis, from, wide) < best { left.push(id) } else { right.push(id) } }
+    } else {
+        for i in 0..n { if i < n / 2u64 { left.push(ids[i]) } else { right.push(ids[i]) } }
+    }
+    nodes[idx].axis = axis.to_u32()
+    let l = build_node(tris, move left, mut nodes, mut leaf)
+    let r = build_node(tris, move right, mut nodes, mut leaf)
+    nodes[idx].left = l
+    nodes[idx].right = r
+    idx
+}
+
+@inline(always)
+fn tri_intersect(t: PTri, o: V3, d: V3) -> Option<(f64, f64, f64)> {
+    let e1 = t.b.minus(t.a)
+    let e2 = t.c.minus(t.a)
+    let pv = d.cross(e2)
+    let det = e1.dot(pv)
+    if det.abs() < 0.000000000001 { return .None }
+    let inv = 1.0 / det
+    let tv = o.minus(t.a)
+    let u = tv.dot(pv) * inv
+    if u < 0.0 || u > 1.0 { return .None }
+    let qv = tv.cross(e1)
+    let v = d.dot(qv) * inv
+    if v < 0.0 || u + v > 1.0 { return .None }
+    let dist = e2.dot(qv) * inv
+    if dist <= 0.0000001 { return .None }
+    .Some((dist, u, v))
+}
+
+priv fn nearest_tris(order: [u32], tris: [PTri], o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
+    let best_t = tmax
+    let best_tri = u32.MAX
+    let bu = 0.0
+    let bv = 0.0
+    let found = false
+    for i in 0..order.len() {
+        let ti = order[i]
+        let .Some((t, u, v)) = tri_intersect(tris[ti.to_u64()], o, d) else { continue }
+        if t < best_t || (t == best_t && ti < best_tri) {
+            best_t = t
+            best_tri = ti
+            bu = u
+            bv = v
+            found = true
+        }
+    }
+    if found { .Some(PhotoHit { t: best_t, tri: best_tri, u: bu, v: bv }) } else { .None }
+}
+
+/// Brute-force nearest hit, for tests against the BVH.
+pub fn Photo.brute(p: Photo, o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
+    let all: Vec<u32> = []
+    for i in 0..p.tris.len() { all.push(i.to_u32()) }
+    nearest_tris(all, p.tris, o, d, tmax)
+}
+
+/// BVH nearest hit.
+pub fn Photo.nearest(p: Photo, o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
+    if p.nodes.len() == 0 { return .None }
+    let stack: [u32; 64] = [0u32; 64]
+    let sp = 1u64
+    stack[0] = 0u32
+    let best_t = tmax
+    let best_tri = u32.MAX
+    let bu = 0.0
+    let bv = 0.0
+    let found = false
+    let ox = o.x
+    let oy = o.y
+    let oz = o.z
+    let dx = d.x
+    let dy = d.y
+    let dz = d.z
+    let ix = if dx.abs() > 1.0e-14 { 1.0 / dx } else { 0.0 }
+    let iy = if dy.abs() > 1.0e-14 { 1.0 / dy } else { 0.0 }
+    let iz = if dz.abs() > 1.0e-14 { 1.0 / dz } else { 0.0 }
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni = stack[sp].to_u64()
+        let nd = p.nodes[ni]
+        let t0 = 0.0
+        let t1 = best_t
+        let hx = if dx.abs() > 1.0e-14 {
+            let a = (nd.lo.x - ox) * ix
+            let b = (nd.hi.x - ox) * ix
+            (a.min(b), a.max(b))
+        } else if ox < nd.lo.x || ox > nd.hi.x { continue } else { (-1.0e30f64, 1.0e30f64) }
+        if hx.0 > t0 { t0 = hx.0 }
+        if hx.1 < t1 { t1 = hx.1 }
+        if t0 > t1 { continue }
+        let hy = if dy.abs() > 1.0e-14 {
+            let a = (nd.lo.y - oy) * iy
+            let b = (nd.hi.y - oy) * iy
+            (a.min(b), a.max(b))
+        } else if oy < nd.lo.y || oy > nd.hi.y { continue } else { (-1.0e30f64, 1.0e30f64) }
+        if hy.0 > t0 { t0 = hy.0 }
+        if hy.1 < t1 { t1 = hy.1 }
+        if t0 > t1 { continue }
+        let hz = if dz.abs() > 1.0e-14 {
+            let a = (nd.lo.z - oz) * iz
+            let b = (nd.hi.z - oz) * iz
+            (a.min(b), a.max(b))
+        } else if oz < nd.lo.z || oz > nd.hi.z { continue } else { (-1.0e30f64, 1.0e30f64) }
+        if hz.0 > t0 { t0 = hz.0 }
+        if hz.1 < t1 { t1 = hz.1 }
+        if t0 > t1 { continue }
+        if nd.count > 0u32 {
+            let start = nd.start.to_u64()
+            let cnt = nd.count.to_u64()
+            for k in 0..cnt {
+                let ti = p.order[start + k]
+                let tr = p.tris[ti.to_u64()]
+                let ax = tr.a.x
+                let ay = tr.a.y
+                let az = tr.a.z
+                let e1x = tr.b.x - ax
+                let e1y = tr.b.y - ay
+                let e1z = tr.b.z - az
+                let e2x = tr.c.x - ax
+                let e2y = tr.c.y - ay
+                let e2z = tr.c.z - az
+                let pvx = dy * e2z - dz * e2y
+                let pvy = dz * e2x - dx * e2z
+                let pvz = dx * e2y - dy * e2x
+                let det = e1x * pvx + e1y * pvy + e1z * pvz
+                if det.abs() < 1.0e-12 { continue }
+                let inv = 1.0 / det
+                let tx = ox - ax
+                let ty = oy - ay
+                let tz = oz - az
+                let u = (tx * pvx + ty * pvy + tz * pvz) * inv
+                if u < 0.0 || u > 1.0 { continue }
+                let qx = ty * e1z - tz * e1y
+                let qy = tz * e1x - tx * e1z
+                let qz = tx * e1y - ty * e1x
+                let v = (dx * qx + dy * qy + dz * qz) * inv
+                if v < 0.0 || u + v > 1.0 { continue }
+                let dist = (e2x * qx + e2y * qy + e2z * qz) * inv
+                if dist <= 0.0000001 { continue }
+                if dist < best_t || (dist == best_t && ti < best_tri) {
+                    best_t = dist
+                    best_tri = ti
+                    bu = u
+                    bv = v
+                    found = true
+                }
+            }
+        } else {
+            if sp + 2u64 >= 64u64 { continue }
+            // The near side is looked at first: what is found there saves the far one.
+            let along = if nd.axis == 0u32 { dx } else if nd.axis == 1u32 { dy } else { dz }
+            stack[sp] = if along > 0.0 { nd.right } else { nd.left }
+            sp += 1u64
+            stack[sp] = if along > 0.0 { nd.left } else { nd.right }
+            sp += 1u64
+        }
+    }
+    if found { .Some(PhotoHit { t: best_t, tri: best_tri, u: bu, v: bv }) } else { .None }
+}
+
+@inline(always)
+fn sky_radiance(env: PhotoEnv, d: V3) -> V3 {
+    if d.z >= 0.0 {
+        let t = d.z.sqrt().clamp(0.0, 1.0)
+        v_lerp(env.sky_horizon, env.sky_zenith, t)
+    } else {
+        env.sky_ground
+    }
+}
+
+@inline(always)
+fn fresnel(cos: f64, f0: f64) -> f64 {
+    let c = cos.clamp(0.0, 1.0)
+    let m = 1.0 - c
+    let m2 = m * m
+    f0 + (1.0 - f0) * m2 * m2 * m
+}
+
+fn hashed_seed(seed: u64, x: u64, y: u64, s: u64) -> u64 {
+    let h = seed ^ (x.wrapping_mul(0x9e3779b97f4a7c15u64)) ^ (y.wrapping_mul(0xbf58476d1ce4e5b9u64)) ^ (s.wrapping_mul(0x94d049bb133111ebu64))
+    std.rand.splitmix_mix(h)
+}
+
+fn sample_cosine(n: V3, mut rng: std.rand.Rng) -> V3 {
+    let u1 = rng.unit()
+    let u2 = rng.unit()
+    let r = u1.sqrt()
+    let phi = 2.0 * std.f64.PI * u2
+    let x = r * phi.cos()
+    let y = r * phi.sin()
+    let z = (1.0 - u1).sqrt()
+    let helper = if n.z.abs() < 0.999 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+    let t = helper.cross(n).unit()
+    let b = n.cross(t)
+    t.times(x).plus(b.times(y)).plus(n.times(z)).unit()
+}
+
+fn sample_sphere(mut rng: std.rand.Rng) -> V3 {
+    let z = rng.unit() * 2.0 - 1.0
+    let a = rng.unit() * 2.0 * std.f64.PI
+    let r = (1.0 - z * z).max(0.0).sqrt()
+    v3(r * a.cos(), r * a.sin(), z)
+}
+
+/// Share of the light that crosses from `o` towards `d` up to `tmax`: none if something solid is in the way, and a bit less for each glass.
+/// Any solid hit is enough, so it does not look for the nearest.
+fn shadow_transmit(p: Photo, o: V3, d: V3, tmax: f64) -> f64 {
+    if p.nodes.len() == 0 { return 1.0 }
+    let stack: [u32; 64] = [0u32; 64]
+    let sp = 1u64
+    let tr = 1.0
+    let ix = 1.0 / (if d.x.abs() > 1.0e-12 { d.x } else { 1.0e-12 })
+    let iy = 1.0 / (if d.y.abs() > 1.0e-12 { d.y } else { 1.0e-12 })
+    let iz = 1.0 / (if d.z.abs() > 1.0e-12 { d.z } else { 1.0e-12 })
+    while sp > 0u64 {
+        sp -= 1u64
+        let nd = p.nodes[stack[sp].to_u64()]
+        let ax = (nd.lo.x - o.x) * ix
+        let bx = (nd.hi.x - o.x) * ix
+        let ay = (nd.lo.y - o.y) * iy
+        let by = (nd.hi.y - o.y) * iy
+        let az = (nd.lo.z - o.z) * iz
+        let bz = (nd.hi.z - o.z) * iz
+        let t0 = ax.min(bx).max(ay.min(by)).max(az.min(bz)).max(0.0)
+        let t1 = ax.max(bx).min(ay.max(by)).min(az.max(bz)).min(tmax)
+        if t0 > t1 + 0.000001 { continue }
+        if nd.count > 0u32 {
+            let start = nd.start.to_u64()
+            for k in 0..nd.count.to_u64() {
+                let t = p.tris[p.order[start + k].to_u64()]
+                let .Some(q) = tri_intersect(t, o, d) else { continue }
+                if q.0 >= tmax { continue }
+                let mat = p.mats[t.mat.to_u64()]
+                if !mat.glass { return 0.0 }
+                tr *= (mat.tint.x + mat.tint.y + mat.tint.z) / 3.0
+            }
+        } else if sp + 2u64 < 64u64 {
+            stack[sp] = nd.left
+            sp += 1u64
+            stack[sp] = nd.right
+            sp += 1u64
+        }
+    }
+    tr
+}
+
+fn env_direct(p: Photo, pt: V3, n: V3, albedo: V3, mut rng: std.rand.Rng, room: u32) -> V3 {
+    let sum = v3(0.0, 0.0, 0.0)
+    let sun = p.env.sun
+    if sun.x + sun.y + sun.z > 0.0 {
+        let to_sun = p.env.sun_dir.plus(sample_sphere(mut rng).times(SUN_SPREAD)).unit()
+        let ndl = n.dot(to_sun)
+        if ndl > 0.0 {
+            let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), to_sun, 100000.0)
+            if vis > 0.0 {
+                let s = v_mul(sun, albedo).times(ndl * vis / std.f64.PI)
+                sum = sum.plus(s)
+            }
+        }
+    }
+    for light in p.env.lights {
+        let v = light.pos.minus(pt)
+        let d2 = v.dot(v)
+        if d2 < 0.000001 { continue }
+        let dist = d2.sqrt()
+        let l = v.times(1.0 / dist)
+        let ndl = n.dot(l)
+        if ndl <= 0.0 { continue }
+        let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), l, dist - 0.001)
+        if vis > 0.0 {
+            let s = v_mul(light.color, albedo).times(ndl * vis / (std.f64.PI * d2))
+            sum = sum.plus(s)
+        }
+    }
+    if p.room_glass[room.to_u64()] > 0.0 {
+        let room_area = p.room_glass[room.to_u64()]
+        if room_area > 0.0 {
+            let r = rng.unit() * room_area
+            let acc = 0.0
+            let pi = 0u64
+            let picked = false
+            for i in 0..p.portals.len() {
+                if p.portals[i].room != room { continue }
+                pi = i
+                if r <= acc + p.portals[i].area { picked = true; break }
+                acc += p.portals[i].area
+            }
+            if picked {
+                let pp = p.portals[pi]
+                let t = p.tris[pp.tri.to_u64()]
+                let u1 = rng.unit()
+                let u2 = rng.unit()
+                let su = u1.sqrt()
+                let b0 = 1.0 - su
+                let b1 = su * u2
+                let b2 = su * (1.0 - u2)
+                let q = t.a.times(b0).plus(t.b.times(b1)).plus(t.c.times(b2))
+                let v = q.minus(pt)
+                let d2 = v.dot(v)
+                if d2 > 0.000001 {
+                    let dist = d2.sqrt()
+                    let l = v.times(1.0 / dist)
+                    let ndl = n.dot(l)
+                    let cos_l = t.n.dot(l).abs()
+                    if ndl > 0.0 && cos_l > 0.0001 {
+                        // Beyond the window there can be an eave, a wall or the ground: those are found by the bounced rays.
+                        let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), l, 100000.0)
+                        if vis > 0.0 {
+                            let outside = sky_radiance(p.env, l)
+                            let k = ndl * vis * room_area * cos_l / (d2 * std.f64.PI)
+                            let s = v_mul(outside, albedo).times(k)
+                            sum = sum.plus(s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
+@inline(always)
+fn mat_albedo(mat: PMat, u: f64, v: f64) -> V3 {
+    let pf = if mat.pat == 0u8 { 1.0 } else { pattern_factor(mat.pat, u.to_f32(), v.to_f32()).to_f64() }
+    v_min1(v_max0(mat.albedo.times(pf)))
+}
+
+@inline(always)
+fn mat_guide_albedo(mat: PMat, u: f64, v: f64) -> V3 {
+    // Paint and plaster have only a faint high-frequency grain: keep the guide smooth so noise is removed,
+    // while tile, wood, brick, stone and wallpaper keep their pattern in the guide.
+    if mat.pat == 1u8 || mat.pat == 2u8 { return mat.albedo }
+    mat_albedo(mat, u, v)
+}
+
+/// The sky as the camera sees it: below the horizon, the land gets lost in the haze.
+fn sky_seen(env: PhotoEnv, d: V3) -> V3 {
+    if d.z >= 0.0 { return sky_radiance(env, d) }
+    let t = (-(d.z) / 0.6).min(1.0)
+    v_lerp(env.sky_horizon, env.sky_ground, 0.45 * t * t * (3.0 - 2.0 * t)).times(1.0 + 2.4 * t)
+}
+
+fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
+    let aspect = p.w.to_f64() / p.h.to_f64()
+    let rng = std.rand.seeded(hashed_seed(p.seed, x, y, sample_idx))
+    // Each sample looks through another point of the pixel, which smooths the edges.
+    let jx = if sample_idx == 0u64 { 0.5 } else { rng.unit() }
+    let jy = if sample_idx == 0u64 { 0.5 } else { rng.unit() }
+    let px = ((x.to_f64() + jx) / p.w.to_f64() * 2.0 - 1.0) * aspect * p.cam.tan_half_y
+    let py = (1.0 - (y.to_f64() + jy) / p.h.to_f64() * 2.0) * p.cam.tan_half_y
+    let dir = p.cam.forward.plus(p.cam.right.times(px)).plus(p.cam.up.times(py)).unit()
+    let origin = p.cam.eye
+    let rad = v3(0.0, 0.0, 0.0)
+    let thr = v3(1.0, 1.0, 1.0)
+    let bounces = 0u64
+    let g_normal = v3(0.0, 0.0, 0.0)
+    let g_pos = v3(0.0, 0.0, 0.0)
+    let g_albedo = v3(0.0, 0.0, 0.0)
+    let first = true
+    // The room whose windows were already asked for sky light at the last bounce, and whether the ray has crossed one of them.
+    let asked: Option<u32> = .None
+    let crossed = false
+    let steps = 0u64
+    loop {
+        steps += 1u64
+        if steps > 64u64 { break }
+        let .Some(h) = Photo.nearest(p, origin, dir, 100000.0) else {
+            if !crossed {
+                let seen = if bounces == 0u64 { sky_seen(p.env, dir) } else { sky_radiance(p.env, dir) }
+                rad = rad.plus(tamed(p, v_mul(thr, seen), bounces))
+            }
+            break
+        }
+        let t = p.tris[h.tri.to_u64()]
+        let mat = p.mats[t.mat.to_u64()]
+        let hitp = origin.plus(dir.times(h.t))
+        let u = h.u
+        let v = h.v
+        let uu = ua_interp(t, u, v)
+        let vv = va_interp(t, u, v)
+        let ng = t.n
+        let n = if ng.dot(dir) < 0.0 { ng } else { ng.times(-1.0) }
+        if first {
+            first = false
+            g_normal = n
+            g_pos = hitp
+            if mat.glass { g_albedo = mat.tint } else { g_albedo = mat_guide_albedo(mat, uu, vv) }
+        }
+        if mat.glass {
+            let cos = (-dir.dot(n)).clamp(0.0, 1.0)
+            let f = fresnel(cos, 0.04)
+            if rng.unit() < f {
+                if bounces >= p.bounces { break }
+                let refl = dir.minus(n.times(2.0 * dir.dot(n)))
+                let spread = mat.rough * 0.08
+                if spread > 0.0 {
+                    let g = sample_sphere(mut rng)
+                    dir = refl.plus(g.times(spread)).unit()
+                } else { dir = refl.unit() }
+                if dir.dot(n) <= 0.000001 { break }
+                origin = hitp.plus(n.times(PHOTO_EPS))
+                asked = .None
+                crossed = false
+                bounces += 1u64
+            } else {
+                if asked is .Some(q) && q == t.room { crossed = true }
+                origin = hitp.plus(dir.times(0.001))
+                thr = v_mul(thr, mat.tint)
+            }
+            continue
+        }
+        let albedo = mat_albedo(mat, uu, vv)
+        let direct = env_direct(p, hitp, n, albedo, mut rng, t.room)
+        rad = rad.plus(tamed(p, v_mul(thr, direct), bounces))
+        if bounces >= p.bounces { break }
+        let cos = (-dir.dot(n)).clamp(0.0, 1.0)
+        let f0 = 0.04 + 0.08 * (1.0 - mat.rough)
+        let f = fresnel(cos, f0)
+        if rng.unit() < f {
+            let refl = dir.minus(n.times(2.0 * dir.dot(n)))
+            let spread = mat.rough * mat.rough
+            if spread > 0.000001 {
+                let g = sample_sphere(mut rng)
+                dir = refl.plus(g.times(spread * 0.7)).unit()
+            } else { dir = refl.unit() }
+            if dir.dot(n) <= 0.000001 { break }
+            origin = hitp.plus(n.times(PHOTO_EPS))
+            asked = .None
+        } else {
+            dir = sample_cosine(n, mut rng)
+            thr = v_mul(thr, albedo)
+            origin = hitp.plus(n.times(PHOTO_EPS))
+            asked = if p.room_glass[t.room.to_u64()] > 0.0 { .Some(t.room) } else { .None }
+        }
+        crossed = false
+        if bounces >= 2u64 {
+            // Rays that carry little stop at random, and the ones that go on carry their part.
+            let keep = thr.x.max(thr.y).max(thr.z).clamp(0.05, 1.0)
+            if rng.unit() >= keep { break }
+            thr = thr.times(1.0 / keep)
+        }
+        bounces += 1u64
+        first = false
+    }
+    SampleOut { rad, normal: g_normal, pos: g_pos, albedo: g_albedo }
+}
+
+/// Limits what a bounced ray brings. What is seen directly is left alone.
+@inline(always)
+fn tamed(p: Photo, c: V3, bounces: u64) -> V3 {
+    if bounces == 0u64 { return c }
+    let l = light_of(c)
+    if l > p.brightest && l > 0.0 { c.times(p.brightest / l) } else { c }
+}
+
+fn ua_interp(t: PTri, u: f64, v: f64) -> f64 {
+    let w = 1.0 - u - v
+    w * t.ua + u * t.ub + v * t.uc
+}
+
+fn va_interp(t: PTri, u: f64, v: f64) -> f64 {
+    let w = 1.0 - u - v
+    w * t.va + u * t.vb + v * t.vc
+}
+
+/// Adds one sample to each pixel of a piece of the picture.
+fn render_chunk(p: Photo, start_pixel: u64, sample_idx: u64, mut chunk: [f64]) {
+    let n = chunk.len() / PSTRIDE
+    for k in 0..n {
+        let pix = start_pixel + k
+        let o = trace_sample(p, pix % p.w, pix / p.w, sample_idx)
+        add_sample(o, k * PSTRIDE, mut chunk)
+    }
+}
+
+fn add_sample(o: SampleOut, b: u64, mut chunk: [f64]) {
+    let l = light_of(o.rad)
+    let v: [f64; 13] = [o.rad.x, o.rad.y, o.rad.z, l * l, o.normal.x, o.normal.y, o.normal.z, o.pos.x, o.pos.y, o.pos.z, o.albedo.x, o.albedo.y, o.albedo.z]
+    for i in 0..PSTRIDE { chunk[b + i] = chunk[b + i] + v[i] }
+}
+
+/// The rows up to `row_cursor` already have one sample more than the rest.
+priv fn commit_sample(mut p: Photo) {
+    p.samples += 1u64
+    p.row_cursor = 0u64
+}
+
+/// Samples taken in a row.
+fn taken(p: Photo, y: u64) -> f64 { (if y < p.row_cursor { p.samples + 1u64 } else { p.samples }).to_f64().max(1.0) }
+
+priv fn render_band_seq(mut p: Photo, row0: u64, row1: u64, sample_idx: u64) {
+    for y in row0..row1 {
+        for x in 0..p.w {
+            let o = trace_sample(p, x, y, sample_idx)
+            let b = (y * p.w + x) * PSTRIDE
+            add_sample(o, b, mut p.buf)
+        }
+    }
+}
+
+/// Renders `n` complete samples sequentially: one thread, for tests and fallback callers.
+pub fn Photo.render_more(mut p: Photo, n: u64) {
+    for _ in 0..n {
+        if p.samples >= p.target && p.target > 0u64 { break }
+        if p.row_cursor > 0u64 {
+            let h = p.h
+            render_band_seq(mut p, p.row_cursor, h, p.samples)
+            p.row_cursor = h
+        } else {
+            let h = p.h
+            render_band_seq(mut p, 0u64, h, p.samples)
+            p.row_cursor = h
+        }
+        commit_sample(mut p)
+    }
+}
+
+priv fn render_band_par(mut p: Photo, row0: u64, row1: u64, sample_idx: u64) needs { std.tasks.Tasks } {
+    if row0 >= row1 { return }
+    let start_pixel = row0 * p.w
+    let n_pixels = (row1 - row0) * p.w
+    let total = n_pixels * PSTRIDE
+    let buf = std.mem.replace(mut p.buf, Vec.new<f64>())
+    let chunk_px = 2048u64
+    let chunk_len = chunk_px * PSTRIDE
+    let off = start_pixel * PSTRIDE
+    std.tasks.par_for_chunks_mut(mut buf.items.slice_mut(off, off + total), chunk_len, { (ci, mut chunk) -> () => {
+        render_chunk(p, start_pixel + ci * chunk_px, sample_idx, mut chunk)
+    } })
+    p.buf = buf
+}
+
+/// Renders one complete sample, spread over the processor threads.
+pub fn Photo.sample_par(mut p: Photo) needs { std.tasks.Tasks } {
+    if p.samples >= p.target && p.target > 0u64 { return }
+    let si = p.samples
+    if p.row_cursor > 0u64 {
+        let r0 = p.row_cursor
+        render_band_par(mut p, r0, p.h, si)
+        p.row_cursor = p.h
+    } else {
+        render_band_par(mut p, 0u64, p.h, si)
+        p.row_cursor = p.h
+    }
+    commit_sample(mut p)
+}
+
+/// Renders `n` complete samples in parallel.
+pub fn Photo.render_more_par(mut p: Photo, n: u64) needs { std.tasks.Tasks } {
+    for _ in 0..n { Photo.sample_par(mut p) }
+}
+
+/// Renders in small bands for up to `budget_ns`, keeping the caller responsive.
+/// Returns true when at least one sample was completed.
+pub fn Photo.slice_par(mut p: Photo, budget_ns: u64) -> bool needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let done = false
+    let band = std.num.min(std.num.max(p.h, 1u64), 16u64)
+    while p.samples < p.target || p.target == 0u64 {
+        if std.perf.now_ns() - t0 >= budget_ns { break }
+        let h = p.h
+        let r0 = p.row_cursor
+        if r0 >= h {
+            commit_sample(mut p)
+            done = true
+            continue
+        }
+        let r1 = std.num.min(r0 + band, h)
+        let si = p.samples
+        render_band_par(mut p, r0, r1, si)
+        p.row_cursor = r1
+        if p.row_cursor >= h {
+            commit_sample(mut p)
+            done = true
+        }
+    }
+    done
+}
+
+/// Renders complete samples until `deadline_ns` or the quality target, sequentially.
+pub fn Photo.render_until(mut p: Photo, deadline_ns: u64) -> u64 {
+    let band = 8u64
+    while (p.samples < p.target || p.target == 0u64) && std.perf.now_ns() < deadline_ns {
+        let h = p.h
+        if p.row_cursor >= h {
+            commit_sample(mut p)
+            continue
+        }
+        let r1 = std.num.min(p.row_cursor + band, h)
+        render_band_seq(mut p, p.row_cursor, r1, p.samples)
+        p.row_cursor = r1
+        if p.row_cursor >= h { commit_sample(mut p) }
+    }
+    p.samples
+}
+
+/// Renders complete samples until `budget_ns` has passed, on the calling thread.
+pub fn Photo.slice(mut p: Photo, budget_ns: u64) -> bool {
+    let old = p.samples
+    let now = std.perf.now_ns()
+    let _ = Photo.render_until(mut p, now + budget_ns)
+    p.samples > old
+}
+
+/// Renders complete samples until `deadline_ns` or the quality target, in parallel bands.
+pub fn Photo.render_until_par(mut p: Photo, deadline_ns: u64) -> u64 needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let span = if deadline_ns > t0 { deadline_ns - t0 } else { 0u64 }
+    let _ = Photo.slice_par(mut p, span)
+    // slice_par checks its own budget; finish any sample that ended exactly at the deadline.
+    let _ = Photo.slice_par(mut p, 0u64)
+    p.samples
+}
+
+/// Mean linear radiance of a pixel so far.
+pub fn Photo.radiance(p: Photo, x: u64, y: u64) -> V3 {
+    if p.samples == 0u64 || x >= p.w || y >= p.h { return v3(0.0, 0.0, 0.0) }
+    pixel(p, x, y).rad
+}
+
+/// Averages of one pixel so far.
+@derive(Copy)
+priv struct Pixel { rad: V3, square: f64, normal: V3, pos: V3, albedo: V3 }
+
+fn pixel(p: Photo, x: u64, y: u64) -> Pixel {
+    let b = (y * p.w + x) * PSTRIDE
+    let k = 1.0 / taken(p, y)
+    let q: [f64] = p.buf
+    Pixel {
+        rad: v3(q[b] * k, q[b + 1u64] * k, q[b + 2u64] * k), square: q[b + 3u64] * k,
+        normal: v3(q[b + 4u64] * k, q[b + 5u64] * k, q[b + 6u64] * k), pos: v3(q[b + 7u64] * k, q[b + 8u64] * k, q[b + 9u64] * k),
+        albedo: v3(q[b + 10u64] * k, q[b + 11u64] * k, q[b + 12u64] * k),
+    }
+}
+
+/// Values of a pixel for the filter: light without the color of the surface, its noise, normal and place. The normal is zero for the sky.
+priv const FSTRIDE: u64 = 10u64
+
+/// The color that is taken out before filtering and put back later, so that boards, tiles and fabrics stay sharp.
+fn paint_of(a: V3) -> V3 { v3(a.x.max(0.02), a.y.max(0.02), a.z.max(0.02)) }
+
+fn filter_input(p: Photo) -> Vec<f64> {
+    let v: Vec<f64> = Vec.filled(p.w * p.h * FSTRIDE, 0.0)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let q = pixel(p, x, y)
+            let a = paint_of(q.albedo)
+            let l = light_of(q.rad)
+            let b = (y * p.w + x) * FSTRIDE
+            v[b] = q.rad.x / a.x
+            v[b + 1u64] = q.rad.y / a.y
+            v[b + 2u64] = q.rad.z / a.z
+            // Spread of the average, not of each sample.
+            let k = light_of(a)
+            v[b + 3u64] = (q.square - l * l).max(0.0) / taken(p, y) / (k * k)
+            v[b + 4u64] = q.normal.x
+            v[b + 5u64] = q.normal.y
+            v[b + 6u64] = q.normal.z
+            v[b + 7u64] = q.pos.x
+            v[b + 8u64] = q.pos.y
+            v[b + 9u64] = q.pos.z
+        }
+    }
+    v
+}
+
+/// One row of the filter: each pixel with 24 around it, `step` apart. Only pixels of the same surface and with a similar light, for the noise there is, are mixed.
+fn filter_row(w: u64, h: u64, eye: V3, src: [f64], y: u64, step: i64, mut out: [f64]) {
+    let near: [f64; 3] = [0.375, 0.25, 0.0625]
+    for x in 0..w {
+        let c = (y * w + x) * FSTRIDE
+        let o = x * FSTRIDE
+        for i in 0..FSTRIDE { out[o + i] = src[c + i] }
+        let n = v3(src[c + 4u64], src[c + 5u64], src[c + 6u64])
+        if n.dot(n) < 0.5 { continue }
+        let at = v3(src[c + 7u64], src[c + 8u64], src[c + 9u64])
+        let away = at.minus(eye)
+        let depth = away.dot(away).sqrt().max(0.1)
+        // An edge mixes two surfaces: it takes from both.
+        let edge = n.dot(n) < 0.98
+        let like = if edge { 0.35 } else { 0.9 }
+        let reach = if edge { 0.05 * depth + 0.05 } else { 0.004 * depth + 0.003 }
+        // The light and the noise around it: those of one pixel alone are not to be trusted.
+        let noise: f64 = 0.0
+        let mean: f64 = 0.0
+        let some: f64 = 0.0
+        for dy in -3..=3i64 {
+            for dx in -3..=3i64 {
+                let nx = x.to_i64() + dx
+                let ny = y.to_i64() + dy
+                if nx < 0 || ny < 0 || nx >= w.to_i64() || ny >= h.to_i64() { continue }
+                let q = (ny.to_u64() * w + nx.to_u64()) * FSTRIDE
+                if n.x * src[q + 4u64] + n.y * src[q + 5u64] + n.z * src[q + 6u64] < like { continue }
+                let k = (-((dx * dx + dy * dy).to_f64()) / 6.0).exp()
+                noise += src[q + 3u64] * k
+                mean += light_of(v3(src[q], src[q + 1u64], src[q + 2u64])) * k
+                some += k
+            }
+        }
+        let l = if some > 0.0 { mean / some } else { light_of(v3(src[c], src[c + 1u64], src[c + 2u64])) }
+        let slack = 5.0 * (noise / some.max(1.0e-9)).sqrt() + 0.03 * l + 1.0e-9
+        let sum = v3(0.0, 0.0, 0.0)
+        let spread = 0.0
+        let total: f64 = 0.0
+        for dy in -2..=2i64 {
+            for dx in -2..=2i64 {
+                let nx = x.to_i64() + dx * step
+                let ny = y.to_i64() + dy * step
+                if nx < 0 || ny < 0 || nx >= w.to_i64() || ny >= h.to_i64() { continue }
+                let q = (ny.to_u64() * w + nx.to_u64()) * FSTRIDE
+                let same = n.x * src[q + 4u64] + n.y * src[q + 5u64] + n.z * src[q + 6u64]
+                if same < like { continue }
+                // Distance to the plane of the surface: the floor in front of a wall is not the wall.
+                let off = (n.x * (src[q + 7u64] - at.x) + n.y * (src[q + 8u64] - at.y) + n.z * (src[q + 9u64] - at.z)).abs()
+                if off > reach { continue }
+                let col = v3(src[q], src[q + 1u64], src[q + 2u64])
+                let k = near[dx.abs().to_u64()] * near[dy.abs().to_u64()] * (-((light_of(col) - l).abs()) / slack).exp()
+                sum = sum.plus(col.times(k))
+                spread += src[q + 3u64] * k * k
+                total += k
+            }
+        }
+        if total <= 0.0 { continue }
+        out[o] = sum.x / total
+        out[o + 1u64] = sum.y / total
+        out[o + 2u64] = sum.z / total
+        out[o + 3u64] = spread / (total * total)
+    }
+}
+
+/// How far apart the pixels of each pass are.
+priv const STEPS: [i64; 5] = [1, 2, 4, 8, 16]
+
+fn filtered(p: Photo) -> Vec<f64> {
+    let v = filter_input(p)
+    let row = p.w * FSTRIDE
+    for step in STEPS {
+        let out: Vec<f64> = Vec.filled(v.len(), 0.0)
+        for y in 0..p.h { filter_row(p.w, p.h, p.cam.eye, v, y, step, mut out.items.slice_mut(y * row, (y + 1u64) * row)) }
+        v = out
+    }
+    v
+}
+
+fn filtered_par(p: Photo) -> Vec<f64> needs { std.tasks.Tasks } {
+    let v = filter_input(p)
+    let w = p.w
+    let h = p.h
+    let eye = p.cam.eye
+    let row = w * FSTRIDE
+    let all = v.len()
+    for step in STEPS {
+        let out: Vec<f64> = Vec.filled(all, 0.0)
+        std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0u64, all), row, { (y, mut chunk) -> () => {
+            filter_row(w, h, eye, v, y, step, mut chunk)
+        } })
+        v = out
+    }
+    v
+}
+
+fn linear_to_srgb_byte(x: f64) -> u8 {
+    if !std.f64.is_finite(x) || x <= 0.0 { return 0u8 }
+    let a = x.min(1.0)
+    let s = if a <= 0.0031308 { 12.92 * a } else { 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055 }
+    (s * 255.0).round().clamp(0.0, 255.0).to_u8()
+}
+
+/// The shoulder of Khronos PBR Neutral, without its darker shadows: colors keep their tone, and only the brightest are pressed towards white.
+fn tone_map(c: V3) -> V3 {
+    let q = c
+    let peak = q.x.max(q.y).max(q.z)
+    let start = 0.76
+    if peak < start { return q }
+    let d = 1.0 - start
+    let top = 1.0 - d * d / (peak + d - start)
+    let g = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0)
+    v_lerp(q.times(top / peak), v3(top, top, top), g)
+}
+
+/// The exposure that suits a picture, from the average of its brightness as the eye adds it up. A window or a lamp does not darken a whole room.
+priv fn exposure_of(colors: [V3]) -> f64 {
+    let sum = 0.0
+    for c in colors { sum += (light_of(c).max(0.0) + 0.02).ln() }
+    MIDDLE / (sum / colors.len().to_f64().max(1.0)).exp().max(DARKEST)
+}
+
+/// A pixel is never brighter or darker than all the ones around it: that is a leftover dot of noise at an edge.
+fn without_dot(colors: [V3], w: u64, h: u64, i: u64) -> V3 {
+    let x = (i % w).to_i64()
+    let y = (i / w).to_i64()
+    let lo = v3(1.0e30, 1.0e30, 1.0e30)
+    let hi = v3(-1.0, -1.0, -1.0)
+    for dy in -1..=1i64 {
+        for dx in -1..=1i64 {
+            if (dx == 0 && dy == 0) || x + dx < 0 || y + dy < 0 || x + dx >= w.to_i64() || y + dy >= h.to_i64() { continue }
+            let q = colors[((y + dy).to_u64()) * w + (x + dx).to_u64()]
+            lo = ptri_min(lo, q)
+            hi = ptri_max(hi, q)
+        }
+    }
+    ptri_max(ptri_min(colors[i], hi), lo)
+}
+
+/// Exposure, tone mapping and sRGB encoding of the picture so far.
+pub fn Photo.image(p: Photo, filter: bool) -> image.Image { developed(p, if filter && p.filter && p.samples > 0u64 { filtered(p) } else { [] }) }
+
+/// The same, with the filter spread over the processor threads.
+pub fn Photo.image_par(p: Photo, filter: bool) -> image.Image needs { std.tasks.Tasks } { developed(p, if filter && p.filter && p.samples > 0u64 { filtered_par(p) } else { [] }) }
+
+/// `smooth` is the output of the filter, or empty to show the samples as they are.
+priv fn developed(p: Photo, smooth: Vec<f64>) -> image.Image {
+    let out = Vec.filled(p.w * p.h * 4u64, 255u8)
+    if p.samples == 0u64 { return image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: out } }
+    let colors: Vec<V3> = Vec.with_capacity(p.w * p.h)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let q = pixel(p, x, y)
+            let b = (y * p.w + x) * FSTRIDE
+            colors.push(if smooth.len() == 0 || q.normal.dot(q.normal) < 0.5 { q.rad } else { v_mul(v3(smooth[b], smooth[b + 1u64], smooth[b + 2u64]), paint_of(q.albedo)) })
+        }
+    }
+    let k = exposure_of(colors) * p.exposure
+    for i in 0..colors.len() {
+        let c = tone_map((if smooth.len() > 0 { without_dot(colors, p.w, p.h, i) } else { colors[i] }).times(k))
+        out[i * 4u64] = linear_to_srgb_byte(c.x)
+        out[i * 4u64 + 1u64] = linear_to_srgb_byte(c.y)
+        out[i * 4u64 + 2u64] = linear_to_srgb_byte(c.z)
+    }
+    image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: out }
+}
+
+/// Builds a photo of a tagged mesh with the given camera and environment, sized `w`×`h`.
+pub fn photo_new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: PhotoSettings, w: u64, h: u64) -> Photo {
+    let p = Photo.new(m, cam, env, settings)
+    Photo.resize(mut p, w, h)
+    p
+}

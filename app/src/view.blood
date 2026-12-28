@@ -877,6 +877,53 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
+/// Progress, quality, stop, resume, save and close, floating over the photo.
+priv fn photo_overlay(mut v: ui.View<Msg>, s: State, k: Look) {
+    let st = box_st(mut v, BG_CARD, BORDER_STRONG, ui.Insets.all(PAD_CARD))
+    let card_w = 288.0f32
+    let inner = card_w - 2.0 * PAD_CARD
+    v.col("photo_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(PAD_PANEL), justify: .End, align: .Start }) { mut v =>
+        v.col("photo_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: SP_8, style: st }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                v.text("t", "Photo", k.title)
+                v.space()
+                if s.photo.running {
+                    chip(mut v, "state", "Rendering", ACCENT_SOFT, ACCENT)
+                } else if s.photo.samples >= s.photo.target {
+                    chip(mut v, "state", "Done", OK_SOFT, OK)
+                } else {
+                    chip(mut v, "state", "Stopped", BG_RAIL, SOFT)
+                }
+            }
+            let at: u64 = match s.photo.quality { .Draft => 0u64, .Good => 1u64, .Best => 2u64 }
+            pills_h(mut v, "photo_quality", ["Draft", "Good", "Best"], at, inner, H_CONTROL_SM, |i| .PhotoQuality(i))
+            v.text_box("photo_count", "${s.photo.samples} / ${s.photo.target} samples", .Fill, .Hug, k.num)
+            let frac = if s.photo.target > 0u64 { s.photo.samples.to_f32() / s.photo.target.to_f32() } else { 0.0f32 }
+            progress(mut v, "photo_bar", frac, inner)
+            v.row("photo_actions", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                if s.photo.running {
+                    small_button(mut v, "photo_stop", "Stop", .Secondary, false, .PhotoRun(false))
+                } else if s.photo.samples < s.photo.target {
+                    small_button(mut v, "photo_resume", "Resume", .Secondary, false, .PhotoRun(true))
+                }
+                v.space()
+                small_button(mut v, "photo_save", "Save PNG", .Primary, s.photo.samples == 0u64, .PhotoSave)
+                small_button(mut v, "photo_close", "Back", .Ghost, false, .PhotoClose)
+            }
+        }
+    }
+}
+
+/// The Photo button in Exterior, floating at the bottom right of the view.
+priv fn photo_entry(mut v: ui.View<Msg>, s: State, k: Look) {
+    let st = toolpill_st(mut v, BG_CARD, BORDER_STRONG, true)
+    v.col("photo_entry_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(PAD_PANEL), justify: .End, align: .End }) { mut v =>
+        v.row("photo_entry", ui.Box { w: .Hug, h: .Hug, gap: SP_8, align: .Center, style: st }) { mut v =>
+            small_button(mut v, "photo", "Photo", .Secondary, false, .Photo)
+        }
+    }
+}
+
 priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanShot>, k: Look) {
     let flat = s.is_flat()
     let walking = s.mode == .Walk
@@ -906,12 +953,15 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
         }
         if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
         if s.mode == .Plan && (s.plan_zoom > 1.01 || s.plan_pan_x.abs() > 0.001 || s.plan_pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
-        if walking {
+        if walking && !s.photo.active {
             v.canvas_static("reticle", ui.Size { w, h }) { mut c => reticle(mut c, w, h) }
             hud(mut v, s, k)
         }
+        if s.photo.active { photo_overlay(mut v, s, k) }
+        else if s.mode == .Exterior && s.has_house() { photo_entry(mut v, s, k) }
     }
     let held = s.grab != .None || s.plan_panning
+    if !s.photo.active {
     v.on_input() { move e =>
         if walking {
             match e.kind {
@@ -948,6 +998,7 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
                 _ => .Pass,
             }
         }
+    }
     }
 }
 
@@ -1215,7 +1266,11 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
 }
 
 priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
-    v.text("title", "Walk mode", k.title)
+    v.row("walk_head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+        v.text("title", "Walk mode", k.title)
+        v.space()
+        if !s.photo.active { small_button(mut v, "photo", "Photo", .Secondary, false, .Photo) }
+    }
     let st = card(mut v)
     v.col("target", ui.Box { gap: SP_4, style: st }) { mut v =>
         v.text("cap", "TARGET", k.eyebrow)
