@@ -1,0 +1,97 @@
+/// Structured in-app and file logger.
+namespace bloodbrick_app
+
+@derive(Copy, Eq)
+pub enum LogLevel { Info, Warn, Error }
+
+@derive(Copy, Eq)
+pub enum LogFilter { All, Agent, Errors }
+
+pub struct LogEntry {
+    pub seq: u64
+    pub level: LogLevel
+    pub source: str
+    pub message: str
+}
+
+pub struct LogBuffer {
+    pub entries: Vec<LogEntry> = []
+    pub next_seq: u64 = 1u64
+    pub max_entries: u64 = 400u64
+    pub path: str = ""
+}
+
+pub fn LogBuffer.new(path: str) -> LogBuffer {
+    LogBuffer { path: path.clone() }
+}
+
+priv fn level_name(level: LogLevel) -> str {
+    match level {
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
+}
+
+priv fn format_parts(seq: u64, level: LogLevel, source: str, message: str) -> str {
+    "#${seq} [${level_name(level)}] [${source}] ${message}"
+}
+
+/// Adds an entry and drops the oldest ones when the ring buffer is full.
+pub fn LogBuffer.push(mut b: LogBuffer, level: LogLevel, source: str, message: str) {
+    let seq = b.next_seq
+    b.next_seq += 1u64
+    b.entries.push(LogEntry { seq, level, source: source.clone(), message: message.clone() })
+    while b.entries.len() > b.max_entries {
+        std.Vec.drop_front(mut b.entries, 1u64)
+    }
+}
+
+/// Adds an entry and appends a line to `b.path` when a log file is configured.
+pub fn LogBuffer.push_and_persist(mut b: LogBuffer, level: LogLevel, source: str, message: str) needs { std.sys.Fs } {
+    let seq = b.next_seq
+    let line = "${format_parts(seq, level, source, message)}\n"
+    b.push(level, source.clone(), message.clone())
+    if b.path.is_empty() { return }
+    let dir = std.path.parent(b.path) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    let fd = std.sys.Fs.open(b.path, std.sys.OpenHow.Append) catch { _ => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, line) catch { _ => () }
+}
+
+/// Returns the entries matching `filter`, in the order they were logged.
+pub fn LogBuffer.filtered(b: LogBuffer, filter: LogFilter) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    for e in b.entries {
+        let keep = match filter {
+            .All => true,
+            .Agent => e.source == "agent" || e.source.starts_with("agent.") || e.source.contains("agent"),
+            .Errors => e.level == .Error,
+        }
+        if keep {
+            out.push(LogEntry { seq: e.seq, level: e.level, source: e.source.clone(), message: e.message.clone() })
+        }
+    }
+    out
+}
+
+pub fn LogBuffer.clear(mut b: LogBuffer) {
+    b.entries.clear()
+}
+
+/// Formats all buffered entries as plain text, one per line.
+pub fn LogBuffer.format_text(b: LogBuffer) -> str {
+    let out = ""
+    for i in 0..b.entries.len() {
+        if i > 0u64 { out.push("\n") }
+        let e = b.entries[i]
+        out.push(format_parts(e.seq, e.level, e.source, e.message))
+    }
+    out
+}
+
+/// The default log file: `bloodbrick.log` inside the cache folder.
+pub fn default_log_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(std.sys.cache_dir() ?? ".", "bloodbrick"), "bloodbrick.log")
+}
