@@ -2,7 +2,7 @@
 namespace bloodbrick_app
 
 /// Command line options: a file to open, and for tests and screenshots which view and selection to start with.
-struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", hear: str = "", shot: str = "", discipline: str = "", headless: bool = false }
+struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", headless: bool = false }
 
 priv fn options(a: [str]) -> Options {
     let o = Options {}
@@ -15,7 +15,6 @@ priv fn options(a: [str]) -> Options {
             "--shot" => { o.shot = next; i += 1 }
             "--discipline" => { o.discipline = next; i += 1 }
             "--select" => { o.pick = next; i += 1 }
-            "--hear" => { o.hear = next; i += 1 }
             "--ask" => { o.ask = next; i += 1 }
             // Read by the window library.
             "--headless-render" => { o.headless = true; i += 1 }
@@ -36,7 +35,7 @@ pub fn main() -> u8 needs { Machine } {
         try { bloodbrick.serve(a[1])? } catch { _ => return 1 }
         return 0
     }
-    provide { ui.WindowHost, MicFfi, GpuFfi, MouseFfi, std.tasks.PoolTasks } { run(options(a)) }
+    provide { ui.WindowHost, GpuFfi, MouseFfi, std.tasks.PoolTasks } { run(options(a)) }
 }
 
 priv fn start(o: Options) -> State needs { Machine } fails { bloodbrick.Invalid } {
@@ -68,7 +67,7 @@ priv fn start(o: Options) -> State needs { Machine } fails { bloodbrick.Invalid 
 }
 
 /// Does what the last action asked for. `agent` is the one working, if any.
-priv fn work(mut s: State, mut agent: Option<Agent>, mut voice: Option<Voice>, mut updater: Option<Updater>, mut p: Picture) needs { Machine, MicFfi } {
+priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater>, mut p: Picture) needs { Machine } {
     let job = std.mem.replace(mut s.job, .None)
     let .Some(j) = move job else { return }
     let r = try {
@@ -128,50 +127,6 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut voice: Option<Voice>, m
                 s.asked = s.rev
                 s.reply = ""
             }
-            .TalkStart => {
-                if !has_model() && !s.warned {
-                    s.warned = true
-                    s.say("The first time, the voice needs a 190 MB file. After that it works without internet. Hold to talk again to download it.", false)
-                } else {
-                    let ready = has_model()
-                    let v = if ready { Voice.listen()? } else { Voice.download()? }
-                    s.ear = if ready { .Listen } else { .Download }
-                    if std.mem.replace(mut voice, .Some(move v)) is .Some(old) { old.stop() }
-                }
-            }
-            .TalkStop => {
-                if s.ear == .Listen {
-                    let .Some(v) = std.mem.replace(mut voice, .None) else { fail bloodbrick.Invalid { message: "The microphone is not recording" } }
-                    // Release ends the recording and starts writing down what was heard.
-                    s.ear = .Off
-                    if std.mem.replace(mut voice, .Some(v.write_down(s.names())?)) is .Some(old) { old.stop() }
-                    s.ear = .Write
-                }
-            }
-            .Talk => match std.mem.replace(mut voice, .None) {
-                .Some(v) => {
-                    // The second press ends the recording.
-                    s.ear = .Off
-                    if std.mem.replace(mut voice, .Some(v.write_down(s.names())?)) is .Some(old) { old.stop() }
-                    s.ear = .Write
-                }
-                .None => {
-                    if !has_model() && !s.warned {
-                        s.warned = true
-                        s.say("The first time, the voice needs a 190 MB file. After that it works without internet. Press Speak again to download it.", false)
-                    } else {
-                        let ready = has_model()
-                        let v = if ready { Voice.listen()? } else { Voice.download()? }
-                        s.ear = if ready { .Listen } else { .Download }
-                        if std.mem.replace(mut voice, .Some(move v)) is .Some(old) { old.stop() }
-                    }
-                }
-            },
-            .Hush => {
-                if std.mem.replace(mut voice, .None) is .Some(old) { old.stop() }
-                s.ear = .Off
-                s.say("", false)
-            }
             .Stop => {
                 if std.mem.replace(mut agent, .None) is .Some(old) { old.stop() }
                 s.busy = false
@@ -212,40 +167,6 @@ priv fn collect(mut s: State, mut agent: Option<Agent>) needs { Machine } {
     let o = Agent.finish(move a)
     s.busy = false
     s.answer(o.said, o.house, o.failed)
-}
-
-/// Takes in what the voice has done.
-priv fn hear(mut s: State, mut voice: Option<Voice>) needs { Machine, MicFfi } {
-    let .Some(v) = std.mem.replace(mut voice, .None) else { return }
-    if v.progress() is .Some(n) { s.say("Downloading the voice model: $n%", false) }
-    if !v.done() {
-        if std.mem.replace(mut voice, .Some(move v)) is .Some(other) { other.stop() }
-        return
-    }
-    s.ear = .Off
-    try {
-        match v.finish()? {
-            .Some(text) => {
-                if s.walk_auto_send && s.mode == .Walk {
-                    s.walk_auto_send = false
-                    let t = text.trim()
-                    if t.is_empty() {
-                        s.say("Nothing was understood. Try again.", true)
-                    } else {
-                        s.command = ui.TextField {}
-                        s.job = .Some(.Ask(t.clone()))
-                    }
-                } else {
-                    s.walk_auto_send = false
-                    s.heard(text)
-                }
-            }
-            .None => {
-                s.walk_auto_send = false
-                s.say("The voice is ready. Press Speak.", false)
-            }
-        }
-    } catch { bloodbrick.Invalid { message } => { s.walk_auto_send = false; s.say(message, true) } }
 }
 
 /// Polls the background updater. Returns true when a new copy started and this one should exit.
@@ -300,7 +221,16 @@ priv fn focus_view(s: State, sh: ui.Window) needs { ui.WindowHost } {
     for kind in [4u32, 5u32] { let _ = sh.post_event(kind, 0, (x * 16.0).round().to_i32(), (y * 16.0).round().to_i32()) }
 }
 
-priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, MouseFfi, std.tasks.Tasks } {
+/// Gives the keyboard to the command box by clicking its center, ready for Hex dictation or typing.
+priv fn focus_command(w: ui.Scene<Msg>, sh: ui.Window) needs { ui.WindowHost } {
+    let .Some(r) = w.rect_of(command_field_id()) else { return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    // Pointer down and up, in sixteenths of a point.
+    for kind in [4u32, 5u32] { let _ = sh.post_event(kind, 0, (x * 16.0).round().to_i32(), (y * 16.0).round().to_i32()) }
+}
+
+priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, std.tasks.Tasks } {
     let s0 = try { start(o)? } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 2 } }
     let sh = ui.Window.open(1280.0, 800.0, "Bloodbrick", T, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
@@ -315,7 +245,6 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
     let agent: Option<Agent> = .None
-    let voice: Option<Voice> = .None
     let updater: Option<Updater> = .None
     let turns: u64 = 0
     let app = App { s: s0 }
@@ -334,16 +263,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
     app.s.mouse_look = live && MouseFfi.available() == 1
     app.s.look = app.s.mouse_look && app.s.mode == .Walk
     let last_ns = std.perf.now_ns()
-    if !o.hear.is_empty() {
-        // For tests: a recording instead of the microphone.
-        try {
-            let sound = std.sys.Fs.read(o.hear) catch { _ => fail bloodbrick.Invalid { message: "Cannot read ${o.hear}" } }
-            if std.mem.replace(mut voice, .Some(Voice.transcribe(sound, std.path.parent(o.hear) ?? ".", app.s.names())?)) is .Some(old) { old.stop() }
-            app.s.ear = .Write
-        } catch { bloodbrick.Invalid { message } => app.s.say(message, true) }
-    }
     loop {
-        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.ear, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed)
+        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.focus_command, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.walk_paste_send)
         let now = std.perf.now_ns()
         let dt = (now - last_ns).to_f64() / 1_000_000_000.0
         last_ns = now
@@ -352,9 +273,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
         let ui_scale = sh.ui_scale().to_f64()
         if mouse_tick(mut app.s, now, ui_scale) { focus_view(app.s, sh) }
         if app.s.mode == .Walk { app.s.walk_tick(dt, now) }
-        work(mut app.s, mut agent, mut voice, mut updater, mut p)
+        work(mut app.s, mut agent, mut updater, mut p)
         collect(mut app.s, mut agent)
-        hear(mut app.s, mut voice)
         if update_tick(mut app.s, mut updater) { break }
         let size = w.vp()
         let subbar: f32 = if app.s.show_discipline() { SUBBAR } else { 0.0 }
@@ -366,20 +286,20 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
         if !native && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
         app.id = p.id
         let id = app.id
-        if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.ear || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed { w.invalidate() }
+        if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw(q, id, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
         if !native { gpu.hide() }
         turns += 1
         if !o.shot.is_empty() {
             // For screenshots: no input, and once the agent is done the frame goes to a file.
-            if turns < 4 || app.s.busy || app.s.ear != .Off { continue }
+            if turns < 4 || app.s.busy { continue }
             let _ = sh.present_offscreen(mut w, .Paint, false)
             let _ = sh.screenshot(o.shot)
             break
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
-        let active = app.s.busy || app.s.ear != .Off || w.wants_frame()
+        let active = app.s.busy || w.wants_frame()
         let wait: u64 = if drawn == .Unseen { 100 } else if drawn == .Shown {
             // Showing it has already waited for the screen.
             0
@@ -400,12 +320,16 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
             }
             if !same { w.invalidate() }
         }
+        if app.s.focus_command {
+            app.s.focus_command = false
+            focus_command(w, sh)
+            w.invalidate()
+        }
     }
     let _ = MouseFfi.set_capture(0, 0.0, 0.0)
     GpuFfi.close()
     if live { let _ = rescue(app.s) }
     if move agent is .Some(a) { a.stop() }
-    if move voice is .Some(v) { v.stop() }
     if move updater is .Some(u) { u.stop() }
     0
 }

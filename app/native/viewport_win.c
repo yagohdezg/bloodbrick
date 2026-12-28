@@ -813,6 +813,7 @@ static void release_mouse(void) {
 }
 
 // Hides the pointer and keeps it at (x, y) of the window, in points, or lets it go. Returns whether it is captured.
+// Points are 1/96 inch, as everywhere in this file: with the zoom of the interface, without the scale of the screen.
 int32_t bb_mouse_set_capture(int32_t on, double x, double y) {
     if (!on) {
         release_mouse();

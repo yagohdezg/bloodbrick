@@ -31,6 +31,36 @@ pub fn Canvas.fill_rect(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, c: V3
     }
 }
 
+/// A filled rectangle with rounded corners, clipped to the canvas.
+pub fn Canvas.fill_plate(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, c: V3, a: f64) {
+    let i0 = x0.floor().max(0.0).to_u64()
+    let i1 = x1.ceil().max(0.0).min(l.w.to_f64()).to_u64()
+    let j0 = y0.floor().max(0.0).to_u64()
+    let j1 = y1.ceil().max(0.0).min(l.h.to_f64()).to_u64()
+    if i1 <= i0 || j1 <= j0 { return }
+    let rr = r.max(0.0).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0)
+    for y in j0..j1 {
+        let fy = y.to_f64() + 0.5
+        if fy < y0 || fy > y1 { continue }
+        let inset = 0.0
+        if rr > 0.5 {
+            if fy < y0 + rr {
+                let d = (y0 + rr) - fy
+                inset = rr - (rr * rr - d * d).max(0.0).sqrt()
+            } else if fy > y1 - rr {
+                let d = fy - (y1 - rr)
+                inset = rr - (rr * rr - d * d).max(0.0).sqrt()
+            }
+        }
+        let xa = x0 + inset
+        let xb = x1 - inset
+        for x in i0..i1 {
+            let fx = x.to_f64() + 0.5
+            if fx >= xa && fx <= xb { l.put(x, y, c, a) }
+        }
+    }
+}
+
 pub fn Canvas.line(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, c: V3) {
     l.line_a(x0, y0, x1, y1, g, c, 1.0)
 }
@@ -137,16 +167,55 @@ pub fn plan_discipline_ids(c: Compiled, k: u64, findings: [Finding], ids: bool, 
     paint_plan(c, k, findings, ids, width, [], false, d)
 }
 
+/// The bounds `g`, with more paper on two sides to have the proportions of a sheet of `w` by `h`.
+pub fn sheet_bounds(g: Rect, w: f64, h: f64) -> Rect {
+    if w <= 0.0 || h <= 0.0 { return g }
+    let dx = ((g.depth() * w / h - g.width()) / 2.0).max(0.0)
+    let dy = ((g.width() * h / w - g.depth()) / 2.0).max(0.0)
+    rect(g.x0 - dx, g.y0 - dy, g.x1 + dx, g.y1 + dy)
+}
+
+/// Plan in a discipline view, zoomed and panned in house coordinates. It fills a sheet of `w` by `h`,
+/// or as high as the house needs when `h` is 0.
+pub fn plan_view(c: Compiled, k: u64, findings: [Finding], d: Discipline, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
+    paint_plan_view(c, k, findings, true, w, h, [], false, d, zoom, pan_x, pan_y)
+}
+
+/// The view scale of a plan at a given zoom and pan, in the units of `w` and `h`.
+pub fn plan_scale_view(c: Compiled, k: u64, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
+    plan_view_scale(plan_bounds(c, k, []), w, h, zoom, pan_x, pan_y)
+}
+
+/// The view scale of a plan of bounds `g` at a given zoom and pan.
+pub fn plan_view_scale(g: Rect, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
+    let (e0, _) = plan_scale(g, w)
+    if e0.k <= 0.0 { return e0 }
+    let z = zoom.clamp(1.0, 8.0)
+    if z == 1.0 && pan_x == 0.0 && pan_y == 0.0 { return e0 }
+    let k = e0.k * z
+    let cx = e0.x + (w.to_f64() / 2.0) / e0.k
+    let cy = e0.y - (h.to_f64() / 2.0) / e0.k
+    Scale { x: cx + pan_x - (w.to_f64() / 2.0) / k, y: cy + pan_y + (h.to_f64() / 2.0) / k, k }
+}
+
 priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, members: [Member], frame: bool, d: Discipline) -> image.Image {
+    paint_plan_view(c, k, findings, ids, width, 0, members, frame, d, 1.0, 0.0, 0.0)
+}
+
+priv fn paint_plan_view(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, height: u64, members: [Member], frame: bool, d: Discipline, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
     let n = c.levels[k]
-    let g = plan_bounds(c, k, findings)
+    let tight = plan_bounds(c, k, findings)
+    let g = sheet_bounds(tight, width.to_f64(), height.to_f64())
     let ss: u64 = 2
     let w = width * ss
-    let (e, h) = plan_scale(g, w)
-    let h2 = h + h % 2
+    let (e0, hbase) = plan_scale(g, w)
+    let h2 = hbase + hbase % 2
+    let z = zoom.clamp(1.0, 8.0)
+    let e = if z == 1.0 && pan_x == 0.0 && pan_y == 0.0 { e0 } else { plan_view_scale(g, w, hbase, z, pan_x, pan_y) }
     let scale = e.k
     let l = Canvas.new(w, h2, PAPER)
-    let u = w.to_f64() / 1200.0
+    // Lines and letters keep their size on the house, however much paper there is around it.
+    let u = (w.to_f64() / 1200.0) * (tight.width() / g.width()) * z.sqrt()
     let mep = d != .House
     let drafting = !mep && !frame
 
@@ -202,7 +271,7 @@ priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u
     if frame { draw_frame(mut l, e, c, k, members, u) }
     if drafting {
         draw_dimensions(mut l, e, c, k, n, u)
-        for q in n.openings { draw_opening_tag(mut l, e, n, q, ids, u) }
+        for q in n.openings { draw_opening_tag(mut l, e, c, n, q, ids, u) }
         draw_room_stamps(mut l, e, n, ids, u)
         draw_sheet_extras(mut l, e, c, k, n, u, w.to_f64(), h2.to_f64())
     }
@@ -550,7 +619,7 @@ priv fn draw_dimensions(mut l: Canvas, e: Scale, c: Compiled, k: u64, n: BuiltLe
             }
         }
         if br.len() > 2 {
-            if horizontal { h_chain(mut l, e, u, inner_pos, br, true) } else { v_chain(mut l, e, u, inner_pos, br, side == 2, true) }
+            if horizontal { h_chain(mut l, e, u, inner_pos, br, true) } else { v_chain(mut l, e, u, inner_pos, br, side != 2, true) }
         }
         let ends = [lo, hi]
         if horizontal { h_chain(mut l, e, u, outer_pos, ends, false) } else { v_chain(mut l, e, u, outer_pos, ends, side == 2, false) }
@@ -661,7 +730,7 @@ priv fn arrow_head(mut l: Canvas, x: f64, y: f64, dx: f64, dy: f64, size: f64, g
     l.line(x, y, x - dx * size + dy * size * 0.55, y - dy * size - dx * size * 0.55, g, c)
 }
 
-priv fn draw_opening_tag(mut l: Canvas, e: Scale, n: BuiltLevel, h: BuiltOpening, ids: bool, u: f64) {
+priv fn draw_opening_tag(mut l: Canvas, e: Scale, c: Compiled, n: BuiltLevel, h: BuiltOpening, ids: bool, u: f64) {
     let hb = house_bounds(n)
     let win = h.type == "window"
     let size_s = if win { "${dec(h.width)}x${dec(h.height)}" } else { dec(h.width) }
@@ -669,21 +738,42 @@ priv fn draw_opening_tag(mut l: Canvas, e: Scale, n: BuiltLevel, h: BuiltOpening
     let cy = h.r.cy()
     let outside = opens_outside(n.n, h)
     if outside {
-        let sign = if h.horizontal { if cy >= hb.cy() { 1.0 } else { -1.0 } } else { if cx >= hb.cx() { 1.0 } else { -1.0 } }
-        let face = if h.horizontal { if sign > 0.0 { h.r.y1 } else { h.r.y0 } } else { if sign > 0.0 { h.r.x1 } else { h.r.x0 } }
+        let sign: f64 = if h.horizontal { if cy >= hb.cy() { 1.0 } else { -1.0 } } else { if cx >= hb.cx() { 1.0 } else { -1.0 } }
+        let side_i: u64 = if h.horizontal { if sign > 0.0 { 0u64 } else { 1u64 } } else { if sign > 0.0 { 2u64 } else { 3u64 } }
+        let outer = 0.78 + side_extra(c, hb, side_i)
         if ids {
             let p1 = u * 0.70
             let p2 = u * 0.78
             if h.horizontal {
-                label(mut l, e.px(cx), e.py(face + sign * 0.13), p1, h.id, v3(48.0, 92.0, 124.0))
-                label(mut l, e.px(cx), e.py(face + sign * 0.24), p2, size_s, DIM_TEXT)
+                let face = if sign > 0.0 { h.r.y1 } else { h.r.y0 }
+                let base_y = e.py(face)
+                let c1 = 5.0 * p1 + 2.0 * u
+                let c2 = 10.0 * p1 + 5.0 * p2 + 4.0 * u
+                label(mut l, e.px(cx), base_y - sign * c1, p1, h.id, v3(48.0, 92.0, 124.0))
+                label(mut l, e.px(cx), base_y - sign * c2, p2, size_s, DIM_TEXT)
             } else {
-                label(mut l, e.px(face + sign * 0.13), e.py(cy), p1, h.id, v3(48.0, 92.0, 124.0))
-                label(mut l, e.px(face + sign * 0.24), e.py(cy), p2, size_s, DIM_TEXT)
+                let wall = if sign > 0.0 { hb.x1 } else { hb.x0 }
+                let hw1 = text_width(h.id, p1) / 2.0 + p1 * 1.5
+                let hw2 = text_width(size_s, p2) / 2.0 + p2 * 1.5
+                let hw = hw1.max(hw2)
+                let lx = e.px(wall) + sign * ((outer + 0.12) * e.k + hw + 1.5 * u)
+                let base_y = e.py(cy)
+                let half = (5.0 * p1 + 5.0 * p2) / 2.0 + u
+                label(mut l, lx, base_y - half, p1, h.id, v3(48.0, 92.0, 124.0))
+                label(mut l, lx, base_y + half, p2, size_s, DIM_TEXT)
             }
         } else {
             let p = u * 0.80
-            if h.horizontal { label(mut l, e.px(cx), e.py(face + sign * 0.17), p, size_s, DIM_TEXT) } else { label(mut l, e.px(face + sign * 0.17), e.py(cy), p, size_s, DIM_TEXT) }
+            if h.horizontal {
+                let face = if sign > 0.0 { h.r.y1 } else { h.r.y0 }
+                let off = 5.0 * p + 2.0 * u
+                label(mut l, e.px(cx), e.py(face) - sign * off, p, size_s, DIM_TEXT)
+            } else {
+                let wall = if sign > 0.0 { hb.x1 } else { hb.x0 }
+                let hw = text_width(size_s, p) / 2.0 + p * 1.5
+                let lx = e.px(wall) + sign * ((outer + 0.12) * e.k + hw + 1.5 * u)
+                label(mut l, lx, e.py(cy), p, size_s, DIM_TEXT)
+            }
         }
     } else {
         let txt = if ids { "${h.id}  ${size_s}" } else { size_s }
@@ -720,6 +810,75 @@ priv fn level_built(n: BuiltLevel) -> f64 {
     built
 }
 
+/// The vertical layout of a room stamp, in plan pixels, with no overlapping lines.
+@derive(Copy)
+pub struct RoomStampLayout {
+    pub lines: u64
+    pub p1: f64
+    pub p2: f64
+    pub p3: f64
+    pub gap: f64
+    pub y1: f64
+    pub y2: f64
+    pub y3: f64
+    pub b1: f64
+    pub b2: f64
+    pub b3: f64
+    pub total_h: f64
+    pub text_w: f64
+    pub pad_x: f64
+    pub pad_y: f64
+}
+
+/// Lays out up to three lines of room stamp text so they never overlap and fit inside the room.
+/// `w1`, `w2` and `w3` are text widths at dot size 1; `has2` and `has3` enable the extra lines.
+pub fn room_stamp_layout(room_w: f64, room_h: f64, w1: f64, w2: f64, w3: f64, has2: bool, has3: bool, u: f64) -> RoomStampLayout {
+    let pad_x = u * 8.0
+    let pad_y = u * 6.0
+    let empty = RoomStampLayout { lines: 0, p1: 0.0, p2: 0.0, p3: 0.0, gap: 0.0, y1: 0.0, y2: 0.0, y3: 0.0, b1: 0.0, b2: 0.0, b3: 0.0, total_h: 0.0, text_w: 0.0, pad_x, pad_y }
+    if u <= 0.0 || w1 <= 0.0 { return empty }
+    let inner_w = room_w * 0.94 - pad_x * 2.0
+    let inner_h = room_h * 0.94 - pad_y * 2.0
+    if inner_w <= 0.0 || inner_h <= 0.0 { return empty }
+    let p1 = ((inner_w / w1).min(u * 1.65)).max(u * 1.05).min(inner_w / w1)
+    let p2 = 0.0
+    if has2 && w2 > 0.0 { p2 = ((inner_w / w2).min(u * 1.08)).max(u * 0.82).min(inner_w / w2) }
+    let p3 = 0.0
+    if has3 && w3 > 0.0 { p3 = ((inner_w / w3).min(u * 0.98)).max(u * 0.72).min(inner_w / w3) }
+    let lines: u64 = 1
+    if has2 && p2 > 0.0 { lines = 2 }
+    if lines == 2 && has3 && p3 > 0.0 { lines = 3 }
+    let gap = if lines >= 2 { (u * 5.0).max(p2 * 3.0) } else { 0.0 }
+    let total = 7.0 * p1
+    if lines >= 2 { total += gap + 7.0 * p2 }
+    if lines == 3 { total += gap + 7.0 * p3 }
+    // Small rooms lose the dimensions line first.
+    if lines == 3 && total > inner_h {
+        lines = 2
+        p3 = 0.0
+        total = 7.0 * p1 + gap + 7.0 * p2
+    }
+    if total > inner_h && total > 0.0 {
+        let f = (inner_h / total).max(0.0)
+        p1 *= f
+        p2 *= f
+        p3 *= f
+        gap *= f
+        total *= f
+    }
+    if total <= 0.0 || p1 <= 0.0 { return empty }
+    let y1 = 0.0
+    let b1 = y1 + 7.0 * p1
+    let y2 = if lines >= 2 { b1 + gap } else { b1 }
+    let b2 = if lines >= 2 { y2 + 7.0 * p2 } else { b1 }
+    let y3 = if lines == 3 { b2 + gap } else { b2 }
+    let b3 = if lines == 3 { y3 + 7.0 * p3 } else { b2 }
+    let text_w = w1 * p1
+    if lines >= 2 { text_w = text_w.max(w2 * p2) }
+    if lines == 3 { text_w = text_w.max(w3 * p3) }
+    RoomStampLayout { lines, p1, p2, p3, gap, y1, y2, y3, b1, b2, b3, total_h: total, text_w, pad_x, pad_y }
+}
+
 priv fn draw_room_stamps(mut l: Canvas, e: Scale, n: BuiltLevel, ids: bool, u: f64) {
     for i in 0..n.n.rooms.len() {
         let q = n.n.rooms[i]
@@ -730,42 +889,29 @@ priv fn draw_room_stamps(mut l: Canvas, e: Scale, n: BuiltLevel, ids: bool, u: f
         let area_s = "${dec(n.m2[i])} M2"
         let b = if ids { "${q.id}  ${area_s}" } else { area_s }
         let dims_s = if q.r.rs.len() == 1 { "${dec(r.width())} x ${dec(r.depth())} m" } else { "" }
-        let room_px = r.width() * e.k
-        let p1 = ((room_px * 0.88) / text_width(a, 1.0)).min(u * 1.65).max(u * 1.05)
-        let p2 = ((room_px * 0.88) / text_width(b, 1.0)).min(u * 1.08).max(u * 0.82)
-        let p3 = if !dims_s.is_empty() { ((room_px * 0.88) / text_width(dims_s, 1.0)).min(u * 0.98).max(u * 0.72) } else { 0.0 }
-        let g1 = u * 0.85
-        let mut_p1 = p1
-        let mut_p2 = p2
-        let mut_p3 = p3
-        let total = 7.0 * p1 + g1 + 7.0 * p2 + (if !dims_s.is_empty() { g1 + 7.0 * p3 } else { 0.0 })
-        let max_h = r.depth() * e.k * 0.80
-        if total > max_h && total > 0.0 {
-            let f = (max_h / total).max(0.2)
-            mut_p1 = p1 * f
-            mut_p2 = p2 * f
-            mut_p3 = p3 * f
-        }
-        let total_h = 7.0 * mut_p1 + g1 * (if !dims_s.is_empty() { 2.0 } else { 1.0 }) + 7.0 * mut_p2 + (if !dims_s.is_empty() { 7.0 * mut_p3 } else { 0.0 })
-        let mut_w = text_width(a, mut_p1).max(text_width(b, mut_p2))
-        if !dims_s.is_empty() { mut_w = mut_w.max(text_width(dims_s, mut_p3)) }
-        let bw = mut_w / e.k
-        let bh = total_h / e.k
+        let w1 = text_width(a, 1.0)
+        let w2 = text_width(b, 1.0)
+        let w3 = if dims_s.is_empty() { 0.0 } else { text_width(dims_s, 1.0) }
+        let lay = room_stamp_layout(r.width() * e.k, r.depth() * e.k, w1, w2, w3, true, !dims_s.is_empty(), u)
+        if lay.lines == 0 { continue }
+        let bw = (lay.text_w + lay.pad_x * 2.0) / e.k
+        let bh = (lay.total_h + lay.pad_y * 2.0) / e.k
         let spot = free_spot(n, q, bw, bh)
         let cx = e.px(spot.0)
         let cy = e.py(spot.1)
-        let pad = u * 1.1
-        l.fill_rect(cx - mut_w / 2.0 - pad, cy - total_h / 2.0 - pad, cx + mut_w / 2.0 + pad, cy + total_h / 2.0 + pad, PAPER, 0.82)
-        let y0 = cy - total_h / 2.0
-        l.text(cx - text_width(a, mut_p1) / 2.0, y0, mut_p1, a, INK)
-        let twa = text_width(a, mut_p1)
-        l.line_a(cx - twa / 2.0, y0 + 7.0 * mut_p1 + g1 * 0.32, cx + twa / 2.0, y0 + 7.0 * mut_p1 + g1 * 0.32, u * 0.65, v3(168.0, 174.0, 182.0), 0.9)
-        let y1 = y0 + 7.0 * mut_p1 + g1
-        l.text(cx - text_width(b, mut_p2) / 2.0, y1, mut_p2, b, v3(58.0, 66.0, 76.0))
-        if !dims_s.is_empty() {
-            let y2 = y1 + 7.0 * mut_p2 + g1
-            l.text(cx - text_width(dims_s, mut_p3) / 2.0, y2, mut_p3, dims_s, v3(104.0, 112.0, 122.0))
+        let top = cy - lay.total_h / 2.0
+        let hx = lay.text_w / 2.0 + lay.pad_x
+        let hy = lay.total_h / 2.0 + lay.pad_y
+        let rad = (u * 4.0).min(hx).min(hy)
+        l.fill_plate(cx - hx, cy - hy, cx + hx, cy + hy, rad, PAPER, 0.86)
+        let twa = text_width(a, lay.p1)
+        l.text(cx - twa / 2.0, top + lay.y1, lay.p1, a, INK)
+        if lay.lines >= 2 {
+            let ly = top + lay.b1 + lay.gap * 0.45
+            l.line_a(cx - twa / 2.0, ly, cx + twa / 2.0, ly, u * 0.65, v3(168.0, 174.0, 182.0), 0.9)
+            l.text(cx - text_width(b, lay.p2) / 2.0, top + lay.y2, lay.p2, b, v3(58.0, 66.0, 76.0))
         }
+        if lay.lines == 3 { l.text(cx - text_width(dims_s, lay.p3) / 2.0, top + lay.y3, lay.p3, dims_s, v3(104.0, 112.0, 122.0)) }
     }
 }
 
@@ -847,7 +993,8 @@ priv fn usable_area(n: BuiltLevel) -> f64 {
 priv fn draw_schedule_full(mut l: Canvas, n: BuiltLevel, u: f64, box: Rect, dot: f64) {
     l.fill_rect(box.x0, box.y0, box.x1, box.y1, PAPER, 1.0)
     l.frame(box.x0, box.y0, box.x1, box.y1, u * 0.95, v3(58.0, 64.0, 72.0))
-    let full = dot * 0.5 >= 0.75
+    // Whole names only in the wide box of `schedule_metrics`: the narrow one is never over 100 dots wide.
+    let full = box.width() >= 100.0 * dot
     let lh = 10.4 * dot
     let div = 3.0 * dot
     let xl = box.x0 + 3.0 * dot
@@ -872,7 +1019,7 @@ priv fn draw_schedule_full(mut l: Canvas, n: BuiltLevel, u: f64, box: Rect, dot:
     l.line(xl, dy2, xr, dy2, u * 0.75, v3(128.0, 136.0, 146.0))
     let ty = rows_y + names.len().to_f64() * lh + div
     let l0 = if full { "TOTAL UTIL" } else { "UTIL" }
-    let l1 = if full { "TOTAL CONST." } else { "CONSTR." }
+    let l1 = if full { "TOTAL CONST" } else { "CONSTR." }
     l.text(xl, ty, dot, l0, INK)
     l.text(xr - text_width(dec(usable_area(n)), dot), ty, dot, dec(usable_area(n)), INK)
     l.text(xl, ty + lh, dot, l1, INK)

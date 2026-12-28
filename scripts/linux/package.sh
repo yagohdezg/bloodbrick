@@ -6,7 +6,7 @@ scripts/linux/build.sh
 out=build/pack/bloodbrick
 rm -rf build/pack && mkdir -p "$out"
 cp build/bloodbrick-app "$out/bloodbrick"
-cp /usr/local/bin/whisper-cli /usr/local/lib/libwgpu_native.so "$out/"
+cp /usr/local/lib/libwgpu_native.so "$out/"
 patchelf --set-rpath '$ORIGIN' "$out/bloodbrick"
 cp app/README.txt "$out/"
 tar -C build/pack -czf build/bloodbrick-linux.tar.gz bloodbrick
