@@ -277,3 +277,33 @@ test "plan: leaving and re-entering Plan mode still repaints the picture" {
         assert p.plan_renders == 2u64
     }
 }
+
+test "plan: rest affine aligns pixel-for-pixel with fit and room drag pans smoothly" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let s = pz_open()?
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        let r = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        let f = s.fit()
+        let a = plan_affine(s, f, r)
+        // Regression guard for dividing world meters (e.x, e.y) by supersampling factor `ss`:
+        // at rest, the preview rect must sit directly over the fit rect.
+        assert (a.x - f.x).abs() < 2.0
+        assert (a.y - f.y).abs() < 2.0
+        assert (a.w - f.w).abs() < 4.0
+        assert (a.h - f.h).abs() < 4.0
+        // Left-pressing on an empty room floor selects the room AND pans when dragged.
+        let floor = f.point(1.5, 4.0)
+        pz_send(mut s, .Press { x: floor.0.to_f32(), y: floor.1.to_f32() })
+        assert s.pick is .Some(Pick { kind: .Room, .. })
+        assert s.grab == .Pan && s.plan_panning
+        pz_send(mut s, .Drag { x: (floor.0 + 60.0).to_f32(), y: (floor.1 + 40.0).to_f32() })
+        assert s.plan_pan_x < -0.5 && s.plan_pan_y > 0.3
+        pz_send(mut s, .Release)
+        assert !s.plan_panning && s.grab == .None
+    }
+}

@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
@@ -918,6 +919,234 @@ int32_t bb_key_held(int32_t vk) {
 
 int32_t bb_mouse_available(void) { return parent_window() != NULL ? 1 : 0; }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Windows executable path & single-file self-updater (MoveFileExW without POSIX semantics, plus post-exit fallback).
+// ---------------------------------------------------------------------------------------------------------------------
+static wchar_t *utf8_to_wide(const uint8_t *s, size_t len) {
+    if (!s || len == 0) {
+        wchar_t *empty = (wchar_t *)calloc(1, sizeof(wchar_t));
+        return empty;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, NULL, 0);
+    if (n <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc(((size_t)n + 1u) * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, w, n) <= 0) {
+        free(w);
+        return NULL;
+    }
+    w[n] = 0;
+    return w;
+}
+
+static wchar_t *wide_concat(const wchar_t *a, const wchar_t *b) {
+    size_t la = wcslen(a), lb = wcslen(b);
+    wchar_t *out = (wchar_t *)malloc((la + lb + 1u) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, a, la * sizeof(wchar_t));
+    memcpy(out + la, b, (lb + 1u) * sizeof(wchar_t));
+    return out;
+}
+
+static int launch_wide_exe(const wchar_t *exe, const wchar_t *file) {
+    size_t le = wcslen(exe), lf = file ? wcslen(file) : 0;
+    size_t cap = le + lf + 16u;
+    wchar_t *cmd = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (!cmd) return 0;
+    size_t pos = 0;
+    cmd[pos++] = L'"';
+    memcpy(cmd + pos, exe, le * sizeof(wchar_t));
+    pos += le;
+    cmd[pos++] = L'"';
+    if (lf > 0) {
+        cmd[pos++] = L' ';
+        cmd[pos++] = L'"';
+        memcpy(cmd + pos, file, lf * sizeof(wchar_t));
+        pos += lf;
+        cmd[pos++] = L'"';
+    }
+    cmd[pos] = 0;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi);
+    free(cmd);
+    if (!ok) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+static int append_cmd_escaped(char **buf, size_t *len, size_t *cap, const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint8_t ch = s[i];
+        if (ch == '"' || ch == '\r' || ch == '\n') continue;
+        size_t need = (ch == '%') ? 2u : 1u;
+        if (*len + need + 1u > *cap) {
+            size_t ncap = (*cap == 0) ? 256u : (*cap * 2u);
+            while (ncap < *len + need + 1u) ncap *= 2u;
+            char *nb = (char *)realloc(*buf, ncap);
+            if (!nb) return 0;
+            *buf = nb;
+            *cap = ncap;
+        }
+        if (ch == '%') (*buf)[(*len)++] = '%';
+        (*buf)[(*len)++] = (char)ch;
+    }
+    return 1;
+}
+
+static int append_cmd_str(char **buf, size_t *len, size_t *cap, const char *s) {
+    size_t n = strlen(s);
+    if (*len + n + 1u > *cap) {
+        size_t ncap = (*cap == 0) ? 256u : (*cap * 2u);
+        while (ncap < *len + n + 1u) ncap *= 2u;
+        char *nb = (char *)realloc(*buf, ncap);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    (*buf)[*len] = 0;
+    return 1;
+}
+
+static int spawn_post_exit_swap(
+    const wchar_t *own_w,
+    const uint8_t *own, size_t own_len,
+    const uint8_t *next, size_t next_len,
+    const uint8_t *file, size_t file_len
+) {
+    wchar_t *script_w = wide_concat(own_w, L".update.cmd");
+    if (!script_w) return 0;
+    char *body = NULL;
+    size_t blen = 0, bcap = 0;
+    int built = append_cmd_str(&body, &blen, &bcap, "@echo off\r\nchcp 65001 >nul\r\nfor /L %%i in (1,1,30) do (\r\n  move /Y \"")
+        && append_cmd_escaped(&body, &blen, &bcap, next, next_len)
+        && append_cmd_str(&body, &blen, &bcap, "\" \"")
+        && append_cmd_escaped(&body, &blen, &bcap, own, own_len)
+        && append_cmd_str(&body, &blen, &bcap, "\" >nul 2>&1 && goto :run\r\n  ping -n 1 -w 500 127.0.0.1 >nul\r\n)\r\nexit /b 1\r\n:run\r\nstart \"\" \"")
+        && append_cmd_escaped(&body, &blen, &bcap, own, own_len)
+        && append_cmd_str(&body, &blen, &bcap, "\"");
+    if (built && file && file_len > 0) {
+        built = append_cmd_str(&body, &blen, &bcap, " \"")
+            && append_cmd_escaped(&body, &blen, &bcap, file, file_len)
+            && append_cmd_str(&body, &blen, &bcap, "\"");
+    }
+    if (built) built = append_cmd_str(&body, &blen, &bcap, "\r\ndel /f /q \"%~f0\" >nul 2>&1\r\n");
+    if (!built) {
+        free(body);
+        free(script_w);
+        return 0;
+    }
+    HANDLE fh = CreateFileW(script_w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) {
+        free(body);
+        free(script_w);
+        return 0;
+    }
+    DWORD written = 0;
+    BOOL wrote = WriteFile(fh, body, (DWORD)blen, &written, NULL) && written == (DWORD)blen;
+    CloseHandle(fh);
+    free(body);
+    if (!wrote) {
+        DeleteFileW(script_w);
+        free(script_w);
+        return 0;
+    }
+    size_t ls = wcslen(script_w);
+    wchar_t *cmd = (wchar_t *)malloc((ls + 24u) * sizeof(wchar_t));
+    if (!cmd) {
+        DeleteFileW(script_w);
+        free(script_w);
+        return 0;
+    }
+    const wchar_t *prefix = L"cmd.exe /d /s /c \"\"";
+    size_t lp = wcslen(prefix);
+    memcpy(cmd, prefix, lp * sizeof(wchar_t));
+    memcpy(cmd + lp, script_w, ls * sizeof(wchar_t));
+    cmd[lp + ls] = L'"';
+    cmd[lp + ls + 1u] = L'"';
+    cmd[lp + ls + 2u] = 0;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi);
+    free(cmd);
+    if (!ok) {
+        DeleteFileW(script_w);
+        free(script_w);
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    free(script_w);
+    return 1;
+}
+
+int32_t bb_win_own_path(uint8_t *out, size_t out_len) {
+    if (!out || out_len == 0) return 0;
+    wchar_t buf[4096];
+    DWORD n = GetModuleFileNameW(NULL, buf, 4096u);
+    if (n == 0 || n >= 4096u) return 0;
+    int need = WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, NULL, 0, NULL, NULL);
+    if (need <= 0 || (size_t)need > out_len) return 0;
+    int wrote = WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, (char *)out, (int)out_len, NULL, NULL);
+    return wrote > 0 ? (int32_t)wrote : 0;
+}
+
+// Replaces the running Windows executable with `next` and launches the new copy.
+// Returns 1 on immediate MoveFileExW swap, 2 on post-exit hidden updater swap, -2 if launch failed, 0 on error.
+int32_t bb_win_replace_exe(
+    const uint8_t *own, size_t own_len,
+    const uint8_t *next, size_t next_len,
+    const uint8_t *file, size_t file_len
+) {
+    if (!own || own_len == 0 || !next || next_len == 0) return 0;
+    wchar_t *own_w = utf8_to_wide(own, own_len);
+    wchar_t *next_w = utf8_to_wide(next, next_len);
+    wchar_t *file_w = utf8_to_wide(file, file_len);
+    if (!own_w || !next_w || !file_w) {
+        free(own_w); free(next_w); free(file_w);
+        return 0;
+    }
+    wchar_t *old_w = wide_concat(own_w, L".old");
+    if (!old_w) {
+        free(own_w); free(next_w); free(file_w);
+        return 0;
+    }
+    DeleteFileW(old_w);
+    int32_t res = 0;
+    if (MoveFileExW(own_w, old_w, MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExW(next_w, own_w, MOVEFILE_REPLACE_EXISTING)) {
+            if (launch_wide_exe(own_w, file_len > 0 ? file_w : NULL)) {
+                res = 1;
+            } else {
+                (void)MoveFileExW(own_w, next_w, MOVEFILE_REPLACE_EXISTING);
+                (void)MoveFileExW(old_w, own_w, MOVEFILE_REPLACE_EXISTING);
+                res = -2;
+            }
+        } else {
+            (void)MoveFileExW(old_w, own_w, MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+    if (res == 0) {
+        if (spawn_post_exit_swap(own_w, own, own_len, next, next_len, file, file_len)) {
+            res = 2;
+        }
+    }
+    free(old_w);
+    free(own_w);
+    free(next_w);
+    free(file_w);
+    return res;
+}
+
 #else
 
 #include <stddef.h>
@@ -969,6 +1198,26 @@ int32_t bb_mouse_poll_delta(double *out) {
 
 int32_t bb_key_held(int32_t vk) {
     (void)vk;
+    return 0;
+}
+
+int32_t bb_win_own_path(uint8_t *out, size_t out_len) {
+    (void)out;
+    (void)out_len;
+    return 0;
+}
+
+int32_t bb_win_replace_exe(
+    const uint8_t *own, size_t own_len,
+    const uint8_t *next, size_t next_len,
+    const uint8_t *file, size_t file_len
+) {
+    (void)own;
+    (void)own_len;
+    (void)next;
+    (void)next_len;
+    (void)file;
+    (void)file_len;
     return 0;
 }
 

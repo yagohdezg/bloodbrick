@@ -2,7 +2,7 @@
 /// and stays quiet when there is no internet connection.
 namespace bloodbrick_app
 
-pub const APP_VERSION: str = "0.8.1"
+pub const APP_VERSION: str = "0.8.2"
 pub const RELEASES_API: str = "https://api.github.com/repos/yagohdezg/bloodbrick/releases/latest"
 priv const EXE_NAME: str = "bloodbrick.exe"
 priv const SUMS_NAME: str = "SHA256SUMS.txt"
@@ -161,11 +161,12 @@ pub fn parse_sha256_for(sums_text: str, filename: str) -> Option<str> {
 }
 
 /// Removes the previous executable left behind by an update, silently.
-pub fn cleanup_old_exe() needs { std.sys.Fs, std.sys.Env } {
+pub fn cleanup_old_exe() needs { std.sys.Fs, std.sys.Env, WinFfi } {
     if std.os.target_os() != 2u8 { return }
     let path: Option<str> = try own_path()
     if path is .Some(own) {
         let _ = try std.sys.Fs.remove("${own}.old")
+        let _ = try std.sys.Fs.remove("${own}.update.cmd")
     }
 }
 
@@ -228,25 +229,8 @@ priv fn Updater.ready(mut u: Updater) -> bool needs { std.sys.Process } {
     }
 }
 
-/// Spawns the freshly installed copy in its own session and lets this one exit.
-priv fn launch_new(program: str, file: str) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
-    if !file.is_empty() { std.sys.arg(mut cmd, file) }
-    let opts = std.sys.SpawnOptions { detached: true, ..std.sys.SpawnOptions.piped() }
-    let child: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, opts)
-    let .Some(c) = child else { return false }
-    match std.sys.IoChild.detach(move c) {
-        .Ok(_) => true,
-        .Err(e) => {
-            let std.sys.IoDetachError { child, .. } = e
-            std.sys.IoChild.abort(move child)
-            false
-        },
-    }
-}
-
 /// Checks on the running curl command, advancing to the next step or reporting what happened.
-pub fn Updater.poll(mut u: Updater, file: str) -> UpdateEvent needs { std.sys.Fs, std.sys.Process } {
+pub fn Updater.poll(mut u: Updater, file: str) -> UpdateEvent needs { std.sys.Fs, std.sys.Process, WinFfi } {
     if !u.ready() { return .Wait }
     let held = std.mem.replace(mut u.run, .None)
     let .Some(r) = move held else { return .Done }
@@ -307,27 +291,13 @@ pub fn Updater.poll(mut u: Updater, file: str) -> UpdateEvent needs { std.sys.Fs
                 let _ = try std.sys.Fs.remove(path)
                 return .Failed("Automatic updates are only available on Windows.")
             }
-            let old = "${u.own}.old"
-            let _ = try std.sys.Fs.remove(old)
-            let moved: bool = try {
-                std.sys.Fs.rename(u.own, old)?
-                true
-            } catch { _ => false }
-            if !moved { return .Failed("The running program could not be replaced.") }
-            let placed: bool = try {
-                std.sys.Fs.rename(path, u.own)?
-                true
-            } catch { _ => false }
-            if !placed {
-                let _ = try std.sys.Fs.rename(old, u.own)
-                return .Failed("The new version could not be put in place.")
-            }
-            if !launch_new(u.own, file) {
-                let _ = try std.sys.Fs.remove(u.own)
-                let _ = try std.sys.Fs.rename(old, u.own)
-                return .Failed("The new version could not be started. Keeping this one.")
-            }
-            .Restart
+            let own_b: [u8] = u.own
+            let path_b: [u8] = path
+            let file_b: [u8] = file
+            let swapped = WinFfi.replace_exe(own_b, path_b, file_b)
+            if swapped == 1i32 || swapped == 2i32 { return .Restart }
+            if swapped == -2i32 { return .Failed("The new version could not be started. Keeping this one.") }
+            .Failed("The running program could not be replaced.")
         },
     }
 }
