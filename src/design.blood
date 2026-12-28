@@ -41,6 +41,9 @@ pub struct StructureReport {
     /// How much the use and snow loads can be multiplied before something fails, and what fails first.
     pub reserve: f64
     pub weakest: str
+    /// The same for the pieces alone and for the ground under the footings, so both can be read.
+    pub member_reserve: f64
+    pub ground_reserve: f64
     pub assumed: Vec<str>
     pub not_checked: Vec<str>
 }
@@ -389,6 +392,14 @@ pub fn design(c: Compiled, s: Structure, t: Paths, q: Case) -> (Vec<Member>, f64
     (v, agree)
 }
 
+/// Bearing capacity assumed for the ground, and a study whose layers are only a guess.
+priv fn assumed_ground(s: Structure, g: Subsoil) -> Vec<str> {
+    let v: Vec<str> = []
+    if !g.known && s.soil <= 0.0 { v.push("The ground takes 150 kN/m² until there is a geotechnical study, which is mandatory.") }
+    if g.known && g.study.is_empty() { v.push("The layers in `ground` are a guess until there is a geotechnical study, which is mandatory.") }
+    v
+}
+
 pub fn structure_report(c: Compiled, s: Structure, t: Paths) -> StructureReport {
     let (members, agree) = design(c, s, t, Case {})
     let total = t.applied[0] + t.applied[1] + t.applied[2] + t.applied[3]
@@ -397,15 +408,18 @@ pub fn structure_report(c: Compiled, s: Structure, t: Paths) -> StructureReport 
     for i in 0..4u64 { error = error.max((t.applied[i] - t.arrived[i]).abs() / total.max(1.0)) }
     // Where it arrives, measured over 10 m so that it reads as a share of the weight.
     error = error.max((t.turn.0 - t.arrived_turn.0).abs() / total.max(1.0) / 10.0).max((t.turn.1 - t.arrived_turn.1).abs() / total.max(1.0) / 10.0)
-    let (reserve, weakest) = reserve_of(c, s, t, members)
-    let assumed: Vec<str> = ["Steel S275, concrete C25/30 with B500S bars, timber indoors (service class 1).", "Slabs work in one direction and hold the top of the beams sideways.", "The bracing against wind and earthquakes keeps the columns from swaying.", "Pitched roofs weigh like slabs seen from above and do not push outwards: the ridge is held or tied."]
+    let (member_reserve, member_weakest) = reserve_of(c, s, t, members)
     let g = subsoil(c.house)
-    if !g.known && s.soil <= 0.0 { assumed.push("The ground takes 150 kN/m² until there is a geotechnical study, which is mandatory.") }
-    if g.known && g.study.is_empty() { assumed.push("The layers in `ground` are a guess until there is a geotechnical study, which is mandatory.") }
+    let footings = plan_footings(c, s, t, g)
+    let (ground_reserve, ground_weakest) = ground_reserve_of(c, s, g, footings, t)
+    let reserve = member_reserve.min(ground_reserve)
+    let weakest = if ground_reserve < member_reserve { ground_weakest } else { member_weakest }
+    let assumed: Vec<str> = ["Steel S275, concrete C25/30 with B500S bars, timber indoors (service class 1).", "Slabs work in one direction and hold the top of the beams sideways.", "The bracing against wind and earthquakes keeps the columns from swaying.", "Pitched roofs weigh like slabs seen from above and do not push outwards: the ridge is held or tied."]
+    for q in assumed_ground(s, g) { assumed.push(q.clone()) }
     if s.snow is .None && s.snow_zone == 0 { assumed.push("Snow of 1 kN/m². Give the altitude and winter zone to refine it.") }
     StructureReport {
-        members, footings: plan_footings(c, s, t, g), balance: Balance { applied: total, arrived, error, beams: agree, ok: error < 0.005 && agree < 0.0001 && (total - arrived).abs() <= total * 0.005 },
-        reserve, weakest, assumed,
+        members, footings, balance: Balance { applied: total, arrived, error, beams: agree, ok: error < 0.005 && agree < 0.0001 && (total - arrived).abs() <= total * 0.005 },
+        reserve, weakest, member_reserve, ground_reserve, assumed,
         not_checked: ["Wind and earthquakes.", "Joints between pieces, anchors and base plates.", "Reinforcement of slabs, foundations and stairs, and punching.", "Retaining walls, slopes that slide, and ground that swells or takes years to settle.", "Fire resistance.", "Openings in slabs: they are loaded as if the slab were whole."],
     }
 }
@@ -434,17 +448,106 @@ priv fn reserve_of(c: Compiled, s: Structure, t: Paths, now: [Member]) -> (f64, 
     (first, who)
 }
 
+/// Greatest share of what the ground can take or sink, using the same limits as its failures.
+priv fn ground_use(f: FootingStress) -> (f64, str) {
+    let most: f64 = 0.0
+    let who = ""
+    for q in f.items {
+        let p = if q.allowed > 0.0 { q.pressure / (q.allowed * 1.0001) } else if q.pressure > 0.0 { 99.0 } else { 0.0 }
+        if p > most {
+            most = p
+            who = "the ground under the ${q.kind} at ${dec(q.x)}, ${dec(q.y)}"
+        }
+        let s = q.settles / (MAX_SINK + 0.001)
+        if s > most {
+            most = s
+            who = "the settlement of the ${q.kind} at ${dec(q.x)}, ${dec(q.y)}"
+        }
+    }
+    let sl = f.slant / (MAX_SLANT * 1.0001)
+    if sl > most {
+        most = sl
+        who = "the uneven settlement of the footings"
+    }
+    (most, who)
+}
+
+/// How far use and snow can grow before a footing or the ground reaches its limit, and what fails first.
+priv fn ground_reserve_of(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, t: Paths) -> (f64, str) {
+    let first = ground_use(check_footings(c, s, g, plan, t, 1.0))
+    let lo: f64 = 1.0
+    let hi: f64 = 1.0
+    let u_lo = first.0
+    let u_hi = first.0
+    let who_hi = first.1
+    if first.0 < 1.0 {
+        hi = 2.0
+        let q = ground_use(check_footings(c, s, g, plan, t, hi))
+        u_hi = q.0
+        who_hi = q.1
+        while u_hi < 1.0 && hi < 1000.0 {
+            lo = hi
+            u_lo = u_hi
+            hi = hi * 2.0
+            let r = ground_use(check_footings(c, s, g, plan, t, hi))
+            u_hi = r.0
+            who_hi = r.1
+        }
+    } else {
+        lo = 0.0
+        let q = ground_use(check_footings(c, s, g, plan, t, 0.0))
+        u_lo = q.0
+        if u_lo >= 1.0 { return (0.0, q.1) }
+    }
+    if u_hi < 1.0 { return (hi, who_hi) }
+    let who = who_hi
+    // Settlements and pressures grow in a straight line with live load, so secant guesses land quickly.
+    for _ in 0..20u64 {
+        if hi - lo <= 0.0001 * hi.max(1.0) { break }
+        let denom = u_hi - u_lo
+        let guess = if denom.abs() > 0.0000001 { lo + (1.0 - u_lo) * (hi - lo) / denom } else { (lo + hi) / 2.0 }
+        let mid = if guess > lo + 0.1 * (hi - lo) && guess < hi - 0.1 * (hi - lo) { guess } else { (lo + hi) / 2.0 }
+        let q = ground_use(check_footings(c, s, g, plan, t, mid))
+        who = q.1
+        if q.0 >= 1.0 {
+            hi = mid
+            u_hi = q.0
+        } else {
+            lo = mid
+            u_lo = q.0
+        }
+    }
+    ((lo + hi) / 2.0, who)
+}
+
 @derive(std.Json)
-pub struct WhatIf { pub live: f64, pub without: str, pub members: Vec<Member>, pub failing: Vec<str>, pub said: str }
+pub struct WhatIf { pub live: f64, pub without: str, pub members: Vec<Member>, pub footings: FootingStress, pub failing: Vec<str>, pub said: str, pub assumed: Vec<str> }
 
 /// Repeats the design with more load or without a piece.
 pub fn what_if(c: Compiled, s: Structure, live: f64, without: str) -> WhatIf {
     let t = trace(c, s, without)
+    let g = subsoil(c.house)
+    let plan = if without.is_empty() {
+        plan_footings(c, s, t, g)
+    } else {
+        let normal = trace(c, s, "")
+        plan_footings(c, s, normal, g)
+    }
     let r = design(c, s, t, Case { live, accident: !without.is_empty() })
+    let checked = check_footings(c, s, g, plan, t, live)
     let failing: Vec<str> = []
     for b in t.broken { if b.0 == "beam_without_support" || b.0 == "beam_in_a_ring" { failing.push("beam ${b.2} (${c.levels[b.1].n.id}) falls") } }
     for p in t.slabs { if p.lost > 0.0 { failing.push("a slab over ${c.levels[p.level].n.id} loses its support") } else if !without.is_empty() && p.span > s.max_span * 1.3 { failing.push("a slab over ${c.levels[p.level].n.id} has to span ${dec(p.span)} m") } }
     for m in r.0 { if m.strength > 1.0 { failing.push("${m.kind} ${m.id} (${m.level}) at ${(m.strength * 100.0).round().to_i64()}%") } }
+    for f in checked.items {
+        if f.pressure > f.allowed * 1.0001 || f.settles > MAX_SINK + 0.001 {
+            failing.push("the ${f.kind} at ${dec(f.x)}, ${dec(f.y)}: pressure ${dec(f.pressure)} kN/m², limit ${dec(f.allowed)} kN/m²; settlement ${dec(f.settles)} mm, limit ${dec(MAX_SINK)} mm")
+        }
+    }
+    if checked.slant > MAX_SLANT * 1.0001 {
+        failing.push("the footings sink unevenly: 1 in ${(1.0 / checked.slant.max(0.000001)).round().to_i64()}, limit 1 in 500")
+    }
+    for m in checked.missing { failing.push(m.clone()) }
     let said = if failing.len() == 0 { "Nothing fails." } else { "${failing.len()} pieces fail." }
-    WhatIf { live, without: without.clone(), members: r.0, failing, said }
+    WhatIf { live, without: without.clone(), members: r.0, footings: checked, failing, said, assumed: assumed_ground(s, g) }
 }
