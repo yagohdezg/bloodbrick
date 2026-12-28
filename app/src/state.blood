@@ -59,7 +59,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Eq) pub struct Pick { pub kind: Kind, pub id: str }
 
 /// What the pointer is doing.
-@derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8) }
+@derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
 
 /// Things that need files or processes. The main loop does them.
 pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update }
@@ -77,6 +77,9 @@ pub enum Msg {
     Load(u64)
     Example
     Press { x: f32, y: f32 }
+    PlanPan { x: f32, y: f32 }
+    PlanWheel { x: f32, y: f32, dy: f32 }
+    ResetPlanView
     Drag { x: f32, y: f32 }
     Release
     Cancel
@@ -181,6 +184,12 @@ pub struct State {
     pub rotation: f64 = -35.0
     pub elevation: f64 = 32.0
     pub zoom: f64 = 1.0
+    /// Plan view: zoom around the center (1..8) and pan in house meters.
+    pub plan_zoom: f64 = 1.0
+    pub plan_pan_x: f64 = 0.0
+    pub plan_pan_y: f64 = 0.0
+    pub plan_panning: bool = false
+    pub plan_pan_start: Spot = Spot {}
     pub pick: Option<Pick> = .None
     pub grab: Grab = .None
     pub from: Spot = Spot {}
@@ -625,8 +634,30 @@ pub fn State.fit(s: State) -> Fit {
     if s.mode == .Ground { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
     let g = if s.mode == .Plot { bloodbrick.plot_bounds(s.ws.house.plot).grow(1.6) } else { bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings) }
     let w = s.area.x.min(s.area.y * g.width() / g.depth()).max(50.0).floor()
-    let (e, h) = bloodbrick.plan_scale(g, w.to_u64())
+    let (e0, h) = bloodbrick.plan_scale(g, w.to_u64())
+    let e = if s.mode == .Plan { bloodbrick.plan_view_scale(g, w.to_u64(), h, s.plan_zoom, s.plan_pan_x, s.plan_pan_y) } else { e0 }
     Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e }
+}
+
+/// Zooms the plan around a point of the area, keeping the house point under it fixed.
+pub fn State.plan_zoom_at(mut s: State, x: f64, y: f64, dy: f64) {
+    if s.mode != .Plan || dy == 0.0 { return }
+    let old = s.plan_zoom
+    let f = (1.0 + dy * 0.0025).clamp(0.5, 2.0)
+    let next = (old * f).clamp(1.0, 8.0)
+    if next == old { return }
+    let fit = s.fit()
+    let k = fit.s.k
+    if k > 0.0 {
+        let cx = fit.x + fit.w / 2.0
+        let cy = fit.y + fit.h / 2.0
+        let rx = (x - cx) / k
+        let ry = -(y - cy) / k
+        let keep = old / next
+        s.plan_pan_x += rx * (1.0 - keep)
+        s.plan_pan_y += ry * (1.0 - keep)
+    }
+    s.plan_zoom = next
 }
 
 /// From a point of the area to meters in the house.
@@ -744,6 +775,11 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.ws = ws
     s.path = path.clone()
     s.level = 0
+    s.plan_zoom = 1.0
+    s.plan_pan_x = 0.0
+    s.plan_pan_y = 0.0
+    s.plan_panning = false
+    s.plan_pan_start = Spot {}
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
@@ -1186,6 +1222,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if s.mode == .Walk { s.clear_walk() }
             s.mode = m
             s.menu = ""
+            if m != .Plan { s.plan_panning = false }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
         } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
         .Level(i) => {
@@ -1220,17 +1257,47 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Press { x, y } => {
             s.from = Spot { x: x.to_f64(), y: y.to_f64() }
             s.to = s.from
+            s.plan_panning = false
             if s.mode == .Plan {
                 let (hx, hy) = s.fit().house(s.from.x, s.from.y)
                 if wall_at(s, hx, hy) is .Some(k) { s.grab = .Wall(k) } else {
                     s.pick = find(s, hx, hy)
                     s.tab = if s.pick is .Some(_) { .Details } else { s.tab }
-                    s.grab = if s.pick is .Some(p) && p.kind != .Room { .Move } else { .None }
+                    if s.pick is .Some(p) {
+                        s.grab = if p.kind != .Room { .Move } else { .None }
+                    } else {
+                        s.grab = .Pan
+                        s.plan_panning = true
+                        s.plan_pan_start = s.from
+                    }
                 }
             } else if !s.is_flat() { s.grab = .Orbit }
         }
+        .PlanPan { x, y } => if s.mode == .Plan {
+            let p = Spot { x: x.to_f64(), y: y.to_f64() }
+            s.from = p
+            s.to = p
+            s.plan_pan_start = p
+            s.plan_panning = true
+            s.grab = .Pan
+        }
+        .PlanWheel { x, y, dy } => s.plan_zoom_at(x.to_f64(), y.to_f64(), dy.to_f64())
+        .ResetPlanView => {
+            s.plan_zoom = 1.0
+            s.plan_pan_x = 0.0
+            s.plan_pan_y = 0.0
+            s.plan_panning = false
+            s.plan_pan_start = Spot {}
+        }
         .Drag { x, y } => {
             let p = Spot { x: x.to_f64(), y: y.to_f64() }
+            if s.plan_panning && s.mode == .Plan {
+                let k = s.fit().s.k
+                if k > 0.0 {
+                    s.plan_pan_x -= (p.x - s.to.x) / k
+                    s.plan_pan_y += (p.y - s.to.y) / k
+                }
+            }
             if s.grab == .Orbit {
                 s.rotation -= (p.x - s.to.x) * 0.4
                 s.elevation = (s.elevation + (p.y - s.to.y) * 0.3).max(4.0).min(86.0)
@@ -1241,14 +1308,24 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let d = s.dragged()
             let g = s.grab
             s.grab = .None
+            s.plan_panning = false
+            s.plan_pan_start = Spot {}
             match g {
                 .Move => s.move_by(d.0, d.1),
                 .Wall(k) => s.stretch(side(k), match k { 0 => d.1, 1 => -d.1, 2 => d.0, _ => -d.0 }),
                 _ => (),
             }
         }
-        .Cancel => s.grab = .None
-        .Zoom(k) => s.zoom = (s.zoom * (1.0 + k.to_f64() * 0.002)).max(0.25).min(3.0)
+        .Cancel => {
+            s.grab = .None
+            s.plan_panning = false
+        }
+        .Zoom(k) => if s.mode == .Plan {
+            let f = s.fit()
+            s.plan_zoom_at(f.x + f.w / 2.0, f.y + f.h / 2.0, k.to_f64())
+        } else {
+            s.zoom = (s.zoom * (1.0 + k.to_f64() * 0.002)).max(0.25).min(3.0)
+        }
         .Finding(i) => if i < s.ws.report.findings.len() {
             let h = s.ws.report.findings[i].clone()
             let elec = h.code.starts_with("elec_")
