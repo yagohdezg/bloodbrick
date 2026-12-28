@@ -6,6 +6,8 @@ Tree crown envelopes and branch structure in `src/garden.blood` are adapted from
 Bloodshot (`src/sim/organic/tree_species.blood`, `tree_pipe.blood`, `tree_foliage.blood`).
 The physical sky in `src/sky.blood` is adapted from Bloodshot
 (`src/shading/texture/sky_hdr.blood`).
+The AgX tone mapping in `src/grade.blood` is adapted from Bloodshot
+(`src/shading/grade/cinema_math.blood`).
 
 MIT License
 
