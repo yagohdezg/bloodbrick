@@ -110,7 +110,10 @@ pub const LIVE_EXPOSURE_OUT: f64 = 0.92;
 pub const LIVE_EXPOSURE_IN: f64 = 1.0;
 pub const LIVE_FOG_START: f64 = 70.0;
 pub const LIVE_FOG_END: f64 = 280.0;
-pub const LIVE_EDGE_FADE: f64 = 4.0;
+/// Width of the band where the edge of the plot turns into the land around it, in meters.
+pub const LIVE_EDGE_FADE: f64 = 1.5;
+/// Color of the land beyond the plot, in linear light: dry fields.
+priv const LIVE_LAND: V3 = V3 { x: 0.40, y: 0.41, z: 0.24 };
 
 priv const LIVE_SUN_LOW: V3 = V3 { x: 255.0, y: 156.0, z: 85.0 };
 priv const LIVE_SUN_HIGH: V3 = V3 { x: 255.0, y: 241.0, z: 220.0 };
@@ -140,6 +143,8 @@ priv struct LiveEnv {
     exposure: f64,
     glow: f64,
     interior: bool,
+    /// Light that the land around the plot sends up, before its patches.
+    land: V3,
 }
 
 @inline(always)
@@ -236,7 +241,12 @@ pub fn live_env_for(sun_dir: V3, interior: bool) -> LiveEnv {
     let haze = (low + if day < 1.0 { 0.0 } else { 0.15 }).clamp(0.0, 1.0)
     let sky_hor = mix3(hor_low, srgb_to_linear(LIVE_SKY_HOR_HAZE), haze)
     let sky_gnd = mix3(srgb_to_linear(LIVE_SKY_GND_NIGHT), srgb_to_linear(LIVE_SKY_GND_DAY), day)
+    // Lit like any flat ground outdoors, also when it is seen from inside.
+    let out_k = LIVE_HEMI_OUT * (0.16 + 0.84 * day)
+    let up = mix3(srgb_to_linear(LIVE_HEMI_SKY_NIGHT), srgb_to_linear(LIVE_HEMI_SKY_DAY), day).times(out_k)
+    let flat = up.plus(sun.times(d.z.max(0.0))).times(1.0 / std.f64.PI)
     LiveEnv {
+        land: v3(LIVE_LAND.x * flat.x, LIVE_LAND.y * flat.y, LIVE_LAND.z * flat.z),
         sun_dir: d,
         sun,
         hemi_sky,
@@ -553,6 +563,8 @@ pub struct Stage {
     terr_x1: f64,
     terr_y1: f64,
     terr_valid: bool,
+    /// Height of the land around the plot.
+    terr_z: f64,
 }
 
 priv fn load_used_textures(used: [bool]) -> TextureSet {
@@ -578,12 +590,14 @@ priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3, n: u64) -> Shadow {
     shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0), sun, n)
 }
 
-priv fn terrain_bounds_of(ts: [RTri]) -> (f64, f64, f64, f64, bool) {
+priv fn terrain_bounds_of(ts: [RTri]) -> (f64, f64, f64, f64, bool, f64) {
     let x0: f64 = 1.0e30
     let y0: f64 = 1.0e30
     let x1: f64 = -1.0e30
     let y1: f64 = -1.0e30
     let any = false
+    let z0: f64 = 1.0e30
+    let z1: f64 = -1.0e30
     for t in ts {
         if !t.is_terrain { continue }
         any = true
@@ -594,8 +608,10 @@ priv fn terrain_bounds_of(ts: [RTri]) -> (f64, f64, f64, f64, bool) {
         y0 = y0.min(a.y.min(b.y).min(c.y))
         x1 = x1.max(a.x.max(b.x).max(c.x))
         y1 = y1.max(a.y.max(b.y).max(c.y))
+        z0 = z0.min(a.z.min(b.z).min(c.z))
+        z1 = z1.max(a.z.max(b.z).max(c.z))
     }
-    if !any { (0.0, 0.0, 0.0, 0.0, false) } else { (x0, y0, x1, y1, true) }
+    if !any { (0.0, 0.0, 0.0, 0.0, false, 0.0) } else { (x0, y0, x1, y1, true, (z0 + z1) / 2.0) }
 }
 
 priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
@@ -614,10 +630,10 @@ priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
     }
     let sun = shadow_for(rt, palette, sun_dir, SHADOW_SIZE)
     let tex = load_used_textures(used.view_of())
-    let (tx0, ty0, tx1, ty1, tv) = terrain_bounds_of(rt)
+    let (tx0, ty0, tx1, ty1, tv, tz) = terrain_bounds_of(rt)
     Stage {
         tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex,
-        real_sun: .None, pen: .None, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv,
+        real_sun: .None, pen: .None, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz,
     }
 }
 
@@ -655,10 +671,10 @@ priv fn stage_from_tagged(m: TaggedMesh, move pen: Option<PenumbraSet>) -> Stage
     }
     let sun = shadow_for(rt, palette, sun_dir, SHADOW_SIZE)
     let tex = load_used_textures(used.view_of())
-    let (tx0, ty0, tx1, ty1, tv) = terrain_bounds_of(rt)
+    let (tx0, ty0, tx1, ty1, tv, tz) = terrain_bounds_of(rt)
     Stage {
         tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex,
-        real_sun: .None, pen, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv,
+        real_sun: .None, pen, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz,
     }
 }
 
@@ -1299,7 +1315,35 @@ priv fn ensure_real_stage(mut st: Stage) {
     }
 }
 
-priv fn sky_for_pixel(view: View, env: LiveEnv, i: u64, w: u64) -> V3 {
+/// Smooth noise from 0 to 1 with one value per unit.
+@inline(always)
+priv fn patch_noise(x: f64, y: f64) -> f64 {
+    let ix = x.floor()
+    let iy = y.floor()
+    let fx = x - ix
+    let fy = y - iy
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let a = hash_cell(ix.to_f32(), iy.to_f32()).to_f64()
+    let b = hash_cell((ix + 1.0).to_f32(), iy.to_f32()).to_f64()
+    let c = hash_cell(ix.to_f32(), (iy + 1.0).to_f32()).to_f64()
+    let d = hash_cell((ix + 1.0).to_f32(), (iy + 1.0).to_f32()).to_f64()
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
+}
+
+/// Lighter and darker patches of the land at a place in meters, around 1. Shared with the photo mode, and copied in viewport_win.c.
+pub fn land_patches(x: f64, y: f64) -> f64 { (0.78 + 0.44 * patch_noise(x / 19.0, y / 19.0)) * (0.86 + 0.28 * patch_noise(x / 4.7, y / 4.7)) }
+
+/// The land around the plot at (x, y), lost in the haze with the distance to the eye.
+@inline(always)
+priv fn land_at(env: LiveEnv, x: f64, y: f64, dist: f64) -> V3 {
+    let fog = ((dist - LIVE_FOG_START) / (LIVE_FOG_END - LIVE_FOG_START)).clamp(0.0, 1.0)
+    if fog >= 1.0 { return env.sky_hor }
+    mix3(env.land.times(land_patches(x, y)), env.sky_hor, fog)
+}
+
+/// What is seen where there is no house: the sky and, below the horizon, the land that goes on around the plot.
+priv fn sky_for_pixel(st: Stage, view: View, env: LiveEnv, i: u64, w: u64) -> V3 {
     let sx = (i % w).to_f64() + 0.5
     let sy = (i / w).to_f64() + 0.5
     let hw = view.halfw.to_f64()
@@ -1308,6 +1352,11 @@ priv fn sky_for_pixel(view: View, env: LiveEnv, i: u64, w: u64) -> V3 {
     let dx = view.fx.to_f64() + view.rx.to_f64() * ((sx - hw) / focal) + view.ux.to_f64() * ((hh - sy) / focal)
     let dy = view.fy.to_f64() + view.ry.to_f64() * ((sx - hw) / focal) + view.uy.to_f64() * ((hh - sy) / focal)
     let dz = view.fz.to_f64() + view.rz.to_f64() * ((sx - hw) / focal) + view.uz.to_f64() * ((hh - sy) / focal)
+    let drop = view.ez.to_f64() - st.terr_z
+    if dz < -0.000001 && st.terr_valid && drop > 0.0 {
+        let t = drop / -dz
+        return land_at(env, view.ex.to_f64() + dx * t, view.ey.to_f64() + dy * t, t * (dx * dx + dy * dy + dz * dz).sqrt())
+    }
     live_sky(env, v3(dx, dy, dz).unit(), false)
 }
 
@@ -1332,20 +1381,20 @@ priv fn shade_band_real_fast(st: Stage, view: View, env: LiveEnv, start_pixel: u
     let sdy = env.sun_dir.y.to_f32()
     let sdz = env.sun_dir.z.to_f32()
     let sun_on = sunx + suny + sunz > 0.0f32
-    let haze_r = env.sky_hor.x.to_f32()
-    let haze_g = env.sky_hor.y.to_f32()
-    let haze_b = env.sky_hor.z.to_f32()
     let tx0 = st.terr_x0.to_f32()
     let ty0 = st.terr_y0.to_f32()
     let tx1 = st.terr_x1.to_f32()
     let ty1 = st.terr_y1.to_f32()
-    let edge_inv = 0.25f32
+    let edge_inv = (1.0 / LIVE_EDGE_FADE).to_f32()
+    let ex = view.ex
+    let ey = view.ey
+    let ez = view.ez
     for j in 0..count {
         let i = start_pixel + j
         let base = j * 3u64
         let id = st.buf.tri_id[i]
         if id == 0 {
-            let c = sky_for_pixel(view, env, i, w)
+            let c = sky_for_pixel(st, view, env, i, w)
             band[base] = c.x.to_f32()
             band[base + 1] = c.y.to_f32()
             band[base + 2] = c.z.to_f32()
@@ -1383,7 +1432,7 @@ priv fn shade_band_real_fast(st: Stage, view: View, env: LiveEnv, start_pixel: u
             }
         }
         if cutout {
-            let c = sky_for_pixel(view, env, i, w)
+            let c = sky_for_pixel(st, view, env, i, w)
             band[base] = c.x.to_f32()
             band[base + 1] = c.y.to_f32()
             band[base + 2] = c.z.to_f32()
@@ -1425,11 +1474,14 @@ priv fn shade_band_real_fast(st: Stage, view: View, env: LiveEnv, start_pixel: u
         if t.is_terrain && st.terr_valid {
             let edge = (px - tx0).min(tx1 - px).min(py - ty0).min(ty1 - py)
             let ft = (edge * edge_inv).clamp(0.0f32, 1.0f32)
-            let fade = ft * ft * (3.0f32 - 2.0f32 * ft)
-            band[base] = haze_r + (rr - haze_r) * fade
-            band[base + 1] = haze_g + (rg - haze_g) * fade
-            band[base + 2] = haze_b + (rb - haze_b) * fade
-            continue
+            if ft < 1.0f32 {
+                let fade = ft * ft * (3.0f32 - 2.0f32 * ft)
+                let far = ((px - ex) * (px - ex) + (py - ey) * (py - ey) + (pz - ez) * (pz - ez)).sqrt()
+                let l = land_at(env, px.to_f64(), py.to_f64(), far.to_f64())
+                rr = l.x.to_f32() + (rr - l.x.to_f32()) * fade
+                rg = l.y.to_f32() + (rg - l.y.to_f32()) * fade
+                rb = l.z.to_f32() + (rb - l.z.to_f32()) * fade
+            }
         }
         band[base] = rr
         band[base + 1] = rg
@@ -1461,7 +1513,7 @@ priv fn shade_band_real(st: Stage, view: View, env: LiveEnv, fast_shadow: bool, 
         let base = j * 3u64
         let id = st.buf.tri_id[i]
         if id == 0 {
-            let c = sky_for_pixel(view, env, i, w)
+            let c = sky_for_pixel(st, view, env, i, w)
             band[base] = c.x.to_f32()
             band[base + 1] = c.y.to_f32()
             band[base + 2] = c.z.to_f32()
@@ -1502,7 +1554,7 @@ priv fn shade_band_real(st: Stage, view: View, env: LiveEnv, fast_shadow: bool, 
             }
         }
         if cutout {
-            let c = sky_for_pixel(view, env, i, w)
+            let c = sky_for_pixel(st, view, env, i, w)
             band[base] = c.x.to_f32()
             band[base + 1] = c.y.to_f32()
             band[base + 2] = c.z.to_f32()
@@ -1626,9 +1678,12 @@ priv fn shade_band_real(st: Stage, view: View, env: LiveEnv, fast_shadow: bool, 
         if t.is_terrain && st.terr_valid {
             let edge = (pxf - st.terr_x0).min(st.terr_x1 - pxf).min(pyf - st.terr_y0).min(st.terr_y1 - pyf)
             let fade = smooth01(0.0, LIVE_EDGE_FADE, edge)
-            rr = env.sky_hor.x + (rr - env.sky_hor.x) * fade
-            rg = env.sky_hor.y + (rg - env.sky_hor.y) * fade
-            rb = env.sky_hor.z + (rb - env.sky_hor.z) * fade
+            if fade < 1.0 {
+                let l = land_at(env, pxf, pyf, d2.sqrt())
+                rr = l.x + (rr - l.x) * fade
+                rg = l.y + (rg - l.y) * fade
+                rb = l.z + (rb - l.z) * fade
+            }
         }
         band[base] = rr.to_f32()
         band[base + 1] = rg.to_f32()
@@ -1786,6 +1841,13 @@ priv fn tone_scalar(c: f64, peak: f64) -> f64 {
 @inline(always)
 priv fn tone_peak(r: f64, g: f64, b: f64) -> f64 { r.max(g).max(b) }
 
+/// A little noise, less than one step of color, so that smooth walls show no bands. Times the root of a value, it is about the same size in the dark and in the light.
+@inline(always)
+priv fn speck_at(x: u64, y: u64) -> f64 {
+    let h = (x.wrapping_mul(374761393u64) ^ y.wrapping_mul(668265263u64)).wrapping_mul(1274126177u64)
+    (((h >> 16u64) & 255u64).to_f64() / 255.0 - 0.5) * 0.0085
+}
+
 priv fn encode_real(st: Stage, w: u64, h: u64, ss: u64, env: LiveEnv, mut band: [u8], row0: u64, rows: u64) {
     let lut: [u8] = st.lut
     let lin: [f32] = st.buf.lin
@@ -1804,9 +1866,10 @@ priv fn encode_real(st: Stage, w: u64, h: u64, ss: u64, env: LiveEnv, mut band: 
                 let g = if peak >= 0.76 { tone_scalar(g0, peak) } else { g0 }
                 let b = if peak >= 0.76 { tone_scalar(b0, peak) } else { b0 }
                 let p = (j * w + x) * 4u64
-                band[p] = encode_coord(lut, r)
-                band[p + 1] = encode_coord(lut, g)
-                band[p + 2] = encode_coord(lut, b)
+                let speck = speck_at(x, y)
+                band[p] = encode_coord(lut, r + speck * r.max(0.0).sqrt())
+                band[p + 1] = encode_coord(lut, g + speck * g.max(0.0).sqrt())
+                band[p + 2] = encode_coord(lut, b + speck * b.max(0.0).sqrt())
             }
         }
     } else {
@@ -1835,9 +1898,10 @@ priv fn encode_real(st: Stage, w: u64, h: u64, ss: u64, env: LiveEnv, mut band: 
                 let gc = if peak >= 0.76 { tone_scalar(g0, peak) } else { g0 }
                 let bc = if peak >= 0.76 { tone_scalar(b0, peak) } else { b0 }
                 let p = (j * w + x) * 4u64
-                band[p] = encode_coord(lut, rc)
-                band[p + 1] = encode_coord(lut, gc)
-                band[p + 2] = encode_coord(lut, bc)
+                let speck = speck_at(x, y)
+                band[p] = encode_coord(lut, rc + speck * rc.max(0.0).sqrt())
+                band[p + 1] = encode_coord(lut, gc + speck * gc.max(0.0).sqrt())
+                band[p + 2] = encode_coord(lut, bc + speck * bc.max(0.0).sqrt())
             }
         }
     }

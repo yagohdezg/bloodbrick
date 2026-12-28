@@ -92,6 +92,7 @@ static const char SHADERS[] =
     "  float4 pen_z[16];  // x: floor z, y: ceiling/roof top z of each level\n"
     "  float4 pen_out[16]; // x: floor z, y: wall top z of each level\n"
     "  float4 terrain_bounds; // x0, y0, x1, y1\n"
+    "  float4 land;           // rgb: light from the land around the plot, w: its height\n"
     "};\n"
     "Texture2D<float> shadow_map : register(t0);\n"
     "Texture2D<float> mask : register(t1);\n"
@@ -213,9 +214,23 @@ static const char SHADERS[] =
     "  }\n"
     "  return c;\n"
     "}\n"
+    // The land that goes on around the plot: the same patches and haze as `land_at` in src/render.blood.
+    "float patch_noise(float2 p) {\n"
+    "  float2 c = floor(p); float2 f = p - c; f = f * f * (3.0 - 2.0 * f);\n"
+    "  return lerp(lerp(cell(c), cell(c + float2(1, 0)), f.x), lerp(cell(c + float2(0, 1)), cell(c + float2(1, 1)), f.x), f.y);\n"
+    "}\n"
+    "float3 land_at(float2 p, float dist) {\n"
+    "  float k = (0.78 + 0.44 * patch_noise(p / 19.0)) * (0.86 + 0.28 * patch_noise(p / 4.7));\n"
+    "  return lerp(land.rgb * k, sky_hor.rgb, saturate((dist - 70.0) / 210.0));\n"
+    "}\n"
     "float4 sky_real_ps(Full i) : SV_Target {\n"
     "  float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);\n"
     "  float3 d = normalize(fwd.xyz + right.xyz * (ndc.x / right.w) + up.xyz * (ndc.y / up.w));\n"
+    "  float drop = eye.z - land.w;\n"
+    "  if (d.z < -1e-6 && drop > 0.0 && terrain_bounds.z > terrain_bounds.x) {\n"
+    "    float t = drop / -d.z;\n"
+    "    return float4(land_at(eye.xy + d.xy * t, t), 1.0);\n"
+    "  }\n"
     "  return float4(live_sky(d, false), 1.0);\n"
     "}\n"
     "float4 tone_ps(Full i) : SV_Target {\n"
@@ -228,7 +243,8 @@ static const char SHADERS[] =
     "  }\n"
     "  float3 s = 1.055 * pow(max(c, 1e-7), 1.0 / 2.4) - 0.055;\n"
     "  s = lerp(s, 12.92 * c, step(c, float3(0.0031308, 0.0031308, 0.0031308)));\n"
-    "  return float4(saturate(s), 1.0);\n"
+    // A little noise, less than one step of color, so that smooth walls show no bands.
+    "  return float4(saturate(s + (cell(floor(i.pos.xy)) - 0.5) / 255.0), 1.0);\n"
     "}\n"
     "float4 scene_real_ps(VOut i) : SV_Target {\n"
 
@@ -323,8 +339,8 @@ static const char SHADERS[] =
     "  }\n"
     "  if (terrain) {\n"
     "    float edge = min(min(i.p.x - terrain_bounds.x, terrain_bounds.z - i.p.x), min(i.p.y - terrain_bounds.y, terrain_bounds.w - i.p.y));\n"
-    "    float fade = smoothstep(0.0, 4.0, edge);\n"
-    "    rad = lerp(sky_hor.rgb, rad, fade);\n"
+    "    float fade = smoothstep(0.0, 1.5, edge);\n"
+    "    rad = lerp(land_at(i.p.xy, length(i.p - eye.xyz)), rad, fade);\n"
     "  }\n"
     "  float fog = saturate((length(i.p - eye.xyz) - 70.0) / 210.0);\n"
     "  rad = lerp(rad, sky_hor.rgb, fog);\n"
@@ -336,7 +352,7 @@ typedef struct FrameData {
     uint32_t pick[4];
     float tex_info[32][4];
     float sun_real[4], real_sun[4], sky_top[4], sky_hor[4], sky_gnd[4], hemi_sky[4], hemi_gnd[4], look[4];
-    float pen_bounds[4], pen_z[16][4], pen_out[16][4], terrain_bounds[4];
+    float pen_bounds[4], pen_z[16][4], pen_out[16][4], terrain_bounds[4], land[4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
 
@@ -386,7 +402,7 @@ typedef struct Gpu {
     uint32_t pen_count;
     float pen_bounds[4];
     float pen_z[16][4], pen_out[16][4];
-    float terrain[4];
+    float terrain[4], terrain_z;
 
     ID3D11Texture2D *shadow;
     ID3D11DepthStencilView *shadow_dsv;
@@ -780,7 +796,7 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     if (!v) return 0;
     UINT n = 0u;
     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
-    float tlo[2] = { 1e30f, 1e30f }, thi[2] = { -1e30f, -1e30f };
+    float tlo[2] = { 1e30f, 1e30f }, thi[2] = { -1e30f, -1e30f }, tz[2] = { 1e30f, -1e30f };
     bool has_terrain = false;
     for (int pass = 0; pass < 2; pass++) {
         for (uint64_t i = 0; i < count; i++) {
@@ -811,6 +827,8 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                     if (q->p[0] > thi[0]) thi[0] = q->p[0];
                     if (q->p[1] < tlo[1]) tlo[1] = q->p[1];
                     if (q->p[1] > thi[1]) thi[1] = q->p[1];
+                    if (q->p[2] < tz[0]) tz[0] = q->p[2];
+                    if (q->p[2] > tz[1]) tz[1] = q->p[2];
                 }
                 q->n[0] = nx / len;
                 q->n[1] = ny / len;
@@ -839,6 +857,7 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     }
     if (slot == 0) {
         if (has_terrain) {
+            g.terrain_z = (tz[0] + tz[1]) * 0.5f;
             g.terrain[0] = tlo[0]; g.terrain[1] = tlo[1]; g.terrain[2] = thi[0]; g.terrain[3] = thi[1];
         } else {
             g.terrain[0] = g.terrain[1] = g.terrain[2] = g.terrain[3] = 0.0f;
@@ -1061,7 +1080,7 @@ static void sunlight_now(float s[3], float tone[4]) {
 }
 
 // Live realistic light. These constants are kept in sync with LIVE_* in src/render.blood: change both together.
-// The shader also mirrors its sky gradient, sun glow, fog (70..280), plot edge fade (4 m) and specular cutoff (0.78).
+// The shader also mirrors its sky gradient, sun glow, fog (70..280), plot edge fade (1.5 m) and specular cutoff (0.78).
 #define LIVE_SUN_INTENSITY 3.3f
 #define LIVE_HEMI_OUT 1.35f
 #define LIVE_HEMI_IN 1.95f
@@ -1155,6 +1174,14 @@ static void live_env_now(FrameData *f, bool interior) {
     memcpy(f->pen_z, g.pen_z, sizeof f->pen_z);
     memcpy(f->pen_out, g.pen_out, sizeof f->pen_out);
     memcpy(f->terrain_bounds, g.terrain, sizeof f->terrain_bounds);
+    // Dry fields, lit like flat ground outdoors also when they are seen from inside.
+    static const float fields[3] = { 0.40f, 0.41f, 0.24f };
+    float up = eff[2] > 0.0f ? eff[2] : 0.0f;
+    color_out(c0, sky_night[0], sky_night[1], sky_night[2]);
+    color_out(c1, sky_day[0], sky_day[1], sky_day[2]);
+    color_mix(c2, c0, c1, day);
+    for (int i = 0; i < 3; i++) f->land[i] = fields[i] * (c2[i] * LIVE_HEMI_OUT * (0.16f + 0.84f * day) + f->sun_real[i] * up) / 3.14159265f;
+    f->land[3] = g.terrain_z;
 }
 
 static void render(const float *cam, uint32_t highlight, float outline, uint32_t look, uint32_t interior) {
