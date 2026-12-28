@@ -118,7 +118,7 @@ pub fn Palette.add_material(mut p: Palette, house: House, mat_id: str) -> u16 {
     }
     let .Some(spec) = find_material(house, mat_id) else { return 0u16 }
     let color = if is_valid_hex_color(spec.color) { hex_color(spec.color) } else { v3(210.0, 205.0, 198.0) }
-    let glassy = spec.category == "window" || spec.id.contains("glass")
+    let glassy = spec.category == "glass" || spec.category == "window" || spec.id.contains("glass")
     let pat = if spec.pattern.is_empty() { "solid".clone() } else { spec.pattern.clone() }
     let shade = Shade {
         color, opacity: if glassy { 0.45 } else { 1.0 }, roughness: spec.roughness, pattern: pat, is_terrain: false,
@@ -732,7 +732,7 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
             let tid = make_tag(mut d, .Furniture, n.n.id.clone(), m.id.clone(), room, "", "${m.t} ${m.id}")
             d.tag = tid
             d.mat_override = .None
-            furniture_3d(mut d, m, z)
+            furniture_3d(mut d, c.house, m, z)
         }
     }
 }
@@ -785,6 +785,17 @@ priv fn opening_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening, outside: 
     let leaf = if h.horizontal { rect(h.r.x0, my - 0.02, h.r.x1, my + 0.02) } else { rect(mx - 0.02, h.r.y0, mx + 0.02, h.r.y1) }
     let room = opening_room(level, h)
     let mat_id = match opening_model(level, h.id) { .Some(o) => resolve_opening_material(c.house, level, o), .None => "".clone() }
+    let split_frame = false
+    let frame_id = ""
+    let glass_id = ""
+    let model = opening_model(level, h.id)
+    if model is .Some(o) {
+        split_frame = !o.frame.is_empty() || !o.glass.is_empty()
+        if split_frame {
+            frame_id = resolve_opening_frame_material(c.house, level, o)
+            glass_id = resolve_opening_glass_material(c.house, level, o)
+        }
+    }
     if h.type == "door" && !outside {
         if swing(h) is .Some(g) {
             let tid = make_tag(mut d, .Door, level.id.clone(), h.id.clone(), room.clone(), "", "door ${h.id}")
@@ -811,13 +822,18 @@ priv fn opening_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening, outside: 
     }
     let tid = make_tag(mut d, .Opening, level.id.clone(), h.id.clone(), room.clone(), "", "${h.type} ${h.id}")
     d.tag = tid
-    let idx = palette_mat(mut d, c.house, mat_id, .Glass)
+    let leaf_id = if split_frame { glass_id.clone() } else { mat_id.clone() }
+    let idx = palette_mat(mut d, c.house, leaf_id, .Glass)
     d.mat_override = .Some(idx)
     dbox(mut d, leaf, h.z0, z1, .Glass)
     d.mat_override = .None
     // Frame, and a mullion every meter or so.
     let g = 0.05
     let r = if h.horizontal { rect(h.r.x0, my - 0.04, h.r.x1, my + 0.04) } else { rect(mx - 0.04, h.r.y0, mx + 0.04, h.r.y1) }
+    if split_frame && !frame_id.is_empty() {
+        let fidx = palette_mat(mut d, c.house, frame_id, .Black)
+        d.mat_override = .Some(fidx)
+    }
     dbox(mut d, r, h.z0, (h.z0 + g).min(z1), .Black)
     if h.z1 <= d.cut { dbox(mut d, r, h.z1 - g, h.z1, .Black) }
     let n = (h.width / 1.3).ceil().max(1.0).to_u64()
@@ -826,6 +842,7 @@ priv fn opening_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening, outside: 
         let b = if h.horizontal { rect(r.x0 + q, r.y0, r.x0 + q + g, r.y1) } else { rect(r.x0, r.y0 + q, r.x1, r.y0 + q + g) }
         dbox(mut d, b, h.z0, z1, .Black)
     }
+    d.mat_override = .None
 }
 
 /// Moving doors at arbitrary open ratios 0..1, without rebuilding the house mesh.
@@ -888,7 +905,7 @@ pub fn door_mesh(c: Compiled, s: Scene, open_ratios: [(str, f64)], mut palette: 
 }
 
 /// A part in the furniture's own axes: `x` across the width, `y` from the back towards the front.
-priv fn part(mut d: Draft, m: Furniture, z: f64, x: f64, y: f64, z0: f64, w: f64, f: f64, height: f64, mat: Material) {
+priv fn part(mut d: Draft, house: House, m: Furniture, z: f64, x: f64, y: f64, z0: f64, w: f64, f: f64, height: f64, mat: Material, name: str) {
     let r = m.r()
     let q = match m.f {
         "N" => rect(r.x1 - x - w, r.y0 + y, r.x1 - x, r.y0 + y + f),
@@ -896,91 +913,171 @@ priv fn part(mut d: Draft, m: Furniture, z: f64, x: f64, y: f64, z0: f64, w: f64
         "W" => rect(r.x1 - y - f, r.y1 - x - w, r.x1 - y, r.y1 - x),
         _ => rect(r.x0 + x, r.y1 - y - f, r.x0 + x + w, r.y1 - y),
     }
+    let id = furniture_part_material(m, name)
+    if id.is_empty() {
+        d.mat_override = .None
+    } else {
+        let idx = palette_mat(mut d, house, id, mat)
+        d.mat_override = .Some(idx)
+    }
     if z + z0 < d.cut { dbox(mut d, q, z + z0, (z + z0 + height).min(d.cut), mat) }
+    d.mat_override = .None
 }
 
-priv fn legs(mut d: Draft, m: Furniture, z: f64, y0: f64, w: f64, f: f64, height: f64) {
+priv fn legs(mut d: Draft, house: House, m: Furniture, z: f64, y0: f64, w: f64, f: f64, height: f64, name: str) {
     let g = 0.05
     let ps: [(f64, f64); 4] = [(0.0, 0.0), (w - g, 0.0), (0.0, f - g), (w - g, f - g)]
-    for p in ps { part(mut d, m, z, p.0, y0 + p.1, 0.0, g, g, height, .Black) }
+    for p in ps { part(mut d, house, m, z, p.0, y0 + p.1, 0.0, g, g, height, .Black, name) }
 }
 
-priv fn furniture_3d(mut d: Draft, m: Furniture, z: f64) {
+priv fn wardrobe_3d(mut d: Draft, house: House, m: Furniture, z: f64, w: f64, f: f64, h: f64, variant: str) {
+    let gap = 0.008
+    let t = 0.025
+    let door_t = 0.020
+    let open_v = variant == "open"
+    let slide = variant == "sliding"
+    let body_d = if open_v { f } else if slide { f - 0.050 } else { f - 0.004 - door_t - 0.002 }
+    // Hollow body: back, sides, top and bottom.
+    part(mut d, house, m, z, 0.0, 0.0, 0.0, w, t, h, .White, "body")
+    part(mut d, house, m, z, 0.0, t, 0.0, t, body_d - t, h, .White, "body")
+    part(mut d, house, m, z, w - t, t, 0.0, t, body_d - t, h, .White, "body")
+    part(mut d, house, m, z, t, t, h - t, w - 2.0 * t, body_d - t, t, .White, "body")
+    part(mut d, house, m, z, t, t, 0.0, w - 2.0 * t, body_d - t, t, .White, "body")
+    if open_v {
+        let shelves: u64 = 4
+        for i in 1..=shelves {
+            let sz = h * i.to_f64() / (shelves + 1).to_f64()
+            part(mut d, house, m, z, t, t + 0.02, sz, w - 2.0 * t, body_d - t - 0.04, 0.02, .White, "body")
+        }
+        part(mut d, house, m, z, t, (body_d - 0.03) / 2.0, h - 0.32, w - 2.0 * t, 0.03, 0.025, .Black, "body")
+        return
+    }
+    let door_h = h - 2.0 * gap
+    let handle_z = (h * 0.45).max(0.4).min(h - 0.4)
+    if slide {
+        let front_y0 = f - 0.004 - door_t
+        let back_y1 = front_y0 - 0.004
+        let back_y0 = back_y1 - door_t
+        let overlap = 0.02
+        let left_w = w / 2.0 + overlap / 2.0 - gap
+        let right_x = w / 2.0 - overlap / 2.0
+        let right_w = w - gap - right_x
+        part(mut d, house, m, z, gap, back_y0, gap, left_w, door_t, door_h, .White, "doors")
+        part(mut d, house, m, z, right_x, front_y0, gap, right_w, door_t, door_h, .White, "doors")
+        part(mut d, house, m, z, w / 2.0 - 0.075, back_y1 - 0.010, handle_z, 0.015, 0.016, 0.28, .Black, "handles")
+        part(mut d, house, m, z, w / 2.0 + 0.060, f - 0.014, handle_z, 0.015, 0.014, 0.28, .Black, "handles")
+        return
+    }
+    let door_y0 = f - 0.004 - door_t
+    if w >= 0.9 {
+        let dw = (w - 3.0 * gap) / 2.0
+        let lx = gap
+        let rx = 2.0 * gap + dw
+        part(mut d, house, m, z, lx, door_y0, gap, dw, door_t, door_h, .White, "doors")
+        part(mut d, house, m, z, rx, door_y0, gap, dw, door_t, door_h, .White, "doors")
+        part(mut d, house, m, z, lx + dw - 0.03, f - 0.014, handle_z, 0.015, 0.014, 0.28, .Black, "handles")
+        part(mut d, house, m, z, rx + 0.015, f - 0.014, handle_z, 0.015, 0.014, 0.28, .Black, "handles")
+    } else {
+        let dw = w - 2.0 * gap
+        part(mut d, house, m, z, gap, door_y0, gap, dw, door_t, door_h, .White, "doors")
+        part(mut d, house, m, z, gap + 0.03, f - 0.014, handle_z, 0.015, 0.014, 0.28, .Black, "handles")
+    }
+}
+
+priv fn furniture_3d(mut d: Draft, house: House, m: Furniture, z: f64) {
     let .Some(k) = catalog(m.t) else { return }
     let w = m.w ?? k.w
     let f = m.d ?? k.d
+    let finished = !m.material.is_empty() || m.parts.len() > 0 || !m.variant.is_empty()
     match m.t {
         "bed90" | "bed135" | "bed150" => {
-            part(mut d, m, z, 0.0, 0.0, 0.0, w, 0.06, 1.0, .Furniture)
-            part(mut d, m, z, 0.0, 0.06, 0.08, w, f - 0.06, 0.22, .Furniture)
-            part(mut d, m, z, 0.02, 0.08, 0.3, w - 0.04, f - 0.1, 0.2, .White)
-            part(mut d, m, z, 0.0, 0.62, 0.34, w, f - 0.62, 0.2, .Accent)
-            part(mut d, m, z, 0.1, 0.14, 0.5, w - 0.2, 0.36, 0.1, .White)
+            part(mut d, house, m, z, 0.0, 0.0, 0.0, w, 0.06, 1.0, .Furniture, "headboard")
+            part(mut d, house, m, z, 0.0, 0.06, 0.08, w, f - 0.06, 0.22, .Furniture, "frame")
+            part(mut d, house, m, z, 0.02, 0.08, 0.3, w - 0.04, f - 0.1, 0.2, .White, "mattress")
+            part(mut d, house, m, z, 0.0, 0.62, 0.34, w, f - 0.62, 0.2, .Accent, "blanket")
+            part(mut d, house, m, z, 0.1, 0.14, 0.5, w - 0.2, 0.36, 0.1, .White, "pillow")
         }
         "sofa" | "armchair" | "cinema_sofa" | "chair" => {
             let e = if m.t == "chair" { 0.05 } else { 0.2 }
-            part(mut d, m, z, 0.0, 0.0, 0.08, w, f, 0.34, .Fabric)
-            part(mut d, m, z, 0.0, 0.0, 0.42, w, e, k.h - 0.42, .Fabric)
+            part(mut d, house, m, z, 0.0, 0.0, 0.08, w, f, 0.34, .Fabric, "fabric")
+            part(mut d, house, m, z, 0.0, 0.0, 0.42, w, e, k.h - 0.42, .Fabric, "fabric")
             if m.t != "chair" {
-                part(mut d, m, z, 0.0, e, 0.42, 0.16, f - e, 0.16, .Fabric)
-                part(mut d, m, z, w - 0.16, e, 0.42, 0.16, f - e, 0.16, .Fabric)
+                part(mut d, house, m, z, 0.0, e, 0.42, 0.16, f - e, 0.16, .Fabric, "fabric")
+                part(mut d, house, m, z, w - 0.16, e, 0.42, 0.16, f - e, 0.16, .Fabric, "fabric")
+            }
+            if finished {
+                let g = 0.05
+                let inset = 0.04
+                part(mut d, house, m, z, inset, inset, 0.0, g, g, 0.08, .Black, "legs")
+                part(mut d, house, m, z, w - inset - g, inset, 0.0, g, g, 0.08, .Black, "legs")
+                part(mut d, house, m, z, inset, f - inset - g, 0.0, g, g, 0.08, .Black, "legs")
+                part(mut d, house, m, z, w - inset - g, f - inset - g, 0.0, g, g, 0.08, .Black, "legs")
             }
         }
         "table" => {
-            part(mut d, m, z, 0.0, 0.48, 0.71, w, f - 0.96, 0.04, .Furniture)
-            legs(mut d, m, z, 0.48, w, f - 0.96, 0.71)
+            part(mut d, house, m, z, 0.0, 0.48, 0.71, w, f - 0.96, 0.04, .Furniture, "top")
+            legs(mut d, house, m, z, 0.48, w, f - 0.96, 0.71, "legs")
             let n = (w / 0.6).floor().max(2.0)
             for i in 0..n.to_u64() {
                 let x = w / n * (i.to_f64() + 0.5) - 0.21
-                part(mut d, m, z, x, 0.14, 0.4, 0.42, 0.42, 0.06, .Accent)
-                part(mut d, m, z, x, 0.14, 0.46, 0.42, 0.04, 0.4, .Accent)
-                part(mut d, m, z, x, f - 0.56, 0.4, 0.42, 0.42, 0.06, .Accent)
-                part(mut d, m, z, x, f - 0.18, 0.46, 0.42, 0.04, 0.4, .Accent)
+                part(mut d, house, m, z, x, 0.14, 0.4, 0.42, 0.42, 0.06, .Accent, "chairs")
+                part(mut d, house, m, z, x, 0.14, 0.46, 0.42, 0.04, 0.4, .Accent, "chairs")
+                part(mut d, house, m, z, x, f - 0.56, 0.4, 0.42, 0.42, 0.06, .Accent, "chairs")
+                part(mut d, house, m, z, x, f - 0.18, 0.46, 0.42, 0.04, 0.4, .Accent, "chairs")
             }
         }
         "coffee_table" | "desk" | "office_desk" | "stool" => {
-            part(mut d, m, z, 0.0, 0.0, k.h - 0.04, w, f, 0.04, .Furniture)
-            legs(mut d, m, z, 0.0, w, f, k.h - 0.04)
-            if m.t == "office_desk" || m.t == "desk" { part(mut d, m, z, w / 2.0 - 0.3, 0.1, k.h, 0.6, 0.04, 0.4, .Black) }
+            part(mut d, house, m, z, 0.0, 0.0, k.h - 0.04, w, f, 0.04, .Furniture, "top")
+            legs(mut d, house, m, z, 0.0, w, f, k.h - 0.04, "legs")
+            if m.t == "office_desk" || m.t == "desk" { part(mut d, house, m, z, w / 2.0 - 0.3, 0.1, k.h, 0.6, 0.04, 0.4, .Black, "drawer") }
         }
         "counter" | "island" => {
-            part(mut d, m, z, 0.0, 0.0, 0.08, w, f - 0.03, 0.78, .White)
-            part(mut d, m, z, 0.0, 0.0, 0.86, w, f, 0.04, .Stone)
+            part(mut d, house, m, z, 0.0, 0.0, 0.08, w, f - 0.03, 0.78, .White, "front")
+            part(mut d, house, m, z, 0.0, 0.0, 0.86, w, f, 0.04, .Stone, "top")
         }
         "washbasin" => {
-            part(mut d, m, z, 0.0, 0.0, 0.35, w, f - 0.02, 0.43, .Furniture)
-            part(mut d, m, z, 0.0, 0.0, 0.78, w, f, 0.08, .White)
+            part(mut d, house, m, z, 0.0, 0.0, 0.35, w, f - 0.02, 0.43, .Furniture, "cabinet")
+            part(mut d, house, m, z, 0.0, 0.0, 0.78, w, f, 0.08, .White, "basin")
         }
         "shower" => {
-            part(mut d, m, z, 0.0, 0.0, 0.0, w, f, 0.03, .White)
-            part(mut d, m, z, w * 0.4, f - 0.02, 0.03, w * 0.6, 0.012, 1.95, .Glass)
+            part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, 0.03, .White, "tray")
+            part(mut d, house, m, z, w * 0.4, f - 0.02, 0.03, w * 0.6, 0.012, 1.95, .Glass, "glass")
         }
         "wc" => {
-            part(mut d, m, z, 0.0, 0.0, 0.38, w, 0.17, 0.42, .White)
-            part(mut d, m, z, 0.03, 0.1, 0.0, w - 0.06, f - 0.1, 0.4, .White)
+            part(mut d, house, m, z, 0.0, 0.0, 0.38, w, 0.17, 0.42, .White, "seat")
+            part(mut d, house, m, z, 0.03, 0.1, 0.0, w - 0.06, f - 0.1, 0.4, .White, "base")
         }
         "tv" => {
             let screen_w: f64 = (w - 0.1).min(1.2)
             let base_w: f64 = screen_w.min(0.6)
             let neck_w: f64 = screen_w.min(0.2)
-            part(mut d, m, z, 0.0, 0.0, 0.0, w, f, 0.46, .Furniture)
-            part(mut d, m, z, w / 2.0 - base_w / 2.0, 0.0, 0.46, base_w, f.min(0.24), 0.04, .Black)
-            part(mut d, m, z, w / 2.0 - neck_w / 2.0, 0.0, 0.46, neck_w, 0.1, 0.16, .Black)
-            part(mut d, m, z, w / 2.0 - screen_w / 2.0, 0.02, 0.58, screen_w, 0.04, 0.68, .Black)
+            part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, 0.46, .Furniture, "cabinet")
+            part(mut d, house, m, z, w / 2.0 - base_w / 2.0, 0.0, 0.46, base_w, f.min(0.24), 0.04, .Black, "stand")
+            part(mut d, house, m, z, w / 2.0 - neck_w / 2.0, 0.0, 0.46, neck_w, 0.1, 0.16, .Black, "stand")
+            part(mut d, house, m, z, w / 2.0 - screen_w / 2.0, 0.02, 0.58, screen_w, 0.04, 0.68, .Black, "screen")
         }
-        "projector" => part(mut d, m, z, 0.0, 0.0, 2.2, w, f, 0.14, .Black),
-        "rug" => part(mut d, m, z, 0.0, 0.0, 0.002, w, f, 0.012, .Fabric),
-        "wardrobe" | "tall_unit" | "bathtub" | "washer" | "heat_pump" => part(mut d, m, z, 0.0, 0.0, 0.0, w, f, k.h, .White),
+        "projector" => part(mut d, house, m, z, 0.0, 0.0, 2.2, w, f, 0.14, .Black, "body"),
+        "rug" => part(mut d, house, m, z, 0.0, 0.0, 0.002, w, f, 0.012, .Fabric, "fabric"),
+        "wardrobe" => {
+            if !finished {
+                part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, k.h, .White, "body")
+            } else {
+                let v = if m.variant.is_empty() { "hinged".clone() } else { m.variant.clone() }
+                wardrobe_3d(mut d, house, m, z, w, f, k.h, v)
+            }
+        }
+        "tall_unit" | "bathtub" | "washer" | "heat_pump" => part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, k.h, .White, "body"),
         "plant" => {
-            part(mut d, m, z, 0.08, 0.08, 0.0, w - 0.16, f - 0.16, 0.34, .White)
-            part(mut d, m, z, 0.0, 0.0, 0.42, w, f, 0.8, .Soil)
+            part(mut d, house, m, z, 0.08, 0.08, 0.0, w - 0.16, f - 0.16, 0.34, .White, "pot")
+            part(mut d, house, m, z, 0.0, 0.0, 0.42, w, f, 0.8, .Soil, "leaves")
         }
         "car" => {
-            part(mut d, m, z, 0.0, 0.0, 0.25, w, f, 0.55, .Accent)
-            part(mut d, m, z, 0.12, 0.7, 0.8, w - 0.24, f - 1.9, 0.45, .Black)
+            part(mut d, house, m, z, 0.0, 0.0, 0.25, w, f, 0.55, .Accent, "body")
+            part(mut d, house, m, z, 0.12, 0.7, 0.8, w - 0.24, f - 1.9, 0.45, .Black, "cabin")
         }
-        "fireplace" | "cinema_screen" | "cinema_tv" | "treadmill" | "weights" => part(mut d, m, z, 0.0, 0.0, 0.0, w, f, k.h, .Black),
-        _ => part(mut d, m, z, 0.0, 0.0, 0.0, w, f, k.h, .Furniture),
+        "cinema_screen" | "cinema_tv" => part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, k.h, .Black, "screen"),
+        "fireplace" | "treadmill" | "weights" => part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, k.h, .Black, "body"),
+        _ => part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, k.h, .Furniture, "body"),
     }
 }
 
