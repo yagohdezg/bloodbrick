@@ -82,59 +82,194 @@ pub fn column_rect(q: Column) -> Rect {
 /// Green up to 80%, amber up to the limit, red over it.
 pub fn effort(used: f64) -> Material { if used > 1.0 { .Over } else if used > 0.8 { .Tight } else { .Good } }
 
+/// Color by load carried: stone for low, teal for middle, amber for high. Red stays for overstress.
+pub fn load_tone(load: f64, most: f64) -> Material {
+    let share = if most > 0.0 { load / most } else { 0.0 }
+    if share > 0.66 { .Tight } else if share > 0.33 { .Accent } else { .Stone }
+}
+
 pub fn used_by(f: [Member], kind: str, id: str) -> f64 {
     for m in f { if m.kind == kind && m.id == id { return m.used } }
     0.0
 }
 
+priv fn piece_total(b: Option<LoadBreakdown>, kind: str, id: str, level: str) -> f64 {
+    if b is .Some(x) {
+        for p in x.pieces {
+            if p.kind == kind && p.id == id && (p.level == level || p.level.is_empty()) { return p.total }
+        }
+    }
+    0.0
+}
+
+priv fn max_load(b: Option<LoadBreakdown>) -> f64 {
+    let most = 0.0
+    if b is .Some(x) {
+        for p in x.pieces {
+            if p.kind == "beam" || p.kind == "column" || p.kind == "footing" { most = most.max(p.total) }
+        }
+    }
+    most
+}
+
+priv fn on_path(selected: Option<PieceLoad>, kind: str, id: str, level: str) -> bool {
+    if selected is .Some(sel) {
+        if sel.kind == kind && sel.id == id && (sel.level == level || sel.level.is_empty()) { return true }
+        for l in sel.path_to_ground {
+            if l.kind == kind && l.id == id && (l.level == level || l.level.is_empty()) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_picked(selected: Option<PieceLoad>, kind: str, id: str, level: str) -> bool {
+    if selected is .Some(sel) {
+        if sel.kind == kind && sel.id == id && (sel.level == level || sel.level.is_empty()) { return true }
+    }
+    false
+}
+
+/// 2 if the footing is the chosen piece, 1 if it is on its path to the ground, 0 otherwise.
+priv fn footing_rank(b: Option<LoadBreakdown>, selected: Option<PieceLoad>, item: u64) -> u8 {
+    let .Some(sel) = selected else { return 0 }
+    let .Some(x) = b else { return 0 }
+    if sel.kind == "footing" {
+        for p in x.pieces {
+            if p.kind == "footing" && p.id == sel.id && p.items.contains(item) { return 2 }
+        }
+    }
+    for l in sel.path_to_ground {
+        if l.kind != "footing" { continue }
+        for p in x.pieces {
+            if p.kind == "footing" && p.id == l.id && p.items.contains(item) { return 1 }
+        }
+    }
+    0
+}
+
+priv fn frame_material(b: Option<LoadBreakdown>, members: [Member], most: f64, color_load: bool, selected: Option<PieceLoad>, kind: str, id: str, level: str) -> Material {
+    if on_path(selected, kind, id, level) {
+        if is_picked(selected, kind, id, level) { return .White }
+        return .Accent
+    }
+    if color_load { return load_tone(piece_total(b, kind, id, level), most) }
+    effort(used_by(members, kind, id))
+}
+
 /// The structure alone: beams and columns by how hard they work, with the slabs, walls and footings behind.
 /// `members` can come from a stress test, and `without` is a piece that is not drawn.
 pub fn frame_mesh(c: Compiled, f: Skeleton, members: [Member], without: str) -> Vec<Tri> {
+    frame_mesh_marked(c, f, members, without, .None, false, .None)
+}
+
+/// The same, colored by load or by strength, with one piece and its path to the ground highlighted.
+pub fn frame_mesh_marked(c: Compiled, f: Skeleton, members: [Member], without: str, b: Option<LoadBreakdown>, color_load: bool, selected: Option<PieceLoad>) -> Vec<Tri> {
     let t: Vec<Tri> = []
     let .Some(s) = c.house.structure else { return t }
+    let most = max_load(b)
     let none: Vec<Rect> = []
     for k in 0..c.levels.len() {
         let n = c.levels[k]
         let top = n.n.z + n.n.height
         for r in subtract(n.footings, none) { box(mut t, r, n.n.z - 0.3, n.n.z - 0.02, .Ghost) }
-        for l in bearing_lines(c, s, k) { box(mut t, if l.x { rect(l.pos - l.t / 2.0, l.lo, l.pos + l.t / 2.0, l.hi) } else { rect(l.lo, l.pos - l.t / 2.0, l.hi, l.pos + l.t / 2.0) }, n.n.z, top, .Ghost) }
-        for b in s.beams {
-            if b.level != n.n.id || b.id == without { continue }
-            let .Some(sec) = section(b.section) else { continue }
-            let l = beam_line(b)
-            let w = sec.b / 2000.0
-            box(mut t, if l.x { rect(l.pos - w, l.lo, l.pos + w, l.hi) } else { rect(l.lo, l.pos - w, l.hi, l.pos + w) }, top - (sec.h / 1000.0 - 0.3).max(0.0), top - (sec.h / 1000.0 - 0.3).max(0.0) + sec.h / 1000.0, effort(used_by(members, "beam", b.id)))
+        let wall_lines = bearing_lines(c, s, k)
+        for li in 0..wall_lines.len() {
+            let l = wall_lines[li]
+            let wid = wall_piece_id(c, s, k, li)
+            let mat: Material = if on_path(selected, "wall", wid, n.n.id) { if is_picked(selected, "wall", wid, n.n.id) { .White } else { .Accent } } else { .Ghost }
+            box(mut t, if l.x { rect(l.pos - l.t / 2.0, l.lo, l.pos + l.t / 2.0, l.hi) } else { rect(l.lo, l.pos - l.t / 2.0, l.hi, l.pos + l.t / 2.0) }, n.n.z, top, mat)
         }
-        for q in s.columns { if q.level == n.n.id && q.id != without { box(mut t, column_rect(q), n.n.z - 0.3, top, effort(used_by(members, "column", q.id))) } }
+        for b0 in s.beams {
+            if b0.level != n.n.id || b0.id == without { continue }
+            let .Some(sec) = section(b0.section) else { continue }
+            let l = beam_line(b0)
+            let w = sec.b / 2000.0
+            let mat = frame_material(b, members, most, color_load, selected, "beam", b0.id, n.n.id)
+            box(mut t, if l.x { rect(l.pos - w, l.lo, l.pos + w, l.hi) } else { rect(l.lo, l.pos - w, l.hi, l.pos + w) }, top - (sec.h / 1000.0 - 0.3).max(0.0), top - (sec.h / 1000.0 - 0.3).max(0.0) + sec.h / 1000.0, mat)
+        }
+        for q in s.columns {
+            if q.level != n.n.id || q.id == without { continue }
+            let mat = frame_material(b, members, most, color_load, selected, "column", q.id, n.n.id)
+            box(mut t, column_rect(q), n.n.z - 0.3, top, mat)
+        }
     }
-    for q in f.report.footings.items {
-        box(mut t, q.rect(), q.z, q.z + q.thick, if q.ok { .Stone } else { .Over })
+    for item in 0..f.report.footings.items.len() {
+        let q = f.report.footings.items[item]
+        let rank = footing_rank(b, selected, item)
+        let mat: Material = if rank == 2 { .White } else if rank == 1 { .Accent } else if color_load { load_tone(piece_footing_total(b, q.x, q.y), most) } else if q.ok { .Stone } else { .Over }
+        box(mut t, q.rect(), q.z, q.z + q.thick, mat)
     }
     t
 }
 
+/// Load of the footing piece that stands under a footing at `x`, `y`.
+priv fn piece_footing_total(b: Option<LoadBreakdown>, x: f64, y: f64) -> f64 {
+    if b is .Some(v) {
+        for p in v.pieces {
+            if p.kind != "footing" { continue }
+            for r in p.rects {
+                if r.len() >= 4 && x >= r[0] - 0.01 && x <= r[2] + 0.01 && y >= r[1] - 0.01 && y <= r[3] + 0.01 { return p.total }
+            }
+            if (p.x - x).abs() < 0.01 && (p.y - y).abs() < 0.01 { return p.total }
+        }
+    }
+    0.0
+}
+
 /// The beams over a level and its columns, drawn on the plan with their sections.
 pub fn draw_frame(mut l: Canvas, e: Scale, c: Compiled, k: u64, members: [Member], u: f64) {
+    draw_frame_marked(mut l, e, c, k, members, u, .None, false, .None)
+}
+
+/// The same, with load coloring and the chosen piece and its path to the ground highlighted.
+pub fn draw_frame_marked(mut l: Canvas, e: Scale, c: Compiled, k: u64, members: [Member], u: f64, b: Option<LoadBreakdown>, color_load: bool, selected: Option<PieceLoad>) {
     let .Some(s) = c.house.structure else { return }
     let level = c.levels[k].n.id
-    for b in s.beams {
-        if b.level != level { continue }
-        let q = beam_line(b)
-        let w = match section(b.section) { .Some(x) => x.b / 1000.0, .None => 0.1 }
+    let most = max_load(b)
+    for b0 in s.beams {
+        if b0.level != level { continue }
+        let q = beam_line(b0)
+        let w = match section(b0.section) { .Some(x) => x.b / 1000.0, .None => 0.1 }
         let r = if q.x { rect(q.pos - w / 2.0, q.lo, q.pos + w / 2.0, q.hi) } else { rect(q.lo, q.pos - w / 2.0, q.hi, q.pos + w / 2.0) }
-        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), effort(used_by(members, "beam", b.id)).color(), 0.85)
+        let mat = frame_material(b, members, most, color_load, selected, "beam", b0.id, level)
+        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), if on_path(selected, "beam", b0.id, level) { FRAME_PATH } else { mat.color() }, 0.85)
     }
     for q in s.columns {
         if q.level != level { continue }
         let r = column_rect(q)
+        let mat = frame_material(b, members, most, color_load, selected, "column", q.id, level)
         l.fill_rect(e.px(r.x0) - u * 2.0, e.py(r.y1) - u * 2.0, e.px(r.x1) + u * 2.0, e.py(r.y0) + u * 2.0, v3(255.0, 255.0, 255.0), 1.0)
-        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), effort(used_by(members, "column", q.id)).color(), 1.0)
+        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), if on_path(selected, "column", q.id, level) { FRAME_PATH } else { mat.color() }, 1.0)
     }
-    for b in s.beams {
-        if b.level != level { continue }
-        let q = beam_line(b)
+    // Highlight walls and footings on the chosen path, even when they are not part of the beam frame.
+    if b is .Some(x) {
+        for p in x.pieces {
+            if !on_path(selected, p.kind, p.id, p.level) && !is_picked(selected, p.kind, p.id, p.level) { continue }
+            if p.kind == "wall" && p.level_index == k && p.ends.len() >= 4 {
+                let t = p.thickness.max(0.04)
+                let r = if (p.ends[0] - p.ends[2]).abs() < 0.001 { rect(p.ends[0] - t / 2.0, p.ends[1].min(p.ends[3]), p.ends[0] + t / 2.0, p.ends[1].max(p.ends[3])) } else { rect(p.ends[0].min(p.ends[2]), p.ends[1] - t / 2.0, p.ends[0].max(p.ends[2]), p.ends[1] + t / 2.0) }
+                let c1 = if is_picked(selected, p.kind, p.id, p.level) { v3(255.0, 255.0, 255.0) } else { FRAME_PATH }
+                l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), c1, 0.78)
+            }
+            if p.kind == "footing" {
+                let c1 = if is_picked(selected, p.kind, p.id, p.level) { FRAME_PATH } else { FRAME_PATH }
+                for r in p.rects {
+                    if r.len() >= 4 {
+                        l.fill_rect(e.px(r[0]), e.py(r[3]), e.px(r[2]), e.py(r[1]), c1, 0.38)
+                        l.line(e.px(r[0]), e.py(r[1]), e.px(r[2]), e.py(r[1]), u * 0.8, c1)
+                        l.line(e.px(r[2]), e.py(r[1]), e.px(r[2]), e.py(r[3]), u * 0.8, c1)
+                        l.line(e.px(r[2]), e.py(r[3]), e.px(r[0]), e.py(r[3]), u * 0.8, c1)
+                        l.line(e.px(r[0]), e.py(r[3]), e.px(r[0]), e.py(r[1]), u * 0.8, c1)
+                    }
+                }
+            }
+        }
+    }
+    for b0 in s.beams {
+        if b0.level != level { continue }
+        let q = beam_line(b0)
         let mid = q.spot(q.lo + (q.hi - q.lo) * 0.36)
-        label(mut l, e.px(mid.0), e.py(mid.1), u * 1.1, "${b.id} ${b.section}", v3(30.0, 34.0, 40.0))
+        label(mut l, e.px(mid.0), e.py(mid.1), u * 1.1, "${b0.id} ${b0.section}", v3(30.0, 34.0, 40.0))
     }
     for q in s.columns { if q.level == level { label(mut l, e.px(q.at[0]), e.py(q.at[1]) + u * 14.0, u * 0.9, "${q.id} ${q.section}", v3(30.0, 34.0, 40.0)) } }
 }

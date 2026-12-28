@@ -46,6 +46,10 @@ priv const HELP: str = """
     bloodbrick budget house.json             itemized price as JSON
     bloodbrick structure house.json [steel|timber|concrete] [output.json]
                                              checks the structure, or proposes one and saves the house with it
+    bloodbrick structure house.json --breakdown [output.json]
+                                             where every piece's load comes from and where it goes
+    bloodbrick structure house.json --piece <id> [output.json]
+                                             one beam, column, wall or footing: sources, supports and paths
     bloodbrick view house.json output.png [options as JSON]
                                              for example '{"view":"exterior","rotation":40}'
                                              discipline: house, plumbing, electricity or coordination
@@ -170,14 +174,51 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, st
     let t = Workspace.open_on(move house, today_date())?
     match a[0] {
         "structure" => {
-            if a.len() > 2 {
+            let material = ""
+            let piece = ""
+            let breakdown = false
+            let out = ""
+            let i: u64 = 2
+            while i < a.len() {
+                let arg = a[i].clone()
+                if arg == "--breakdown" || arg == "breakdown" {
+                    breakdown = true
+                    i += 1
+                } else if arg == "--piece" || arg == "piece" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--piece` needs the id of a beam, column, wall or footing" } }
+                    piece = a[i + 1].clone()
+                    i += 2
+                } else {
+                    let is_material = arg == "steel" || arg == "timber" || arg == "concrete"
+                    if is_material && material.is_empty() {
+                        material = arg.clone()
+                    } else if out.is_empty() {
+                        out = arg.clone()
+                    } else {
+                        fail Invalid { message: "too many arguments for structure" }
+                    }
+                    i += 1
+                }
+            }
+            if !material.is_empty() {
                 let h = t.house.clone()
-                h.structure = .Some(propose(t.c, t.house.structure ?? Structure {}, a[2])?)
+                h.structure = .Some(propose(t.c, t.house.structure ?? Structure {}, material)?)
                 let _ = t.adopt(h)?
             }
             let .Some(f) = t.report.frame else { fail Invalid { message: "The house has no structure. Add steel, timber or concrete to propose one." } }
-            say(std.json.format_pretty(std.json.encode(f.report))?)?
-            if a.len() > 3 { std.sys.Fs.write_atomic(a[3], std.json.format_pretty(std.json.encode(t.house))?)? }
+            if !breakdown && piece.is_empty() {
+                say(std.json.format_pretty(std.json.encode(f.report))?)?
+            } else {
+                let .Some(s) = t.house.structure else { fail Invalid { message: "The house has no structure." } }
+                let b = load_breakdown(t.c, s, f.paths, f.report.footings)
+                if !piece.is_empty() {
+                    let .Some(q) = piece_named(b, piece) else { fail Invalid { message: "there is no piece \"$piece\"" } }
+                    say(std.json.format_pretty(std.json.encode(q))?)?
+                } else {
+                    say(std.json.format_pretty(std.json.encode(b))?)?
+                }
+            }
+            if !out.is_empty() { std.sys.Fs.write_atomic(out, std.json.format_pretty(std.json.encode(t.house))?)? }
             0
         }
         "ground" => {
