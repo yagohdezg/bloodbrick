@@ -79,22 +79,38 @@ static const char SHADERS[] =
     "  float4 tone;     // rgb: color of the hour, w: 1 with the sun up and 0 without it\n"
     "  uint4 pick;      // x: highlighted tag\n"
     "  float4 tex_info[32]; // x: 1 / repeat in meters, yzw: colour balance\n"
+    // Realistic look fields. The numbers live in the LIVE_* block below, copied from src/render.blood.
+    "  float4 sun_real;  // rgb: linear sun colour times intensity, w: unused\n"
+    "  float4 real_sun;  // xyz: direction to the sun used by the realistic look, w: sky glow on\n"
+    "  float4 sky_top;   // linear sky colours\n"
+    "  float4 sky_hor;\n"
+    "  float4 sky_gnd;\n"
+    "  float4 hemi_sky;  // linear hemisphere fill, already times its intensity\n"
+    "  float4 hemi_gnd;\n"
+    "  float4 look;      // x: realistic, y: interior, z: penumbra levels, w: exposure\n"
+    "  float4 pen_bounds; // x0, y0, span x, span y\n"
+    "  float4 pen_z[16];  // x: floor z, y: ceiling/roof top z of each level\n"
+    "  float4 pen_out[16]; // x: floor z, y: wall top z of each level\n"
+    "  float4 terrain_bounds; // x0, y0, x1, y1\n"
+    "  float4 land;           // rgb: light from the land around the plot, w: its height\n"
     "};\n"
     "Texture2D<float> shadow_map : register(t0);\n"
     "Texture2D<float> mask : register(t1);\n"
     "Texture2DArray<float4> tex_color : register(t2);\n"
     "Texture2DArray<float> tex_height : register(t3);\n"
+    "Texture2DArray<float4> pen_map : register(t4);\n"
+    "Texture2D<float4> hdr : register(t5);\n"
     "SamplerComparisonState shadow_cmp : register(s0);\n"
     "SamplerState bilinear : register(s1);\n"
     "SamplerState aniso : register(s2);\n"
-    "struct VIn { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR0; uint2 k : TEXCOORD1; };\n"
+    "struct VIn { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR0; uint2 k : TEXCOORD1; float r : TEXCOORD2; };\n"
     "struct VOut { float4 pos : SV_Position; float3 p : TEXCOORD0; nointerpolation float3 n : NORMAL; float2 uv : TEXCOORD1;\n"
-    "  nointerpolation float4 c : COLOR0; nointerpolation uint2 k : TEXCOORD2; };\n"
+    "  nointerpolation float4 c : COLOR0; nointerpolation uint2 k : TEXCOORD2; nointerpolation float r : TEXCOORD3; };\n"
     // Reversed depth without a far plane: 1 at the near plane and 0 at infinity.
     "VOut scene_vs(VIn i) {\n"
     "  VOut o; float3 q = i.p - eye.xyz;\n"
     "  o.pos = float4(dot(q, right.xyz) * right.w, dot(q, up.xyz) * up.w, eye.w, dot(q, fwd.xyz));\n"
-    "  o.p = i.p; o.n = i.n; o.uv = i.uv; o.c = i.c; o.k = i.k; return o;\n"
+    "  o.p = i.p; o.n = i.n; o.uv = i.uv; o.c = i.c; o.k = i.k; o.r = i.r; return o;\n"
     "}\n"
     "float3 to_sun(float3 p) { return float3(dot(p, sun_u.xyz) + sun_u.w, dot(p, sun_v.xyz) + sun_v.w, dot(p, sun_w.xyz) + sun_w.w); }\n"
     "float4 shadow_vs(float3 p : POSITION) : SV_Position { return float4(to_sun(p), 1); }\n"
@@ -180,26 +196,178 @@ static const char SHADERS[] =
     "  [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)\n"
     "    least = min(least, mask.SampleLevel(bilinear, i.uv + float2(x, y) * r, 0));\n"
     "  return float4(1, 205.0 / 255, 32.0 / 255, here - least);\n"
+    "}\n"
+    // Realistic live view: linear colour, sun and sky fill, soft penumbra, glass Fresnel, tone mapping at the end.
+    // Live realistic light constants, shared with `live_env_now` and src/render.blood (same numbers as LIVE_* there).
+    "#define LIVE_ENV_REFLECT 0.3\n"
+    "float srgb_lin1(float x) { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4); }\n"
+    "float3 srgb_lin3(float3 c) { return float3(srgb_lin1(c.r), srgb_lin1(c.g), srgb_lin1(c.b)); }\n"
+    "float live_fresnel(float c, float f0) { float m = 1.0 - saturate(c); float m2 = m * m; return f0 + (1.0 - f0) * m2 * m2 * m; }\n"
+    "float3 live_sky(float3 d, bool env) {\n"
+    "  float t = saturate(sqrt(max(d.z, 0.0)));\n"
+    "  float3 c = lerp(sky_hor.rgb, sky_top.rgb, t);\n"
+    "  if (d.z < 0.0 && env) c = lerp(sky_hor.rgb, sky_gnd.rgb, saturate(-d.z * 3.0));\n"
+    "  if (real_sun.w > 0.5) {\n"
+    "    float s = max(dot(normalize(d), real_sun.xyz), 0.0);\n"
+    "    float s2 = s * s; float s4 = s2 * s2; float s8 = s4 * s4; float s16 = s8 * s8; float s24 = s16 * s8;\n"
+    "    c += float3(1.0, 0.85, 0.6) * (s24 * 0.22) + smoothstep(0.9994, 0.9998, s);\n"
+    "  }\n"
+    "  return c;\n"
+    "}\n"
+    // The land that goes on around the plot: the same patches and haze as `land_at` in src/render.blood.
+    "float patch_noise(float2 p) {\n"
+    "  float2 c = floor(p); float2 f = p - c; f = f * f * (3.0 - 2.0 * f);\n"
+    "  return lerp(lerp(cell(c), cell(c + float2(1, 0)), f.x), lerp(cell(c + float2(0, 1)), cell(c + float2(1, 1)), f.x), f.y);\n"
+    "}\n"
+    "float3 land_at(float2 p, float dist) {\n"
+    "  float k = (0.78 + 0.44 * patch_noise(p / 19.0)) * (0.86 + 0.28 * patch_noise(p / 4.7));\n"
+    "  return lerp(land.rgb * k, sky_hor.rgb, saturate((dist - 70.0) / 210.0));\n"
+    "}\n"
+    "float4 sky_real_ps(Full i) : SV_Target {\n"
+    "  float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);\n"
+    "  float3 d = normalize(fwd.xyz + right.xyz * (ndc.x / right.w) + up.xyz * (ndc.y / up.w));\n"
+    "  float drop = eye.z - land.w;\n"
+    "  if (d.z < -1e-6 && drop > 0.0 && terrain_bounds.z > terrain_bounds.x) {\n"
+    "    float t = drop / -d.z;\n"
+    "    return float4(land_at(eye.xy + d.xy * t, t), 1.0);\n"
+    "  }\n"
+    "  return float4(live_sky(d, false), 1.0);\n"
+    "}\n"
+    "float4 tone_ps(Full i) : SV_Target {\n"
+    "  float3 c = max(hdr.SampleLevel(bilinear, i.uv, 0.0).rgb * look.w, 0.0);\n"
+    "  float peak = max(c.r, max(c.g, c.b));\n"
+    "  if (peak >= 0.76) {\n"
+    "    float d = 0.24; float top = 1.0 - d * d / (peak + d - 0.76);\n"
+    "    float g = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0);\n"
+    "    c = lerp(c * (top / peak), float3(top, top, top), g);\n"
+    "  }\n"
+    "  float3 s = 1.055 * pow(max(c, 1e-7), 1.0 / 2.4) - 0.055;\n"
+    "  s = lerp(s, 12.92 * c, step(c, float3(0.0031308, 0.0031308, 0.0031308)));\n"
+    // A little noise, less than one step of color, so that smooth walls show no bands.
+    "  return float4(saturate(s + (cell(floor(i.pos.xy)) - 0.5) / 255.0), 1.0);\n"
+    "}\n"
+    "float4 scene_real_ps(VOut i) : SV_Target {\n"
+
+    "  float3 n = normalize(i.n);\n"
+    "  uint texid = (i.k.x >> 9) & 127u;\n"
+    "  float relief = (float)((i.k.x >> 16) & 255u) / 80.0;\n"
+    "  bool terrain = i.r < 0.0;\n"
+    "  float rough = saturate(abs(i.r));\n"
+    "  float3 base_srgb = i.c.rgb;\n"
+    "  float a = i.c.a;\n"
+    "  float pat = pattern(i.k.x & 255, i.uv);\n"
+    "  float2 du = ddx(i.uv); float2 dv = ddy(i.uv); float3 dp = ddx(i.p); float3 dq = ddy(i.p);\n"
+    "  float3 tex_mul = float3(1.0, 1.0, 1.0);\n"
+    "  if (texid > 0 && texid <= 20u) {\n"
+    "    float4 ti = tex_info[texid - 1u];\n"
+    "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
+    "    float slice = (float)(texid - 1u);\n"
+    "    float4 s = tex_color.SampleGrad(aniso, float3(uv, slice), gx, gy);\n"
+    "    if (s.a < 0.5) discard;\n"
+    "    float det = du.x * dv.y - dv.x * du.y;\n"
+    "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
+    "      float3 T = normalize((dp * dv.y - dq * du.y) / det); float3 B = normalize((dq * du.x - dp * dv.x) / det);\n"
+    "      float e = max(1.0 / 512.0, max(length(gx), length(gy))) * 0.5;\n"
+    "      float hu = tex_height.SampleGrad(aniso, float3(uv + float2(e, 0), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(e, 0), slice), gx, gy);\n"
+    "      float hv = tex_height.SampleGrad(aniso, float3(uv + float2(0, e), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(0, e), slice), gx, gy);\n"
+    "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
+    "    }\n"
+    "    tex_mul = s.rgb * float3(ti.y, ti.z, ti.w);\n"
+    "    a *= s.a;\n"
+    "    pat = 1.0;\n"
+    "  }\n"
+    "  float3 base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, float3(0.0, 0.0, 0.0)), 2.2) * pat;\n"
+    "  float3 view = normalize(eye.xyz - i.p);\n"
+    "  float3 nf = dot(n, view) < 0.0 && texid != 20u ? -n : n;\n"
+    "  float ndv = saturate(dot(nf, view));\n"
+    "  if (a < 0.999) {\n"
+    "    float f = live_fresnel(ndv, 0.04);\n"
+    "    float3 rd = reflect(-view, nf);\n"
+    "    float3 rb = normalize(lerp(rd, nf, rough * rough * 0.4));\n"
+    "    float3 refl = live_sky(rb, true) * (f * LIVE_ENV_REFLECT);\n"
+    "    float lum = dot(base_lin, float3(0.2126, 0.7152, 0.0722));\n"
+    "    float tint = 0.98 * (0.95 + 0.05 * lum);\n"
+    "    return float4(refl, saturate(1.0 - (1.0 - f) * tint));\n"
+    "  }\n"
+    "  float3 L = normalize(real_sun.xyz);\n"
+    "  float ndl = saturate(dot(nf, L));\n"
+    "  float vis = 1.0;\n"
+    "  if (ndl > 0.001 && (sun_real.r + sun_real.g + sun_real.b) > 0.0) vis = sunlight(i.p, nf, ndl);\n"
+    "  float ao = 1.0;\n"
+    "  uint lev = (i.k.x >> 24) & 255u;\n"
+    "  if (lev > 0u && lev <= (uint)(look.z + 0.5)) {\n"
+    "    float2 puv = (i.p.xy - pen_bounds.xy) / pen_bounds.zw;\n"
+    "    float4 pm = pen_map.SampleLevel(bilinear, float3(puv, (float)(lev - 1u)), 0.0);\n"
+    "    float pared = 1.0 - abs(nf.z);\n"
+    "    float oc = max(0.0, pm.r - 0.3 * pared);\n"
+    "    uint li = lev - 1u;\n"
+    "    float2 pz = pen_z[li].xy;\n"
+    "    float2 po = pen_out[li].xy;\n"
+    "    float inner = smoothstep(0.3, 0.8, pm.g);\n"
+    "    float indoor = max(look.y, inner);\n"
+    "    float foot = exp(-max(0.0, i.p.z - pz.x) / 0.22);\n"
+    "    float edge = exp(-max(0.0, pz.y - i.p.z) / 0.3);\n"
+    "    float pa = (1.0 - 0.75 * oc) * (1.0 - pared * (0.3 * foot + 0.22 * indoor * edge));\n"
+    "    float win = 1.0 + indoor * (0.6 * pm.b - 0.4);\n"
+    "    ao = lerp(1.0, pa * win, inner);\n"
+    "    float floor_k = smoothstep(0.25, 0.0, i.p.z - po.x) * smoothstep(0.6, 0.9, abs(nf.z));\n"
+    "    ao *= 1.0 - 0.5 * pm.a * floor_k * inner;\n"
+    "    if (inner < 0.99) {\n"
+    "      float outk = 1.0 - smoothstep(0.0, 0.5, inner);\n"
+    "      float foot_o = exp(-max(0.0, i.p.z - po.x) / 0.35);\n"
+    "      float eave_o = exp(-max(0.0, po.y - i.p.z) / 0.30);\n"
+    "      ao *= 1.0 - outk * pared * (0.28 * foot_o + 0.16 * eave_o);\n"
+    "    }\n"
+    "  }\n"
+    "  float3 hemi = lerp(hemi_gnd.rgb, hemi_sky.rgb, 0.5 + 0.5 * nf.z);\n"
+    "  float3 rad = base_lin * (hemi * ao + sun_real.rgb * (ndl * vis)) / 3.14159265;\n"
+    "  if (rough < 0.78 && ndl > 0.001 && vis > 0.0) {\n"
+    "    float3 hv = normalize(L + view);\n"
+    "    float ndh = saturate(dot(nf, hv));\n"
+    "    float ex = min(4096.0, 2.0 / pow(max(rough, 0.06), 4.0));\n"
+    "    float f0 = 0.04 + 0.08 * (1.0 - rough);\n"
+    "    float spec = live_fresnel(ndv, f0) * pow(ndh, ex) * ((ex + 8.0) / (8.0 * 3.14159265)) * ndl * vis;\n"
+    "    rad += sun_real.rgb * spec;\n"
+    "  }\n"
+    "  if (rough < 0.8) {\n"
+    "    float3 rd = reflect(-view, nf);\n"
+    "    float wb = rough * rough * 0.55;\n"
+    "    float3 rb = normalize(lerp(rd, nf, wb));\n"
+    "    float3 ec = live_sky(rb, true);\n"
+    "    float ek = live_fresnel(ndv, 0.04 + 0.08 * (1.0 - rough)) * LIVE_ENV_REFLECT * (1.0 - 0.45 * rough) * ao;\n"
+    "    rad += ec * ek;\n"
+    "  }\n"
+    "  if (terrain) {\n"
+    "    float edge = min(min(i.p.x - terrain_bounds.x, terrain_bounds.z - i.p.x), min(i.p.y - terrain_bounds.y, terrain_bounds.w - i.p.y));\n"
+    "    float fade = smoothstep(0.0, 1.5, edge);\n"
+    "    rad = lerp(land_at(i.p.xy, length(i.p - eye.xyz)), rad, fade);\n"
+    "  }\n"
+    "  float fog = saturate((length(i.p - eye.xyz) - 70.0) / 210.0);\n"
+    "  rad = lerp(rad, sky_hor.rgb, fog);\n"
+    "  return float4(rad, 1.0);\n"
     "}\n";
 
 typedef struct FrameData {
     float eye[4], right[4], up[4], fwd[4], sun_u[4], sun_v[4], sun_w[4], sun[4], px[4], tone[4];
     uint32_t pick[4];
     float tex_info[32][4];
+    float sun_real[4], real_sun[4], sky_top[4], sky_hor[4], sky_gnd[4], hemi_sky[4], hemi_gnd[4], look[4];
+    float pen_bounds[4], pen_z[16][4], pen_out[16][4], terrain_bounds[4], land[4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
 
 typedef struct Vertex {
     float p[3], n[3], uv[2];
     uint8_t color[4];
-    uint32_t kind; // bits 0..7 pattern, bit 8 ceiling
+    float rough; // signed: negative marks terrain
+    uint32_t kind; // bits 0..7 pattern, bit 8 ceiling, 9..15 texture, 16..23 relief, 24..31 level
     uint32_t tag;
 } Vertex;
-_Static_assert(sizeof(Vertex) == 44u, "Vertex must match the input layout");
+_Static_assert(sizeof(Vertex) == 48u, "Vertex must match the input layout");
 
 // Numbers per triangle that Blood sends: three corners, three texture coordinates, color, opacity, pattern,
-// ceiling, texture catalog slot (1..20) and relief strength.
-#define TRI_FLOATS 23u
+// ceiling, texture catalog slot (1..20), relief strength, level slot and signed roughness.
+#define TRI_FLOATS 28u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
 #define TEX_COUNT 20u
@@ -224,6 +392,17 @@ typedef struct Gpu {
     ID3D11RenderTargetView *color_rtv, *mask_rtv;
     ID3D11DepthStencilView *depth_dsv;
     ID3D11ShaderResourceView *mask_srv;
+    // Realistic look: linear HDR colour, tone mapped in a final pass.
+    ID3D11Texture2D *color_real, *hdr;
+    ID3D11RenderTargetView *color_real_rtv;
+    ID3D11ShaderResourceView *hdr_srv;
+    ID3D11Texture2D *pen_tex;
+    ID3D11ShaderResourceView *pen_srv;
+    bool real_shaders, real_targets, pen_failed;
+    uint32_t pen_count;
+    float pen_bounds[4];
+    float pen_z[16][4], pen_out[16][4];
+    float terrain[4], terrain_z;
 
     ID3D11Texture2D *shadow;
     ID3D11DepthStencilView *shadow_dsv;
@@ -236,12 +415,13 @@ typedef struct Gpu {
 
     ID3D11VertexShader *scene_vs, *shadow_vs, *full_vs;
     ID3D11PixelShader *scene_ps, *mask_ps, *sky_ps, *edge_ps;
+    ID3D11PixelShader *scene_real_ps, *sky_real_ps, *tone_ps;
     ID3D11InputLayout *layout;
     ID3D11Buffer *frame;
     ID3D11SamplerState *shadow_cmp, *bilinear, *aniso;
     ID3D11RasterizerState *solid, *both_sides;
     ID3D11DepthStencilState *depth_write, *depth_read, *depth_off, *depth_sun;
-    ID3D11BlendState *blend;
+    ID3D11BlendState *blend, *blend_real;
 
     Mesh mesh[2]; // 0 the house, 1 the doors that move
     float center[3];
@@ -289,11 +469,17 @@ static void drop_targets(void) {
     RELEASE(g.depth);
     RELEASE(g.mask_ms);
     RELEASE(g.mask);
+    RELEASE(g.color_real_rtv);
+    RELEASE(g.color_real);
+    RELEASE(g.hdr_srv);
+    RELEASE(g.hdr);
 }
 
 void bb_gpu_close(void) {
     drop_targets();
     for (int i = 0; i < 2; i++) RELEASE(g.mesh[i].buf);
+    RELEASE(g.pen_srv);
+    RELEASE(g.pen_tex);
     RELEASE(g.shadow_srv);
     RELEASE(g.shadow_dsv);
     RELEASE(g.shadow);
@@ -308,6 +494,9 @@ void bb_gpu_close(void) {
     RELEASE(g.mask_ps);
     RELEASE(g.sky_ps);
     RELEASE(g.edge_ps);
+    RELEASE(g.scene_real_ps);
+    RELEASE(g.sky_real_ps);
+    RELEASE(g.tone_ps);
     RELEASE(g.layout);
     RELEASE(g.frame);
     RELEASE(g.shadow_cmp);
@@ -320,6 +509,7 @@ void bb_gpu_close(void) {
     RELEASE(g.depth_off);
     RELEASE(g.depth_sun);
     RELEASE(g.blend);
+    RELEASE(g.blend_real);
     RELEASE(g.chain);
     if (g.ctx) ID3D11DeviceContext_Flush(g.ctx);
     RELEASE(g.ctx);
@@ -373,10 +563,18 @@ static bool make_shaders(void) {
             { "TEXCOORD", 0u, DXGI_FORMAT_R32G32_FLOAT, 0u, (UINT)offsetof(Vertex, uv), D3D11_INPUT_PER_VERTEX_DATA, 0u },
             { "COLOR", 0u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, (UINT)offsetof(Vertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0u },
             { "TEXCOORD", 1u, DXGI_FORMAT_R32G32_UINT, 0u, (UINT)offsetof(Vertex, kind), D3D11_INPUT_PER_VERTEX_DATA, 0u },
+            { "TEXCOORD", 2u, DXGI_FORMAT_R32_FLOAT, 0u, (UINT)offsetof(Vertex, rough), D3D11_INPUT_PER_VERTEX_DATA, 0u },
         };
         ok = SUCCEEDED(ID3D11Device_CreateInputLayout(g.dev, in, (UINT)(sizeof in / sizeof in[0]), ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), &g.layout));
     }
     RELEASE(code);
+    g.real_shaders = ok && make_ps(fn, "scene_real_ps", &g.scene_real_ps) && make_ps(fn, "sky_real_ps", &g.sky_real_ps)
+        && make_ps(fn, "tone_ps", &g.tone_ps);
+    if (!g.real_shaders) {
+        RELEASE(g.scene_real_ps);
+        RELEASE(g.sky_real_ps);
+        RELEASE(g.tone_ps);
+    }
     (void)FreeLibrary(lib);
     return ok;
 }
@@ -441,7 +639,14 @@ static bool make_states(void) {
     m.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
     m.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     m.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    return SUCCEEDED(ID3D11Device_CreateBlendState(g.dev, &m, &g.blend));
+    if (FAILED(ID3D11Device_CreateBlendState(g.dev, &m, &g.blend))) return false;
+    // Realistic glass writes premultiplied reflection and coverage.
+    m.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    m.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    m.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    m.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    if (FAILED(ID3D11Device_CreateBlendState(g.dev, &m, &g.blend_real))) g.real_shaders = false;
+    return true;
 }
 
 static bool make_texture(UINT w, UINT h, UINT samples, DXGI_FORMAT format, UINT bind, ID3D11Texture2D **out) {
@@ -508,7 +713,7 @@ static bool make_targets(void) {
     if (FAILED(IDXGISwapChain1_GetBuffer(g.chain, 0u, &IID_ID3D11Texture2D, (void **)&back))) return false;
     HRESULT hr = ID3D11Device_CreateRenderTargetView(g.dev, (ID3D11Resource *)back, NULL, &g.back);
     RELEASE(back);
-    return SUCCEEDED(hr)
+    if (!(SUCCEEDED(hr)
         && make_texture(g.w, g.h, g.samples, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, &g.color)
         && make_texture(g.w, g.h, g.samples, DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL, &g.depth)
         && make_texture(g.w, g.h, g.samples, DXGI_FORMAT_R8_UNORM, D3D11_BIND_RENDER_TARGET, &g.mask_ms)
@@ -516,11 +721,27 @@ static bool make_targets(void) {
         && SUCCEEDED(ID3D11Device_CreateRenderTargetView(g.dev, (ID3D11Resource *)g.color, NULL, &g.color_rtv))
         && SUCCEEDED(ID3D11Device_CreateRenderTargetView(g.dev, (ID3D11Resource *)g.mask_ms, NULL, &g.mask_rtv))
         && SUCCEEDED(ID3D11Device_CreateDepthStencilView(g.dev, (ID3D11Resource *)g.depth, NULL, &g.depth_dsv))
-        && SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.mask, NULL, &g.mask_srv));
+        && SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.mask, NULL, &g.mask_srv)))) return false;
+    g.real_targets = false;
+    if (g.real_shaders) {
+        bool real = make_texture(g.w, g.h, g.samples, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET, &g.color_real)
+            && make_texture(g.w, g.h, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, &g.hdr)
+            && SUCCEEDED(ID3D11Device_CreateRenderTargetView(g.dev, (ID3D11Resource *)g.color_real, NULL, &g.color_real_rtv))
+            && SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.hdr, NULL, &g.hdr_srv));
+        if (!real) {
+            RELEASE(g.color_real_rtv);
+            RELEASE(g.color_real);
+            RELEASE(g.hdr_srv);
+            RELEASE(g.hdr);
+        }
+        g.real_targets = real;
+    }
+    return true;
 }
 
 static UINT best_samples(void) {
-    static const DXGI_FORMAT formats[] = { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8_UNORM };
+    // Include the HDR format: all targets share the same sample count, and the realistic look has a fallback without it.
+    static const DXGI_FORMAT formats[] = { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT };
     for (UINT n = 4u; n > 1u; n /= 2u) {
         bool all = true;
         for (size_t i = 0; i < sizeof formats / sizeof formats[0]; i++) {
@@ -557,6 +778,11 @@ int32_t bb_gpu_open(void) {
     return 1;
 }
 
+// A leaf carries the normal of its crown after the numbers of any other triangle.
+static bool is_leaf(const float *t) {
+    return t[25] * t[25] + t[26] * t[26] + t[27] * t[27] > 1e-7f;
+}
+
 static uint8_t to_byte(float x) { return (uint8_t)(x <= 0.0f ? 0.0f : (x >= 255.0f ? 255.0f : x + 0.5f)); }
 
 // Replaces a mesh: `slot` 0 is the house and 1 the doors that move. Triangles are counterclockwise seen from outside.
@@ -566,12 +792,20 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     RELEASE(m->buf);
     m->opaque = m->total = 0u;
     g.shadow_stale = true;
-    if (count == 0u) return 1;
+    if (count == 0u) {
+        if (slot == 0) { g.terrain[0] = g.terrain[1] = g.terrain[2] = g.terrain[3] = 0.0f; }
+        return 1;
+    }
     if (!tris || !tags) return 0;
-    Vertex *v = (Vertex *)malloc((size_t)count * 3u * sizeof(Vertex));
+    // A leaf is seen from both sides, so it takes two triangles.
+    uint64_t leaves = 0u;
+    for (uint64_t i = 0; i < count; i++) if (is_leaf(tris + i * TRI_FLOATS)) leaves++;
+    Vertex *v = (Vertex *)malloc((size_t)(count + leaves) * 3u * sizeof(Vertex));
     if (!v) return 0;
     UINT n = 0u;
     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+    float tlo[2] = { 1e30f, 1e30f }, thi[2] = { -1e30f, -1e30f }, tz[2] = { 1e30f, -1e30f };
+    bool has_terrain = false;
     for (int pass = 0; pass < 2; pass++) {
         for (uint64_t i = 0; i < count; i++) {
             const float *t = tris + i * TRI_FLOATS;
@@ -584,6 +818,16 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
             float nx = a[1] * b[2] - a[2] * b[1], ny = a[2] * b[0] - a[0] * b[2], nz = a[0] * b[1] - a[1] * b[0];
             float len = sqrtf(nx * nx + ny * ny + nz * nz);
             if (!(len > 1e-12f)) continue;
+            bool leaf = is_leaf(t);
+            if (leaf) {
+                // Its light is that of the round crown, whichever side is seen.
+                nx = t[25]; ny = t[26]; nz = t[27];
+                len = sqrtf(nx * nx + ny * ny + nz * nz);
+            }
+            float roughness = t[24];
+            uint32_t level = t[23] > 0.5f ? (uint32_t)(t[23] + 0.5f) : 0u;
+            if (level > 255u) level = 0u;
+            if (slot == 0 && roughness < 0.0f) has_terrain = true;
             for (int c = 0; c < 3; c++) {
                 Vertex *q = &v[n++];
                 for (int k = 0; k < 3; k++) {
@@ -591,6 +835,14 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                     q->p[k] = x;
                     if (x < lo[k]) lo[k] = x;
                     if (x > hi[k]) hi[k] = x;
+                }
+                if (slot == 0 && roughness < 0.0f) {
+                    if (q->p[0] < tlo[0]) tlo[0] = q->p[0];
+                    if (q->p[0] > thi[0]) thi[0] = q->p[0];
+                    if (q->p[1] < tlo[1]) tlo[1] = q->p[1];
+                    if (q->p[1] > thi[1]) thi[1] = q->p[1];
+                    if (q->p[2] < tz[0]) tz[0] = q->p[2];
+                    if (q->p[2] > tz[1]) tz[1] = q->p[2];
                 }
                 q->n[0] = nx / len;
                 q->n[1] = ny / len;
@@ -601,6 +853,7 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 q->color[1] = to_byte(t[16]);
                 q->color[2] = to_byte(t[17]);
                 q->color[3] = to_byte(t[18] * 255.0f);
+                q->rough = roughness;
                 uint32_t texid = 0u, rel = 0u;
                 if (g.tex_ready && t[21] >= 1.0f) {
                     texid = (uint32_t)(t[21] + 0.5f);
@@ -610,11 +863,25 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                         rel = rv <= 0.0f ? 0u : (rv >= 255.0f ? 255u : (uint32_t)rv);
                     }
                 }
-                q->kind = ((uint32_t)t[19] & 255u) | (t[20] > 0.5f ? 256u : 0u) | (texid << 9) | (rel << 16);
+                q->kind = ((uint32_t)t[19] & 255u) | (t[20] > 0.5f ? 256u : 0u) | (texid << 9) | (rel << 16) | (level << 24);
                 q->tag = tags[i];
+            }
+            if (leaf) {
+                v[n] = v[n - 3u];
+                v[n + 1u] = v[n - 1u];
+                v[n + 2u] = v[n - 2u];
+                n += 3u;
             }
         }
         if (pass == 0) m->opaque = n;
+    }
+    if (slot == 0) {
+        if (has_terrain) {
+            g.terrain_z = (tz[0] + tz[1]) * 0.5f;
+            g.terrain[0] = tlo[0]; g.terrain[1] = tlo[1]; g.terrain[2] = thi[0]; g.terrain[3] = thi[1];
+        } else {
+            g.terrain[0] = g.terrain[1] = g.terrain[2] = g.terrain[3] = 0.0f;
+        }
     }
     m->total = n;
     bool ok = true;
@@ -644,6 +911,67 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
 
 // Uploads one 512 x 512 texture and all its mips into slice `slot - 1` of the texture arrays.
 // Returns 0 if textures are not available; the caller then keeps the flat pattern look.
+// Uploads the per-level soft light maps (RGBA8 array). `info` has four numbers per level:
+// floor z, ceiling/roof top z, floor z and wall top z. Returns 0 if the resources cannot be created.
+int32_t bb_gpu_penumbra(uint32_t w, uint32_t h, uint32_t count, float x0, float y0, float sx, float sy,
+                        const float *info, const uint8_t *data) {
+    if (!g.dev || !info || !data || count == 0u || count > 16u || w == 0u || h == 0u || w > 4096u || h > 4096u) {
+        g.pen_failed = true;
+        return 0;
+    }
+    RELEASE(g.pen_srv);
+    RELEASE(g.pen_tex);
+    g.pen_count = 0u;
+    D3D11_TEXTURE2D_DESC t;
+    memset(&t, 0, sizeof t);
+    t.Width = w;
+    t.Height = h;
+    t.MipLevels = 1u;
+    t.ArraySize = count;
+    t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    t.SampleDesc.Count = 1u;
+    t.Usage = D3D11_USAGE_DEFAULT;
+    t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(g.dev, &t, NULL, &g.pen_tex))) {
+        g.pen_failed = true;
+        return 0;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        const uint8_t *slice = data + (size_t)i * (size_t)w * (size_t)h * 4u;
+        D3D11_BOX box = { 0u, 0u, 0u, w, h, 1u };
+        // One mip level: subresource index equals the array slice.
+        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.pen_tex, i, &box, slice, w * 4u, 0u);
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC s;
+    memset(&s, 0, sizeof s);
+    s.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    s.Texture2DArray.MostDetailedMip = 0u;
+    s.Texture2DArray.MipLevels = 1u;
+    s.Texture2DArray.FirstArraySlice = 0u;
+    s.Texture2DArray.ArraySize = count;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.pen_tex, &s, &g.pen_srv))) {
+        RELEASE(g.pen_tex);
+        g.pen_failed = true;
+        return 0;
+    }
+    g.pen_count = count;
+    g.pen_bounds[0] = x0; g.pen_bounds[1] = y0; g.pen_bounds[2] = sx; g.pen_bounds[3] = sy;
+    for (uint32_t i = 0u; i < 16u; i++) {
+        if (i < count) {
+            g.pen_z[i][0] = info[i * 4u + 0u]; g.pen_z[i][1] = info[i * 4u + 1u];
+            g.pen_z[i][2] = 0.0f; g.pen_z[i][3] = 0.0f;
+            g.pen_out[i][0] = info[i * 4u + 2u]; g.pen_out[i][1] = info[i * 4u + 3u];
+            g.pen_out[i][2] = 0.0f; g.pen_out[i][3] = 0.0f;
+        } else {
+            g.pen_z[i][0] = g.pen_z[i][1] = g.pen_z[i][2] = g.pen_z[i][3] = 0.0f;
+            g.pen_out[i][0] = g.pen_out[i][1] = g.pen_out[i][2] = g.pen_out[i][3] = 0.0f;
+        }
+    }
+    g.pen_failed = false;
+    return 1;
+}
+
 int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
                        float inv_size, float gain_r, float gain_g, float gain_b) {
     if (!g.dev || g.tex_failed || slot < 1 || slot > (int32_t)TEX_COUNT || !color || !height || size != TEX_SIZE) return 0;
@@ -771,7 +1099,112 @@ static void sunlight_now(float s[3], float tone[4]) {
     }
 }
 
-static void render(const float *cam, uint32_t highlight, float outline) {
+// Live realistic light. These constants are kept in sync with LIVE_* in src/render.blood: change both together.
+// The shader also mirrors its sky gradient, sun glow, fog (70..280), plot edge fade (1.5 m) and specular cutoff (0.78).
+#define LIVE_SUN_INTENSITY 3.3f
+#define LIVE_HEMI_OUT 1.35f
+#define LIVE_HEMI_IN 1.95f
+#define LIVE_ENV_REFLECT 0.3f
+#define LIVE_EXPOSURE_OUT 0.92f
+#define LIVE_EXPOSURE_IN 1.0f
+
+static float srgb_lin(float c255) {
+    float x = c255 / 255.0f;
+    return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
+}
+
+static void color_out(float out[3], float r, float g, float b) {
+    out[0] = srgb_lin(r); out[1] = srgb_lin(g); out[2] = srgb_lin(b);
+}
+
+static void color_mix(float out[3], const float a[3], const float b[3], float t) {
+    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    for (int i = 0; i < 3; i++) out[i] = a[i] + (b[i] - a[i]) * t;
+}
+
+// Fills the realistic look's frame fields, using the same recipe and numbers as `live_env_for` in src/render.blood.
+static void live_env_now(FrameData *f, bool interior) {
+    static const float studio[3] = { 0.46f, -0.58f, 0.67f };
+    static const float sun_low[3] = { 255.0f, 156.0f, 85.0f }, sun_high[3] = { 255.0f, 241.0f, 220.0f };
+    static const float sky_night[3] = { 91.0f, 107.0f, 147.0f }, sky_day[3] = { 241.0f, 243.0f, 244.0f };
+    static const float gnd_night[3] = { 51.0f, 54.0f, 63.0f }, gnd_out[3] = { 164.0f, 155.0f, 128.0f }, gnd_in[3] = { 233.0f, 224.0f, 208.0f };
+    static const float top_night[3] = { 20.0f, 29.0f, 53.0f }, top_day[3] = { 95.0f, 147.0f, 198.0f };
+    static const float hor_night[3] = { 43.0f, 52.0f, 80.0f }, hor_low_c[3] = { 240.0f, 165.0f, 107.0f }, hor_haze[3] = { 219.0f, 231.0f, 236.0f };
+    static const float skg_night[3] = { 35.0f, 37.0f, 44.0f }, skg_day[3] = { 152.0f, 145.0f, 122.0f };
+    bool live = g.sun_dir[0] * g.sun_dir[0] + g.sun_dir[1] * g.sun_dir[1] + g.sun_dir[2] * g.sun_dir[2] > 1e-12f;
+    float rd[3];
+    memcpy(rd, live ? g.sun_dir : studio, 3u * sizeof(float));
+    unit(rd);
+    float eff[3];
+    if (live && rd[2] <= 0.0f) {
+        eff[0] = 0.0f; eff[1] = 0.0f; eff[2] = -1.0f;
+    } else if (rd[2] < 0.05f) {
+        eff[0] = rd[0]; eff[1] = rd[1]; eff[2] = 0.05f;
+        unit(eff);
+    } else {
+        memcpy(eff, rd, sizeof eff);
+    }
+    float a = asinf(fmaxf(-1.0f, fminf(1.0f, eff[2]))) * 180.0f / 3.14159265f;
+    float day = fminf(1.0f, fmaxf(0.0f, (a + 5.0f) / 15.0f));
+    float low = fminf(1.0f, fmaxf(0.0f, a / 28.0f));
+    float sun_k = a > 0.0f ? LIVE_SUN_INTENSITY * fminf(1.0f, a / 7.0f + 0.12f) : 0.0f;
+    float c0[3], c1[3], c2[3], c3[3];
+    color_out(c0, sun_low[0], sun_low[1], sun_low[2]);
+    color_out(c1, sun_high[0], sun_high[1], sun_high[2]);
+    color_mix(c2, c0, c1, low);
+    for (int i = 0; i < 3; i++) f->sun_real[i] = c2[i] * sun_k;
+    f->sun_real[3] = 0.0f;
+    float hemi_k = (interior ? LIVE_HEMI_IN : LIVE_HEMI_OUT) * (0.16f + 0.84f * day);
+    color_out(c0, sky_night[0], sky_night[1], sky_night[2]);
+    color_out(c1, sky_day[0], sky_day[1], sky_day[2]);
+    color_mix(c2, c0, c1, day);
+    for (int i = 0; i < 3; i++) f->hemi_sky[i] = c2[i] * hemi_k;
+    f->hemi_sky[3] = 0.0f;
+    color_out(c0, gnd_night[0], gnd_night[1], gnd_night[2]);
+    const float *gday = interior ? gnd_in : gnd_out;
+    color_out(c1, gday[0], gday[1], gday[2]);
+    color_mix(c2, c0, c1, day);
+    for (int i = 0; i < 3; i++) f->hemi_gnd[i] = c2[i] * hemi_k;
+    f->hemi_gnd[3] = 0.0f;
+    color_out(c0, top_night[0], top_night[1], top_night[2]);
+    color_out(c1, top_day[0], top_day[1], top_day[2]);
+    color_mix(c2, c0, c1, day);
+    memcpy(f->sky_top, c2, sizeof c2);
+    f->sky_top[3] = 0.0f;
+    color_out(c0, hor_night[0], hor_night[1], hor_night[2]);
+    color_out(c1, hor_low_c[0], hor_low_c[1], hor_low_c[2]);
+    color_mix(c2, c0, c1, day);
+    color_out(c0, hor_haze[0], hor_haze[1], hor_haze[2]);
+    float haze = fminf(1.0f, fmaxf(0.0f, low + (day < 1.0f ? 0.0f : 0.15f)));
+    color_mix(c3, c2, c0, haze);
+    memcpy(f->sky_hor, c3, sizeof c3);
+    f->sky_hor[3] = 0.0f;
+    color_out(c0, skg_night[0], skg_night[1], skg_night[2]);
+    color_out(c1, skg_day[0], skg_day[1], skg_day[2]);
+    color_mix(c2, c0, c1, day);
+    memcpy(f->sky_gnd, c2, sizeof c2);
+    f->sky_gnd[3] = 0.0f;
+    memcpy(f->real_sun, eff, 3u * sizeof(float));
+    f->real_sun[3] = a > -2.0f ? 1.0f : 0.0f;
+    f->look[0] = 1.0f;
+    f->look[1] = interior ? 1.0f : 0.0f;
+    f->look[2] = g.pen_srv ? (float)g.pen_count : 0.0f;
+    f->look[3] = interior ? LIVE_EXPOSURE_IN : LIVE_EXPOSURE_OUT;
+    memcpy(f->pen_bounds, g.pen_bounds, sizeof f->pen_bounds);
+    memcpy(f->pen_z, g.pen_z, sizeof f->pen_z);
+    memcpy(f->pen_out, g.pen_out, sizeof f->pen_out);
+    memcpy(f->terrain_bounds, g.terrain, sizeof f->terrain_bounds);
+    // Dry fields, lit like flat ground outdoors also when they are seen from inside.
+    static const float fields[3] = { 0.40f, 0.41f, 0.24f };
+    float up = eff[2] > 0.0f ? eff[2] : 0.0f;
+    color_out(c0, sky_night[0], sky_night[1], sky_night[2]);
+    color_out(c1, sky_day[0], sky_day[1], sky_day[2]);
+    color_mix(c2, c0, c1, day);
+    for (int i = 0; i < 3; i++) f->land[i] = fields[i] * (c2[i] * LIVE_HEMI_OUT * (0.16f + 0.84f * day) + f->sun_real[i] * up) / 3.14159265f;
+    f->land[3] = g.terrain_z;
+}
+
+static void render(const float *cam, uint32_t highlight, float outline, uint32_t look, uint32_t interior) {
     // Direction of the sun and two axes across it, as in src/render.blood.
     float s[3], tone[4];
     sunlight_now(s, tone);
@@ -805,6 +1238,8 @@ static void render(const float *cam, uint32_t highlight, float outline) {
     memcpy(f.tone, tone, sizeof tone);
     f.pick[0] = highlight;
     memcpy(f.tex_info, g.tex_info, sizeof f.tex_info);
+    bool real = look != 0u && g.real_shaders && g.real_targets && !g.pen_failed;
+    if (real) live_env_now(&f, interior != 0u);
 
     ID3D11DeviceContext *c = g.ctx;
     ID3D11DeviceContext_UpdateSubresource(c, (ID3D11Resource *)g.frame, 0u, NULL, &f, 0u, 0u);
@@ -814,6 +1249,8 @@ static void render(const float *cam, uint32_t highlight, float outline) {
     ID3D11DeviceContext_IASetInputLayout(c, g.layout);
     ID3D11ShaderResourceView *none[2] = { NULL, NULL };
     ID3D11DeviceContext_PSSetShaderResources(c, 0u, 2u, none);
+    ID3D11ShaderResourceView *none5 = NULL;
+    ID3D11DeviceContext_PSSetShaderResources(c, 5u, 1u, &none5);
 
     if (g.shadow_stale) {
         // The shadows are only drawn again when the house, a door or the sun changes.
@@ -828,31 +1265,59 @@ static void render(const float *cam, uint32_t highlight, float outline) {
         g.shadow_stale = false;
     }
 
-    // Background, then the house, then the glass over it.
-    ID3D11DeviceContext_OMSetRenderTargets(c, 1u, &g.color_rtv, g.depth_dsv);
-    ID3D11DeviceContext_ClearDepthStencilView(c, g.depth_dsv, D3D11_CLEAR_DEPTH, 0.0f, 0u);
-    viewport(g.w, g.h);
-    ID3D11DeviceContext_RSSetState(c, g.both_sides);
-    ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
-    ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_off, 0u);
-    ID3D11DeviceContext_VSSetShader(c, g.full_vs, NULL, 0u);
-    ID3D11DeviceContext_PSSetShader(c, g.sky_ps, NULL, 0u);
-    ID3D11DeviceContext_Draw(c, 3u, 0u);
+    if (real) {
+        // Linear colour goes to the HDR target; tone mapping and sRGB happen in the final pass.
+        ID3D11DeviceContext_OMSetRenderTargets(c, 1u, &g.color_real_rtv, g.depth_dsv);
+        ID3D11DeviceContext_ClearDepthStencilView(c, g.depth_dsv, D3D11_CLEAR_DEPTH, 0.0f, 0u);
+        viewport(g.w, g.h);
+        ID3D11DeviceContext_RSSetState(c, g.both_sides);
+        ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_off, 0u);
+        ID3D11DeviceContext_VSSetShader(c, g.full_vs, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, g.sky_real_ps, NULL, 0u);
+        ID3D11DeviceContext_Draw(c, 3u, 0u);
 
-    ID3D11SamplerState *samplers[3] = { g.shadow_cmp, g.bilinear, g.aniso };
-    ID3D11DeviceContext_PSSetSamplers(c, 0u, 3u, samplers);
-    ID3D11ShaderResourceView *srvs[4] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_height_srv };
-    ID3D11DeviceContext_PSSetShaderResources(c, 0u, 4u, srvs);
-    ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
-    ID3D11DeviceContext_PSSetShader(c, g.scene_ps, NULL, 0u);
-    ID3D11DeviceContext_RSSetState(c, g.solid);
-    ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_write, 0u);
-    for (int i = 0; i < 2; i++) draw(&g.mesh[i], 0u, g.mesh[i].opaque);
-    ID3D11DeviceContext_RSSetState(c, g.both_sides);
-    ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_read, 0u);
-    ID3D11DeviceContext_OMSetBlendState(c, g.blend, NULL, 0xFFFFFFFFu);
-    for (int i = 0; i < 2; i++) draw(&g.mesh[i], g.mesh[i].opaque, g.mesh[i].total - g.mesh[i].opaque);
-    ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
+        ID3D11SamplerState *samplers[3] = { g.shadow_cmp, g.bilinear, g.aniso };
+        ID3D11DeviceContext_PSSetSamplers(c, 0u, 3u, samplers);
+        ID3D11ShaderResourceView *srvs[5] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_height_srv, g.pen_srv };
+        ID3D11DeviceContext_PSSetShaderResources(c, 0u, 5u, srvs);
+        ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, g.scene_real_ps, NULL, 0u);
+        ID3D11DeviceContext_RSSetState(c, g.solid);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_write, 0u);
+        for (int i = 0; i < 2; i++) draw(&g.mesh[i], 0u, g.mesh[i].opaque);
+        ID3D11DeviceContext_RSSetState(c, g.both_sides);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_read, 0u);
+        ID3D11DeviceContext_OMSetBlendState(c, g.blend_real, NULL, 0xFFFFFFFFu);
+        for (int i = 0; i < 2; i++) draw(&g.mesh[i], g.mesh[i].opaque, g.mesh[i].total - g.mesh[i].opaque);
+        ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
+    } else {
+        // Background, then the house, then the glass over it.
+        ID3D11DeviceContext_OMSetRenderTargets(c, 1u, &g.color_rtv, g.depth_dsv);
+        ID3D11DeviceContext_ClearDepthStencilView(c, g.depth_dsv, D3D11_CLEAR_DEPTH, 0.0f, 0u);
+        viewport(g.w, g.h);
+        ID3D11DeviceContext_RSSetState(c, g.both_sides);
+        ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_off, 0u);
+        ID3D11DeviceContext_VSSetShader(c, g.full_vs, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, g.sky_ps, NULL, 0u);
+        ID3D11DeviceContext_Draw(c, 3u, 0u);
+
+        ID3D11SamplerState *samplers[3] = { g.shadow_cmp, g.bilinear, g.aniso };
+        ID3D11DeviceContext_PSSetSamplers(c, 0u, 3u, samplers);
+        ID3D11ShaderResourceView *srvs[4] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_height_srv };
+        ID3D11DeviceContext_PSSetShaderResources(c, 0u, 4u, srvs);
+        ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, g.scene_ps, NULL, 0u);
+        ID3D11DeviceContext_RSSetState(c, g.solid);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_write, 0u);
+        for (int i = 0; i < 2; i++) draw(&g.mesh[i], 0u, g.mesh[i].opaque);
+        ID3D11DeviceContext_RSSetState(c, g.both_sides);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_read, 0u);
+        ID3D11DeviceContext_OMSetBlendState(c, g.blend, NULL, 0xFFFFFFFFu);
+        for (int i = 0; i < 2; i++) draw(&g.mesh[i], g.mesh[i].opaque, g.mesh[i].total - g.mesh[i].opaque);
+        ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
+    }
 
     if (highlight != 0u) {
         const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -863,26 +1328,44 @@ static void render(const float *cam, uint32_t highlight, float outline) {
     }
 
     ID3D11DeviceContext_OMSetRenderTargets(c, 0u, NULL, NULL);
-    ID3D11Resource *back = NULL;
-    ID3D11RenderTargetView_GetResource(g.back, &back);
-    resolve((ID3D11Texture2D *)back, g.color, DXGI_FORMAT_R8G8B8A8_UNORM);
-    RELEASE(back);
-    if (highlight != 0u) {
-        resolve(g.mask, g.mask_ms, DXGI_FORMAT_R8_UNORM);
+    if (real) {
+        resolve(g.hdr, g.color_real, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (highlight != 0u) resolve(g.mask, g.mask_ms, DXGI_FORMAT_R8_UNORM);
         ID3D11DeviceContext_OMSetRenderTargets(c, 1u, &g.back, NULL);
         ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_off, 0u);
-        ID3D11DeviceContext_OMSetBlendState(c, g.blend, NULL, 0xFFFFFFFFu);
-        ID3D11DeviceContext_PSSetShaderResources(c, 1u, 1u, &g.mask_srv);
+        ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
+        ID3D11DeviceContext_PSSetShaderResources(c, 5u, 1u, &g.hdr_srv);
         ID3D11DeviceContext_VSSetShader(c, g.full_vs, NULL, 0u);
-        ID3D11DeviceContext_PSSetShader(c, g.edge_ps, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, g.tone_ps, NULL, 0u);
         ID3D11DeviceContext_Draw(c, 3u, 0u);
+        if (highlight != 0u) {
+            ID3D11DeviceContext_OMSetBlendState(c, g.blend, NULL, 0xFFFFFFFFu);
+            ID3D11DeviceContext_PSSetShaderResources(c, 1u, 1u, &g.mask_srv);
+            ID3D11DeviceContext_PSSetShader(c, g.edge_ps, NULL, 0u);
+            ID3D11DeviceContext_Draw(c, 3u, 0u);
+        }
+    } else {
+        ID3D11Resource *back = NULL;
+        ID3D11RenderTargetView_GetResource(g.back, &back);
+        resolve((ID3D11Texture2D *)back, g.color, DXGI_FORMAT_R8G8B8A8_UNORM);
+        RELEASE(back);
+        if (highlight != 0u) {
+            resolve(g.mask, g.mask_ms, DXGI_FORMAT_R8_UNORM);
+            ID3D11DeviceContext_OMSetRenderTargets(c, 1u, &g.back, NULL);
+            ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_off, 0u);
+            ID3D11DeviceContext_OMSetBlendState(c, g.blend, NULL, 0xFFFFFFFFu);
+            ID3D11DeviceContext_PSSetShaderResources(c, 1u, 1u, &g.mask_srv);
+            ID3D11DeviceContext_VSSetShader(c, g.full_vs, NULL, 0u);
+            ID3D11DeviceContext_PSSetShader(c, g.edge_ps, NULL, 0u);
+            ID3D11DeviceContext_Draw(c, 3u, 0u);
+        }
     }
 }
 
 // Draws a frame over the rectangle (x, y, w, h) of the window, in points, and waits for the screen.
 // `cam`: eye, right, up and forward (3 numbers each), tangent of half the vertical field of view, near plane.
 // Returns 1 if it was shown, 2 if the window is not in sight, 0 if it failed and -1 if the card was lost: open it again.
-int32_t bb_gpu_frame(const float *cam, uint32_t highlight, double x, double y, double w, double h) {
+int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, double x, double y, double w, double h) {
     HWND parent = parent_window();
     if (!g.dev || !cam || !parent || !IsWindow(g.view)) return 0;
     if (IsIconic(parent)) return 2;
@@ -906,7 +1389,7 @@ int32_t bb_gpu_frame(const float *cam, uint32_t highlight, double x, double y, d
     if (now.left != x0 || now.top != y0 || now.right != x0 + (long)pw || now.bottom != y0 + (long)ph || !IsWindowVisible(g.view)) {
         (void)SetWindowPos(g.view, HWND_TOP, (int)x0, (int)y0, (int)pw, (int)ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
-    render(cam, highlight, (float)fmax(1.0, 1.5 * k));
+    render(cam, highlight, (float)fmax(1.0, 1.5 * k), look > 0 ? 1u : 0u, interior != 0 ? 1u : 0u);
     HRESULT hr = IDXGISwapChain1_Present(g.chain, 1u, 0u);
     if (hr == DXGI_STATUS_OCCLUDED) return 2;
     if (FAILED(hr)) {
@@ -1289,6 +1772,20 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     return 0;
 }
 
+int32_t bb_gpu_penumbra(uint32_t w, uint32_t h, uint32_t count, float x0, float y0, float sx, float sy,
+                        const float *info, const uint8_t *data) {
+    (void)w;
+    (void)h;
+    (void)count;
+    (void)x0;
+    (void)y0;
+    (void)sx;
+    (void)sy;
+    (void)info;
+    (void)data;
+    return 0;
+}
+
 int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
                        float inv_size, float gain_r, float gain_g, float gain_b) {
     (void)slot;
@@ -1302,9 +1799,11 @@ int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height
     return 0;
 }
 
-int32_t bb_gpu_frame(const float *cam, uint32_t highlight, double x, double y, double w, double h) {
+int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, double x, double y, double w, double h) {
     (void)cam;
     (void)highlight;
+    (void)look;
+    (void)interior;
     (void)x;
     (void)y;
     (void)w;

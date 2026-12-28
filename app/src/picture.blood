@@ -7,7 +7,7 @@ priv struct SunKey { x: i64 = 0, y: i64 = 0, z: i64 = 0 }
 priv const STUDIO: SunKey = SunKey { x: 0, y: 0, z: 0 }
 
 @derive(Copy, Eq)
-priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool, tests: u64, chart: Chart, discipline: bloodbrick.Discipline, pz: i64, ppx: i64, ppy: i64, sun: SunKey }
+priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool, tests: u64, chart: Chart, discipline: bloodbrick.Discipline, pz: i64, ppx: i64, ppy: i64, sun: SunKey, look: u8 }
 
 /// Everything a first-person frame depends on, quantized so tiny float noise does not redraw.
 @derive(Copy, Eq)
@@ -19,6 +19,7 @@ priv struct WalkShot {
     w: u64, h: u64
     moving: bool
     sun: SunKey
+    look: u8
 }
 
 /// Everything a photo depends on, so it is rebuilt only when one of them changes.
@@ -173,6 +174,8 @@ pub fn sun_tone(d: bloodbrick.V3) -> bloodbrick.V3 {
     bloodbrick.v3(1.0 - 0.50 * dark, 1.0 - 0.42 * dark, 1.0 - 0.22 * dark)
 }
 
+priv fn look_code(l: bloodbrick.RenderLook) -> u8 { if l == .Realistic { 1u8 } else { 0u8 } }
+
 priv fn tint(mut i: image.Image, d: bloodbrick.V3) {
     let t = sun_tone(d)
     if t.x >= 1.0 { return }
@@ -188,13 +191,13 @@ priv fn light(mut g: bloodbrick.Stage, mut lit: SunKey, d: bloodbrick.V3) {
     lit = want
 }
 
-priv fn walk_shot_of(w: bloodbrick.Walker, rev: u64, ww: u64, hh: u64, moving: bool, sun: bloodbrick.V3) -> WalkShot {
+priv fn walk_shot_of(w: bloodbrick.Walker, rev: u64, ww: u64, hh: u64, moving: bool, sun: bloodbrick.V3, look: bloodbrick.RenderLook) -> WalkShot {
     WalkShot {
         rev,
         x: quant(w.x), y: quant(w.y), z: quant(w.z),
         yaw: quant(w.yaw), pitch: quant(w.pitch), eye: quant(w.eye_height),
         doors_hash: walk_doors_hash(w),
-        w: ww, h: hh, moving, sun: sun_key(sun),
+        w: ww, h: hh, moving, sun: sun_key(sun), look: look_code(look),
     }
 }
 
@@ -244,9 +247,10 @@ priv fn rebuild_doors(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick
 }
 
 /// The house ready to be drawn by the processor. Built the first time it is needed: the graphics card does without it.
-priv fn take_walk_stage(mut p: Picture) -> Option<bloodbrick.Stage> {
+priv fn take_walk_stage(mut p: Picture, c: bloodbrick.Compiled) -> Option<bloodbrick.Stage> {
     if p.walk_stage is .None && p.walk_mesh is .Some(m) {
-        p.walk_stage = .Some(bloodbrick.Stage.from_tagged(bloodbrick.TaggedMesh { tris: p.walk_still.clone(), palette: m.palette.clone(), tags: m.tags.clone() }))
+        let mesh = bloodbrick.TaggedMesh { tris: p.walk_still.clone(), palette: m.palette.clone(), tags: m.tags.clone() }
+        p.walk_stage = .Some(bloodbrick.Stage.from_tagged_with(mesh, c))
         p.walk_lit = STUDIO
     }
     std.mem.replace(mut p.walk_stage, .None)
@@ -279,22 +283,22 @@ pub fn walk_frame_prepare(mut p: Picture, c: bloodbrick.Compiled, walker: bloodb
     (cam, hit, hi)
 }
 
-priv fn paint_walk_frame(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64, w: u64, h: u64, sun: bloodbrick.V3) -> Option<(image.Image, Option<bloodbrick.PickHit>)> {
+priv fn paint_walk_frame(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64, w: u64, h: u64, sun: bloodbrick.V3, look: bloodbrick.RenderLook) -> Option<(image.Image, Option<bloodbrick.PickHit>)> {
     let (cam, hit, hi) = walk_frame_prepare(mut p, c, walker, rev)
-    let .Some(stage) = take_walk_stage(mut p) else { return .None }
+    let .Some(stage) = take_walk_stage(mut p, c) else { return .None }
     light(mut stage, mut p.walk_lit, sun)
-    let img = stage.paint_walk_with(cam, w, h, hi, p.door_tris)
-    tint(mut img, sun)
+    let img = stage.paint_walk_with_look(cam, w, h, hi, p.door_tris, look)
+    if look == .Drawing { tint(mut img, sun) }
     p.walk_stage = .Some(stage)
     .Some((img, hit))
 }
 
-priv fn paint_walk_frame_par(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64, w: u64, h: u64, sun: bloodbrick.V3) -> Option<(image.Image, Option<bloodbrick.PickHit>)> needs { std.tasks.Tasks } {
+priv fn paint_walk_frame_par(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64, w: u64, h: u64, sun: bloodbrick.V3, look: bloodbrick.RenderLook) -> Option<(image.Image, Option<bloodbrick.PickHit>)> needs { std.tasks.Tasks } {
     let (cam, hit, hi) = walk_frame_prepare(mut p, c, walker, rev)
-    let .Some(stage) = take_walk_stage(mut p) else { return .None }
+    let .Some(stage) = take_walk_stage(mut p, c) else { return .None }
     light(mut stage, mut p.walk_lit, sun)
-    let img = stage.paint_walk_with_par(cam, w, h, hi, p.door_tris)
-    tint(mut img, sun)
+    let img = stage.paint_walk_with_par_look(cam, w, h, hi, p.door_tris, look)
+    if look == .Drawing { tint(mut img, sun) }
     p.walk_stage = .Some(stage)
     .Some((img, hit))
 }
@@ -302,7 +306,7 @@ priv fn paint_walk_frame_par(mut p: Picture, c: bloodbrick.Compiled, walker: blo
 /// Renders the first-person view and marks `pins` on it, for the agent to inspect.
 pub fn render_walk_annotated(mut p: Picture, s: State, pins: [WalkPin]) -> Option<image.Image> {
     let w = match s.walker { .Some(x) => x.clone(), .None => return .None }
-    let (img, _) = match paint_walk_frame(mut p, s.ws.c, w.clone(), s.rev, WALK_FRAME_W, WALK_FRAME_H, s.sun_dir()) {
+    let (img, _) = match paint_walk_frame(mut p, s.ws.c, w.clone(), s.rev, WALK_FRAME_W, WALK_FRAME_H, s.sun_dir(), s.view_look()) {
         .Some(x) => x,
         .None => return .None,
     }
@@ -334,10 +338,10 @@ priv fn cap_dims(w: u64, h: u64, maxw: u64, maxh: u64) -> (u64, u64) {
 
 /// What the mesh of a 3D view depends on.
 @derive(Copy, Eq)
-pub struct SceneKey { pub rev: u64, pub mode: Mode, pub level: u64 = 0, pub tests: u64 = 0, pub discipline: bloodbrick.Discipline = .House }
+pub struct SceneKey { pub rev: u64, pub mode: Mode, pub level: u64 = 0, pub tests: u64 = 0, pub discipline: bloodbrick.Discipline = .House, pub look: bloodbrick.RenderLook = .Realistic }
 
 pub fn scene_key(s: State) -> SceneKey {
-    SceneKey { rev: s.rev, mode: s.mode, level: if s.mode == .Cutaway { s.level } else { 0 }, tests: s.tests, discipline: s.discipline }
+    SceneKey { rev: s.rev, mode: s.mode, level: if s.mode == .Cutaway { s.level } else { 0 }, tests: s.tests, discipline: s.discipline, look: s.view_look() }
 }
 
 /// The mesh of a 3D view from outside: the house, a level cut open or the structure.
@@ -577,11 +581,12 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
         p.plan_settling = false
         p.plan_was_panning = false
         let moving = s.walk_moving()
+        let look = s.view_look()
         let (ww, hh) = walk_dims(s, moving)
-        let want = match s.walker { .Some(w) => walk_shot_of(w, s.rev, ww, hh, moving, s.sun_dir()), .None => return false }
+        let want = match s.walker { .Some(w) => walk_shot_of(w, s.rev, ww, hh, moving, s.sun_dir(), look), .None => return false }
         if p.walk_shot is .Some(prev) && prev == want { return false }
         let w = match s.walker { .Some(x) => x.clone(), .None => return false }
-        let (i, hit) = match paint_walk_frame_par(mut p, s.ws.c, w, s.rev, ww, hh, s.sun_dir()) {
+        let (i, hit) = match paint_walk_frame_par(mut p, s.ws.c, w, s.rev, ww, hh, s.sun_dir(), look) {
             .Some(x) => x,
             .None => return false,
         }
@@ -619,7 +624,7 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
     }
     let ss: u64 = if !flat && !fast && w * h <= 360_000u64 { 2u64 } else { 1u64 }
     let turn = if flat { 0.0 } else { 1.0 }
-    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, pz: quant(s.plan_zoom), ppx: quant(s.plan_pan_x), ppy: quant(s.plan_pan_y), sun: sun_key(sun) }
+    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, pz: quant(s.plan_zoom), ppx: quant(s.plan_pan_x), ppy: quant(s.plan_pan_y), sun: sun_key(sun), look: look_code(s.view_look()) }
     if p.shot is .Some(x) && x == want { return false }
     p.shot = .Some(want)
     let i = match s.mode {
@@ -630,16 +635,18 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
         _ => {
             let key = scene_key(s)
             let ready = p.staged is .Some(x) && x == key
+            let look = s.view_look()
             if !ready {
-                p.stage = .Some(bloodbrick.Stage.from_tagged(scene_mesh(s)))
+                let mesh = scene_mesh(s)
+                p.stage = .Some(if look == .Realistic { bloodbrick.Stage.from_tagged_with(mesh, s.ws.c) } else { bloodbrick.Stage.from_tagged(mesh) })
                 p.staged = .Some(key)
                 p.lit = STUDIO
             }
             let cam = scene_camera(s, w.to_f64() / h.to_f64())
             let .Some(g) = std.mem.replace(mut p.stage, .None) else { return false }
             light(mut g, mut p.lit, sun)
-            let r = g.paint_par(cam, w, h, ss)
-            tint(mut r, sun)
+            let r = g.paint_par_look(cam, w, h, ss, look)
+            if look == .Drawing { tint(mut r, sun) }
             p.stage = .Some(g)
             r
         }
@@ -658,11 +665,12 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
         p.plan_settling = false
         p.plan_was_panning = false
         let moving = s.walk_moving()
+        let look = s.view_look()
         let (ww, hh) = walk_dims(s, moving)
-        let want = match s.walker { .Some(w) => walk_shot_of(w, s.rev, ww, hh, moving, s.sun_dir()), .None => return false }
+        let want = match s.walker { .Some(w) => walk_shot_of(w, s.rev, ww, hh, moving, s.sun_dir(), look), .None => return false }
         if p.walk_shot is .Some(prev) && prev == want { return false }
         let w = match s.walker { .Some(x) => x.clone(), .None => return false }
-        let (i, hit) = match paint_walk_frame(mut p, s.ws.c, w, s.rev, ww, hh, s.sun_dir()) {
+        let (i, hit) = match paint_walk_frame(mut p, s.ws.c, w, s.rev, ww, hh, s.sun_dir(), look) {
             .Some(x) => x,
             .None => return false,
         }
@@ -699,7 +707,7 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
     }
     let ss: u64 = if !flat && !fast && w * h <= 360_000u64 { 2u64 } else { 1u64 }
     let turn = if flat { 0.0 } else { 1.0 }
-    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, pz: quant(s.plan_zoom), ppx: quant(s.plan_pan_x), ppy: quant(s.plan_pan_y), sun: sun_key(sun) }
+    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, pz: quant(s.plan_zoom), ppx: quant(s.plan_pan_x), ppy: quant(s.plan_pan_y), sun: sun_key(sun), look: look_code(s.view_look()) }
     if p.shot is .Some(x) && x == want { return false }
     p.shot = .Some(want)
     let i = match s.mode {
@@ -710,16 +718,18 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
         _ => {
             let key = scene_key(s)
             let ready = p.staged is .Some(x) && x == key
+            let look = s.view_look()
             if !ready {
-                p.stage = .Some(bloodbrick.Stage.from_tagged(scene_mesh(s)))
+                let mesh = scene_mesh(s)
+                p.stage = .Some(if look == .Realistic { bloodbrick.Stage.from_tagged_with(mesh, s.ws.c) } else { bloodbrick.Stage.from_tagged(mesh) })
                 p.staged = .Some(key)
                 p.lit = STUDIO
             }
             let cam = scene_camera(s, w.to_f64() / h.to_f64())
             let .Some(g) = std.mem.replace(mut p.stage, .None) else { return false }
             light(mut g, mut p.lit, sun)
-            let r = g.paint(cam, w, h, ss)
-            tint(mut r, sun)
+            let r = g.paint_look(cam, w, h, ss, look)
+            if look == .Drawing { tint(mut r, sun) }
             p.stage = .Some(g)
             r
         }

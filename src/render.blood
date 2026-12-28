@@ -11,6 +11,22 @@ pub struct Camera {
     pub interior: bool = false,
 }
 
+@derive(Copy, Eq)
+pub enum RenderLook { Realistic, Drawing }
+
+/// Name of a look for settings and command lines.
+pub fn look_id(l: RenderLook) -> str {
+    match l { .Realistic => "realistic".clone(), .Drawing => "drawing".clone() }
+}
+
+/// `realistic` or `drawing`; empty means realistic.
+pub fn parse_look(s: str) -> Option<RenderLook> {
+    let t = std.text.lower(s.trim())
+    if t.is_empty() || t == "realistic" { return .Some(.Realistic) }
+    if t == "drawing" { return .Some(.Drawing) }
+    .None
+}
+
 /// Camera that goes around the house. `rotation` 0 looks from the south, 90 from the east; `height` is degrees above the horizon.
 pub fn orbit_camera(c: Compiled, level: Option<u64>, rotation: f64, height: f64, aspect: f64) -> Camera {
     let g = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
@@ -79,6 +95,174 @@ pub fn WalkCamera.up(c: WalkCamera) -> V3 {
 
 priv const SUN: V3 = V3 { x: 0.46, y: -0.58, z: 0.67 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Live realistic light. These constants are copied in the `LIVE_*` block of app/native/viewport_win.c: change both.
+// The recipe: a warm sun by its height (3.3, orange near the horizon to warm white when high), a hemisphere fill
+// (1.35 outdoors, 1.95 indoors, bluish from above and earthy from below), sky reflections at 0.3, fixed exposure
+// outdoors and another indoors, and the shoulder of tone_map in src/photo.blood. Fog, plot edge fade and the
+// specular cutoff (0.78) are repeated in app/native/viewport_win.c and in its shader.
+// ---------------------------------------------------------------------------------------------------------------------
+pub const LIVE_SUN_INTENSITY: f64 = 3.3;
+pub const LIVE_HEMI_OUT: f64 = 1.35;
+pub const LIVE_HEMI_IN: f64 = 1.95;
+pub const LIVE_ENV_REFLECT: f64 = 0.3;
+pub const LIVE_EXPOSURE_OUT: f64 = 0.92;
+pub const LIVE_EXPOSURE_IN: f64 = 1.0;
+pub const LIVE_FOG_START: f64 = 70.0;
+pub const LIVE_FOG_END: f64 = 280.0;
+/// Width of the band where the edge of the plot turns into the land around it, in meters.
+pub const LIVE_EDGE_FADE: f64 = 1.5;
+/// Color of the land beyond the plot, in linear light: dry fields.
+priv const LIVE_LAND: V3 = V3 { x: 0.40, y: 0.41, z: 0.24 };
+
+priv const LIVE_SUN_LOW: V3 = V3 { x: 255.0, y: 156.0, z: 85.0 };
+priv const LIVE_SUN_HIGH: V3 = V3 { x: 255.0, y: 241.0, z: 220.0 };
+priv const LIVE_HEMI_SKY_NIGHT: V3 = V3 { x: 91.0, y: 107.0, z: 147.0 };
+priv const LIVE_HEMI_SKY_DAY: V3 = V3 { x: 241.0, y: 243.0, z: 244.0 };
+priv const LIVE_HEMI_GND_NIGHT: V3 = V3 { x: 51.0, y: 54.0, z: 63.0 };
+priv const LIVE_HEMI_GND_OUT: V3 = V3 { x: 164.0, y: 155.0, z: 128.0 };
+priv const LIVE_HEMI_GND_IN: V3 = V3 { x: 233.0, y: 224.0, z: 208.0 };
+priv const LIVE_SKY_TOP_NIGHT: V3 = V3 { x: 20.0, y: 29.0, z: 53.0 };
+priv const LIVE_SKY_TOP_DAY: V3 = V3 { x: 95.0, y: 147.0, z: 198.0 };
+priv const LIVE_SKY_HOR_NIGHT: V3 = V3 { x: 43.0, y: 52.0, z: 80.0 };
+priv const LIVE_SKY_HOR_LOW: V3 = V3 { x: 240.0, y: 165.0, z: 107.0 };
+priv const LIVE_SKY_HOR_HAZE: V3 = V3 { x: 219.0, y: 231.0, z: 236.0 };
+priv const LIVE_SKY_GND_NIGHT: V3 = V3 { x: 35.0, y: 37.0, z: 44.0 };
+priv const LIVE_SKY_GND_DAY: V3 = V3 { x: 152.0, y: 145.0, z: 122.0 };
+
+@derive(Copy)
+priv struct LiveEnv {
+    sun_dir: V3,
+    /// Linear sun color times its intensity; zero below the horizon.
+    sun: V3,
+    hemi_sky: V3,
+    hemi_gnd: V3,
+    sky_top: V3,
+    sky_hor: V3,
+    sky_gnd: V3,
+    exposure: f64,
+    glow: f64,
+    interior: bool,
+    /// A picture that stays on the screen, and not one of a movement: it gets the noise that hides the bands.
+    still: bool,
+    /// Light that the land around the plot sends up, before its patches.
+    land: V3,
+}
+
+@inline(always)
+priv fn mix3(a: V3, b: V3, t: f64) -> V3 {
+    let k = t.clamp(0.0, 1.0)
+    v3(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.z + (b.z - a.z) * k)
+}
+
+@inline(always)
+priv fn smooth01(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Fresnel reflectance of a dielectric: more reflection at grazing angles.
+@inline(always)
+pub fn live_fresnel(cos_theta: f64, f0: f64) -> f64 {
+    let c = cos_theta.clamp(0.0, 1.0)
+    let m = 1.0 - c
+    let m2 = m * m
+    f0 + (1.0 - f0) * m2 * m2 * m
+}
+
+/// Fresnel reflectance of glass (4% at the front).
+@inline(always)
+pub fn glass_reflectance(cos_theta: f64) -> f64 { live_fresnel(cos_theta, 0.04) }
+
+/// Cheap lift of a texture multiplier from display-like to linear, close to x^2.2.
+@inline(always)
+priv fn fast_lift(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else { x * x * (0.8 + 0.2 * x) }
+}
+
+/// Cheap exponential falloff for the soft bands of the penumbra map.
+@inline(always)
+priv fn ao_decay(t: f64) -> f64 {
+    let u = t.clamp(0.0, 6.0)
+    1.0 / (1.0 + u + u * u)
+}
+
+@inline(always)
+priv fn live_sky_xyz(env: LiveEnv, dx: f64, dy: f64, dz: f64, for_env: bool) -> V3 {
+    let h = dz.max(0.0)
+    let t = h.sqrt()
+    let k = if t > 1.0 { 1.0 } else { t }
+    let r = env.sky_hor.x + (env.sky_top.x - env.sky_hor.x) * k
+    let g = env.sky_hor.y + (env.sky_top.y - env.sky_hor.y) * k
+    let b = env.sky_hor.z + (env.sky_top.z - env.sky_hor.z) * k
+    if dz < 0.0 && for_env {
+        let u = (-dz * 3.0).clamp(0.0, 1.0)
+        r = env.sky_hor.x + (env.sky_gnd.x - env.sky_hor.x) * u
+        g = env.sky_hor.y + (env.sky_gnd.y - env.sky_hor.y) * u
+        b = env.sky_hor.z + (env.sky_gnd.z - env.sky_hor.z) * u
+    }
+    if env.glow > 0.5 {
+        let s = (dx * env.sun_dir.x + dy * env.sun_dir.y + dz * env.sun_dir.z).max(0.0)
+        let s2 = s * s
+        let s4 = s2 * s2
+        let s8 = s4 * s4
+        let s16 = s8 * s8
+        let s24 = s16 * s8
+        let glow = s24 * 0.22
+        let disk = if s >= 0.9998 { 1.0 } else if s > 0.9994 {
+            let q = (s - 0.9994) / 0.0004
+            q * q * (3.0 - 2.0 * q)
+        } else { 0.0 }
+        r += glow + disk
+        g += 0.85 * glow + disk
+        b += 0.6 * glow + disk
+    }
+    v3(r, g, b)
+}
+
+@inline(always)
+priv fn live_sky(env: LiveEnv, d: V3, for_env: bool) -> V3 {
+    live_sky_xyz(env, d.x, d.y, d.z, for_env)
+}
+
+pub fn live_env_for(sun_dir: V3, interior: bool) -> LiveEnv {
+    let d = if sun_dir.dot(sun_dir) < 0.000000001 { SUN.unit() } else { sun_dir.unit() }
+    let a = d.z.clamp(-1.0, 1.0).asin() * 180.0 / std.f64.PI
+    let day = ((a + 5.0) / 15.0).clamp(0.0, 1.0)
+    let low = (a / 28.0).clamp(0.0, 1.0)
+    let sun_on = a > 0.0
+    let intensity = if sun_on { LIVE_SUN_INTENSITY * (a / 7.0 + 0.12).min(1.0) } else { 0.0 }
+    let sun_col = mix3(srgb_to_linear(LIVE_SUN_LOW), srgb_to_linear(LIVE_SUN_HIGH), low)
+    let sun = sun_col.times(intensity)
+    let hemi_k = (if interior { LIVE_HEMI_IN } else { LIVE_HEMI_OUT }) * (0.16 + 0.84 * day)
+    let hemi_sky = mix3(srgb_to_linear(LIVE_HEMI_SKY_NIGHT), srgb_to_linear(LIVE_HEMI_SKY_DAY), day).times(hemi_k)
+    let gnd_day = if interior { LIVE_HEMI_GND_IN } else { LIVE_HEMI_GND_OUT }
+    let hemi_gnd = mix3(srgb_to_linear(LIVE_HEMI_GND_NIGHT), srgb_to_linear(gnd_day), day).times(hemi_k)
+    let sky_top = mix3(srgb_to_linear(LIVE_SKY_TOP_NIGHT), srgb_to_linear(LIVE_SKY_TOP_DAY), day)
+    let hor_low = mix3(srgb_to_linear(LIVE_SKY_HOR_NIGHT), srgb_to_linear(LIVE_SKY_HOR_LOW), day)
+    let haze = (low + if day < 1.0 { 0.0 } else { 0.15 }).clamp(0.0, 1.0)
+    let sky_hor = mix3(hor_low, srgb_to_linear(LIVE_SKY_HOR_HAZE), haze)
+    let sky_gnd = mix3(srgb_to_linear(LIVE_SKY_GND_NIGHT), srgb_to_linear(LIVE_SKY_GND_DAY), day)
+    // Lit like any flat ground outdoors, also when it is seen from inside.
+    let out_k = LIVE_HEMI_OUT * (0.16 + 0.84 * day)
+    let up = mix3(srgb_to_linear(LIVE_HEMI_SKY_NIGHT), srgb_to_linear(LIVE_HEMI_SKY_DAY), day).times(out_k)
+    let flat = up.plus(sun.times(d.z.max(0.0))).times(1.0 / std.f64.PI)
+    LiveEnv {
+        land: v3(LIVE_LAND.x * flat.x, LIVE_LAND.y * flat.y, LIVE_LAND.z * flat.z),
+        sun_dir: d,
+        sun,
+        hemi_sky,
+        hemi_gnd,
+        sky_top,
+        sky_hor,
+        sky_gnd,
+        exposure: if interior { LIVE_EXPOSURE_IN } else { LIVE_EXPOSURE_OUT },
+        glow: if a > -2.0 { 1.0 } else { 0.0 },
+        interior,
+        still: true,
+    }
+}
+
 priv struct Shadow {
     n: u64,
     z: Vec<f32>,
@@ -93,11 +277,13 @@ priv struct Shadow {
 @derive(Copy)
 priv struct SP { x: f32, y: f32, z: f32 }
 
-priv fn shadow(ts: [RTri], center: V3, radius: f64, sun: V3, tex: TextureSet) -> Shadow {
+priv const SHADOW_SIZE: u64 = 640;
+priv const REAL_SHADOW_SIZE: u64 = 1024;
+
+priv fn shadow(ts: [RTri], center: V3, radius: f64, sun: V3, n: u64, tex: TextureSet) -> Shadow {
     let s = sun.unit()
     let u = v3(0.0, 0.0, 1.0).cross(s).unit()
     let v = s.cross(u)
-    let n: u64 = 640
     let sc = (n.to_f64() / (radius * 2.0)).to_f32()
     let texel = (radius * 2.0 / n.to_f64()).to_f32()
     let usx = (u.x * sc.to_f64()).to_f32()
@@ -197,6 +383,36 @@ priv fn Shadow.light(k: Shadow, px: f32, py: f32, pz: f32, bias: f32) -> f32 {
     s
 }
 
+/// Soft shadow for the realistic look while moving: two rotated taps, enough to soften the edge without jagged steps.
+@inline(always)
+priv fn Shadow.light_fast_soft(k: Shadow, px: f32, py: f32, pz: f32, bias: f32) -> f32 {
+    let q = k.project(px, py, pz)
+    if q.x < 2.0 || q.y < 2.0 || q.x > k.lim - 1.0 || q.y > k.lim - 1.0 { return 1.0 }
+    let z = q.z + bias
+    let s: f32 = 0.0
+    let ps: [(f32, f32); 2] = [(-0.9, -0.45), (0.9, 0.45)]
+    for d in ps {
+        let i = (q.y + d.1).to_u64() * k.n + (q.x + d.0).to_u64()
+        if z >= k.z[i] { s += 0.5 }
+    }
+    s
+}
+
+/// Soft shadow for finished realistic frames: eight taps on a ring.
+@inline(always)
+priv fn Shadow.light_soft(k: Shadow, px: f32, py: f32, pz: f32, bias: f32) -> f32 {
+    let q = k.project(px, py, pz)
+    if q.x < 2.0 || q.y < 2.0 || q.x > k.lim - 1.0 || q.y > k.lim - 1.0 { return 1.0 }
+    let z = q.z + bias
+    let s: f32 = 0.0
+    let ps: [(f32, f32); 8] = [(-1.35, -0.55), (-0.55, -1.35), (0.55, -1.35), (1.35, -0.55), (1.35, 0.55), (0.55, 1.35), (-0.55, 1.35), (-1.35, 0.55)]
+    for d in ps {
+        let i = (q.y + d.1).to_u64() * k.n + (q.x + d.0).to_u64()
+        if z >= k.z[i] { s += 0.125 }
+    }
+    s
+}
+
 @derive(Copy)
 priv struct RTri {
     ax: f32, ay: f32, az: f32,
@@ -222,6 +438,10 @@ priv struct RTri {
     relief: f32,
     tanx: f32, tany: f32, tanz: f32,
     bitx: f32, bity: f32, bitz: f32,
+    lr: f32, lg: f32, lb: f32,
+    rough: f32,
+    pen: u16,
+    crown: bool,
 }
 
 priv fn rt_a(t: RTri) -> V3 { v3(t.ax.to_f64(), t.ay.to_f64(), t.az.to_f64()) }
@@ -241,14 +461,26 @@ priv fn Shadow.sun_at(k: Shadow, t: RTri, px: f32, py: f32, pz: f32, fast_shadow
     if fast_shadow { k.light_fast(sx, sy, sz, bias) } else { k.light(sx, sy, sz, bias) }
 }
 
+/// Sun visibility for the realistic look, with soft edges.
+@inline(always)
+priv fn Shadow.sun_at_soft(k: Shadow, t: RTri, px: f32, py: f32, pz: f32, fast_shadow: bool) -> f32 {
+    let slope = (1.0 - t.ndl).max(0.0)
+    let n_off = (k.texel * (1.5 + 2.5 * slope)).max(0.03).min(0.22)
+    let sx = px + t.nx * n_off
+    let sy = py + t.ny * n_off
+    let sz = pz + t.nz * n_off
+    let bias = 0.05 + 0.08 * slope
+    if fast_shadow { k.light_fast_soft(sx, sy, sz, bias) } else { k.light_soft(sx, sy, sz, bias) }
+}
+
 pub fn pattern_code(p: str) -> u8 {
     if p == "tile" { 4 } else if p == "wallpaper" { 3 } else if p == "wood" { 5 } else if p == "brick" { 6 } else if p == "stone" { 7 } else if p == "paint" { 1 } else if p == "plaster" { 2 } else { 0 }
 }
 
-priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool, sun: V3) -> RTri {
+priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool, sun: V3, pen: u16) -> RTri {
     let g = t.b.minus(t.a).cross(t.c.minus(t.a))
-    let mut_n = if t.n.dot(t.n) > 0.0000001 { t.n.unit() } else { g.unit() }
-    let n = mut_n
+    // A leaf has the normal of its crown, and not of its card.
+    let n = if t.n.dot(t.n) > 0.0000001 { t.n.unit() } else { g.unit() }
     let qx = (n.x * 7.0 + 8.0).round().max(0.0).to_u32()
     let qy = (n.y * 7.0 + 8.0).round().max(0.0).to_u32()
     let qz = (n.z * 7.0 + 8.0).round().max(0.0).to_u32()
@@ -266,6 +498,7 @@ priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool, sun: V3) -> RTri {
     let tex_id = texture_id(sh.texture)
     let relief = texture_relief(sh.texture)
     let (tan, bit) = tri_basis(t, n)
+    let lc = srgb_to_linear(sh.color)
     RTri {
         ax: t.a.x.to_f32(), ay: t.a.y.to_f32(), az: t.a.z.to_f32(),
         bx: t.b.x.to_f32(), by: t.b.y.to_f32(), bz: t.b.z.to_f32(),
@@ -283,6 +516,10 @@ priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool, sun: V3) -> RTri {
         tex: tex_id.to_u16(), relief: relief.to_f32(),
         tanx: tan.x.to_f32(), tany: tan.y.to_f32(), tanz: tan.z.to_f32(),
         bitx: bit.x.to_f32(), bity: bit.y.to_f32(), bitz: bit.z.to_f32(),
+        lr: lc.x.to_f32(), lg: lc.y.to_f32(), lb: lc.z.to_f32(),
+        rough: sh.roughness.clamp(0.0, 1.0).to_f32(),
+        pen,
+        crown: t.n.dot(t.n) > 0.0000001,
     }
 }
 
@@ -316,10 +553,12 @@ pub struct RenderBuffers {
     pub bu: Vec<f32>,
     pub bv: Vec<f32>,
     pub rgba: Vec<u8>,
+    /// Linear RGB of the realistic look, before tone mapping and the conversion to sRGB.
+    pub lin: Vec<f32>,
 }
 
 pub fn RenderBuffers.new() -> RenderBuffers {
-    RenderBuffers { w: 0, h: 0, z: [], tri_id: [], bu: [], bv: [], rgba: [] }
+    RenderBuffers { w: 0, h: 0, z: [], tri_id: [], bu: [], bv: [], rgba: [], lin: [] }
 }
 
 /// A mesh with its sun shadow already computed, to draw it many times from different places.
@@ -331,6 +570,16 @@ pub struct Stage {
     sun_dir: V3,
     buf: RenderBuffers,
     tex: TextureSet,
+    real_sun: Option<Shadow>,
+    pen: Option<PenumbraSet>,
+    lut: Vec<u8>,
+    terr_x0: f64,
+    terr_y0: f64,
+    terr_x1: f64,
+    terr_y1: f64,
+    terr_valid: bool,
+    /// Height of the land around the plot.
+    terr_z: f64,
 }
 
 priv fn load_used_textures(used: [bool]) -> TextureSet {
@@ -341,7 +590,7 @@ priv fn load_used_textures(used: [bool]) -> TextureSet {
     ts
 }
 
-priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3, tex: TextureSet) -> Shadow {
+priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3, n: u64, tex: TextureSet) -> Shadow {
     let lo = v3(UNBOUNDED, UNBOUNDED, UNBOUNDED)
     let hi = v3(-UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
     for t in ts {
@@ -353,7 +602,31 @@ priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3, tex: TextureSet) -> Sh
     }
     let center = lo.plus(hi).times(0.5)
     let diag = hi.minus(lo)
-    shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0), sun, tex)
+    shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0), sun, n, tex)
+}
+
+priv fn terrain_bounds_of(ts: [RTri]) -> (f64, f64, f64, f64, bool, f64) {
+    let x0: f64 = 1.0e30
+    let y0: f64 = 1.0e30
+    let x1: f64 = -1.0e30
+    let y1: f64 = -1.0e30
+    let any = false
+    let z0: f64 = 1.0e30
+    let z1: f64 = -1.0e30
+    for t in ts {
+        if !t.is_terrain { continue }
+        any = true
+        let a = rt_a(t)
+        let b = rt_b(t)
+        let c = rt_c(t)
+        x0 = x0.min(a.x.min(b.x).min(c.x))
+        y0 = y0.min(a.y.min(b.y).min(c.y))
+        x1 = x1.max(a.x.max(b.x).max(c.x))
+        y1 = y1.max(a.y.max(b.y).max(c.y))
+        z0 = z0.min(a.z.min(b.z).min(c.z))
+        z1 = z1.max(a.z.max(b.z).max(c.z))
+    }
+    if !any { (0.0, 0.0, 0.0, 0.0, false, 0.0) } else { (x0, y0, x1, y1, true, (z0 + z1) / 2.0) }
 }
 
 priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
@@ -368,17 +641,28 @@ priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
         let ceiling = t.m == .Ceiling
         let id = texture_id(sh.texture)
         if textured && id != 0 { used[id.to_u64()] = true }
-        rt.push(make_rtri(t, sh, ceiling, sun_dir))
+        rt.push(make_rtri(t, sh, ceiling, sun_dir, 0u16))
     }
     let tex = load_used_textures(used.view_of())
-    let sun = shadow_for(rt, palette, sun_dir, tex)
-    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex }
+    let sun = shadow_for(rt, palette, sun_dir, SHADOW_SIZE, tex)
+    let (tx0, ty0, tx1, ty1, tv, tz) = terrain_bounds_of(rt)
+    Stage {
+        tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex,
+        real_sun: .None, pen: .None, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz,
+    }
 }
 
 pub fn Stage.new(move ts: Vec<Tri>) -> Stage { stage_new(move ts, true) }
 
-/// Builds a stage from a tagged mesh with its dynamic material palette.
-pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
+/// Whether a surface kind should receive the indoor and contact penumbra of its level.
+priv fn penumbra_kind(kind: SurfaceKind) -> bool {
+    match kind {
+        .Wall | .Floor | .Ceiling | .Furniture | .Door | .Opening => true,
+        _ => false,
+    }
+}
+
+priv fn stage_from_tagged(m: TaggedMesh, move pen: Option<PenumbraSet>) -> Stage {
     let palette = m.palette.clone()
     let sun_dir = SUN.unit()
     let rt: Vec<RTri> = []
@@ -388,14 +672,37 @@ pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
         if mi >= palette.shades.len() { continue }
         let sh = palette.shades[mi]
         let ceiling = t.m == .Ceiling
-        if t.tag.to_u64() < m.tags.len() && m.tags[t.tag].kind == .Ceiling { ceiling = true }
+        let slot: u16 = 0
+        if t.tag.to_u64() < m.tags.len() {
+            let tag = m.tags[t.tag.to_u64()]
+            if tag.kind == .Ceiling { ceiling = true }
+            if pen is .Some(p) && penumbra_kind(tag.kind) {
+                slot = p.slot(tag.level)
+            }
+        }
         let id = texture_id(sh.texture)
         if id != 0 { used[id.to_u64()] = true }
-        rt.push(make_rtri(t, sh, ceiling, sun_dir))
+        rt.push(make_rtri(t, sh, ceiling, sun_dir, slot))
     }
     let tex = load_used_textures(used.view_of())
-    let sun = shadow_for(rt, palette, sun_dir, tex)
-    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex }
+    let sun = shadow_for(rt, palette, sun_dir, SHADOW_SIZE, tex)
+    let (tx0, ty0, tx1, ty1, tv, tz) = terrain_bounds_of(rt)
+    Stage {
+        tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex,
+        real_sun: .None, pen, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz,
+    }
+}
+
+/// Builds a stage from a tagged mesh with its dynamic material palette.
+pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
+    let none: Option<PenumbraSet> = .None
+    stage_from_tagged(m, move none)
+}
+
+/// Builds a stage with the penumbra maps of the compiled house, for the realistic look.
+pub fn Stage.from_tagged_with(m: TaggedMesh, c: Compiled) -> Stage {
+    let pen: Option<PenumbraSet> = .Some(PenumbraSet.from_compiled(c))
+    stage_from_tagged(m, move pen)
 }
 
 priv fn rt_ndl(t: RTri, sun: V3) -> f32 {
@@ -417,7 +724,10 @@ pub fn Stage.set_sun(mut st: Stage, dir: V3) {
     for i in 0..st.tris.len() { st.tris[i].ndl = rt_ndl(st.tris[i], st.sun_dir) }
     for i in 0..st.extra.len() { st.extra[i].ndl = rt_ndl(st.extra[i], st.sun_dir) }
     let sh_dir = if st.sun_dir.z <= 0.0 { v3(0.0, 0.0, 1.0) } else { st.sun_dir }
-    st.sun = shadow_for(st.tris, st.palette.clone(), sh_dir, st.tex)
+    st.sun = shadow_for(st.tris, st.palette.clone(), sh_dir, SHADOW_SIZE, st.tex)
+    if st.real_sun is .Some(_) {
+        st.real_sun = .Some(shadow_for(st.tris, st.palette.clone(), sh_dir, REAL_SHADOW_SIZE, st.tex))
+    }
 }
 
 /// A copy-returning form of `set_sun`.
@@ -436,6 +746,7 @@ priv fn ensure_buf(mut st: Stage, w: u64, h: u64) {
         st.buf.bu = Vec.filled(n, 0.0f32)
         st.buf.bv = Vec.filled(n, 0.0f32)
         st.buf.rgba = Vec.filled(n * 4, 255u8)
+        st.buf.lin = Vec.filled(n * 3, 0.0f32)
     } else {
         for i in 0..n {
             st.buf.z[i] = 0.0
@@ -704,6 +1015,7 @@ priv struct TexHit {
     r: f64, g: f64, b: f64, a: f64,
     ndl: f64,
     da: f64,
+    nx: f64, ny: f64, nz: f64,
 }
 
 priv fn tex_hit(st: Stage, view: View, t: RTri, u: f64, v: f64, i: u64, w: u64, fast: bool) -> TexHit {
@@ -751,12 +1063,18 @@ priv fn tex_hit(st: Stage, view: View, t: RTri, u: f64, v: f64, i: u64, w: u64, 
     }
     let ndl = t.ndl.to_f64()
     let da = 0.0
+    let hnx = t.nx.to_f64()
+    let hny = t.ny.to_f64()
+    let hnz = t.nz.to_f64()
+    let nx_out = hnx
+    let ny_out = hny
+    let nz_out = hnz
     if t.relief > 0.0001 {
         let (hu, hv) = height_slope(tx, u, v, level)
         let amp = t.relief.to_f64() * RELIEF_M
-        let nx = t.nx.to_f64() - (t.tanx.to_f64() * hu + t.bitx.to_f64() * hv) * amp
-        let ny = t.ny.to_f64() - (t.tany.to_f64() * hu + t.bity.to_f64() * hv) * amp
-        let nz = t.nz.to_f64() - (t.tanz.to_f64() * hu + t.bitz.to_f64() * hv) * amp
+        let nx = hnx - (t.tanx.to_f64() * hu + t.bitx.to_f64() * hv) * amp
+        let ny = hny - (t.tany.to_f64() * hu + t.bity.to_f64() * hv) * amp
+        let nz = hnz - (t.tanz.to_f64() * hu + t.bitz.to_f64() * hv) * amp
         let len = (nx * nx + ny * ny + nz * nz).sqrt()
         if len > 0.000000001 {
             let px = nx / len
@@ -765,9 +1083,12 @@ priv fn tex_hit(st: Stage, view: View, t: RTri, u: f64, v: f64, i: u64, w: u64, 
             let sun = st.sun_dir
             ndl = (px * sun.x + py * sun.y + pz * sun.z).max(0.0)
             da = 0.09 * (pz - t.nz.to_f64()) + 0.05 * (px - t.nx.to_f64()) - 0.04 * (py - t.ny.to_f64())
+            nx_out = px
+            ny_out = py
+            nz_out = pz
         }
     }
-    TexHit { r: smp.r, g: smp.g, b: smp.b, a: smp.a, ndl, da }
+    TexHit { r: smp.r, g: smp.g, b: smp.b, a: smp.a, ndl, da, nx: nx_out, ny: ny_out, nz: nz_out }
 }
 
 priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
@@ -989,6 +1310,642 @@ priv fn tag_at(st: Stage, id: u32) -> u32 {
     if id == 0 { 0 } else { tri_at(st, id).tag }
 }
 
+priv fn ensure_real_stage(mut st: Stage) {
+    if st.real_sun is .None {
+        let sh_dir = if st.sun_dir.z <= 0.0 { v3(0.0, 0.0, 1.0) } else { st.sun_dir }
+        let s = shadow_for(st.tris, st.palette.clone(), sh_dir, REAL_SHADOW_SIZE, st.tex)
+        st.real_sun = .Some(s)
+    }
+    if st.lut.len() == 0 {
+        let lut: Vec<u8> = Vec.with_capacity(4097u64)
+        for i in 0..=4096u64 { lut.push(linear_to_srgb_byte(i.to_f64() / 4096.0)) }
+        st.lut = lut
+    }
+}
+
+/// Smooth noise from 0 to 1 with one value per unit.
+@inline(always)
+priv fn patch_noise(x: f64, y: f64) -> f64 {
+    let ix = x.floor()
+    let iy = y.floor()
+    let fx = x - ix
+    let fy = y - iy
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let a = hash_cell(ix.to_f32(), iy.to_f32()).to_f64()
+    let b = hash_cell((ix + 1.0).to_f32(), iy.to_f32()).to_f64()
+    let c = hash_cell(ix.to_f32(), (iy + 1.0).to_f32()).to_f64()
+    let d = hash_cell((ix + 1.0).to_f32(), (iy + 1.0).to_f32()).to_f64()
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
+}
+
+/// Lighter and darker patches of the land at a place in meters, around 1. Shared with the photo mode, and copied in viewport_win.c.
+pub fn land_patches(x: f64, y: f64) -> f64 { (0.78 + 0.44 * patch_noise(x / 19.0, y / 19.0)) * (0.86 + 0.28 * patch_noise(x / 4.7, y / 4.7)) }
+
+/// The land around the plot at (x, y), lost in the haze with the distance to the eye.
+@inline(always)
+priv fn land_at(env: LiveEnv, x: f64, y: f64, dist: f64) -> V3 {
+    let fog = ((dist - LIVE_FOG_START) / (LIVE_FOG_END - LIVE_FOG_START)).clamp(0.0, 1.0)
+    if fog >= 1.0 { return env.sky_hor }
+    mix3(env.land.times(land_patches(x, y)), env.sky_hor, fog)
+}
+
+/// What is seen where there is no house: the sky and, below the horizon, the land that goes on around the plot.
+priv fn sky_for_pixel(st: Stage, view: View, env: LiveEnv, i: u64, w: u64) -> V3 {
+    let sx = (i % w).to_f64() + 0.5
+    let sy = (i / w).to_f64() + 0.5
+    let hw = view.halfw.to_f64()
+    let hh = view.halfh.to_f64()
+    let focal = view.focal.to_f64()
+    let dx = view.fx.to_f64() + view.rx.to_f64() * ((sx - hw) / focal) + view.ux.to_f64() * ((hh - sy) / focal)
+    let dy = view.fy.to_f64() + view.ry.to_f64() * ((sx - hw) / focal) + view.uy.to_f64() * ((hh - sy) / focal)
+    let dz = view.fz.to_f64() + view.rz.to_f64() * ((sx - hw) / focal) + view.uz.to_f64() * ((hh - sy) / focal)
+    let drop = view.ez.to_f64() - st.terr_z
+    if dz < -0.000001 && st.terr_valid && drop > 0.0 {
+        let t = drop / -dz
+        return land_at(env, view.ex.to_f64() + dx * t, view.ey.to_f64() + dy * t, t * (dx * dx + dy * dy + dz * dz).sqrt())
+    }
+    live_sky(env, v3(dx, dy, dz).unit(), false)
+}
+
+/// Fast moving frame of the realistic look: all shading in f32, nearest penumbra cell and two shadow taps.
+priv fn shade_band_real_fast(st: Stage, view: View, env: LiveEnv, start_pixel: u64, mut band: [f32]) {
+    let w = st.buf.w
+    let h = st.buf.h
+    let n_static = st.tris.len()
+    let count = band.len() / 3u64
+    let shadow_map = match st.real_sun { .Some(k) => k, .None => st.sun }
+    let pi: f32 = 3.1415927
+    let hsx = env.hemi_sky.x.to_f32()
+    let hsy = env.hemi_sky.y.to_f32()
+    let hsz = env.hemi_sky.z.to_f32()
+    let hgx = env.hemi_gnd.x.to_f32()
+    let hgy = env.hemi_gnd.y.to_f32()
+    let hgz = env.hemi_gnd.z.to_f32()
+    let sunx = env.sun.x.to_f32()
+    let suny = env.sun.y.to_f32()
+    let sunz = env.sun.z.to_f32()
+    let sdx = env.sun_dir.x.to_f32()
+    let sdy = env.sun_dir.y.to_f32()
+    let sdz = env.sun_dir.z.to_f32()
+    let sun_on = sunx + suny + sunz > 0.0f32
+    let tx0 = st.terr_x0.to_f32()
+    let ty0 = st.terr_y0.to_f32()
+    let tx1 = st.terr_x1.to_f32()
+    let ty1 = st.terr_y1.to_f32()
+    let edge_inv = (1.0 / LIVE_EDGE_FADE).to_f32()
+    let ex = view.ex
+    let ey = view.ey
+    let ez = view.ez
+    for j in 0..count {
+        let i = start_pixel + j
+        let base = j * 3u64
+        let id = st.buf.tri_id[i]
+        if id == 0 {
+            let c = sky_for_pixel(st, view, env, i, w)
+            band[base] = c.x.to_f32()
+            band[base + 1] = c.y.to_f32()
+            band[base + 2] = c.z.to_f32()
+            continue
+        }
+        let k = (id - 1).to_u64()
+        let bu = st.buf.bu[i]
+        let bv = st.buf.bv[i]
+        let wa = 1.0f32 - bu - bv
+        let static_tri = k < n_static
+        if !static_tri && k - n_static >= st.extra.len() { continue }
+        let t = if static_tri { st.tris[k] } else { st.extra[k - n_static] }
+        let u = wa * t.ua + bu * t.ub + bv * t.uc
+        let v = wa * t.va + bu * t.vb + bv * t.vc
+        let pf = pattern_factor(t.pat, u, v)
+        let ar = t.lr * pf
+        let ag = t.lg * pf
+        let ab = t.lb * pf
+        let nx = t.nx
+        let ny = t.ny
+        let nz = t.nz
+        if t.tex != 0u16 && t.tex.to_u64() < st.tex.slots.len() && st.tex.slots[t.tex.to_u64()].present {
+            let hit = tex_hit(st, view, t, u.to_f64(), v.to_f64(), i, w, true)
+            {
+                let h0 = hit.r.to_f32()
+                let h1 = hit.g.to_f32()
+                let h2 = hit.b.to_f32()
+                ar = t.lr * h0 * h0 * (0.8f32 + 0.2f32 * h0)
+                ag = t.lg * h1 * h1 * (0.8f32 + 0.2f32 * h1)
+                ab = t.lb * h2 * h2 * (0.8f32 + 0.2f32 * h2)
+                nx = hit.nx.to_f32()
+                ny = hit.ny.to_f32()
+                nz = hit.nz.to_f32()
+            }
+        }
+        let px = wa * t.ax + bu * t.bx + bv * t.cx
+        let py = wa * t.ay + bu * t.by + bv * t.cy
+        let pz = wa * t.az + bu * t.bz + bv * t.cz
+        // Opaque triangles are already culled to the side seen by the camera, so the normal faces it.
+        let ndl = if sun_on { (nx * sdx + ny * sdy + nz * sdz).max(0.0f32) } else { 0.0f32 }
+        let vis = if ndl > 0.001f32 { shadow_map.sun_at_soft(t, px, py, pz, true) } else { 0.0f32 }
+        let ao = 1.0f32
+        if t.pen != 0u16 {
+            if st.pen is .Some(pen) {
+                let kpen = t.pen.to_u64() - 1
+                if kpen < pen.levels.len() {
+                    let (mr0, _, _, ma0) = pen.sample_nearest(t.pen, (px + nx * 0.14f32).to_f64(), (py + ny * 0.14f32).to_f64())
+                    let mr = mr0.to_f32()
+                    let ma = ma0.to_f32()
+                    let pared = 1.0f32 - nz.abs()
+                    let oc = (mr - 0.3f32 * pared).max(0.0f32)
+                    let foot = (1.0f32 - (pz - pen.levels[kpen].z0.to_f32()).max(0.0f32) * 4.545f32).max(0.0f32)
+                    let a0 = (1.0f32 - 0.75f32 * oc) * (1.0f32 - pared * 0.3f32 * foot)
+                    if ma > 0.0f32 && pz - pen.levels[kpen].z0.to_f32() < 0.25f32 && nz.abs() > 0.75f32 {
+                        ao = a0 * (1.0f32 - 0.5f32 * ma)
+                    } else { ao = a0 }
+                }
+            }
+        }
+        let ht = 0.5f32 + 0.5f32 * nz
+        let hx = hgx + (hsx - hgx) * ht
+        let hy = hgy + (hsy - hgy) * ht
+        let hz = hgz + (hsz - hgz) * ht
+        let ka = ao / pi
+        let kb = ndl * vis / pi
+        let rr = ar * (hx * ka + sunx * kb)
+        let rg = ag * (hy * ka + suny * kb)
+        let rb = ab * (hz * ka + sunz * kb)
+        if t.is_terrain && st.terr_valid {
+            let edge = (px - tx0).min(tx1 - px).min(py - ty0).min(ty1 - py)
+            let ft = (edge * edge_inv).clamp(0.0f32, 1.0f32)
+            if ft < 1.0f32 {
+                let fade = ft * ft * (3.0f32 - 2.0f32 * ft)
+                let far = ((px - ex) * (px - ex) + (py - ey) * (py - ey) + (pz - ez) * (pz - ez)).sqrt()
+                let l = land_at(env, px.to_f64(), py.to_f64(), far.to_f64())
+                rr = l.x.to_f32() + (rr - l.x.to_f32()) * fade
+                rg = l.y.to_f32() + (rg - l.y.to_f32()) * fade
+                rb = l.z.to_f32() + (rb - l.z.to_f32()) * fade
+            }
+        }
+        band[base] = rr
+        band[base + 1] = rg
+        band[base + 2] = rb
+    }
+}
+
+priv fn shade_band_real(st: Stage, view: View, env: LiveEnv, fast_shadow: bool, start_pixel: u64, mut band: [f32]) {
+    if fast_shadow {
+        shade_band_real_fast(st, view, env, start_pixel, mut band)
+        return
+    }
+    let w = st.buf.w
+    let h = st.buf.h
+    let n_static = st.tris.len()
+    let count = band.len() / 3u64
+    let shadow_map = match st.real_sun { .Some(k) => k, .None => st.sun }
+    let pi = std.f64.PI
+    let vx_cam = view.ex.to_f64()
+    let vy_cam = view.ey.to_f64()
+    let vz_cam = view.ez.to_f64()
+    let sdx = env.sun_dir.x
+    let sdy = env.sun_dir.y
+    let sdz = env.sun_dir.z
+    let sun_on = env.sun.x + env.sun.y + env.sun.z > 0.0
+    let fog_start2 = LIVE_FOG_START * LIVE_FOG_START
+    for j in 0..count {
+        let i = start_pixel + j
+        let base = j * 3u64
+        let id = st.buf.tri_id[i]
+        if id == 0 {
+            let c = sky_for_pixel(st, view, env, i, w)
+            band[base] = c.x.to_f32()
+            band[base + 1] = c.y.to_f32()
+            band[base + 2] = c.z.to_f32()
+            continue
+        }
+        let k = (id - 1).to_u64()
+        let bu = st.buf.bu[i]
+        let bv = st.buf.bv[i]
+        let wa = 1.0 - bu - bv
+        let static_tri = k < n_static
+        if !static_tri && k - n_static >= st.extra.len() { continue }
+        let t = if static_tri { st.tris[k] } else { st.extra[k - n_static] }
+        let u = wa * t.ua + bu * t.ub + bv * t.uc
+        let v = wa * t.va + bu * t.vb + bv * t.vc
+        let pf = pattern_factor(t.pat, u, v)
+        let ar = t.lr.to_f64() * pf.to_f64()
+        let ag = t.lg.to_f64() * pf.to_f64()
+        let ab = t.lb.to_f64() * pf.to_f64()
+        let nx = t.nx.to_f64()
+        let ny = t.ny.to_f64()
+        let nz = t.nz.to_f64()
+        if t.tex != 0u16 && t.tex.to_u64() < st.tex.slots.len() && st.tex.slots[t.tex.to_u64()].present {
+            let hit = tex_hit(st, view, t, u.to_f64(), v.to_f64(), i, w, fast_shadow)
+            {
+            let h0 = hit.r
+            let h1 = hit.g
+            let h2 = hit.b
+            let lr = if h0 <= 0.0 { 0.0 } else { h0 * h0 * (0.8 + 0.2 * h0) }
+            let lg = if h1 <= 0.0 { 0.0 } else { h1 * h1 * (0.8 + 0.2 * h1) }
+            let lb = if h2 <= 0.0 { 0.0 } else { h2 * h2 * (0.8 + 0.2 * h2) }
+            ar = t.lr.to_f64() * lr
+            ag = t.lg.to_f64() * lg
+            ab = t.lb.to_f64() * lb
+                nx = hit.nx
+                ny = hit.ny
+                nz = hit.nz
+            }
+        }
+        let px = wa * t.ax + bu * t.bx + bv * t.cx
+        let py = wa * t.ay + bu * t.by + bv * t.cy
+        let pz = wa * t.az + bu * t.bz + bv * t.cz
+        let pxf = px.to_f64()
+        let pyf = py.to_f64()
+        let pzf = pz.to_f64()
+        let vx0 = vx_cam - pxf
+        let vy0 = vy_cam - pyf
+        let vz0 = vz_cam - pzf
+        let invv = 1.0 / (vx0 * vx0 + vy0 * vy0 + vz0 * vz0).sqrt()
+        let vx = vx0 * invv
+        let vy = vy0 * invv
+        let vz = vz0 * invv
+        let dotv = nx * vx + ny * vy + nz * vz
+        // Leaves keep the normal of their crown whichever side is seen.
+        if dotv < 0.0 && !t.crown { nx = -nx; ny = -ny; nz = -nz }
+        let ndv = if dotv < 0.0 { -dotv } else { dotv }
+        let ndl = if sun_on { (nx * sdx + ny * sdy + nz * sdz).max(0.0) } else { 0.0 }
+        let vis = if ndl > 0.001 { shadow_map.sun_at_soft(t, px, py, pz, fast_shadow).to_f64() } else { 0.0 }
+        // Soft darkening: walls, corners, foot and ceiling edges, windows and under furniture.
+        let ao = 1.0
+        if t.pen != 0u16 {
+            if st.pen is .Some(pen) {
+                let sxm = pxf + nx * 0.14
+                let sym = pyf + ny * 0.14
+                let kpen = t.pen.to_u64() - 1
+                if kpen < pen.levels.len() {
+                    let lv = pen.levels[kpen]
+                    let pared = 1.0 - nz.abs()
+                    if fast_shadow {
+                        let (mr, mg, mb, ma) = pen.sample_nearest(t.pen, sxm, sym)
+                        let oc = (mr - 0.3 * pared).max(0.0)
+                        let inner = ((mg - 0.3) * 2.0).clamp(0.0, 1.0)
+                        let indoor = if view.interior { 1.0 } else { inner }
+                        let foot = (1.0 - 0.0f64.max(pzf - lv.z0) * 4.545).max(0.0)
+                        let pa = (1.0 - 0.75 * oc) * (1.0 - pared * 0.3 * foot) * (1.0 + indoor * (0.6 * mb - 0.4))
+                        let a0 = 1.0 + inner * (pa - 1.0)
+                        if ma > 0.0 && inner > 0.01 && pzf - lv.z0 < 0.25 && nz.abs() > 0.75 {
+                            ao = a0 * (1.0 - 0.5 * ma * inner)
+                        } else { ao = a0 }
+                    } else {
+                        let (mr, mg, mb, ma) = pen.sample(t.pen, sxm, sym)
+                        let oc = (mr - 0.3 * pared).max(0.0)
+                        let inner = smooth01(0.3, 0.8, mg)
+                        let indoor = if view.interior { 1.0 } else { inner }
+                        let foot = ao_decay(0.0f64.max(pzf - lv.z0) / 0.22)
+                        let edge = ao_decay(0.0f64.max(lv.z1 - pzf) / 0.3)
+                        let pa = (1.0 - 0.75 * oc) * (1.0 - pared * (0.3 * foot + 0.22 * indoor * edge))
+                        let a = 1.0 + inner * (pa * (1.0 + indoor * (0.6 * mb - 0.4)) - 1.0)
+                        if inner > 0.01 && ma > 0.0 {
+                            let floor_k = smooth01(0.25, 0.0, pzf - lv.z0) * smooth01(0.6, 0.9, nz.abs())
+                            a *= 1.0 - 0.5 * ma * floor_k * inner
+                        }
+                        if inner < 0.99 {
+                            let outk = 1.0 - smooth01(0.0, 0.5, inner)
+                            let foot_o = ao_decay(0.0f64.max(pzf - lv.z0) / 0.35)
+                            let eave_o = ao_decay(0.0f64.max(lv.top - pzf) / 0.30)
+                            a *= 1.0 - outk * pared * (0.28 * foot_o + 0.16 * eave_o)
+                        }
+                        ao = a
+                    }
+                }
+            }
+        }
+        let ht = 0.5 + 0.5 * nz
+        let hx = env.hemi_gnd.x + (env.hemi_sky.x - env.hemi_gnd.x) * ht
+        let hy = env.hemi_gnd.y + (env.hemi_sky.y - env.hemi_gnd.y) * ht
+        let hz = env.hemi_gnd.z + (env.hemi_sky.z - env.hemi_gnd.z) * ht
+        let ka = ao / pi
+        let kb = ndl * vis / pi
+        let rr = ar * (hx * ka + env.sun.x * kb)
+        let rg = ag * (hy * ka + env.sun.y * kb)
+        let rb = ab * (hz * ka + env.sun.z * kb)
+        let rough = t.rough.to_f64().clamp(0.0, 1.0)
+        if !fast_shadow && rough < 0.78 && ndl > 0.001 && vis > 0.0 {
+            let hx0 = sdx + vx
+            let hy0 = sdy + vy
+            let hz0 = sdz + vz
+            let invh = 1.0 / (hx0 * hx0 + hy0 * hy0 + hz0 * hz0).sqrt()
+            let ndh = (nx * hx0 + ny * hy0 + nz * hz0) * invh
+            if ndh > 0.0 {
+                let exp = (2.0 / std.f64.pow(rough.max(0.06), 4.0)).min(4096.0)
+                let f0 = 0.04 + 0.08 * (1.0 - rough)
+                let fr = live_fresnel(ndv, f0)
+                let lobe = std.f64.pow(ndh, exp)
+                let spec = fr * lobe * ((exp + 8.0) / (8.0 * pi)) * ndl * vis
+                rr += env.sun.x * spec
+                rg += env.sun.y * spec
+                rb += env.sun.z * spec
+            }
+        }
+        if !fast_shadow && rough < 0.8 {
+            let wblur = rough * rough * 0.55
+            let rdx = (2.0 * ndv * nx - vx) * (1.0 - wblur) + nx * wblur
+            let rdy = (2.0 * ndv * ny - vy) * (1.0 - wblur) + ny * wblur
+            let rdz = (2.0 * ndv * nz - vz) * (1.0 - wblur) + nz * wblur
+            let f0e = 0.04 + 0.08 * (1.0 - rough)
+            let ec = live_sky_xyz(env, rdx, rdy, rdz, true)
+            let ek = live_fresnel(ndv, f0e) * LIVE_ENV_REFLECT * (1.0 - 0.45 * rough) * ao
+            rr += ec.x * ek
+            rg += ec.y * ek
+            rb += ec.z * ek
+        }
+        let dxf = pxf - vx_cam
+        let dyf = pyf - vy_cam
+        let dzf = pzf - vz_cam
+        let d2 = dxf * dxf + dyf * dyf + dzf * dzf
+        if d2 > fog_start2 {
+            let dist = d2.sqrt()
+            let fog = ((dist - LIVE_FOG_START) / (LIVE_FOG_END - LIVE_FOG_START)).clamp(0.0, 1.0)
+            if fog > 0.0 {
+                rr = rr + (env.sky_hor.x - rr) * fog
+                rg = rg + (env.sky_hor.y - rg) * fog
+                rb = rb + (env.sky_hor.z - rb) * fog
+            }
+        }
+        if t.is_terrain && st.terr_valid {
+            let edge = (pxf - st.terr_x0).min(st.terr_x1 - pxf).min(pyf - st.terr_y0).min(st.terr_y1 - pyf)
+            let fade = smooth01(0.0, LIVE_EDGE_FADE, edge)
+            if fade < 1.0 {
+                let l = land_at(env, pxf, pyf, d2.sqrt())
+                rr = l.x + (rr - l.x) * fade
+                rg = l.y + (rg - l.y) * fade
+                rb = l.z + (rb - l.z) * fade
+            }
+        }
+        band[base] = rr.to_f32()
+        band[base + 1] = rg.to_f32()
+        band[base + 2] = rb.to_f32()
+    }
+}
+
+priv fn shade_pass_real(mut st: Stage, view: View, env: LiveEnv, fast_shadow: bool) {
+    let lin = std.mem.replace(mut st.buf.lin, Vec.new<f32>())
+    let len = lin.len()
+    shade_band_real(st, view, env, fast_shadow, 0, mut lin.items.slice_mut(0, len))
+    st.buf.lin = lin
+}
+
+priv fn shade_pass_real_par(mut st: Stage, view: View, env: LiveEnv, fast_shadow: bool) needs { std.tasks.Tasks } {
+    let w = st.buf.w
+    let total = w * st.buf.h * 3
+    let band_rows: u64 = 32
+    let chunk_len = w * band_rows * 3
+    let lin = std.mem.replace(mut st.buf.lin, Vec.new<f32>())
+    std.tasks.par_for_chunks_mut(mut lin.items.slice_mut(0, total), chunk_len, { (ci, mut band) -> () => shade_band_real(st, view, env, fast_shadow, ci * w * band_rows, mut band) })
+    st.buf.lin = lin
+}
+
+priv fn blend_subtri_real(mut st: Stage, view: View, env: LiveEnv, fast: bool, t: RTri, p0: ProjVert, p1: ProjVert, p2: ProjVert) {
+    let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+    if area.abs() < 0.000001 { return }
+    let x0 = p0.x.min(p1.x).min(p2.x).floor().max(0.0)
+    let x1 = p0.x.max(p1.x).max(p2.x).ceil().min((st.buf.w - 1).to_f64().to_f32())
+    let y0 = p0.y.min(p1.y).min(p2.y).floor().max(0.0)
+    let y1 = p0.y.max(p1.y).max(p2.y).ceil().min((st.buf.h - 1).to_f64().to_f32())
+    if x0 > x1 || y0 > y1 { return }
+    let inv = 1.0 / area
+    let d0 = -(p2.y - p1.y) * inv
+    let d1 = -(p0.y - p2.y) * inv
+    let mi = t.mat.to_u64()
+    if mi >= st.palette.shades.len() { return }
+    let sh = st.palette.shades[mi]
+    let rough = sh.roughness.clamp(0.0, 1.0)
+    let lr = t.lr.to_f64()
+    let lg = t.lg.to_f64()
+    let lb = t.lb.to_f64()
+    let lum = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+    let tint = 0.98 * (0.95 + 0.05 * lum)
+    let y = y0
+    while y <= y1 {
+        let px0 = x0 + 0.5
+        let py = y + 0.5
+        let mut_w0 = ((p1.x - px0) * (p2.y - py) - (p1.y - py) * (p2.x - px0)) * inv
+        let mut_w1 = ((p2.x - px0) * (p0.y - py) - (p2.y - py) * (p0.x - px0)) * inv
+        let x = x0
+        let row = y.to_u64() * st.buf.w
+        while x <= x1 {
+            let w0 = mut_w0
+            let w1 = mut_w1
+            let w2 = 1.0 - w0 - w1
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let pz = w0 * p0.iz + w1 * p1.iz + w2 * p2.iz
+                let i = row + x.to_u64()
+                if pz > st.buf.z[i] {
+                    let invz = 1.0 / pz
+                    let ob = (w0 * p0.iz * p0.b1 + w1 * p1.iz * p1.b1 + w2 * p2.iz * p2.b1) * invz
+                    let oc = (w0 * p0.iz * p0.b2 + w1 * p1.iz * p1.b2 + w2 * p2.iz * p2.b2) * invz
+                    let wa = 1.0 - ob - oc
+                    let wx = wa * t.ax + ob * t.bx + oc * t.cx
+                    let wy = wa * t.ay + ob * t.by + oc * t.cy
+                    let wz = wa * t.az + ob * t.bz + oc * t.cz
+                    let nx = t.nx.to_f64()
+                    let ny = t.ny.to_f64()
+                    let nz = t.nz.to_f64()
+                    let vx0 = view.ex.to_f64() - wx.to_f64()
+                    let vy0 = view.ey.to_f64() - wy.to_f64()
+                    let vz0 = view.ez.to_f64() - wz.to_f64()
+                    let invv = 1.0 / (vx0 * vx0 + vy0 * vy0 + vz0 * vz0).sqrt()
+                    let vx = vx0 * invv
+                    let vy = vy0 * invv
+                    let vz = vz0 * invv
+                    let dotv = nx * vx + ny * vy + nz * vz
+                    let sgn: f64 = if dotv < 0.0 { -1.0 } else { 1.0 }
+                    let fnx = nx * sgn
+                    let fny = ny * sgn
+                    let fnz = nz * sgn
+                    let ndv = if dotv < 0.0 { -dotv } else { dotv }
+                    let f = live_fresnel(ndv, 0.04)
+                    let fk = f * LIVE_ENV_REFLECT
+                    let er = env.sky_hor.x * fk
+                    let eg = env.sky_hor.y * fk
+                    let eb = env.sky_hor.z * fk
+                    if !fast {
+                        let rdx = 2.0 * ndv * fnx - vx
+                        let rdy = 2.0 * ndv * fny - vy
+                        let rdz = 2.0 * ndv * fnz - vz
+                        let wb = rough * rough * 0.4
+                        let bx = rdx * (1.0 - wb) + fnx * wb
+                        let by = rdy * (1.0 - wb) + fny * wb
+                        let bz = rdz * (1.0 - wb) + fnz * wb
+                        let ec = live_sky_xyz(env, bx, by, bz, true)
+                        er = ec.x * fk
+                        eg = ec.y * fk
+                        eb = ec.z * fk
+                    }
+                    let q = i * 3u64
+                    let keep = (1.0 - f) * tint
+                    let dest_r = st.buf.lin[q].to_f64()
+                    let dest_g = st.buf.lin[q + 1].to_f64()
+                    let dest_b = st.buf.lin[q + 2].to_f64()
+                    st.buf.lin[q] = (dest_r * keep + er).to_f32()
+                    st.buf.lin[q + 1] = (dest_g * keep + eg).to_f32()
+                    st.buf.lin[q + 2] = (dest_b * keep + eb).to_f32()
+                }
+            }
+            mut_w0 += d0
+            mut_w1 += d1
+            x += 1.0
+        }
+        y += 1.0
+    }
+}
+
+priv fn blend_transparent_real(mut st: Stage, view: View, env: LiveEnv, fast: bool) {
+    for k in 0..st.tris.len() {
+        let t = st.tris[k]
+        if t.opacity >= 0.999 { continue }
+        let (poly, cnt) = project_clip(view, t)
+        if cnt < 3 { continue }
+        for i in 1..cnt - 1 { blend_subtri_real(mut st, view, env, fast, t, poly[0], poly[i], poly[i + 1]) }
+    }
+    for k in 0..st.extra.len() {
+        let t = st.extra[k]
+        if t.opacity >= 0.999 { continue }
+        let (poly, cnt) = project_clip(view, t)
+        if cnt < 3 { continue }
+        for i in 1..cnt - 1 { blend_subtri_real(mut st, view, env, fast, t, poly[0], poly[i], poly[i + 1]) }
+    }
+}
+
+@inline(always)
+priv fn encode_coord(lut: [u8], x: f64) -> u8 {
+    if x <= 0.0 { return 0u8 }
+    if x >= 1.0 { return lut[4096] }
+    let idx = (x * 4096.0 + 0.5).to_u64()
+    lut[idx]
+}
+
+@inline(always)
+priv fn tone_scalar(c: f64, peak: f64) -> f64 {
+    if peak < 0.76 { return c }
+    let d = 0.24
+    let top = 1.0 - d * d / (peak + d - 0.76)
+    let g = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0)
+    let k = top / peak
+    c * k * (1.0 - g) + top * g
+}
+
+@inline(always)
+priv fn tone_peak(r: f64, g: f64, b: f64) -> f64 { r.max(g).max(b) }
+
+/// A little noise, less than one step of color, so that smooth walls show no bands. Times the root of a value, it is about the same size in the dark and in the light.
+@inline(always)
+priv fn speck_at(x: u64, y: u64) -> f64 {
+    let h = (x.wrapping_mul(374761393u64) ^ y.wrapping_mul(668265263u64)).wrapping_mul(1274126177u64)
+    (((h >> 16u64) & 255u64).to_f64() / 255.0 - 0.5) * 0.0085
+}
+
+priv fn encode_real(st: Stage, w: u64, h: u64, ss: u64, env: LiveEnv, mut band: [u8], row0: u64, rows: u64) {
+    let lut: [u8] = st.lut
+    let lin: [f32] = st.buf.lin
+    let bw = st.buf.w
+    let exp = env.exposure
+    if ss == 1 {
+        for j in 0..rows {
+            let y = row0 + j
+            for x in 0..w {
+                let q = (y * bw + x) * 3u64
+                let r0 = lin[q].to_f64() * exp
+                let g0 = lin[q + 1].to_f64() * exp
+                let b0 = lin[q + 2].to_f64() * exp
+                let peak = tone_peak(r0, g0, b0)
+                let r = if peak >= 0.76 { tone_scalar(r0, peak) } else { r0 }
+                let g = if peak >= 0.76 { tone_scalar(g0, peak) } else { g0 }
+                let b = if peak >= 0.76 { tone_scalar(b0, peak) } else { b0 }
+                let p = (j * w + x) * 4u64
+                let speck = if env.still { speck_at(x, y) } else { 0.0 }
+                band[p] = encode_coord(lut, if env.still { r + speck * r.max(0.0).sqrt() } else { r })
+                band[p + 1] = encode_coord(lut, if env.still { g + speck * g.max(0.0).sqrt() } else { g })
+                band[p + 2] = encode_coord(lut, if env.still { b + speck * b.max(0.0).sqrt() } else { b })
+            }
+        }
+    } else {
+        let inv = 1.0 / (ss * ss).to_f64()
+        for j in 0..rows {
+            let y = row0 + j
+            for x in 0..w {
+                let r = 0.0
+                let g = 0.0
+                let b = 0.0
+                for jj in 0..ss {
+                    for ii in 0..ss {
+                        let sx = x * ss + ii
+                        let sy = y * ss + jj
+                        let q = (sy * bw + sx) * 3u64
+                        r += lin[q].to_f64()
+                        g += lin[q + 1].to_f64()
+                        b += lin[q + 2].to_f64()
+                    }
+                }
+                let r0 = r * inv * exp
+                let g0 = g * inv * exp
+                let b0 = b * inv * exp
+                let peak = tone_peak(r0, g0, b0)
+                let rc = if peak >= 0.76 { tone_scalar(r0, peak) } else { r0 }
+                let gc = if peak >= 0.76 { tone_scalar(g0, peak) } else { g0 }
+                let bc = if peak >= 0.76 { tone_scalar(b0, peak) } else { b0 }
+                let p = (j * w + x) * 4u64
+                let speck = if env.still { speck_at(x, y) } else { 0.0 }
+                band[p] = encode_coord(lut, if env.still { rc + speck * rc.max(0.0).sqrt() } else { rc })
+                band[p + 1] = encode_coord(lut, if env.still { gc + speck * gc.max(0.0).sqrt() } else { gc })
+                band[p + 2] = encode_coord(lut, if env.still { bc + speck * bc.max(0.0).sqrt() } else { bc })
+            }
+        }
+    }
+}
+
+priv fn finish_image_real(st: Stage, w: u64, h: u64, ss: u64, env: LiveEnv, highlight_tag: u32) -> image.Image {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    encode_real(st, w, h, ss, env, mut out.items.slice_mut(0, w * h * 4), 0, h)
+    finish_highlight_and_image(st, move out, w, h, ss, highlight_tag)
+}
+
+priv fn finish_highlight_and_image(st: Stage, move out: Vec<u8>, w: u64, h: u64, ss: u64, highlight_tag: u32) -> image.Image {
+    if highlight_tag != 0 {
+        let bw = st.buf.w
+        let bh = st.buf.h
+        for y in 0..h {
+            for x in 0..w {
+                let sx = std.num.min(x * ss + ss / 2, bw - 1)
+                let sy = std.num.min(y * ss + ss / 2, bh - 1)
+                let tg = tag_at(st, st.buf.tri_id[sy * bw + sx])
+                if tg != highlight_tag { continue }
+                let edge = false
+                if x > 0 {
+                    let nx = std.num.min((x - 1) * ss + ss / 2, bw - 1)
+                    if tag_at(st, st.buf.tri_id[sy * bw + nx]) != highlight_tag { edge = true }
+                }
+                if x + 1 < w {
+                    let nx = std.num.min((x + 1) * ss + ss / 2, bw - 1)
+                    if tag_at(st, st.buf.tri_id[sy * bw + nx]) != highlight_tag { edge = true }
+                }
+                if y > 0 {
+                    let ny = std.num.min((y - 1) * ss + ss / 2, bh - 1)
+                    if tag_at(st, st.buf.tri_id[ny * bw + sx]) != highlight_tag { edge = true }
+                }
+                if y + 1 < h {
+                    let ny = std.num.min((y + 1) * ss + ss / 2, bh - 1)
+                    if tag_at(st, st.buf.tri_id[ny * bw + sx]) != highlight_tag { edge = true }
+                }
+                if edge {
+                    let p = (y * w + x) * 4
+                    out[p] = 255
+                    out[p + 1] = 205
+                    out[p + 2] = 32
+                    out[p + 3] = 255
+                }
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
+
 priv fn apply_highlight(mut st: Stage, highlight_tag: u32) {
     if highlight_tag == 0 { return }
     let w = st.buf.w
@@ -1090,6 +2047,45 @@ priv fn render_view(mut st: Stage, view: View, fast: bool, highlight_tag: u32) {
     apply_highlight(mut st, highlight_tag)
 }
 
+priv fn paint_finished_look(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook) -> image.Image {
+    if look == .Realistic {
+        ensure_real_stage(mut st)
+        let env = live_env_for(st.sun_dir, view.interior)
+        env.still = !fast
+        raster_view(mut st, view)
+        shade_pass_real(mut st, view, env, fast)
+        blend_transparent_real(mut st, view, env, fast)
+        finish_image_real(st, w, h, ss, env, highlight_tag)
+    } else {
+        render_view(mut st, view, fast, highlight_tag)
+        finish_image(st, w, h, ss)
+    }
+}
+
+priv fn paint_finished_look_par(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
+    if look == .Realistic {
+        ensure_real_stage(mut st)
+        let env = live_env_for(st.sun_dir, view.interior)
+        env.still = !fast
+        raster_view(mut st, view)
+        shade_pass_real_par(mut st, view, env, fast)
+        blend_transparent_real(mut st, view, env, fast)
+        let total = w * h * 4
+        let out: Vec<u8> = Vec.filled(total, 255)
+        let rows_per: u64 = 32
+        let chunk_len = w * rows_per * 4
+        std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, total), chunk_len, { (ci, mut band) -> () => {
+            let row0 = ci * rows_per
+            let rows = band.len() / (w * 4)
+            encode_real(st, w, h, ss, env, mut band, row0, rows)
+        } })
+        finish_highlight_and_image(st, move out, w, h, ss, highlight_tag)
+    } else {
+        render_view_par(mut st, view, fast, highlight_tag)
+        finish_image(st, w, h, ss)
+    }
+}
+
 /// Renders the mesh once. `w` and `h` in pixels.
 pub fn render(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image {
     let s = Stage.new(move ts)
@@ -1099,7 +2095,7 @@ pub fn render(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image {
 /// Renders a flat-coloured mesh, for the structure view.
 pub fn render_flat(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image {
     let s = stage_new(move ts, false)
-    s.paint(cam, w, h, 2)
+    s.paint_look(cam, w, h, 2, .Drawing)
 }
 
 /// Renders a tagged mesh with its dynamic palette.
@@ -1126,16 +2122,23 @@ priv fn orbit_view(cam: Camera, w: u64, h: u64, ss: u64) -> View {
 
 /// Renders the scene. `w` and `h` in pixels; `ss` samples per side of each pixel, 1 for speed and 2 for quality.
 pub fn Stage.paint(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image {
+    st.paint_look(cam, w, h, ss, .Drawing)
+}
+
+/// Renders with the chosen look: realistic daylight, or the flat drawing look.
+pub fn Stage.paint_look(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64, look: RenderLook) -> image.Image {
     let view = orbit_view(cam, w, h, ss)
-    render_view(mut st, view, false, 0)
-    finish_image(st, w, h, ss)
+    paint_finished_look(mut st, view, w, h, ss, false, 0, look)
 }
 
 /// Parallel version of `Stage.paint`: shading is split across CPU cores, output is identical.
 pub fn Stage.paint_par(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image needs { std.tasks.Tasks } {
+    st.paint_par_look(cam, w, h, ss, .Drawing)
+}
+
+pub fn Stage.paint_par_look(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64, look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
     let view = orbit_view(cam, w, h, ss)
-    render_view_par(mut st, view, false, 0)
-    finish_image(st, w, h, ss)
+    paint_finished_look_par(mut st, view, w, h, ss, false, 0, look)
 }
 
 priv fn walk_view(cam: WalkCamera, w: u64, h: u64) -> View {
@@ -1158,38 +2161,61 @@ priv fn load_extra(mut st: Stage, extra: [Tri]) {
         let mi = t.mat.to_u64()
         if mi >= st.palette.shades.len() { continue }
         let sh = st.palette.shades[mi]
-        st.extra.push(make_rtri(t, sh, t.m == .Ceiling, st.sun_dir))
+        st.extra.push(make_rtri(t, sh, t.m == .Ceiling, st.sun_dir, 0u16))
     }
+}
+
+priv fn walk_view_for(st: Stage, cam: WalkCamera, w: u64, h: u64, look: RenderLook) -> View {
+    let view = walk_view(cam, w, h)
+    if look == .Realistic {
+        if st.pen is .Some(p) {
+            if p.inside(cam.eye) { view.interior = true }
+        }
+    }
+    view
 }
 
 /// Fast first-person frame, with 1-tap shadows and a screen-space outline on `highlight_tag`.
 pub fn Stage.paint_walk(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32) -> image.Image {
+    st.paint_walk_look(cam, w, h, highlight_tag, .Drawing)
+}
+
+pub fn Stage.paint_walk_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, look: RenderLook) -> image.Image {
     st.extra.clear()
-    let view = walk_view(cam, w, h)
-    render_view(mut st, view, true, highlight_tag)
-    finish_image(st, w, h, 1)
+    let view = walk_view_for(st, cam, w, h, look)
+    paint_finished_look(mut st, view, w, h, 1, true, highlight_tag, look)
 }
 
 /// Fast first-person frame with extra dynamic geometry (such as moving doors) without rebuilding the stage.
 pub fn Stage.paint_walk_with(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri]) -> image.Image {
+    st.paint_walk_with_look(cam, w, h, highlight_tag, extra, .Drawing)
+}
+
+pub fn Stage.paint_walk_with_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri], look: RenderLook) -> image.Image {
     load_extra(mut st, extra)
-    let view = walk_view(cam, w, h)
-    render_view(mut st, view, true, highlight_tag)
-    finish_image(st, w, h, 1)
+    let view = walk_view_for(st, cam, w, h, look)
+    paint_finished_look(mut st, view, w, h, 1, true, highlight_tag, look)
 }
 
 /// Parallel fast first-person frame: shading is split across horizontal bands with PoolTasks.
 pub fn Stage.paint_walk_par(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32) -> image.Image needs { std.tasks.Tasks } {
+    st.paint_walk_par_look(cam, w, h, highlight_tag, .Drawing)
+}
+
+pub fn Stage.paint_walk_par_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
     st.extra.clear()
-    let view = walk_view(cam, w, h)
-    render_view_par(mut st, view, true, highlight_tag)
-    finish_image(st, w, h, 1)
+    let view = walk_view_for(st, cam, w, h, look)
+    paint_finished_look_par(mut st, view, w, h, 1, true, highlight_tag, look)
 }
 
 /// Parallel fast first-person frame with extra dynamic geometry.
 pub fn Stage.paint_walk_with_par(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri]) -> image.Image needs { std.tasks.Tasks } {
-    load_extra(mut st, extra)
-    let view = walk_view(cam, w, h)
-    render_view_par(mut st, view, true, highlight_tag)
-    finish_image(st, w, h, 1)
+    st.paint_walk_with_par_look(cam, w, h, highlight_tag, extra, .Drawing)
 }
+
+pub fn Stage.paint_walk_with_par_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri], look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
+    load_extra(mut st, extra)
+    let view = walk_view_for(st, cam, w, h, look)
+    paint_finished_look_par(mut st, view, w, h, 1, true, highlight_tag, look)
+}
+

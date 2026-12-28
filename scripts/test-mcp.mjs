@@ -95,6 +95,8 @@ try {
   for (const discipline of ['house', 'plumbing', 'electricity', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
   assert.ok((await use('view', { discipline: 'gas' })).isError)
   const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.discipline.enum.length === 4)
+  assert.ok(inputSchema.properties.look.enum.includes('drawing') && inputSchema.properties.look.enum.includes('realistic'))
+  r = await use('view', { view: 'exterior', look: 'drawing', width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
   assert.ok((await use('view', { view: 'walk_shot' })).isError)
   writeFileSync(join(dir, 'walk.png'), Buffer.from('iVBORw0KGgo=', 'base64')); assert.equal((await use('view', { view: 'walk_shot' })).content[0].mimeType, 'image/png')
   await use('undo'); r = await use('undo'); assert.equal(r.structuredContent.errors, 0)
