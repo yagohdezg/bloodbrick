@@ -1,9 +1,7 @@
 Bloodbrick
 
-Linux:    run ./bloodbrick
-Windows:  run bloodbrick.exe
-
-Keep all the files of this folder together.
+Linux:    run ./bloodbrick (keep all the files of this folder together)
+Windows:  run bloodbrick.exe (this single file is the whole app)
 
 Your houses are saved in the Bloodbrick folder of your home. If you leave without saving, the changes are kept there in a file ending in "unsaved".
 

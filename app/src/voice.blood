@@ -6,12 +6,27 @@ priv const MODEL: str = "ggml-small-q5_1.bin"
 priv const MODEL_URL: str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
 priv const MODEL_SUM: str = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
 priv const MODEL_SIZE: f64 = 190085487.0
+/// The whisper.cpp Windows build, downloaded and unpacked once next to the model.
+priv const WHISPER_ZIP: str = "whisper-bin-x64.zip"
+priv const WHISPER_URL: str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
+priv const WHISPER_SUM: str = "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"
+priv const WHISPER_SIZE: f64 = 9168428.0
 /// 16 kHz, 16 bits, mono.
 priv const RATE: u64 = 16000
 
-@derive(Copy, Eq) priv enum Stage { Download, Listen, Write }
+@derive(Copy, Eq) priv enum Stage { Download, Whisper, Listen, Write }
 
-pub linear struct Voice { run: Run, stage: Stage, folder: str }
+/// The Windows microphone, recorded in this same program so the release is one executable.
+pub extern service MicFfi {
+    fn start() -> i32 = "bb_mic_start"
+    fn is_running() -> i32 = "bb_mic_is_running"
+    fn stop_len() -> u64 = "bb_mic_stop_len"
+    fn copy_and_clear(@ptr mut dst: [u8], cap: u64) -> u64 = "bb_mic_copy_and_clear"
+    fn abort() = "bb_mic_abort"
+    fn last_error(@ptr mut dst: [u8], cap: u64) -> u64 = "bb_mic_last_error"
+}
+
+pub linear struct Voice { run: Option<Run>, stage: Stage, folder: str }
 
 priv fn tool(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodbrick.Invalid } {
     let file = if std.os.target_os() == 2u8 { "$name.exe" } else { name.clone() }
@@ -20,22 +35,79 @@ priv fn tool(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodbr
 
 priv fn models() -> str needs { std.sys.Env } { std.path.join(std.sys.cache_dir() ?? ".", "bloodbrick") }
 
-pub fn has_model() -> bool needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.exists(std.path.join(models(), MODEL)) ?? false }
+/// The program that understands speech: beside this app first, or in the downloaded folder on Windows.
+priv fn find_whisper(beside: str, folder: str, os: u8) -> Option<str> needs { std.sys.Fs } {
+    if !beside.is_empty() && (std.sys.Fs.exists(beside) ?? false) { return .Some(beside.clone()) }
+    if os == 2u8 {
+        let dir = std.path.join(folder, "whisper")
+        let direct = std.path.join(dir, "whisper-cli.exe")
+        if std.sys.Fs.exists(direct) ?? false { return .Some(direct) }
+        let release = std.path.join(std.path.join(dir, "Release"), "whisper-cli.exe")
+        if std.sys.Fs.exists(release) ?? false { return .Some(release) }
+    }
+    .None
+}
 
-/// Fetches the model. The only time the voice uses the internet.
+pub fn whisper_exe() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let beside = try { tool("whisper-cli")? } catch { _ => "" }
+    find_whisper(beside, models(), std.os.target_os())
+}
+
+pub fn has_model() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !(std.sys.Fs.exists(std.path.join(models(), MODEL)) ?? false) { return false }
+    if std.os.target_os() == 2u8 { return whisper_exe() is .Some(_) }
+    true
+}
+
+/// Fetches the speech engine on Windows, or the voice model. The only time the voice uses the internet.
 pub fn Voice.download() -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
     let folder = models()
     std.sys.Fs.make_dir_all(folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $folder" } }
+    let want_engine = std.os.target_os() == 2u8 && whisper_exe() is .None
+    let stage: Stage = if want_engine { .Whisper } else { .Download }
+    let part = if want_engine { "$WHISPER_ZIP.part" } else { "$MODEL.part" }
+    let url = if want_engine { WHISPER_URL } else { MODEL_URL }
+    let missing = if want_engine { "The speech engine could not be downloaded: curl was not found." } else { "The voice model could not be downloaded: curl was not found." }
     let cmd = std.sys.command("curl")
-    let args: [str; 8] = ["-fsSL", "--retry", "3", "-C", "-", "-o", "$MODEL.part", MODEL_URL]
+    let args: [str; 8] = ["-fsSL", "--retry", "3", "-C", "-", "-o", part, url]
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.cwd = folder.clone()
-    Voice { run: Run.start(cmd, "", "The voice model could not be downloaded: curl was not found.")?, stage: .Download, folder }
+    Voice { run: .Some(Run.start(cmd, "", missing)?), stage, folder }
 }
 
-pub fn Voice.listen() -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+priv fn mic_error() -> str needs { MicFfi } {
+    let cap: u64 = 1024
+    let b = std.bytes.Bytes.zeroed(cap)
+    let n = {
+        let dst = std.bytes.Bytes.slice_mut(mut b, 0u64, cap)
+        provide { MicFfi } { MicFfi.last_error(mut dst, cap) }
+    }
+    std.bytes.Bytes.truncate(mut b, n)
+    b.to_str() ?? ""
+}
+
+priv fn mic_take() -> Vec<u8> needs { MicFfi } {
+    let total = provide { MicFfi } { MicFfi.stop_len() }
+    if total == 0 { return Vec.filled<u8>(0, 0u8) }
+    let b = std.bytes.Bytes.zeroed(total)
+    let n = {
+        let dst = std.bytes.Bytes.slice_mut(mut b, 0u64, total)
+        provide { MicFfi } { MicFfi.copy_and_clear(mut dst, total) }
+    }
+    std.bytes.Bytes.truncate(mut b, n)
+    b.into_vec()
+}
+
+pub fn Voice.listen() -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process, MicFfi } fails { bloodbrick.Invalid } {
+    if std.os.target_os() == 2u8 {
+        let started = provide { MicFfi } { MicFfi.start() }
+        if started != 0 {
+            let msg = mic_error()
+            fail bloodbrick.Invalid { message: if msg.is_empty() { "No microphone is available. Check that it is connected and that Windows lets desktop apps use it." } else { msg } }
+        }
+        return Voice { run: .None, stage: .Listen, folder: models() }
+    }
     let none = "No program to record sound was found. Install pipewire, pulseaudio-utils or alsa-utils."
-    if std.os.target_os() == 2u8 { return Voice { run: Run.start(std.sys.command(tool("mic")?), "", "The recorder is missing next to the app.")?, stage: .Listen, folder: models() } }
     // Each Linux sound system has its own recorder. All of them write raw sound to standard output.
     let ways: [str; 3] = ["pw-record --rate 16000 --channels 1 --format s16 -", "parecord --raw --rate=16000 --channels=1 --format=s16le", "arecord -q -t raw -f S16_LE -r 16000 -c 1"]
     for w in ways {
@@ -43,7 +115,7 @@ pub fn Voice.listen() -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process 
         let cmd = std.sys.command(words[0])
         for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
         let r: Option<Run> = try Run.start(cmd, "", none)
-        if move r is .Some(run) { return Voice { run, stage: .Listen, folder: models() } }
+        if move r is .Some(run) { return Voice { run: .Some(run), stage: .Listen, folder: models() } }
     }
     fail bloodbrick.Invalid { message: none }
 }
@@ -68,38 +140,97 @@ pub fn wav(sound: [u8]) -> Vec<u8> {
 }
 
 /// Stops listening and starts writing down what was heard. `names` are words of this house that help to hear it right.
-pub fn Voice.write_down(move v: Voice, names: str) -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+pub fn Voice.write_down(move v: Voice, names: str) -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process, MicFfi } fails { bloodbrick.Invalid } {
     let Voice { run, folder, .. } = move v
-    run.drain()
-    let sound = wav(run.out.view_of())
-    run.stop()
+    let sound = match move run {
+        .Some(r) => {
+            r.drain()
+            let s = wav(r.out.view_of())
+            r.stop()
+            s
+        }
+        .None => {
+            let raw = mic_take()
+            wav(raw)
+        }
+    }
     if sound.len() < 44 + RATE { fail bloodbrick.Invalid { message: "Nothing was heard. Check the microphone and speak for a moment longer." } }
     Voice.transcribe(sound, folder, names)?
 }
 
 pub fn Voice.transcribe(sound: Vec<u8>, folder: str, names: str) -> Voice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
     std.sys.Fs.write(std.path.join(folder, "said.wav"), sound) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
-    let cmd = std.sys.command(tool("whisper-cli")?)
+    let exe = match whisper_exe() {
+        .Some(e) => e
+        .None => fail bloodbrick.Invalid { message: "Speech engine not found. Press Speak to download it." }
+    }
+    let cmd = std.sys.command(exe)
     cmd.cwd = folder.clone()
     let args: [str; 12] = ["-m", MODEL, "-f", "said.wav", "-l", "auto", "-nt", "-np", "-t", "6", "--prompt", names.clone()]
     for a in args { std.sys.arg(mut cmd, a) }
-    Voice { run: Run.start(cmd, "", "The program that understands speech is missing next to the app.")?, stage: .Write, folder: folder.clone() }
+    Voice { run: .Some(Run.start(cmd, "", "The program that understands speech could not be started.")?), stage: .Write, folder: folder.clone() }
 }
 
-pub fn Voice.done(mut v: Voice) -> bool { v.run.done() }
+pub fn Voice.done(mut v: Voice) -> bool needs { std.sys.Process } {
+    let held = std.mem.replace(mut v.run, .None)
+    match move held {
+        .Some(r) => {
+            let done = r.done()
+            let old = std.mem.replace(mut v.run, .Some(r))
+            match move old {
+                .Some(other) => other.stop(),
+                .None => ()
+            }
+            done
+        }
+        .None => false,
+    }
+}
 
-/// How much of the model has been downloaded, from 0 to 100.
+/// How much of the speech engine or model has been downloaded, from 0 to 100.
 pub fn Voice.progress(v: Voice) -> Option<u64> needs { std.sys.Fs } {
-    if v.stage != .Download { return .None }
-    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(v.folder, "$MODEL.part"))
-    if s is .Some(x) { .Some((x.len.to_f64() / MODEL_SIZE * 100.0).min(100.0).to_u64()) } else { .Some(0) }
+    let info: Option<(str, f64)> = match v.stage {
+        .Whisper => .Some(("$WHISPER_ZIP.part", WHISPER_SIZE)),
+        .Download => .Some(("$MODEL.part", MODEL_SIZE)),
+        _ => .None,
+    }
+    let .Some((name, size)) = info else { return .None }
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(v.folder, name))
+    if s is .Some(x) { .Some((x.len.to_f64() / size * 100.0).min(100.0).to_u64()) } else { .Some(0) }
 }
 
-/// The text heard, or `.None` after downloading the model.
-pub fn Voice.finish(move v: Voice) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { bloodbrick.Invalid } {
+/// The text heard, or `.None` after downloading the speech engine or model.
+pub fn Voice.finish(move v: Voice) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
     let Voice { run, stage, folder } = move v
-    let (ok, said) = run.finish()
+    let (ok, said) = match move run {
+        .Some(r) => r.finish(),
+        .None => (false, ""),
+    }
     match stage {
+        .Whisper => {
+            let part = std.path.join(folder, "$WHISPER_ZIP.part")
+            if !ok { fail bloodbrick.Invalid { message: "The speech engine could not be downloaded. $said" } }
+            let bytes = std.sys.Fs.read(part) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $part" } }
+            if hex(std.crypto.sha256(bytes)) != WHISPER_SUM {
+                let _ = try std.sys.Fs.remove(part)
+                fail bloodbrick.Invalid { message: "The speech engine arrived damaged. Try again." }
+            }
+            let zip = std.path.join(folder, WHISPER_ZIP)
+            std.sys.Fs.rename(part, zip.clone()) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+            let dir = std.path.join(folder, "whisper")
+            std.sys.Fs.make_dir_all(dir) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $dir" } }
+            let cmd = std.sys.command("tar")
+            let args: [str; 4] = ["-xf", WHISPER_ZIP, "-C", "whisper"]
+            for a in args { std.sys.arg(mut cmd, a) }
+            cmd.cwd = folder.clone()
+            std.sys.Process.run(cmd) catch { _ => {
+                let _ = try std.sys.Fs.remove(zip)
+                fail bloodbrick.Invalid { message: "The speech engine could not be unpacked." }
+            } }
+            let _ = try std.sys.Fs.remove(zip)
+            if whisper_exe() is .None { fail bloodbrick.Invalid { message: "The speech engine was not found after unpacking." } }
+            .None
+        }
         .Download => {
             let part = std.path.join(folder, "$MODEL.part")
             if !ok { fail bloodbrick.Invalid { message: "The voice model could not be downloaded. $said" } }
@@ -120,9 +251,12 @@ pub fn Voice.finish(move v: Voice) -> Option<str> needs { std.sys.Fs, std.sys.Pr
     }
 }
 
-pub fn Voice.stop(move v: Voice) needs { std.sys.Process } {
+pub fn Voice.stop(move v: Voice) needs { std.sys.Process, MicFfi } {
     let Voice { run, .. } = move v
-    run.stop()
+    match move run {
+        .Some(r) => r.stop(),
+        .None => provide { MicFfi } { MicFfi.abort() },
+    }
 }
 
 priv fn hex(b: [u8; 32]) -> str {
