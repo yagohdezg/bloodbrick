@@ -172,8 +172,11 @@ pub fn floor_over(c: Compiled, x: f64, y: f64) -> Option<u64> {
 
 priv fn total(l: Load) -> f64 { total_at(l, 1.0) }
 
-/// Service load of one ground load, with use and snow multiplied by `live`.
-priv fn total_at(l: Load, live: f64) -> f64 { l.v[0] + l.v[1] + live * (l.v[2] + l.v[3]) }
+/// Service load of one ground load, with use and snow multiplied by `live`. Added in this order, so that 1 changes no decimal.
+priv fn total_at(l: Load, live: f64) -> f64 { l.v[0] + l.v[1] + l.v[2] * live + l.v[3] * live }
+
+/// A load away from every wall, up to this one, needs no pad: the floor spreads it. kN.
+priv const SMALL: f64 = 0.5
 
 /// Top of a footing: under the floor and its slab.
 priv fn top_at(c: Compiled, x: f64, y: f64, u: Under) -> f64 { match floor_over(c, x, y) { .Some(k) => c.levels[k].n.z - 0.45, .None => u.finished - 0.1 } }
@@ -209,10 +212,12 @@ priv fn wall_lines(c: Compiled, s: Structure) -> Vec<(Line, u64)> {
 priv struct GroupedLoads {
     /// A pad under each column.
     pads: Vec<Foundation>,
-    /// Loads away from every wall. `plan_footings` gives those over 0.5 kN a pad of their own.
+    /// Loads away from every wall. Those over `SMALL` need a pad of their own.
     loose: Vec<Load>,
     /// The strips along each wall line, a meter at a time.
     strips: Vec<Foundation>,
+    /// Sum of the loads on wall lines, before each meter shares its own with the ones beside it.
+    on_walls: f64,
 }
 
 /// Groups the loads of `t` into pads and strips, with use and snow multiplied by `live`.
@@ -224,6 +229,7 @@ priv fn grouped(c: Compiled, s: Structure, t: Paths, live: f64) -> GroupedLoads 
     let mine: Vec<Vec<(f64, f64)>> = []
     for _ in lines { mine.push([]) }
     let loose: Vec<Load> = []
+    let on_walls: f64 = 0.0
     for l in t.ground {
         if l.column { continue }
         let low = floor_over(c, l.x, l.y)
@@ -236,7 +242,10 @@ priv fn grouped(c: Compiled, s: Structure, t: Paths, live: f64) -> GroupedLoads 
             near = q.off(l.x, l.y)
             best = .Some(i)
         }
-        if best is .Some(i) { mine[i].push((lines[i].0.along(l.x, l.y), total_at(l, live))) } else { loose.push(l) }
+        if best is .Some(i) {
+            mine[i].push((lines[i].0.along(l.x, l.y), total_at(l, live)))
+            on_walls += total_at(l, live)
+        } else { loose.push(l) }
     }
     let v: Vec<Foundation> = []
     for i in 0..lines.len() {
@@ -265,7 +274,7 @@ priv fn grouped(c: Compiled, s: Structure, t: Paths, live: f64) -> GroupedLoads 
             v.push(f)
         }
     }
-    GroupedLoads { pads, loose, strips: v }
+    GroupedLoads { pads, loose, strips: v, on_walls }
 }
 
 /// How far apart two footings must be for each meter one is deeper than the other. DB SE-C 4.5.1.3.3.
@@ -286,7 +295,7 @@ pub fn plan_footings(c: Compiled, s: Structure, t: Paths, g: Subsoil) -> Footing
     let v: Vec<Foundation> = []
     let grouped = grouped(c, s, t, 1.0)
     for f in grouped.pads { v.push(f.clone()) }
-    for l in grouped.loose { if total(l) > 0.5 { v.push(blank("pad", l.x, l.y, total(l))) } }
+    for l in grouped.loose { if total(l) > SMALL { v.push(blank("pad", l.x, l.y, total(l))) } }
     for f in grouped.strips { v.push(f.clone()) }
     let us: Vec<Under> = []
     for f in v { us.push(under(c, g, f.x, f.y)) }
@@ -397,19 +406,26 @@ pub struct FootingStress {
     pub slant: f64,
     /// Load of the stressed paths that reaches the ground, kN.
     pub total: f64,
-    /// Load that the footings carry, kN.
+    /// Load that has a footing under it, kN.
     pub carried: f64,
     /// Loads that reach the ground with no footing under them.
     pub missing: Vec<str>,
     pub ok: bool,
 }
 
+/// The pad under a point: if several reach it, the one centered closest.
 priv fn pad_under(v: [Foundation], x: f64, y: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near = UNBOUNDED
     for i in 0..v.len() {
-        if v[i].kind == "strip" { continue }
-        if v[i].rect().grow(0.01).touches(x, y) { return .Some(i) }
+        if v[i].kind == "strip" || !v[i].rect().grow(0.01).touches(x, y) { continue }
+        let far = (v[i].x - x) * (v[i].x - x) + (v[i].y - y) * (v[i].y - y)
+        if far < near {
+            near = far
+            best = .Some(i)
+        }
     }
-    .None
+    best
 }
 
 priv fn strip_under(v: [Foundation], strip: u64, x: f64, y: f64) -> Option<u64> {
@@ -432,23 +448,35 @@ pub fn check_footings(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, 
     let loads: Vec<f64> = Vec.filled(v.len(), 0.0)
     let missing: Vec<str> = []
     let raw = grouped(c, s, t, live)
+    let carried: f64 = 0.0
     for p in raw.pads {
         match pad_under(v, p.x, p.y) {
-            .Some(i) => loads[i] += p.load,
+            .Some(i) => {
+                loads[i] += p.load
+                carried += p.load
+            }
             .None => missing.push("${dec(p.load)} kN at ${dec(p.x)}, ${dec(p.y)} has no footing under it"),
         }
     }
     for l in raw.loose {
         let w = total_at(l, live)
         match pad_under(v, l.x, l.y) {
-            .Some(i) => loads[i] += w,
-            .None => missing.push("${dec(w)} kN at ${dec(l.x)}, ${dec(l.y)} has no footing under it"),
+            .Some(i) => {
+                loads[i] += w
+                carried += w
+            }
+            // The normal design gives it no pad either.
+            .None => if w <= SMALL { carried += w } else { missing.push("${dec(w)} kN at ${dec(l.x)}, ${dec(l.y)} has no footing under it") },
         }
     }
+    carried += raw.on_walls
     for q in raw.strips {
         match strip_under(v, q.strip, q.x, q.y) {
             .Some(i) => loads[i] += q.load,
-            .None => missing.push("${dec(q.load)} kN at ${dec(q.x)}, ${dec(q.y)} has no footing under it"),
+            .None => {
+                carried -= q.load
+                missing.push("${dec(q.load)} kN at ${dec(q.x)}, ${dec(q.y)} has no footing under it")
+            }
         }
     }
     let n = v.len()
@@ -490,17 +518,15 @@ pub fn check_footings(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, 
             slant = slant.max(a)
         }
     }
-    let carried: f64 = 0.0
     let ok0 = slant <= MAX_SLANT * 1.0001
     for i in 0..n {
         v[i].ok = v[i].pressure <= v[i].allowed * 1.0001 && v[i].settles <= MAX_SINK + 0.001
         if !v[i].ok { ok0 = false }
-        carried += v[i].load
     }
     let total: f64 = 0.0
     for l in t.ground { total += total_at(l, live) }
-    // Strips share each meter's load with its neighbors, so the sum can differ a little from the trace.
-    let off = (total - carried).abs() > total.abs() * 0.01 + 0.001
+    // Every load was counted once, wherever it went.
+    let off = (total - carried).abs() > total.abs() * 0.000001 + 0.001
     if off && missing.len() == 0 { missing.push("The footings carry ${dec(carried)} kN of the ${dec(total)} kN that reaches the ground.") }
     let ok = ok0 && missing.len() == 0 && !off
     FootingStress { items: v, slant, total, carried, missing, ok }
