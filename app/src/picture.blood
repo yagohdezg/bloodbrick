@@ -34,16 +34,18 @@ pub struct Picture {
     /// Drawn quickly while the view moves: it still has to be drawn well.
     pub rough: bool = false
     stage: Option<bloodbrick.Stage> = .None
-    staged: Option<(u64, Mode, u64, u64, bloodbrick.Discipline)> = .None
+    staged: Option<SceneKey> = .None
     /// Walk mode caches, rebuilt only when the house changes (`s.rev`), never while walking.
     walk_key: Option<u64> = .None
-    walk_mesh: Option<bloodbrick.TaggedMesh> = .None
+    pub walk_mesh: Option<bloodbrick.TaggedMesh> = .None
     walk_pick: Option<bloodbrick.PickIndex> = .None
+    /// The house without the doors that move.
+    pub walk_still: Vec<bloodbrick.Tri> = []
     walk_stage: Option<bloodbrick.Stage> = .None
     walk_shot: Option<WalkShot> = .None
     /// Dynamic door leaves, rebuilt only when a door open ratio changes.
-    door_key: Option<(u64, u64)> = .None
-    door_tris: Vec<bloodbrick.Tri> = []
+    pub door_key: Option<(u64, u64)> = .None
+    pub door_tris: Vec<bloodbrick.Tri> = []
 }
 
 /// True for a door leaf that the dynamic door pass draws at its current open ratio.
@@ -58,7 +60,7 @@ priv fn dynamic_door(c: bloodbrick.Compiled, t: bloodbrick.SurfaceTag) -> bool {
 }
 
 priv fn ensure_walk(mut p: Picture, c: bloodbrick.Compiled, rev: u64) {
-    if p.walk_key is .Some(rev) && p.walk_stage is .Some(_) && p.walk_pick is .Some(_) { return }
+    if p.walk_key is .Some(rev) && p.walk_mesh is .Some(_) && p.walk_pick is .Some(_) { return }
     let m = bloodbrick.tagged_mesh(c, bloodbrick.Scene {})
     let pick = bloodbrick.PickIndex.new(m)
     let tris: Vec<bloodbrick.Tri> = []
@@ -66,11 +68,10 @@ priv fn ensure_walk(mut p: Picture, c: bloodbrick.Compiled, rev: u64) {
         if t.tag.to_u64() < m.tags.len() && dynamic_door(c, m.tags[t.tag]) { continue }
         tris.push(t)
     }
-    let sm = bloodbrick.TaggedMesh { tris, palette: m.palette.clone(), tags: m.tags.clone() }
-    let stage = bloodbrick.Stage.from_tagged(sm)
     p.walk_mesh = .Some(m)
     p.walk_pick = .Some(pick)
-    p.walk_stage = .Some(stage)
+    p.walk_still = tris
+    p.walk_stage = .None
     p.walk_key = .Some(rev)
     p.door_key = .None
     p.door_tris.clear()
@@ -147,6 +148,14 @@ priv fn rebuild_doors(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick
     p.door_key = .Some((rev, doors_hash))
 }
 
+/// The house ready to be drawn by the processor. Built the first time it is needed: the graphics card does without it.
+priv fn take_walk_stage(mut p: Picture) -> Option<bloodbrick.Stage> {
+    if p.walk_stage is .None && p.walk_mesh is .Some(m) {
+        p.walk_stage = .Some(bloodbrick.Stage.from_tagged(bloodbrick.TaggedMesh { tris: p.walk_still.clone(), palette: m.palette.clone(), tags: m.tags.clone() }))
+    }
+    std.mem.replace(mut p.walk_stage, .None)
+}
+
 /// Computes what the center dot points at in Walk mode, and stores it in `s.walk_hovered`.
 pub fn pick_walk(mut p: Picture, mut s: State) -> Option<bloodbrick.PickHit> {
     ensure_walk(mut p, s.ws.c, s.rev)
@@ -158,7 +167,7 @@ pub fn pick_walk(mut p: Picture, mut s: State) -> Option<bloodbrick.PickHit> {
     hit
 }
 
-priv fn walk_frame_prepare(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64) -> (bloodbrick.WalkCamera, Option<bloodbrick.PickHit>, u32) {
+pub fn walk_frame_prepare(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64) -> (bloodbrick.WalkCamera, Option<bloodbrick.PickHit>, u32) {
     ensure_walk(mut p, c, rev)
     let cam = walker_camera(walker)
     let dhash = walk_doors_hash(walker)
@@ -176,7 +185,7 @@ priv fn walk_frame_prepare(mut p: Picture, c: bloodbrick.Compiled, walker: blood
 
 priv fn paint_walk_frame(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64, w: u64, h: u64) -> Option<(image.Image, Option<bloodbrick.PickHit>)> {
     let (cam, hit, hi) = walk_frame_prepare(mut p, c, walker, rev)
-    let .Some(stage) = std.mem.replace(mut p.walk_stage, .None) else { return .None }
+    let .Some(stage) = take_walk_stage(mut p) else { return .None }
     let img = stage.paint_walk_with(cam, w, h, hi, p.door_tris)
     p.walk_stage = .Some(stage)
     .Some((img, hit))
@@ -184,7 +193,7 @@ priv fn paint_walk_frame(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbr
 
 priv fn paint_walk_frame_par(mut p: Picture, c: bloodbrick.Compiled, walker: bloodbrick.Walker, rev: u64, w: u64, h: u64) -> Option<(image.Image, Option<bloodbrick.PickHit>)> needs { std.tasks.Tasks } {
     let (cam, hit, hi) = walk_frame_prepare(mut p, c, walker, rev)
-    let .Some(stage) = std.mem.replace(mut p.walk_stage, .None) else { return .None }
+    let .Some(stage) = take_walk_stage(mut p) else { return .None }
     let img = stage.paint_walk_with_par(cam, w, h, hi, p.door_tris)
     p.walk_stage = .Some(stage)
     .Some((img, hit))
@@ -221,6 +230,27 @@ priv fn cap_dims(w: u64, h: u64, maxw: u64, maxh: u64) -> (u64, u64) {
     if k >= 1.0 { (std.num.max(w, 64u64), std.num.max(h, 64u64)) } else {
         ((w.to_f64() * k).round().max(64.0).to_u64(), (h.to_f64() * k).round().max(64.0).to_u64())
     }
+}
+
+/// What the mesh of a 3D view depends on.
+@derive(Copy, Eq)
+pub struct SceneKey { pub rev: u64, pub mode: Mode, pub level: u64 = 0, pub tests: u64 = 0, pub discipline: bloodbrick.Discipline = .House }
+
+pub fn scene_key(s: State) -> SceneKey {
+    SceneKey { rev: s.rev, mode: s.mode, level: if s.mode == .Cutaway { s.level } else { 0 }, tests: s.tests, discipline: s.discipline }
+}
+
+/// The mesh of a 3D view from outside: the house, a level cut open or the structure.
+pub fn scene_mesh(s: State) -> bloodbrick.TaggedMesh {
+    if s.mode == .Frame && s.ws.report.frame is .Some(f) {
+        return bloodbrick.TaggedMesh { tris: bloodbrick.frame_mesh(s.ws.c, f, s.members(), s.without), palette: bloodbrick.Palette.default(), tags: [] }
+    }
+    bloodbrick.tagged_mesh(s.ws.c, if s.mode == .Cutaway { bloodbrick.Scene { level: .Some(s.level), terrain: false, discipline: s.discipline } } else { bloodbrick.Scene { discipline: s.discipline } })
+}
+
+pub fn scene_camera(s: State, aspect: f64) -> bloodbrick.Camera {
+    let cut = s.mode == .Cutaway
+    bloodbrick.orbit_camera(s.ws.c, if cut { .Some(s.level) } else { .None }, s.rotation, if cut { s.elevation.max(20.0) } else { s.elevation }, aspect).closer(s.zoom)
 }
 
 /// Draws it again if needed, and says whether it did. `scale` is pixels per point.
@@ -271,19 +301,13 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
         .Ground => ground_picture(s, w, h),
         .Frame if s.flat => bloodbrick.frame_plan(s.ws.c, s.level, [], s.members(), w),
         _ => {
-            let cut = s.mode == .Cutaway
-            let key = (s.rev, s.mode, if cut { s.level } else { 0 }, s.tests, s.discipline)
-            let ready = p.staged is .Some(x) && x.0 == key.0 && x.1 == key.1 && x.2 == key.2 && x.3 == key.3 && x.4 == key.4
+            let key = scene_key(s)
+            let ready = p.staged is .Some(x) && x == key
             if !ready {
-                let e = if cut { bloodbrick.Scene { level: .Some(s.level), terrain: false, discipline: s.discipline } } else { bloodbrick.Scene { discipline: s.discipline } }
-                p.stage = .Some(match s.ws.report.frame {
-                    .Some(f) if s.mode == .Frame => bloodbrick.Stage.new(bloodbrick.frame_mesh(s.ws.c, f, s.members(), s.without)),
-                    _ => bloodbrick.Stage.from_tagged(bloodbrick.tagged_mesh(s.ws.c, e)),
-                })
+                p.stage = .Some(bloodbrick.Stage.from_tagged(scene_mesh(s)))
                 p.staged = .Some(key)
             }
-            let aspect = w.to_f64() / h.to_f64()
-            let cam = bloodbrick.orbit_camera(s.ws.c, if cut { .Some(s.level) } else { .None }, s.rotation, if cut { s.elevation.max(20.0) } else { s.elevation }, aspect).closer(s.zoom)
+            let cam = scene_camera(s, w.to_f64() / h.to_f64())
             let .Some(g) = std.mem.replace(mut p.stage, .None) else { return false }
             let r = g.paint_par(cam, w, h, ss)
             p.stage = .Some(g)
@@ -341,19 +365,13 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
         .Ground => ground_picture(s, w, h),
         .Frame if s.flat => bloodbrick.frame_plan(s.ws.c, s.level, [], s.members(), w),
         _ => {
-            let cut = s.mode == .Cutaway
-            let key = (s.rev, s.mode, if cut { s.level } else { 0 }, s.tests, s.discipline)
-            let ready = p.staged is .Some(x) && x.0 == key.0 && x.1 == key.1 && x.2 == key.2 && x.3 == key.3 && x.4 == key.4
+            let key = scene_key(s)
+            let ready = p.staged is .Some(x) && x == key
             if !ready {
-                let e = if cut { bloodbrick.Scene { level: .Some(s.level), terrain: false, discipline: s.discipline } } else { bloodbrick.Scene { discipline: s.discipline } }
-                p.stage = .Some(match s.ws.report.frame {
-                    .Some(f) if s.mode == .Frame => bloodbrick.Stage.new(bloodbrick.frame_mesh(s.ws.c, f, s.members(), s.without)),
-                    _ => bloodbrick.Stage.from_tagged(bloodbrick.tagged_mesh(s.ws.c, e)),
-                })
+                p.stage = .Some(bloodbrick.Stage.from_tagged(scene_mesh(s)))
                 p.staged = .Some(key)
             }
-            let aspect = w.to_f64() / h.to_f64()
-            let cam = bloodbrick.orbit_camera(s.ws.c, if cut { .Some(s.level) } else { .None }, s.rotation, if cut { s.elevation.max(20.0) } else { s.elevation }, aspect).closer(s.zoom)
+            let cam = scene_camera(s, w.to_f64() / h.to_f64())
             let .Some(g) = std.mem.replace(mut p.stage, .None) else { return false }
             let r = g.paint(cam, w, h, ss)
             p.stage = .Some(g)
