@@ -1,0 +1,46 @@
+/// Tests of the physical sky: deterministic bake, clear-sky hue, night fallback and the view option.
+namespace bloodbrick
+
+test "sky: physical bake is deterministic and bluer overhead than at the horizon" {
+    let loc = Location { lat: 40.4168, lon: -3.7038, elevation_m: 0.0, north_deg: 0.0, tz_offset: 1.0 }
+    let sun = sun_position(loc, 172, 13.0).dir
+    let a = bake_physical_sky(sun, 32u32, 0.5, 0.0, 2.5)
+    let b = bake_physical_sky(sun, 32u32, 0.5, 0.0, 2.5)
+    assert a.n == 32u32 && a.r.len() == 6u64 * 32 * 32
+    for i in 0..a.r.len() { assert a.r[i] == b.r[i] && a.g[i] == b.g[i] && a.b[i] == b.b[i] }
+    let z = sky_at(a, v3(0.0, 0.0, 1.0))
+    let h = sky_at(a, v3(0.0, 1.0, 0.05))
+    assert z.x > 0.0 && z.z > z.x
+    assert h.x > 0.0 && h.y > 0.0 && h.z > 0.0
+    // The zenith is markedly bluer than the pale horizon.
+    assert z.z / (z.x + 0.0001) > (h.z / (h.x + 0.0001)) * 1.5
+    // At night the model is empty, so the gradient stays.
+    let night = bake_physical_sky(v3(0.0, 0.0, -1.0), 16u32, 0.5, 0.0, 2.5)
+    assert night.n == 0u32 || sky_at(night, v3(0.0, 0.0, 1.0)).x == 0.0
+}
+
+test "sky: physical sky differs from the gradient in the live and photo views" {
+    let t = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let g = view(t, std.json.decode<ViewArgs>(r#"{"view":"exterior","rotation":-35,"elevation":3,"width":400,"day":172,"hour":13}"#)?)?
+    let p = view(t, std.json.decode<ViewArgs>(r#"{"view":"exterior","rotation":-35,"elevation":3,"width":400,"day":172,"hour":13,"sky":"physical"}"#)?)?
+    let different = false
+    for i in 0..g.pixels.len() {
+        if i % 4u64 == 3u64 { continue }
+        if g.pixels[i] != p.pixels[i] { different = true; break }
+    }
+    assert different
+    // The top row of the physical sky is a clearer blue, with more blue than red.
+    let q = (20u64 * 400u64 + 200u64) * 4u64
+    assert p.pixels[q + 2].to_i64() - p.pixels[q].to_i64() > g.pixels[q + 2].to_i64() - g.pixels[q].to_i64()
+    let bad = parse_sky("nope")
+    assert bad is .None
+    assert parse_sky("") is .Some(.Gradient) && parse_sky("physical") is .Some(.Physical)
+    let ph = PhotoEnv.from_house_sky(t.c, 172, 13.0, .Physical)
+    assert ph.sky_map is .Some(_)
+    let pv = view(t, std.json.decode<ViewArgs>(r#"{"view":"exterior","rotation":-35,"elevation":4,"width":400,"day":172,"hour":13,"quality":"photo","photo_quality":"draft","seconds":0.1,"sky":"physical"}"#)?)?
+    let pvg = view(t, std.json.decode<ViewArgs>(r#"{"view":"exterior","rotation":-35,"elevation":4,"width":400,"day":172,"hour":13,"quality":"photo","photo_quality":"draft","seconds":1}"#)?)?
+    assert pv.w == pvg.w && pv.h == pvg.h
+    let pdiff = false
+    for i in 0..pv.pixels.len() { if pv.pixels[i] != pvg.pixels[i] { pdiff = true; break } }
+    assert pdiff
+}

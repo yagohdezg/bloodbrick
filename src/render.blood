@@ -14,6 +14,12 @@ pub struct Camera {
 @derive(Copy, Eq)
 pub enum RenderLook { Realistic, Drawing }
 
+/// Extra choices of the realistic look. The defaults are the earlier look.
+@derive(Copy, Eq)
+pub struct RenderStyle { pub sky: SkyLook = .Gradient }
+
+pub fn default_style() -> RenderStyle { RenderStyle {} }
+
 /// Name of a look for settings and command lines.
 pub fn look_id(l: RenderLook) -> str {
     match l { .Realistic => "realistic".clone(), .Drawing => "drawing".clone() }
@@ -130,7 +136,6 @@ priv const LIVE_SKY_HOR_HAZE: V3 = V3 { x: 219.0, y: 231.0, z: 236.0 };
 priv const LIVE_SKY_GND_NIGHT: V3 = V3 { x: 35.0, y: 37.0, z: 44.0 };
 priv const LIVE_SKY_GND_DAY: V3 = V3 { x: 152.0, y: 145.0, z: 122.0 };
 
-@derive(Copy)
 priv struct LiveEnv {
     sun_dir: V3,
     /// Linear sun color times its intensity; zero below the horizon.
@@ -147,6 +152,8 @@ priv struct LiveEnv {
     still: bool,
     /// Light that the land around the plot sends up, before its patches.
     land: V3,
+    sky_look: SkyLook,
+    sky_map: SkyMap,
 }
 
 @inline(always)
@@ -188,34 +195,54 @@ priv fn ao_decay(t: f64) -> f64 {
 }
 
 @inline(always)
+priv fn live_luma(c: V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+
+@inline(always)
 priv fn live_sky_xyz(env: LiveEnv, dx: f64, dy: f64, dz: f64, for_env: bool) -> V3 {
-    let h = dz.max(0.0)
-    let t = h.sqrt()
-    let k = if t > 1.0 { 1.0 } else { t }
-    let r = env.sky_hor.x + (env.sky_top.x - env.sky_hor.x) * k
-    let g = env.sky_hor.y + (env.sky_top.y - env.sky_hor.y) * k
-    let b = env.sky_hor.z + (env.sky_top.z - env.sky_hor.z) * k
-    if dz < 0.0 && for_env {
-        let u = (-dz * 3.0).clamp(0.0, 1.0)
-        r = env.sky_hor.x + (env.sky_gnd.x - env.sky_hor.x) * u
-        g = env.sky_hor.y + (env.sky_gnd.y - env.sky_hor.y) * u
-        b = env.sky_hor.z + (env.sky_gnd.z - env.sky_hor.z) * u
+    let physical = env.sky_look == .Physical && env.sky_map.n > 0u32
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    if physical {
+        let c = sky_at(env.sky_map, v3(dx, dy, dz))
+        r = c.x
+        g = c.y
+        b = c.z
+    } else {
+        let h = dz.max(0.0)
+        let t = h.sqrt()
+        let k = if t > 1.0 { 1.0 } else { t }
+        r = env.sky_hor.x + (env.sky_top.x - env.sky_hor.x) * k
+        g = env.sky_hor.y + (env.sky_top.y - env.sky_hor.y) * k
+        b = env.sky_hor.z + (env.sky_top.z - env.sky_hor.z) * k
+        if dz < 0.0 && for_env {
+            let u = (-dz * 3.0).clamp(0.0, 1.0)
+            r = env.sky_hor.x + (env.sky_gnd.x - env.sky_hor.x) * u
+            g = env.sky_hor.y + (env.sky_gnd.y - env.sky_hor.y) * u
+            b = env.sky_hor.z + (env.sky_gnd.z - env.sky_hor.z) * u
+        }
     }
     if env.glow > 0.5 {
         let s = (dx * env.sun_dir.x + dy * env.sun_dir.y + dz * env.sun_dir.z).max(0.0)
-        let s2 = s * s
-        let s4 = s2 * s2
-        let s8 = s4 * s4
-        let s16 = s8 * s8
-        let s24 = s16 * s8
-        let glow = s24 * 0.22
         let disk = if s >= 0.9998 { 1.0 } else if s > 0.9994 {
             let q = (s - 0.9994) / 0.0004
             q * q * (3.0 - 2.0 * q)
         } else { 0.0 }
-        r += glow + disk
-        g += 0.85 * glow + disk
-        b += 0.6 * glow + disk
+        if physical {
+            r += disk
+            g += disk
+            b += disk
+        } else {
+            let s2 = s * s
+            let s4 = s2 * s2
+            let s8 = s4 * s4
+            let s16 = s8 * s8
+            let s24 = s16 * s8
+            let glow = s24 * 0.22
+            r += glow + disk
+            g += 0.85 * glow + disk
+            b += 0.6 * glow + disk
+        }
     }
     v3(r, g, b)
 }
@@ -226,6 +253,10 @@ priv fn live_sky(env: LiveEnv, d: V3, for_env: bool) -> V3 {
 }
 
 pub fn live_env_for(sun_dir: V3, interior: bool) -> LiveEnv {
+    live_env_for_style(sun_dir, interior, default_style())
+}
+
+pub fn live_env_for_style(sun_dir: V3, interior: bool, style: RenderStyle) -> LiveEnv {
     let d = if sun_dir.dot(sun_dir) < 0.000000001 { SUN.unit() } else { sun_dir.unit() }
     let a = d.z.clamp(-1.0, 1.0).asin() * 180.0 / std.f64.PI
     let day = ((a + 5.0) / 15.0).clamp(0.0, 1.0)
@@ -247,6 +278,20 @@ pub fn live_env_for(sun_dir: V3, interior: bool) -> LiveEnv {
     let out_k = LIVE_HEMI_OUT * (0.16 + 0.84 * day)
     let up = mix3(srgb_to_linear(LIVE_HEMI_SKY_NIGHT), srgb_to_linear(LIVE_HEMI_SKY_DAY), day).times(out_k)
     let flat = up.plus(sun.times(d.z.max(0.0))).times(1.0 / std.f64.PI)
+    let sky_map = SkyMap.empty()
+    if style.sky == .Physical {
+        let target = 0.55 * live_luma(sky_top) + 0.45 * live_luma(sky_hor)
+        sky_map = bake_physical_sky(d, 32u32, target.max(0.001), 0.0, 2.5)
+        if sky_map.n > 0u32 {
+            let h1 = sky_at(sky_map, v3(1.0, 0.0, 0.0))
+            let h2 = sky_at(sky_map, v3(-1.0, 0.0, 0.0))
+            let h3 = sky_at(sky_map, v3(0.0, 1.0, 0.0))
+            let h4 = sky_at(sky_map, v3(0.0, -1.0, 0.0))
+            sky_hor = v3((h1.x + h2.x + h3.x + h4.x) * 0.25, (h1.y + h2.y + h3.y + h4.y) * 0.25, (h1.z + h2.z + h3.z + h4.z) * 0.25)
+            sky_top = sky_at(sky_map, v3(0.0, 0.0, 1.0))
+            sky_gnd = sky_at(sky_map, v3(0.0, 0.0, -1.0))
+        }
+    }
     LiveEnv {
         land: v3(LIVE_LAND.x * flat.x, LIVE_LAND.y * flat.y, LIVE_LAND.z * flat.z),
         sun_dir: d,
@@ -260,6 +305,8 @@ pub fn live_env_for(sun_dir: V3, interior: bool) -> LiveEnv {
         glow: if a > -2.0 { 1.0 } else { 0.0 },
         interior,
         still: true,
+        sky_look: if sky_map.n > 0u32 { .Physical } else { .Gradient },
+        sky_map,
     }
 }
 
@@ -2047,10 +2094,10 @@ priv fn render_view(mut st: Stage, view: View, fast: bool, highlight_tag: u32) {
     apply_highlight(mut st, highlight_tag)
 }
 
-priv fn paint_finished_look(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook) -> image.Image {
+priv fn paint_finished_look(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook, style: RenderStyle) -> image.Image {
     if look == .Realistic {
         ensure_real_stage(mut st)
-        let env = live_env_for(st.sun_dir, view.interior)
+        let env = live_env_for_style(st.sun_dir, view.interior, style)
         env.still = !fast
         raster_view(mut st, view)
         shade_pass_real(mut st, view, env, fast)
@@ -2062,10 +2109,10 @@ priv fn paint_finished_look(mut st: Stage, view: View, w: u64, h: u64, ss: u64, 
     }
 }
 
-priv fn paint_finished_look_par(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
+priv fn paint_finished_look_par(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook, style: RenderStyle) -> image.Image needs { std.tasks.Tasks } {
     if look == .Realistic {
         ensure_real_stage(mut st)
-        let env = live_env_for(st.sun_dir, view.interior)
+        let env = live_env_for_style(st.sun_dir, view.interior, style)
         env.still = !fast
         raster_view(mut st, view)
         shade_pass_real_par(mut st, view, env, fast)
@@ -2127,8 +2174,13 @@ pub fn Stage.paint(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image
 
 /// Renders with the chosen look: realistic daylight, or the flat drawing look.
 pub fn Stage.paint_look(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64, look: RenderLook) -> image.Image {
+    st.paint_style(cam, w, h, ss, look, default_style())
+}
+
+/// Renders with extra choices of the realistic look.
+pub fn Stage.paint_style(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64, look: RenderLook, style: RenderStyle) -> image.Image {
     let view = orbit_view(cam, w, h, ss)
-    paint_finished_look(mut st, view, w, h, ss, false, 0, look)
+    paint_finished_look(mut st, view, w, h, ss, false, 0, look, style)
 }
 
 /// Parallel version of `Stage.paint`: shading is split across CPU cores, output is identical.
@@ -2137,8 +2189,12 @@ pub fn Stage.paint_par(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> i
 }
 
 pub fn Stage.paint_par_look(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64, look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
+    st.paint_par_style(cam, w, h, ss, look, default_style())
+}
+
+pub fn Stage.paint_par_style(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64, look: RenderLook, style: RenderStyle) -> image.Image needs { std.tasks.Tasks } {
     let view = orbit_view(cam, w, h, ss)
-    paint_finished_look_par(mut st, view, w, h, ss, false, 0, look)
+    paint_finished_look_par(mut st, view, w, h, ss, false, 0, look, style)
 }
 
 priv fn walk_view(cam: WalkCamera, w: u64, h: u64) -> View {
@@ -2181,9 +2237,13 @@ pub fn Stage.paint_walk(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highligh
 }
 
 pub fn Stage.paint_walk_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, look: RenderLook) -> image.Image {
+    st.paint_walk_style(cam, w, h, highlight_tag, look, default_style())
+}
+
+pub fn Stage.paint_walk_style(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, look: RenderLook, style: RenderStyle) -> image.Image {
     st.extra.clear()
     let view = walk_view_for(st, cam, w, h, look)
-    paint_finished_look(mut st, view, w, h, 1, true, highlight_tag, look)
+    paint_finished_look(mut st, view, w, h, 1, true, highlight_tag, look, style)
 }
 
 /// Fast first-person frame with extra dynamic geometry (such as moving doors) without rebuilding the stage.
@@ -2192,9 +2252,13 @@ pub fn Stage.paint_walk_with(mut st: Stage, cam: WalkCamera, w: u64, h: u64, hig
 }
 
 pub fn Stage.paint_walk_with_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri], look: RenderLook) -> image.Image {
+    st.paint_walk_with_style(cam, w, h, highlight_tag, extra, look, default_style())
+}
+
+pub fn Stage.paint_walk_with_style(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri], look: RenderLook, style: RenderStyle) -> image.Image {
     load_extra(mut st, extra)
     let view = walk_view_for(st, cam, w, h, look)
-    paint_finished_look(mut st, view, w, h, 1, true, highlight_tag, look)
+    paint_finished_look(mut st, view, w, h, 1, true, highlight_tag, look, style)
 }
 
 /// Parallel fast first-person frame: shading is split across horizontal bands with PoolTasks.
@@ -2203,9 +2267,13 @@ pub fn Stage.paint_walk_par(mut st: Stage, cam: WalkCamera, w: u64, h: u64, high
 }
 
 pub fn Stage.paint_walk_par_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
+    st.paint_walk_par_style(cam, w, h, highlight_tag, look, default_style())
+}
+
+pub fn Stage.paint_walk_par_style(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, look: RenderLook, style: RenderStyle) -> image.Image needs { std.tasks.Tasks } {
     st.extra.clear()
     let view = walk_view_for(st, cam, w, h, look)
-    paint_finished_look_par(mut st, view, w, h, 1, true, highlight_tag, look)
+    paint_finished_look_par(mut st, view, w, h, 1, true, highlight_tag, look, style)
 }
 
 /// Parallel fast first-person frame with extra dynamic geometry.
@@ -2214,8 +2282,11 @@ pub fn Stage.paint_walk_with_par(mut st: Stage, cam: WalkCamera, w: u64, h: u64,
 }
 
 pub fn Stage.paint_walk_with_par_look(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri], look: RenderLook) -> image.Image needs { std.tasks.Tasks } {
-    load_extra(mut st, extra)
-    let view = walk_view_for(st, cam, w, h, look)
-    paint_finished_look_par(mut st, view, w, h, 1, true, highlight_tag, look)
+    st.paint_walk_with_par_style(cam, w, h, highlight_tag, extra, look, default_style())
 }
 
+pub fn Stage.paint_walk_with_par_style(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri], look: RenderLook, style: RenderStyle) -> image.Image needs { std.tasks.Tasks } {
+    load_extra(mut st, extra)
+    let view = walk_view_for(st, cam, w, h, look)
+    paint_finished_look_par(mut st, view, w, h, 1, true, highlight_tag, look, style)
+}

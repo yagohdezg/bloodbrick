@@ -70,6 +70,8 @@ pub struct PhotoEnv {
     pub sky_horizon: V3
     pub sky_ground: V3
     pub lights: Vec<PhotoLight>
+    /// Baked physical sky, or `.None` for the gradient sky.
+    pub sky_map: Option<SkyMap> = .None
 }
 
 /// A uniform white environment with no lamps: for furnace tests.
@@ -82,6 +84,10 @@ pub fn uniform_env(radiance: V3) -> PhotoEnv {
 
 /// Clear-sky sun and sky for the house location, day and hour, with the house lamps on at night.
 pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
+    PhotoEnv.from_house_sky(c, day, hour, .Gradient)
+}
+
+pub fn PhotoEnv.from_house_sky(c: Compiled, day: u64, hour: f64, sky: SkyLook) -> PhotoEnv {
     let loc = house_location(c.house)
     let pos = sun_position(loc, day, hour)
     let irr = clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
@@ -105,7 +111,27 @@ pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
             }
         }
     }
-    PhotoEnv { sun_dir: pos.dir, sun, sky_zenith, sky_horizon, sky_ground, lights }
+    let mut_zen = sky_zenith
+    let mut_hor = sky_horizon
+    let mut_gnd = sky_ground
+    let mut_map: Option<SkyMap> = .None
+    if sky == .Physical {
+        let target = base.max(1.0e-6)
+        let m = bake_physical_sky(pos.dir, 48u32, target, loc.elevation_m, 2.5)
+        if m.n > 0u32 {
+            mut_map = .Some(m)
+            if mut_map is .Some(mm) {
+                let h1 = sky_at(mm, v3(1.0, 0.0, 0.0))
+                let h2 = sky_at(mm, v3(-1.0, 0.0, 0.0))
+                let h3 = sky_at(mm, v3(0.0, 1.0, 0.0))
+                let h4 = sky_at(mm, v3(0.0, -1.0, 0.0))
+                mut_hor = v3((h1.x + h2.x + h3.x + h4.x) * 0.25, (h1.y + h2.y + h3.y + h4.y) * 0.25, (h1.z + h2.z + h3.z + h4.z) * 0.25)
+                mut_zen = sky_at(mm, v3(0.0, 0.0, 1.0))
+                mut_gnd = sky_at(mm, v3(0.0, 0.0, -1.0))
+            }
+        }
+    }
+    PhotoEnv { sun_dir: pos.dir, sun, sky_zenith: mut_zen, sky_horizon: mut_hor, sky_ground: mut_gnd, lights, sky_map: mut_map }
 }
 
 pub fn srgb_to_linear_value(c: f64) -> f64 {
@@ -573,6 +599,9 @@ pub fn Photo.nearest(p: Photo, o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
 
 @inline(always)
 fn sky_radiance(env: PhotoEnv, d: V3) -> V3 {
+    if env.sky_map is .Some(m) {
+        if m.n > 0u32 { return sky_at(m, d) }
+    }
     if d.z >= 0.0 {
         let t = d.z.sqrt().clamp(0.0, 1.0)
         v_lerp(env.sky_horizon, env.sky_zenith, t)
