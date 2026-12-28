@@ -3,7 +3,7 @@ namespace bloodbrick_app
 
 /// Command line options: a file to open, and for tests and screenshots which view and selection to start with.
 /// `--houses closed` hides the list on the left, and `--sun 355,16.5` lights the 3D with the sun of that day of the year and hour.
-struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", headless: bool = false }
+struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", headless: bool = false, gpu: bool = false }
 
 priv fn options(a: [str]) -> Options {
     let o = Options {}
@@ -24,6 +24,7 @@ priv fn options(a: [str]) -> Options {
             "--mat-field" => { o.mat_field = next; i += 1 }
             "--mat-where" => { o.mat_where = next; i += 1 }
             "--size" => { o.size = next; i += 1 }
+            "--gpu" => { o.gpu = true }
             "--select" => { o.pick = next; i += 1 }
             "--ask" => { o.ask = next; i += 1 }
             // Read by the window library.
@@ -76,7 +77,7 @@ pub fn main() -> u8 needs { Machine } {
         try { bloodbrick.serve_with_options(o.folder, bloodbrick.today_date(), o.auto_save, o.log_file)? } catch { _ => return 1 }
         return 0
     }
-    provide { ui.WindowHost, GpuFfi, MouseFfi, WinFfi, std.tasks.PoolTasks } { run(options(a)) }
+    provide { ui.WindowHost, GpuFfi, Gpu.Live, MouseFfi, WinFfi, std.tasks.PoolTasks } { run(options(a)) }
 }
 
 priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.Invalid } {
@@ -418,7 +419,7 @@ pub fn fit_window(mut s: State, mut w: ui.Scene<Msg>) {
     if s.window.x != was.x || s.window.y != was.y { w.invalidate() }
 }
 
-priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, WinFfi, std.tasks.Tasks } {
+priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, MouseFfi, WinFfi, std.tasks.Tasks } {
     let s0 = try { start(o)? } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 2 } }
     let win_w = 1280.0
     let win_h = 800.0
@@ -447,8 +448,9 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
     let updater: Option<Updater> = .None
     let turns: u64 = 0
     let app = App { s: s0 }
-    // Screenshots are always drawn by the processor, so that they are the same everywhere.
+    // Screenshots are drawn by the processor unless `--gpu` asks for the graphics card on Linux.
     let live = o.shot.is_empty()
+    let shot_gpu = o.gpu && !o.shot.is_empty() && GpuFfi.offscreen() == 1
     if live && !o.headless {
         let started: Option<Updater> = try Updater.check()
         if move started is .Some(u) {
@@ -487,18 +489,27 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         app.s.sync_solar()
         let photo_active = app.s.photo.active
         if !photo_active { Picture.release_photo(mut p) }
-        let drawn = if live && !photo_active { gpu.update(mut app.s, mut p, ui_scale) } else { Drawn.Off }
-        let native = drawn != .Off
-        let painted = native != app.s.native || (native && gpu.hud_due(now))
+        let drawn = if (live || shot_gpu) && !photo_active { gpu.update(mut app.s, mut p, ui_scale) } else { Drawn.Off }
+        let uploaded = false
+        if drawn == .Picture {
+            if gpu.upload(mut p, mut sh) { uploaded = true } else { drawn = .Off }
+        }
+        let gpu_owns = drawn != .Off
+        let native = drawn is .Shown || drawn is .Unseen
+        let hud = gpu_owns && gpu.hud_due(now)
+        let painted = native != app.s.native || hud
         app.s.native = native
-        if !native && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
+        if !gpu_owns && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
         app.id = p.id
         app.plan = p.plan_rendered
         let id = app.id
         let plan = app.plan
         if watched || painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send || before.9 != app.s.claude_connected || before.10 != app.s.disk_changed || before.11 != app.s.claude_login_needed { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw_with_plan(q, id, plan, mut v) }
-        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        if !(kind is ui.engine.FrameKind.Idle) || uploaded {
+            let show_kind = if kind is ui.engine.FrameKind.Idle { ui.engine.FrameKind.Paint } else { kind }
+            let _ = sh.present(mut w, show_kind, w.wants_frame())
+        }
         // Take the swatches the worker has finished and ask it for the ones now on the screen.
         let swatched = false
         loop {
@@ -526,7 +537,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
             }
         }
         if swatched { w.invalidate() }
-        if !native { gpu.hide() }
+        if !gpu_owns { gpu.hide() }
         turns += 1
         if !o.shot.is_empty() {
             // For screenshots: no input, and once the agent is done the frame goes to a file.
@@ -545,15 +556,15 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
             // Showing it has already waited for the screen.
             0
         } else if app.s.mode == .Walk {
-            if app.s.walk_moving() || app.s.walk_animating() { if native { 2 } else { 8 } } else if active { 16 } else if native && gpu.hud_waits() { 30 } else { 250 }
-        } else if active || swatches_pending(app.s) || (!native && (p.rough || p.plan_settling)) { 16 } else { 250 }
+            if app.s.walk_moving() || app.s.walk_animating() { if gpu_owns { 2 } else { 8 } } else if active { 16 } else if gpu_owns && gpu.hud_waits() { 30 } else { 250 }
+        } else if active || swatches_pending(app.s) || (!gpu_owns && (p.rough || p.plan_settling)) { 16 } else { 250 }
         if updater is .Some(_) && wait > 50 { wait = 50 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
         if pending > 0 {
             let raw = std.mem.replace(mut app.queue, Vec.new<Msg>())
             let msgs = coalesce_queue(raw)
-            let same = native
+            let same = gpu_owns
             let plan_mode = app.s.mode == .Plan
             for i in 0..msgs.len() {
                 let msg = msgs[i].clone()
