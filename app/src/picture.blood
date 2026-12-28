@@ -21,8 +21,30 @@ priv struct WalkShot {
     sun: SunKey
 }
 
+/// The exact plan view currently uploaded to the graphics card.
+@derive(Copy, Eq)
+pub struct PlanShot {
+    pub rev: u64
+    pub level: u64
+    pub discipline: bloodbrick.Discipline
+    pub zoom: f64
+    pub pan_x: f64
+    pub pan_y: f64
+    /// Pixel dimensions of the uploaded image.
+    pub w: u64
+    pub h: u64
+    /// Height passed to `plan_view` for sheet proportions (0 means `h`).
+    pub sheet_h: u64 = 0u64
+}
+
+/// Where the cached plan image is drawn inside the stage, in points.
+@derive(Copy, Eq)
+pub struct PlanAffine { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
 /// How long the view has to stay still before it is drawn in full quality.
 priv const SETTLE_NS: u64 = 180000000
+/// How long after the last wheel tick the plan settles into its crisp render.
+pub const PLAN_SETTLE_NS: u64 = 140_000_000u64
 
 /// Maximum first-person frame size; larger views are scaled down to keep walking smooth.
 pub const WALK_FRAME_W: u64 = 960u64
@@ -55,6 +77,15 @@ pub struct Picture {
     /// Dynamic door leaves, rebuilt only when a door open ratio changes.
     pub door_key: Option<(u64, u64)> = .None
     pub door_tris: Vec<bloodbrick.Tri> = []
+    /// What the uploaded plan image was rendered from, so pan and zoom can move it at once.
+    pub plan_rendered: Option<PlanShot> = .None
+    pub plan_moved_ns: u64 = 0u64
+    /// A crisp plan redraw is waiting for the motion to settle.
+    pub plan_settling: bool = false
+    /// Counts crisp CPU plan renders.
+    pub plan_renders: u64 = 0u64
+    plan_view: Option<(f64, f64, f64)> = .None
+    plan_was_panning: bool = false
 }
 
 /// True for a door leaf that the dynamic door pass draws at its current open ratio.
@@ -295,10 +326,87 @@ pub fn scene_camera(s: State, aspect: f64) -> bloodbrick.Camera {
     bloodbrick.orbit_camera(s.ws.c, if cut { .Some(s.level) } else { .None }, s.rotation, if cut { s.elevation.max(20.0) } else { s.elevation }, aspect).closer(s.zoom)
 }
 
+/// Pixel size of the plan texture for the current sheet, in points.
+/// 1.25x with the 2x2 supersampled plan painter stays crisp while cutting settle pixels by ~30%.
+priv fn plan_render_dims(f: Fit, scale: f64) -> (u64, u64) {
+    let sscale = if scale > 0.0 { scale } else { 1.0 }
+    cap_dims((f.w * sscale * 1.25).round().max(64.0).to_u64(), (f.h * sscale * 1.25).round().max(64.0).to_u64(), 1600u64, 1200u64)
+}
+
+/// Where the cached plan image sits in the stage for the current pan and zoom, in points.
+/// Maps every house point to the same screen pixel as `State.fit` while the texture is steady.
+pub fn plan_affine(s: State, f: Fit, r: PlanShot) -> PlanAffine {
+    let sh = if r.sheet_h == 0u64 { r.h } else { r.sheet_h }
+    let e = bloodbrick.plan_view_pixel_scale(s.ws.c, s.level, s.ws.report.findings, r.w, sh, r.zoom, r.pan_x, r.pan_y)
+    if e.k <= 0.0 || f.s.k <= 0.0 { return PlanAffine { x: f.x, y: f.y, w: f.w, h: f.h } }
+    let k = f.s.k / e.k
+    PlanAffine {
+        x: f.x + (e.x - f.s.x) * f.s.k,
+        y: f.y + (f.s.y - e.y) * f.s.k,
+        w: r.w.to_f64() * k,
+        h: r.h.to_f64() * k,
+    }
+}
+
+/// Keeps the plan texture as is while dragging or scrolling, then redraws it once when still.
+priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: u64, h: u64, now: u64) -> bool needs { ui.WindowHost } {
+    p.rough = false
+    p.walk_shot = .None
+    // A 3D or plot snapshot from before Plan mode must not look current when leaving it.
+    p.shot = .None
+    let view = (s.plan_zoom, s.plan_pan_x, s.plan_pan_y)
+    let moved = match p.plan_view {
+        .Some(v) => v.0 != view.0 || v.1 != view.1 || v.2 != view.2,
+        .None => false,
+    }
+    if moved { p.plan_moved_ns = now }
+    p.plan_view = .Some(view)
+    let panning = s.grab == .Pan || s.plan_panning
+    let released = p.plan_was_panning && !panning
+    p.plan_was_panning = panning
+    let same_geom = match p.plan_rendered {
+        .Some(r) => r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.w == w
+            && (if r.sheet_h == 0u64 { r.h } else { r.sheet_h }) == h,
+        .None => false,
+    }
+    let same_view = match p.plan_rendered {
+        .Some(r) => r.zoom == view.0 && r.pan_x == view.1 && r.pan_y == view.2,
+        .None => false,
+    }
+    if same_geom && same_view {
+        p.plan_settling = false
+        return false
+    }
+    let settle_wait = p.plan_moved_ns > 0u64 && now < p.plan_moved_ns + PLAN_SETTLE_NS
+    let zoom_changed = match p.plan_rendered {
+        .Some(r) => r.zoom != view.0,
+        .None => false,
+    }
+    if same_geom && (panning || (!released && settle_wait && zoom_changed)) {
+        p.plan_settling = true
+        return false
+    }
+    let i = bloodbrick.plan_view(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, s.plan_zoom, s.plan_pan_x, s.plan_pan_y)
+    let aw = i.w.to_u64()
+    let ah = i.h.to_u64()
+    p.plan_rendered = .Some(PlanShot {
+        rev: s.rev, level: s.level, discipline: s.discipline,
+        zoom: s.plan_zoom, pan_x: s.plan_pan_x, pan_y: s.plan_pan_y,
+        w: aw, h: ah, sheet_h: h,
+    })
+    p.plan_renders += 1u64
+    p.plan_settling = false
+    p.id = sh.replace_image(p.id, i.pixels, aw, ah)
+    true
+}
+
 /// Draws it again if needed, and says whether it did. `scale` is pixels per point.
 pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost, std.tasks.Tasks } {
     if s.mode == .Walk {
         p.rough = false
+        p.plan_rendered = .None
+        p.plan_settling = false
+        p.plan_was_panning = false
         let moving = s.walk_moving()
         let (ww, hh) = walk_dims(s, moving)
         let want = match s.walker { .Some(w) => walk_shot_of(w, s.rev, ww, hh, moving, s.sun_dir()), .None => return false }
@@ -316,7 +424,14 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
     }
     p.walk_shot = .None
     // The price table is text, not a picture of the house.
-    if s.mode == .Prices { return false }
+    if s.mode == .Prices { p.plan_rendered = .None; p.plan_settling = false; return false }
+    if s.mode == .Plan {
+        let f = s.fit()
+        let (w, h) = plan_render_dims(f, scale)
+        return update_plan_picture(mut p, mut s, mut sh, w, h, std.perf.now_ns())
+    }
+    p.plan_rendered = .None
+    p.plan_settling = false
     let flat = s.is_flat()
     let now = std.perf.now_ns()
     let sun = s.sun_dir()
@@ -368,6 +483,9 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
 pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost } {
     if s.mode == .Walk {
         p.rough = false
+        p.plan_rendered = .None
+        p.plan_settling = false
+        p.plan_was_panning = false
         let moving = s.walk_moving()
         let (ww, hh) = walk_dims(s, moving)
         let want = match s.walker { .Some(w) => walk_shot_of(w, s.rev, ww, hh, moving, s.sun_dir()), .None => return false }
@@ -384,7 +502,14 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
         return true
     }
     p.walk_shot = .None
-    if s.mode == .Prices { return false }
+    if s.mode == .Prices { p.plan_rendered = .None; p.plan_settling = false; return false }
+    if s.mode == .Plan {
+        let f = s.fit()
+        let (w, h) = plan_render_dims(f, scale)
+        return update_plan_picture(mut p, mut s, mut sh, w, h, std.perf.now_ns())
+    }
+    p.plan_rendered = .None
+    p.plan_settling = false
     let flat = s.is_flat()
     let now = std.perf.now_ns()
     let sun = s.sun_dir()

@@ -108,3 +108,172 @@ test "plan: the sheet fills the view, and the drawing agrees with where the poin
         assert img.pixels[i] < 120
     }
 }
+
+priv fn pz_see(s: State, mut v: ui.View<Msg>) { draw(s, ui.ImageId.none(), mut v) }
+
+priv fn pz_scroll(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, x: f64, y: f64, dy: f64, mods: u32) needs { ui.WindowHost, std.sys.Fs } {
+    let mv = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (x * 16.0).round().to_i32(), b: (y * 16.0).round().to_i32(), t_ns: 0u64 }
+    let _ = sh.route_event_with(mv, mut w, mut s, pz_see, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pz_see)
+    let sc = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: 0, b: (0.0 - dy * 16.0).round().to_i32(), t_ns: 0u64 }
+    let _ = sh.route_event_with(sc, mut w, mut s, pz_see, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, pz_see)
+}
+
+test "plan: live preview affine maps every house point to the same pixel as fit" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let s = pz_open()?
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        let r = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        assert r.w > 0u64 && r.h > 0u64
+        // Move the view away from the rendered shot: zoom around an off-center cursor and pan.
+        let f0 = s.fit()
+        pz_send(mut s, .PlanWheel { x: (f0.x + f0.w * 0.7).to_f32(), y: (f0.y + f0.h * 0.3).to_f32(), dy: 220.0 })
+        pz_send(mut s, .PlanPan { x: 300.0, y: 250.0 })
+        pz_send(mut s, .Drag { x: 368.0, y: 284.0 })
+        pz_send(mut s, .Release)
+        let f = s.fit()
+        let a = plan_affine(s, f, r)
+        let sheet_h = if r.sheet_h == 0u64 { r.h } else { r.sheet_h }
+        let e = bloodbrick.plan_view_pixel_scale(s.ws.c, s.level, s.ws.report.findings, r.w, sheet_h, r.zoom, r.pan_x, r.pan_y)
+        let points: [(f64, f64); 5] = [(0.0, 0.0), (3.2, 1.1), (6.05, 3.0), (-1.5, 5.5), (9.75, 2.25)]
+        for (hx, hy) in points {
+            let ux = a.x + (hx - e.x) * e.k * (a.w / r.w.to_f64())
+            let uy = a.y + (e.y - hy) * e.k * (a.h / r.h.to_f64())
+            let q = f.point(hx, hy)
+            assert (ux - q.0).abs() < 0.000001 && (uy - q.1).abs() < 0.000001
+        }
+        // The preview rectangle is not degenerate and has the rendered aspect ratio.
+        assert a.w > 0.0 && a.h > 0.0 && ((a.w / a.h) - (r.w.to_f64() / r.h.to_f64())).abs() < 0.000001
+    }
+}
+
+test "plan: panning defers CPU re-renders during drag and settles once on Release" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let s = pz_open()?
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 1u64
+        let r0 = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        let f = s.fit()
+        let q = f.point(-1.0, -3.0)
+        pz_send(mut s, .Press { x: q.0.to_f32(), y: q.1.to_f32() })
+        assert s.grab == .Pan && s.plan_panning
+        for i in 0..12 {
+            let k = i.to_f64() + 1.0
+            pz_send(mut s, .Drag { x: (q.0 + k * 7.0).to_f32(), y: (q.1 + k * 4.0).to_f32() })
+            assert !p.update_par(mut s, mut sh, 1.0)
+            assert p.plan_renders == 1u64 && p.plan_settling
+        }
+        match p.plan_rendered {
+            .Some(r) => assert r == r0,
+            .None => assert false,
+        }
+        pz_send(mut s, .Release)
+        assert !s.plan_panning && s.grab == .None
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 2u64 && !p.plan_settling
+        let r1 = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        assert r1.pan_x != r0.pan_x && r1.pan_y != r0.pan_y
+        assert r1.pan_x == s.plan_pan_x && r1.pan_y == s.plan_pan_y
+    }
+}
+
+test "plan: wheel timing defers until the settle window, then redraws once" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let s = pz_open()?
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        let f = s.fit()
+        pz_send(mut s, .PlanWheel { x: (f.x + f.w * 0.4).to_f32(), y: (f.y + f.h * 0.6).to_f32(), dy: 120.0 })
+        // Immediate tick after the wheel burst is still inside PLAN_SETTLE_NS: preview only.
+        assert !p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 1u64 && p.plan_settling
+        p.plan_moved_ns = std.perf.now_ns() - PLAN_SETTLE_NS - 1u64
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 2u64 && !p.plan_settling
+        assert !p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 2u64
+    }
+}
+
+test "plan: plain wheel and Ctrl+wheel both zoom around the pointer" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = pz_open()?
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, pz_see)
+        // A point in the plan stage: to the right of the left sidebar, below the top bar and discipline sub-bar.
+        let lx = s.left_width().to_f64()
+        let sx = lx + 240.0
+        let sy = TOP.to_f64() + SUBBAR.to_f64() + 220.0
+        let ax = sx - lx
+        let ay = sy - TOP.to_f64() - SUBBAR.to_f64()
+        let before = s.fit().house(ax, ay)
+        pz_scroll(mut s, mut w, mut sh, sx, sy, 120.0, 0u32)
+        assert s.plan_zoom > 1.0
+        let after_plain = s.fit().house(ax, ay)
+        assert pz_close(before.0, after_plain.0) && pz_close(before.1, after_plain.1)
+        let z1 = s.plan_zoom
+        // Ctrl arrives in pkg/ui as the mac-style `cmd` modifier bit (bit 0).
+        let ctrl_mod = ui.engine.mac_mod_bits(ui.Mods { cmd: true })
+        pz_scroll(mut s, mut w, mut sh, sx, sy, 120.0, ctrl_mod)
+        assert s.plan_zoom > z1
+        let after_ctrl = s.fit().house(ax, ay)
+        assert pz_close(before.0, after_ctrl.0) && pz_close(before.1, after_ctrl.1)
+    }
+}
+
+test "plan: coalesce_queue folds PlanPan and PlanWheel bursts" {
+    let q: Vec<Msg> = [
+        .PlanPan { x: 10.0, y: 20.0 },
+        .PlanPan { x: 30.0, y: 40.0 },
+        .PlanWheel { x: 100.0, y: 120.0, dy: 24.0 },
+        .PlanWheel { x: 104.0, y: 124.0, dy: 48.0 },
+        .PlanWheel { x: 108.0, y: 128.0, dy: 24.0 },
+        .Release,
+    ]
+    let out = coalesce_queue(q)
+    assert out.len() == 3
+    match out[0] {
+        .PlanPan { x, y } => assert x == 30.0 && y == 40.0,
+        _ => assert false,
+    }
+    match out[1] {
+        .PlanWheel { x, y, dy } => assert x == 108.0 && y == 128.0 && dy == 96.0,
+        _ => assert false,
+    }
+    match out[2] {
+        .Release => (),
+        _ => assert false,
+    }
+}
+
+test "plan: leaving and re-entering Plan mode still repaints the picture" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let s = pz_open()?
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 1u64
+        s.mode = .Exterior
+        assert p.update_par(mut s, mut sh, 1.0)
+        s.mode = .Plan
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 2u64
+    }
+}
