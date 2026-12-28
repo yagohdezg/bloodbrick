@@ -11,6 +11,8 @@ It can be used as a desktop app for Linux and Windows, from any agent through MC
 ## Desktop app
 
 - **Exterior** and **cutaway** in 3D, an editable **plan**, and the house on its **plot**.
+- The houses of the folder are listed on the left. The icon next to the name, or Ctrl+B, hides the list.
+- In Solar, say where the house is, move the sun by day and hour to see its shadows in 3D, and see what solar panels on each roof could produce. In Plot, add the streets and buildings around it, which also cast shadows.
 - In the plan, drag furniture, doors and windows, or the edges of a selected room to move its walls. Everything can be undone.
 - **Structure** in 3D or over the plan, colored by how hard each piece works, with a stress test.
 - **Ground**: contour map before and after, dig and fill, footings and a section, with the steps to dig and the soil that moves. It reads the surveyor's file from the houses folder.

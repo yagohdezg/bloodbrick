@@ -75,6 +75,7 @@ static const char SHADERS[] =
     "  float4 sun_w;\n"
     "  float4 sun;      // direction, w: size of a shadow texel in meters\n"
     "  float4 px;       // xy: size of a pixel, z: width of the outline, w: size of a shadow texel\n"
+    "  float4 tone;     // rgb: color of the hour, w: 1 with the sun up and 0 without it\n"
     "  uint4 pick;      // x: highlighted tag\n"
     "};\n"
     "Texture2D<float> shadow_map : register(t0);\n"
@@ -130,18 +131,18 @@ static const char SHADERS[] =
     "  return s / 9;\n"
     "}\n"
     "float4 scene_ps(VOut i) : SV_Target {\n"
-    "  float3 n = i.n; float ndl = saturate(dot(n, sun.xyz)); float pat = pattern(i.k.x & 255, i.uv);\n"
-    "  if (i.c.a < 0.999) return float4(i.c.rgb * (0.72 + 0.22 * ndl) * pat, i.c.a);\n"
+    "  float3 n = i.n; float ndl = saturate(dot(n, sun.xyz)) * tone.w; float pat = pattern(i.k.x & 255, i.uv);\n"
+    "  if (i.c.a < 0.999) return float4(i.c.rgb * (0.72 + 0.22 * ndl) * pat * tone.rgb, i.c.a);\n"
     "  float light = 0.57 + 0.09 * n.z + 0.05 * n.x - 0.04 * n.y + ((i.k.x & 256) ? 0.26 : 0);\n"
     "  if (ndl > 0.03) light += 0.47 * ndl * sunlight(i.p, n, ndl);\n"
-    "  return float4(saturate(i.c.rgb * light * pat), 1);\n"
+    "  return float4(saturate(i.c.rgb * light * pat) * tone.rgb, 1);\n"
     "}\n"
     "float4 mask_ps(VOut i) : SV_Target { if (i.k.y != pick.x) discard; return 1; }\n"
     "struct Full { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "Full full_vs(uint id : SV_VertexID) {\n"
     "  Full o; o.uv = float2((id << 1) & 2, id & 2); o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1); return o;\n"
     "}\n"
-    "float4 sky_ps(Full i) : SV_Target { return float4((float3(206, 221, 234) + float3(34, 20, 6) * i.uv.y) / 255, 1); }\n"
+    "float4 sky_ps(Full i) : SV_Target { return float4((float3(206, 221, 234) + float3(34, 20, 6) * i.uv.y) / 255 * tone.rgb, 1); }\n"
     "float4 edge_ps(Full i) : SV_Target {\n"
     "  float2 r = px.xy * px.z; float here = mask.SampleLevel(bilinear, i.uv, 0); float least = here;\n"
     "  [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)\n"
@@ -150,7 +151,7 @@ static const char SHADERS[] =
     "}\n";
 
 typedef struct FrameData {
-    float eye[4], right[4], up[4], fwd[4], sun_u[4], sun_v[4], sun_w[4], sun[4], px[4];
+    float eye[4], right[4], up[4], fwd[4], sun_u[4], sun_v[4], sun_w[4], sun[4], px[4], tone[4];
     uint32_t pick[4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
@@ -203,6 +204,7 @@ typedef struct Gpu {
     Mesh mesh[2]; // 0 the house, 1 the doors that move
     float center[3];
     float radius;
+    float sun_dir[3]; // From the house to the sun. All zeros: the light of the studio.
     bool shadow_stale;
 } Gpu;
 
@@ -604,13 +606,55 @@ static void sun_axis(float out[4], const float axis[3], float k, float offset) {
     out[3] = offset - d * k;
 }
 
+// Moves the sun: a direction from the house towards it, of any length, or all zeros for the light of the studio.
+// The shadows are drawn again in the next frame. It may be called at any time, and costs nothing if nothing changes.
+void bb_gpu_set_sun(float dx, float dy, float dz) {
+    if (!isfinite(dx) || !isfinite(dy) || !isfinite(dz)) dx = dy = dz = 0.0f;
+    if (g.sun_dir[0] == dx && g.sun_dir[1] == dy && g.sun_dir[2] == dz) return;
+    g.sun_dir[0] = dx;
+    g.sun_dir[1] = dy;
+    g.sun_dir[2] = dz;
+    g.shadow_stale = true;
+}
+
+static void unit(float v[3]) {
+    float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    for (int i = 0; i < 3; i++) v[i] /= l;
+}
+
+// The direction that lights the house and the color of the hour, as `Stage.set_sun` in src/render.blood and
+// `sun_light` and `sun_tone` in app/src/picture.blood.
+static void sunlight_now(float s[3], float tone[4]) {
+    static const float studio[3] = { 0.46f, -0.58f, 0.67f };
+    static const float night[3] = { 0.50f, 0.58f, 0.78f };
+    const float *d = g.sun_dir;
+    bool live = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1e-12f;
+    memcpy(s, live ? d : studio, 3u * sizeof(float));
+    unit(s);
+    float dark = live ? fminf(fmaxf((0.10f - s[2]) / 0.25f, 0.0f), 1.0f) : 0.0f;
+    for (int i = 0; i < 3; i++) tone[i] = 1.0f + (night[i] - 1.0f) * dark;
+    tone[3] = 1.0f;
+    if (s[2] <= 0.02f) {
+        // Without sun there is only the light of the sky. The direction still has to be a valid one.
+        s[0] = s[1] = 0.0f;
+        s[2] = 1.0f;
+        tone[3] = 0.0f;
+    } else if (s[2] < 0.05f) {
+        s[2] = 0.05f;
+        unit(s);
+    }
+}
+
 static void render(const float *cam, uint32_t highlight, float outline) {
     // Direction of the sun and two axes across it, as in src/render.blood.
-    static const float s0[3] = { 0.46f, -0.58f, 0.67f };
-    float sl = sqrtf(s0[0] * s0[0] + s0[1] * s0[1] + s0[2] * s0[2]);
-    float s[3] = { s0[0] / sl, s0[1] / sl, s0[2] / sl };
+    float s[3], tone[4];
+    sunlight_now(s, tone);
     float ul = sqrtf(s[0] * s[0] + s[1] * s[1]);
-    float u[3] = { -s[1] / ul, s[0] / ul, 0.0f };
+    float u[3] = { 1.0f, 0.0f, 0.0f };
+    if (ul > 1e-5f) {
+        u[0] = -s[1] / ul;
+        u[1] = s[0] / ul;
+    }
     float v[3] = { s[1] * u[2] - s[2] * u[1], s[2] * u[0] - s[0] * u[2], s[0] * u[1] - s[1] * u[0] };
     float radius = g.radius > 0.0f ? g.radius : 1.0f;
 
@@ -632,6 +676,7 @@ static void render(const float *cam, uint32_t highlight, float outline) {
     f.px[1] = 1.0f / (float)g.h;
     f.px[2] = outline;
     f.px[3] = 1.0f / (float)SHADOW_SIZE;
+    memcpy(f.tone, tone, sizeof tone);
     f.pick[0] = highlight;
 
     ID3D11DeviceContext *c = g.ctx;
@@ -644,7 +689,7 @@ static void render(const float *cam, uint32_t highlight, float outline) {
     ID3D11DeviceContext_PSSetShaderResources(c, 0u, 2u, none);
 
     if (g.shadow_stale) {
-        // The sun does not move: its shadows are only drawn again when the house or a door changes.
+        // The shadows are only drawn again when the house, a door or the sun changes.
         ID3D11DeviceContext_OMSetRenderTargets(c, 0u, NULL, g.shadow_dsv);
         ID3D11DeviceContext_ClearDepthStencilView(c, g.shadow_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0u);
         ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_sun, 0u);
@@ -896,6 +941,12 @@ int32_t bb_gpu_frame(const float *cam, uint32_t highlight, double x, double y, d
     (void)w;
     (void)h;
     return 0;
+}
+
+void bb_gpu_set_sun(float dx, float dy, float dz) {
+    (void)dx;
+    (void)dy;
+    (void)dz;
 }
 
 void bb_gpu_hide(void) {}
