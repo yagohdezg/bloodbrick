@@ -245,3 +245,97 @@ test "undo and redo" {
     let _ = batch(mut t, r#"[{"op":"move","type":"furniture","id":"sofa","dx":0.2}]"#)?
     assert !t.can_redo()
 }
+
+test "MCP auto-saves edits, skips read-only calls, and logs every call" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        let state: Option<Workspace> = .None
+        let made = handle_with_options(mut state, "/agent", "create", r#"{"example":true}"#, .None, "result.json", "mcp.log")
+        assert !made.is_error()
+        assert std.sys.Fs.exists("/agent/result.json")?
+        let marker = "leave this file alone"
+        std.sys.write_text("/agent/result.json", marker)?
+        let checked = handle_with_options(mut state, "/agent", "check", "{}", .None, "result.json", "mcp.log")
+        assert !checked.is_error()
+        let read = handle_with_options(mut state, "/agent", "read", "{}", .None, "result.json", "mcp.log")
+        assert !read.is_error()
+        let failed = handle_with_options(mut state, "/agent", "edit", r#"{"changes":[{"op":"remove","type":"furniture","id":"nope"}]}"#, .None, "result.json", "mcp.log")
+        assert failed.is_error()
+        assert std.sys.Fs.read_text("/agent/result.json")? == marker
+        let edited = handle_with_options(mut state, "/agent", "edit", r#"{"changes":[{"op":"set","type":"house","data":{"name":"Edited house"}}]}"#, .None, "result.json", "mcp.log")
+        assert !edited.is_error()
+        let saved = std.sys.Fs.read_text("/agent/result.json")?
+        let house: House = std.json.decode<House>(saved)?
+        assert house.name == "Edited house"
+        assert saved.starts_with("{\n")
+        assert saved != marker
+        let log = std.sys.Fs.read_text("/agent/mcp.log")?
+        let lines = log.lines()
+        assert lines.len() == 5
+        assert lines[0] == "OK create" && lines[1] == "OK check" && lines[2] == "OK read"
+        assert lines[3].starts_with("ERR edit: ")
+        assert lines[4] == "OK edit"
+    }
+}
+
+test "MCP auto-save only runs for house-changing actions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        let state: Option<Workspace> = .None
+        let made = handle_with_options(mut state, "/agent", "create", r#"{"example":true}"#, .None, "result.json", "")
+        assert !made.is_error()
+        let proposed = handle_with_options(mut state, "/agent", "structure", r#"{"action":"propose","material":"concrete"}"#, .None, "result.json", "")
+        assert !proposed.is_error()
+        let framed = std.sys.Fs.read_text("/agent/result.json")?
+        assert framed.contains("\"structure\"")
+        let marker = "unchanged"
+        std.sys.write_text("/agent/result.json", marker)?
+        let tested = handle_with_options(mut state, "/agent", "structure", r#"{"action":"test","load":1}"#, .None, "result.json", "")
+        assert !tested.is_error()
+        assert std.sys.Fs.read_text("/agent/result.json")? == marker
+        let csv = r#"{"action":"import_csv","csv":"material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nfacade,Facade quote,m²,100,installed,0.10,false,Acme,2026-01-01,ours,,\n","apply":false}"#
+        let preview = handle_with_options(mut state, "/agent", "prices", csv, .None, "result.json", "")
+        assert !preview.is_error()
+        assert std.sys.Fs.read_text("/agent/result.json")? == marker
+        let applied = handle_with_options(mut state, "/agent", "prices", csv.replace("\"apply\":false", "\"apply\":true"), .None, "result.json", "")
+        assert !applied.is_error()
+        let priced: House = std.json.decode<House>(std.sys.Fs.read_text("/agent/result.json")?)?
+        assert priced.budget.price_table.len() == 1
+        let undone = handle_with_options(mut state, "/agent", "undo", "{}", .None, "result.json", "")
+        assert !undone.is_error()
+        let after: House = std.json.decode<House>(std.sys.Fs.read_text("/agent/result.json")?)?
+        assert after.budget.price_table.len() == 0
+    }
+}
+
+test "TV cabinet rests on the floor and its screen joins the stand" {
+    let t = example()?
+    let z = t.c.levels[0].n.z
+    let m = tagged_mesh(t.c, Scene { terrain: false })
+    let low: f64 = 1.0e9
+    let high: f64 = -1.0e9
+    let spans: Vec<(f64, f64)> = []
+    for tri in m.tris {
+        let tag = m.tags[tri.tag]
+        if tag.kind != .Furniture || tag.id != "tv" { continue }
+        let a = tri.a.z.min(tri.b.z).min(tri.c.z)
+        let b = tri.a.z.max(tri.b.z).max(tri.c.z)
+        low = low.min(a)
+        high = high.max(b)
+        spans.push((a, b))
+    }
+    assert (low - z).abs() < 0.000001
+    assert high > z + 1.0
+    let reach: f64 = low
+    let grew = true
+    while grew {
+        grew = false
+        for span in spans {
+            if span.0 <= reach + 0.000001 && span.1 > reach {
+                reach = span.1
+                grew = true
+            }
+        }
+    }
+    assert (reach - high).abs() < 0.000001
+}
