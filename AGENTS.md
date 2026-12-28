@@ -3,6 +3,15 @@ Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures
 Use `scripts/blood` instead of `blood`: it pins the version. Work in a git worktree, not in the main checkout.
 Run `scripts/blood check` after edits and `scripts/linux/run.sh scripts/linux/test.sh` for the tests: those of `app/` need the container.
 
+## Design system
+
+The window is drawn in `app/src/view.blood`, and its sizes, lines and colors are named at the top of that file. Read that header before touching the view.
+
+- Take every gap, pad, corner, line, control height, type size and color from those names. A bare number or hex color in a panel is a mistake.
+- Build with the shared pieces (`card`, `soft`, `note_st`, `tile`, `chip`, `pills`, `button`, `sign_button`, `field_st`, `section`) before writing a new style.
+- A strong line around white is pressed or typed in, a soft line only groups, and what is only read sits in a tile without a line. Whatever is pressed answers to the pointer with `hover_bg`.
+- One filled red button at most in each place: what the person came there to do.
+
 ## Issue & Subagent Workflow
 
 - **Epics → sub-issues:** Track multi-part features as parent GitHub issues labeled `epic`. Before implementing, investigate codebase touchpoints (using parallel research subagents when there are multiple epics or areas) and post findings on the epic if not already researched. Split an epic into self-contained child issues when appropriate, linking the sub-issue checklist on the parent epic and referencing the parent epic from each child issue.
