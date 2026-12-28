@@ -1140,3 +1140,701 @@ test "photo mode works from Walk" {
         assert s.mode == .Walk && !s.photo.active
     }
 }
+
+priv fn m_room(s: State, id: str) -> bloodbrick.Room fails { bloodbrick.Invalid } {
+    for r in s.ws.house.levels[0].rooms { if r.id == id { return r.clone() } }
+    fail bloodbrick.Invalid { message: "no room $id" }
+}
+
+priv fn m_opening(s: State, id: str) -> bloodbrick.Opening fails { bloodbrick.Invalid } {
+    for o in s.ws.house.levels[0].openings { if o.id == id { return o.clone() } }
+    fail bloodbrick.Invalid { message: "no opening $id" }
+}
+
+priv fn m_furniture(s: State, id: str) -> bloodbrick.Furniture fails { bloodbrick.Invalid } {
+    for m in s.ws.house.levels[0].furniture { if m.id == id { return m.clone() } }
+    fail bloodbrick.Invalid { message: "no furniture $id" }
+}
+
+priv fn m_house(s: State) -> str { std.json.encode(s.ws.house) }
+
+priv fn m_custom(s: State, id: str) -> bloodbrick.MaterialSpec fails { bloodbrick.Invalid } {
+    let .Some(m) = bloodbrick_app.custom_material_spec(s.ws.house, id) else { fail bloodbrick.Invalid { message: "no custom material $id" } }
+    m
+}
+
+priv fn m_custom_asm(s: State, id: str) -> bloodbrick.Assembly fails { bloodbrick.Invalid } {
+    let .Some(a) = bloodbrick_app.custom_assembly(s.ws.house, id) else { fail bloodbrick.Invalid { message: "no custom assembly $id" } }
+    a
+}
+
+test "materials: apply to room fields, a wall face and defaults, each undoable" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        let before = m_house(s)
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "floor".clone()
+        send(mut s, .MatApply("porcelain_tile".clone()))
+        assert m_room(s, "living")?.floor == "porcelain_tile" && !s.bad
+        let has_takeoff = false
+        for t in s.ws.measures.takeoffs { if t.material == "porcelain_tile" { has_takeoff = true } }
+        assert has_takeoff
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "ceiling".clone()
+        send(mut s, .MatApply("gypsum_ceiling".clone()))
+        assert m_room(s, "living")?.ceiling == "gypsum_ceiling"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "walls".clone()
+        send(mut s, .MatApply("matte_paint".clone()))
+        assert m_room(s, "living")?.walls == "matte_paint"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "wall_N".clone()
+        send(mut s, .MatApply("ceramic_wall_tile".clone()))
+        let has_n = false
+        for f in m_room(s, "living")?.wall_faces { if f.side == "N" { has_n = f.material == "ceramic_wall_tile" } }
+        assert has_n
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // Default removes a local finish.
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "floor".clone()
+        send(mut s, .MatApply("porcelain_tile".clone()))
+        send(mut s, .MatApply("".clone()))
+        assert m_room(s, "living")?.floor == ""
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // With nothing selected the tab changes the house default, and says so before doing it.
+        s.pick = .None
+        s.mat_category = 1
+        s.mat_where = "house".clone()
+        s.mat_field = "floor".clone()
+        send(mut s, .MatApply("floor_oak".clone()))
+        let .Some(hm) = s.ws.house.materials else { assert false; return }
+        assert hm.floor == "floor_oak"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.mat_category = 0
+        s.mat_where = "level".clone()
+        s.mat_field = "facade".clone()
+        send(mut s, .MatApply("facade_sate".clone()))
+        let .Some(lm) = s.ws.house.levels[0].materials else { assert false; return }
+        assert lm.facade == "facade_sate"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+    }
+}
+
+test "materials: opening frame and glass, furniture parts and wardrobe variant, each undoable" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        let before = m_house(s)
+
+        s.pick = .Some(Pick { kind: .Opening, id: "w-bed1".clone() })
+        s.mat_field = "frame".clone()
+        send(mut s, .MatApply("steel".clone()))
+        assert m_opening(s, "w-bed1")?.frame == "steel"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Opening, id: "w-bed1".clone() })
+        s.mat_field = "glass".clone()
+        send(mut s, .MatApply("glass_frosted".clone()))
+        assert m_opening(s, "w-bed1")?.glass == "glass_frosted"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Opening, id: "w-bed1".clone() })
+        s.mat_field = "material".clone()
+        send(mut s, .MatApply("window_alu".clone()))
+        assert m_opening(s, "w-bed1")?.material == "window_alu"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // An unglazed door only has the whole-leaf choice.
+        s.pick = .Some(Pick { kind: .Opening, id: "d-bed1".clone() })
+        s.mat_field = "glass".clone()
+        send(mut s, .MatApply("door_wood".clone()))
+        assert m_opening(s, "d-bed1")?.material == "door_wood"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Furniture, id: "wardrobe1".clone() })
+        s.mat_field = "whole".clone()
+        send(mut s, .MatApply("oak_wood".clone()))
+        assert m_furniture(s, "wardrobe1")?.material == "oak_wood"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Furniture, id: "wardrobe1".clone() })
+        s.mat_field = "part:doors".clone()
+        send(mut s, .MatApply("white_lacquer".clone()))
+        let doors = false
+        for p in m_furniture(s, "wardrobe1")?.parts { if p.part == "doors" { doors = p.material == "white_lacquer" } }
+        assert doors
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // Default on a part removes its override.
+        s.pick = .Some(Pick { kind: .Furniture, id: "wardrobe1".clone() })
+        s.mat_field = "part:doors".clone()
+        send(mut s, .MatApply("white_lacquer".clone()))
+        send(mut s, .MatApply("".clone()))
+        assert m_furniture(s, "wardrobe1")?.parts.len() == 0
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        s.pick = .Some(Pick { kind: .Furniture, id: "wardrobe1".clone() })
+        send(mut s, .MatVariant("sliding".clone()))
+        assert m_furniture(s, "wardrobe1")?.variant == "sliding"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+    }
+}
+
+test "materials: duplicate, edit custom material and price, each undoable" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        let before = m_house(s)
+        send(mut s, .MatDuplicate("oak_wood".clone()))
+        assert s.mat_open == "oak_wood_copy" && bloodbrick_app.is_custom_entry(s.ws.house, "oak_wood_copy")
+        let custom = m_custom(s, "oak_wood_copy")?
+        assert custom.name == "Oak wood copy" && custom.color == "#b08968"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // A second copy stays for the edit checks.
+        send(mut s, .MatDuplicate("oak_wood".clone()))
+        let id = s.mat_open.clone()
+        assert id == "oak_wood_copy"
+
+        let fields: [(str, str); 6] = [
+            ("name", "My oak"), ("color", "#aabbcc"), ("texture", "wood_dark"),
+            ("roughness", "0.55"), ("waste", "12"), ("weight_source", "Test table"),
+        ]
+        for (field, value) in fields {
+            let b = m_house(s)
+            send(mut s, .MatEdit { id: id.clone(), field: field.clone(), value: value.clone() })
+            assert m_house(s) != b && !s.bad
+            send(mut s, .Undo)
+            assert m_house(s) == b
+        }
+        // The built-in oak uses density; it is edited as density.
+        let b = m_house(s)
+        send(mut s, .MatEdit { id: id.clone(), field: "density".clone(), value: "8.5".clone() })
+        assert m_custom(s, id.clone())?.density == .Some(8.5)
+        send(mut s, .Undo)
+        assert m_house(s) == b
+
+        // Price goes into the price table and updates the material price at once.
+        let b = m_house(s)
+        send(mut s, .MatEdit { id: id.clone(), field: "price".clone(), value: "45.5".clone() })
+        assert s.ws.house.budget.price_table.len() == 1
+        let .Some(price) = bloodbrick_app.material_price(s.ws.house, m_custom(s, id.clone())?) else { assert false; return }
+        assert (price.amount - 45.5).abs() < 0.0001
+        send(mut s, .Undo)
+        assert m_house(s) == b && s.ws.house.budget.price_table.len() == 0
+
+        // Invalid text stays in the draft and does not touch the house.
+        let bad_color = m_house(s)
+        send(mut s, .MatEdit { id: id.clone(), field: "color".clone(), value: "#abc".clone() })
+        assert m_house(s) == bad_color && s.draft_of(id.clone(), "color".clone()) == .Some("#abc")
+        send(mut s, .MatEdit { id: id.clone(), field: "color".clone(), value: "#aabbcc".clone() })
+        assert m_custom(s, id.clone())?.color == "#aabbcc" && s.draft_of(id.clone(), "color".clone()) is .None
+        let bad_tex = m_house(s)
+        send(mut s, .MatEdit { id: id.clone(), field: "texture".clone(), value: "nope".clone() })
+        assert m_house(s) == bad_tex && s.draft_of(id.clone(), "texture".clone()) == .Some("nope")
+
+        // Built-in materials refuse edits.
+        let built = m_house(s)
+        send(mut s, .MatEdit { id: "oak_wood".clone(), field: "name".clone(), value: "Changed".clone() })
+        assert m_house(s) == built && s.bad
+
+        // Assemblies duplicate as layered custom assemblies, not as a second material id.
+        s.bad = false
+        let b2 = m_house(s)
+        send(mut s, .MatDuplicate("facade".clone()))
+        assert s.mat_open == "facade_copy"
+        let a = m_custom_asm(s, "facade_copy")?
+        assert a.layers.len() == 4 && bloodbrick_app.custom_material_spec(s.ws.house, "facade_copy") is .None
+        send(mut s, .Undo)
+        assert m_house(s) == b2
+    }
+}
+
+test "materials: delete in use needs a replacement and is one undo step" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        send(mut s, .MatDuplicate("oak_wood".clone()))
+        let id = s.mat_open.clone()
+        // Use the custom material on a room floor and a piece of furniture.
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "floor".clone()
+        send(mut s, .MatApply(id.clone()))
+        s.pick = .Some(Pick { kind: .Furniture, id: "wardrobe1".clone() })
+        s.mat_field = "whole".clone()
+        send(mut s, .MatApply(id.clone()))
+        assert bloodbrick_app.material_use_count(s.ws.house, id.clone()) == 2
+        send(mut s, .MatOpen(id.clone()))
+
+        let before = m_house(s)
+        let rev = s.rev
+        send(mut s, .MatDeleteStart(id.clone()))
+        assert s.mat_delete == id
+        // Without a replacement the delete is refused and nothing changes.
+        s.bad = false
+        send(mut s, .MatDeleteConfirm)
+        assert s.bad && m_house(s) == before && s.rev == rev
+        assert bloodbrick_app.is_custom_entry(s.ws.house, id.clone())
+
+        send(mut s, .MatDeleteReplace("floor_oak".clone()))
+        send(mut s, .MatDeleteConfirm)
+        assert !bloodbrick_app.is_custom_entry(s.ws.house, id.clone())
+        assert m_room(s, "living")?.floor == "floor_oak" && m_furniture(s, "wardrobe1")?.material == "floor_oak"
+        assert s.rev == rev + 1
+        send(mut s, .Undo)
+        assert m_house(s) == before
+        assert bloodbrick_app.is_custom_entry(s.ws.house, id.clone())
+
+        // An unused custom material deletes directly.
+        send(mut s, .MatDuplicate("steel".clone()))
+        let other = s.mat_open.clone()
+        let b2 = m_house(s)
+        send(mut s, .MatDeleteStart(other.clone()))
+        send(mut s, .MatDeleteConfirm)
+        assert !bloodbrick_app.is_custom_entry(s.ws.house, other.clone())
+        send(mut s, .Undo)
+        assert m_house(s) == b2
+
+        // Built-ins cannot be deleted.
+        let b3 = m_house(s)
+        s.bad = false
+        send(mut s, .MatDeleteStart("oak_wood".clone()))
+        assert s.bad && m_house(s) == b3
+    }
+}
+
+test "materials: assembly layers add, change, move, remove and undo" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        send(mut s, .MatDuplicate("facade".clone()))
+        let id = s.mat_open.clone()
+        assert id == "facade_copy" && m_custom_asm(s, id.clone())?.layers.len() == 4
+
+        let b = m_house(s)
+        send(mut s, .MatLayerAdd)
+        assert m_custom_asm(s, id.clone())?.layers.len() == 5
+        send(mut s, .Undo)
+        assert m_house(s) == b
+
+        let b = m_house(s)
+        send(mut s, .MatLayerMaterial { index: 0, value: "brick_14".clone() })
+        assert m_custom_asm(s, id.clone())?.layers[0].material == "brick_14"
+        send(mut s, .Undo)
+        assert m_house(s) == b
+
+        let b = m_house(s)
+        send(mut s, .MatLayerThickness { index: 0, value: "0.025".clone() })
+        assert (m_custom_asm(s, id.clone())?.layers[0].thickness - 0.025).abs() < 0.0001
+        send(mut s, .Undo)
+        assert m_house(s) == b
+
+        // An incomplete number stays in a draft.
+        let b = m_house(s)
+        send(mut s, .MatLayerThickness { index: 0, value: "0.".clone() })
+        assert m_house(s) == b && s.draft_of(id.clone(), "layer_0".clone()) == .Some("0.")
+
+        let b = m_house(s)
+        send(mut s, .MatLayerMove { index: 1, up: true })
+        let a = m_custom_asm(s, id.clone())?
+        assert a.layers[0].material == "xps_100" && a.layers[1].material == "lime_render"
+        send(mut s, .Undo)
+        assert m_house(s) == b
+
+        let b = m_house(s)
+        send(mut s, .MatLayerMove { index: 0, up: false })
+        let a = m_custom_asm(s, id.clone())?
+        assert a.layers[0].material == "xps_100" && a.layers[1].material == "lime_render"
+        send(mut s, .Undo)
+        assert m_house(s) == b
+
+        let b = m_house(s)
+        send(mut s, .MatLayerRemove { index: 1 })
+        assert m_custom_asm(s, id.clone())?.layers.len() == 3
+        send(mut s, .Undo)
+        assert m_house(s) == b
+
+        // A wall assembly can be made thicker than the wall, and the state sees it.
+        send(mut s, .MatLayerThickness { index: 2, value: "0.5".clone() })
+        let a = m_custom_asm(s, id.clone())?
+        let total = bloodbrick_app.assembly_total(s.ws.house, id.clone())
+        let limit = bloodbrick.wall_thickness(s.ws.c, true)
+        assert total.thickness > limit && bloodbrick_app.assembly_wall_limit(s, a) == .Some(limit)
+    }
+}
+
+test "materials: search finds by name and id in any category" {
+    provide { std.sys.MemFs } {
+    let s = open()?
+    s.tab = .Materials
+    send(mut s, .MatSearch("oak".clone()))
+    assert s.mat_query == "oak"
+    let hits = bloodbrick_app.filtered_materials(s.ws.house, 0, s.mat_query.clone())
+    let floor_oak = false
+    let oak_wood = false
+    for m in hits {
+        if m.id == "floor_oak" { floor_oak = true }
+        if m.id == "oak_wood" { oak_wood = true }
+    }
+    assert floor_oak && oak_wood
+    let frosted = bloodbrick_app.filtered_materials(s.ws.house, 0, "FROSTED".clone())
+    assert frosted.len() == 1 && frosted[0].id == "glass_frosted"
+    assert bloodbrick_app.filtered_materials(s.ws.house, 0, "zzzz".clone()).len() == 0
+
+    let floors = bloodbrick_app.filtered_materials(s.ws.house, 1, "".clone())
+    let has_tile = false
+    for m in floors { if m.id == "porcelain_tile" { has_tile = true } }
+    assert has_tile
+    send(mut s, .MatCategory(3))
+    assert s.mat_category == 3 && s.mat_field == ""
+    // A single material on a whole facade, roof or partition only changes look and price; weight needs layers.
+    s.pick = .None
+    s.mat_where = "house".clone()
+    s.mat_category = 0
+    s.mat_field = "facade".clone()
+    assert bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
+    s.mat_field = "partition".clone()
+    assert bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
+    s.mat_category = 3
+    s.mat_field = "roof".clone()
+    assert bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
+    s.mat_category = 1
+    s.mat_field = "floor".clone()
+    assert !bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
+    }
+}
+
+test "materials: walk mode applies to the surface under the center dot" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        s.tab = .Materials
+        let p = Picture {}
+        // Wall face in the living room.
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        send(mut s, .WalkMaterials(true))
+        let t = material_target(s)
+        assert t.kind == "wall_face" && t.id == "living" && t.field == "wall_N"
+        let before = m_house(s)
+        send(mut s, .MatApply("ceramic_wall_tile".clone()))
+        let has_n = false
+        for f in m_room(s, "living")?.wall_faces { if f.side == "N" { has_n = f.material == "ceramic_wall_tile" } }
+        assert has_n
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // Window glass under the dot.
+        place_walker(mut s, 2.2, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        s.mat_field = "glass".clone()
+        let t2 = material_target(s)
+        assert t2.kind == "opening" && t2.id == "w-kitchen" && t2.field == "glass"
+        let b2 = m_house(s)
+        send(mut s, .MatApply("glass_frosted".clone()))
+        assert m_opening(s, "w-kitchen")?.glass == "glass_frosted"
+        send(mut s, .Undo)
+        assert m_house(s) == b2
+
+        // A roof plane and a terrace under the dot.
+        s.mat_field = "material".clone()
+        s.walk_hovered = .Some(bloodbrick.PickHit {
+            tag_index: 0u32,
+            tag: bloodbrick.SurfaceTag { kind: .Roof, level: "house".clone(), id: "south".clone(), room: "exterior".clone(), side: "".clone(), name: "roof south".clone() },
+            dist: 1.0, point: bloodbrick.v3(2.0, 2.0, 5.0), normal: bloodbrick.v3(0.0, 0.0, 1.0), height_above_floor: 0.0,
+        })
+        let t3 = material_target(s)
+        assert t3.kind == "roof_plane" && t3.id == "south"
+        let b3 = m_house(s)
+        send(mut s, .MatApply("dark_roof_tile".clone()))
+        let roof_ok = false
+        for f in s.ws.house.levels[0].roof_planes { if f.id == "south" { roof_ok = f.material == "dark_roof_tile" } }
+        assert roof_ok
+        send(mut s, .Undo)
+        assert m_house(s) == b3
+
+        s.walk_hovered = .Some(bloodbrick.PickHit {
+            tag_index: 0u32,
+            tag: bloodbrick.SurfaceTag { kind: .Terrace, level: "".clone(), id: "porch".clone(), room: "".clone(), side: "".clone(), name: "terrace porch".clone() },
+            dist: 1.0, point: bloodbrick.v3(2.0, -1.0, 0.1), normal: bloodbrick.v3(0.0, 0.0, 1.0), height_above_floor: 0.0,
+        })
+        let t4 = material_target(s)
+        assert t4.kind == "terrace" && t4.id == "porch"
+        let b4 = m_house(s)
+        send(mut s, .MatApply("terrace_tile".clone()))
+        assert s.ws.house.terraces[0].material == "terrace_tile"
+        send(mut s, .Undo)
+        assert m_house(s) == b4
+    }
+}
+
+test "materials: swatches are built once, only for visible cards, and kept" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        s.tab = .Materials
+        s.mat_category = 0
+        s.resize(1280.0, 800.0)
+        let all = bloodbrick_app.filtered_materials(s.ws.house, 0, "".clone())
+        let visible = bloodbrick_app.visible_materials(s)
+        assert visible.len() > 0 && visible.len() < all.len()
+        let sh = ui.Window.headless(.Dark)
+        let steps: u64 = 0
+        while swatches_pending(s) && steps < 40u64 {
+            let progress = update_swatches(mut s, mut sh, 0.0)
+            assert progress
+            steps += 1u64
+        }
+        assert !swatches_pending(s) && steps == visible.len()
+        assert s.mat_swatch_builds == visible.len()
+        assert s.mat_swatches.len() == visible.len()
+        // A second pass does not draw again.
+        assert !update_swatches(mut s, mut sh, 0.0)
+        assert s.mat_swatch_builds == visible.len()
+        // Every visible material has an image, and scrolling builds the next ones.
+        for spec in visible { assert bloodbrick_app.swatch_lookup(s, spec.clone()) is .Some(_) }
+        let before_builds = s.mat_swatch_builds
+        let deep = update_swatches(mut s, mut sh, 800.0)
+        assert deep && s.mat_swatch_builds == before_builds + 1u64
+        assert s.mat_swatches.len() > visible.len()
+    }
+}
+
+test "materials: tab, categories, swatch apply and pages in the headless window" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        s.resize(1280.0, 800.0)
+        s.tab = .Materials
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Dark)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let grid = side.child("mat_grid")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let .Some(gr) = w.rect_of(grid) else { assert false; return }
+        let .Some(sr) = w.rect_of(side) else { assert false; return }
+        assert gr.x >= sr.x && gr.x + gr.w <= sr.x + sr.w + 0.5
+        assert gr.y + gr.h <= sr.y + sr.h + 0.5 && gr.h > 40.0
+        assert w.rect_of(side.child("mat_cats_a").child("Roof")) is .Some(_)
+
+        // Clicking a category changes the grid.
+        click_app(mut s, mut w, mut sh, side.child("mat_cats_a").child("Roof"))
+        assert s.mat_category == 3
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(grid.index(0)) is .Some(_)
+
+        // Clicking a swatch applies it to the selected room floor.
+        s.mat_category = 1
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "floor".clone()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let tile = grid.index(0).child("card_porcelain_tile").child("imgclick")
+        assert w.rect_of(tile) is .Some(_)
+        click_app(mut s, mut w, mut sh, tile)
+        assert m_room(s, "living")?.floor == "porcelain_tile"
+
+        // The page of a material opens from its card and shows its assembly layers and uses.
+        send(mut s, .MatOpen("facade".clone()))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let page = side.child("mat_page")
+        assert w.rect_of(page) is .Some(_)
+        assert w.rect_of(page.child("large_row").child("large")) is .Some(_)
+        assert w.rect_of(page.child("layers_card")) is .Some(_)
+        assert w.rect_of(page.child("duplicate")) is .Some(_)
+        click_app(mut s, mut w, mut sh, page.child("page_head").child("back"))
+        assert s.mat_open == ""
+
+        // The Details pickers stay, with a button that opens the tab on that element.
+        s.tab = .Details
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.menu = ""
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let browse = side.child("page").child("room_finishes").child("pick_floor_living").child("lbl_row").child("browse")
+        assert w.rect_of(browse) is .Some(_)
+        click_app(mut s, mut w, mut sh, browse)
+        assert s.tab == .Materials && s.pick == .Some(Pick { kind: .Room, id: "living".clone() }) && s.mat_field == "floor"
+    }
+}
+
+
+test "materials: used in this house lists each place and selects it in the plan" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "floor".clone()
+        send(mut s, .MatApply("porcelain_tile".clone()))
+        let uses = bloodbrick_app.material_uses(s.ws.house, "porcelain_tile".clone())
+        let found = false
+        for u in uses {
+            if u.kind == "room" && u.id == "living" && u.field == "floor" {
+                found = u.selectable && u.level == "house"
+            }
+        }
+        assert found && bloodbrick_app.material_use_count(s.ws.house, "porcelain_tile".clone()) == 1
+        // Pressing a use selects that room in the plan.
+        send(mut s, .Show(.Exterior))
+        s.pick = .None
+        send(mut s, .MatUseSelect { level: "house".clone(), kind: "room".clone(), id: "living".clone(), field: "floor".clone() })
+        assert s.mode == .Plan && s.pick == .Some(Pick { kind: .Room, id: "living".clone() }) && s.mat_field == "floor"
+
+        // A custom material used on a wall face and a furniture part is counted there too.
+        send(mut s, .MatDuplicate("oak_wood".clone()))
+        let id = s.mat_open.clone()
+        s.pick = .Some(Pick { kind: .Room, id: "living".clone() })
+        s.mat_field = "wall_E".clone()
+        send(mut s, .MatApply(id.clone()))
+        s.pick = .Some(Pick { kind: .Furniture, id: "wardrobe1".clone() })
+        s.mat_field = "part:doors".clone()
+        send(mut s, .MatApply(id.clone()))
+        let uses2 = bloodbrick_app.material_uses(s.ws.house, id.clone())
+        let wall = false
+        let part = false
+        for u in uses2 {
+            if u.kind == "room" && u.field == "wall_E" { wall = true }
+            if u.kind == "furniture" && u.field == "part:doors" { part = true }
+        }
+        assert wall && part && uses2.len() == 2
+    }
+}
+
+test "materials: duplicate and the page controls work from the headless window" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        s.resize(1280.0, 800.0)
+        s.tab = .Materials
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Dark)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        send(mut s, .MatOpen("facade".clone()))
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let page = side.child("mat_page")
+        assert w.rect_of(page.child("duplicate")) is .Some(_)
+        click_app(mut s, mut w, mut sh, page.child("duplicate"))
+        assert s.mat_open == "facade_copy" && bloodbrick_app.custom_assembly(s.ws.house, "facade_copy") is .Some(_)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        // The custom assembly page shows its editable layers and the delete control in the scroll.
+        assert w.rect_of(page.child("layers_card").child("layer_0")) is .Some(_)
+        // The delete prompt opens from the button at the end of the page.
+        send(mut s, .MatDeleteStart(s.mat_open.clone()))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(page.child("delete_card")) is .Some(_)
+    }
+}
+
+
+test "materials: an assembly carries the weight of the whole construction and its source" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        send(mut s, .MatDuplicate("partition".clone()))
+        let id = s.mat_open.clone()
+        assert id == "partition_copy"
+        let a = m_custom_asm(s, id.clone())?
+        let a_w = match a.weight { .Some(x) => x, .None => -1.0 }
+        assert a.layers.len() == 2 && (a_w - 0.32).abs() < 0.0001 && !a.weight_source.is_empty()
+        let w = bloodbrick_app.assembly_total(s.ws.house, id.clone())
+        assert (w.weight - 0.32).abs() < 0.0001
+
+        let before = m_house(s)
+        send(mut s, .MatEdit { id: id.clone(), field: "assembly_weight".clone(), value: "0.45".clone() })
+        let w1 = match m_custom_asm(s, id.clone())?.weight { .Some(x) => x, .None => -1.0 }
+        assert (w1 - 0.45).abs() < 0.0001
+        assert (bloodbrick_app.assembly_total(s.ws.house, id.clone()).weight - 0.45).abs() < 0.0001
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        send(mut s, .MatEdit { id: id.clone(), field: "assembly_weight_source".clone(), value: "Test EPD".clone() })
+        assert m_custom_asm(s, id.clone())?.weight_source == "Test EPD"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // Blank removes the whole-construction weight and the layers weigh again.
+        send(mut s, .MatEdit { id: id.clone(), field: "assembly_weight".clone(), value: "".clone() })
+        assert m_custom_asm(s, id.clone())?.weight is .None
+        let layer = bloodbrick_app.assembly_total(s.ws.house, id.clone())
+        assert layer.weight < 0.32
+    }
+}
+
+test "materials: a default changes and clears only its own field, in the house and in a level" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        s.pick = .None
+        s.mat_category = 1
+        s.mat_field = "floor"
+        s.mat_where = "house"
+        send(mut s, .MatApply("floor_oak"))
+        s.mat_where = "level"
+        send(mut s, .MatApply("porcelain_tile"))
+        s.mat_category = 0
+        s.mat_field = "facade"
+        send(mut s, .MatApply("facade_sate"))
+        // The level keeps its own floor, and does not take the one of the house.
+        let .Some(lm) = s.ws.house.levels[0].materials else { assert false; return }
+        assert lm.facade == "facade_sate" && lm.floor == "porcelain_tile"
+        let .Some(hm) = s.ws.house.materials else { assert false; return }
+        assert hm.floor == "floor_oak" && hm.facade == ""
+        // Default takes out that one and nothing else.
+        send(mut s, .MatApply(""))
+        let .Some(lm2) = s.ws.house.levels[0].materials else { assert false; return }
+        assert lm2.facade == "" && lm2.floor == "porcelain_tile" && !s.bad
+        s.mat_category = 1
+        s.mat_field = "floor"
+        s.mat_where = "house"
+        send(mut s, .MatApply(""))
+        assert (match s.ws.house.materials { .Some(m) => m.floor.clone(), .None => "" }) == ""
+    }
+}
+
+test "materials: a bearing wall counts as a use, and gets the replacement" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        send(mut s, .MatDuplicate("brick_14"))
+        let id = s.mat_open.clone()
+        s.apply([bloodbrick.Change { op: "set", type: "bearing_wall", id: "bw", data: "{\"level\":\"house\",\"a\":[4,1],\"b\":[4,3],\"material\":\"$id\"}" }], "Wall")
+        assert material_use_count(s.ws.house, id) == 1
+        let before = m_house(s)
+        send(mut s, .MatDeleteStart(id.clone()))
+        send(mut s, .MatDeleteReplace("brick_14"))
+        send(mut s, .MatDeleteConfirm)
+        let .Some(st) = s.ws.house.structure else { assert false; return }
+        assert st.walls[0].material == "brick_14" && !catalog_has(s.ws.house, id)
+        send(mut s, .Undo)
+        assert m_house(s) == before
+    }
+}

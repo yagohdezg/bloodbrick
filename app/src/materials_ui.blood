@@ -1,0 +1,1493 @@
+/// Materials tab: the catalog shown in the window, the target of an apply, the swatch cache and the
+/// edits of custom materials and assemblies. It keeps no drawing here.
+namespace bloodbrick_app
+
+/// Categories of the Materials tab, in the order of its choice rows.
+pub const MAT_CATEGORIES_UI: [str; 7] = ["Walls", "Floors", "Ceilings", "Roof", "Doors", "Windows", "Furniture"]
+
+/// Layout of the swatch grid, shared with the scheduler so it only draws what can be on the screen.
+pub const MAT_COLS: u64 = 2
+pub const MAT_CARD_H: f32 = 146.0
+pub const MAT_SWATCH_ASPECT: f32 = 2.0
+pub const MAT_GRID_GAP: f32 = 8.0
+pub const MAT_ROW_H: f32 = MAT_CARD_H + MAT_GRID_GAP
+pub const MAT_SWATCH_W: u64 = 320
+pub const MAT_SWATCH_H: u64 = 160
+
+/// One cached swatch image. The key changes when the colour or texture of the material changes.
+pub struct SwatchEntry {
+    pub mat_id: str,
+    pub key: str,
+    pub image: ui.ImageId,
+    pub w: u64,
+    pub h: u64
+}
+
+/// A target of the Materials tab: what a swatch changes when it is pressed.
+pub struct MatTarget {
+    /// house, level, room, wall_face, opening, furniture, roof_plane, terrace or none.
+    pub kind: str
+    pub level: str
+    pub id: str
+    pub field: str
+    pub part: str
+    pub label: str
+    pub detail: str
+    pub current: str
+    pub choices: Vec<MatChoice>
+}
+
+pub struct MatChoice {
+    pub value: str,
+    pub label: str
+}
+
+/// One place in the house where a material is assigned.
+pub struct MaterialUse {
+    pub level: str
+    pub kind: str
+    pub id: str
+    pub field: str
+    pub label: str
+    pub detail: str,
+    pub selectable: bool
+}
+
+/// Price shown for a material: the active price table row for it, or its own reference material price.
+pub struct MatPrice {
+    pub amount: f64,
+    pub unit: str
+}
+
+/// The built-in and custom catalog as shown by the tab, one entry per id. A custom entry replaces a
+/// built-in one with the same id. An assembly with no material spec gets its look from its first layer.
+pub fn all_materials(house: bloodbrick.House) -> Vec<bloodbrick.MaterialSpec> {
+    let out: Vec<bloodbrick.MaterialSpec> = []
+    for m in bloodbrick.builtin_materials() { out.push(m.clone()) }
+    for a in bloodbrick.builtin_assemblies() {
+        let found = false
+        for m in out { if m.id == a.id { found = true } }
+        if !found { out.push(assembly_spec(house, a)) }
+    }
+    for m in house.materials_catalog {
+        let kept: Vec<bloodbrick.MaterialSpec> = []
+        for old in out { if old.id != m.id { kept.push(old.clone()) } }
+        out = kept
+        out.push(m.clone())
+    }
+    for a in house.assemblies {
+        let kept: Vec<bloodbrick.MaterialSpec> = []
+        for old in out { if old.id != a.id { kept.push(old.clone()) } }
+        out = kept
+        out.push(assembly_spec(house, a))
+    }
+    out
+}
+
+pub fn catalog_spec(house: bloodbrick.House, id: str) -> Option<bloodbrick.MaterialSpec> {
+    for m in all_materials(house) { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+/// A synthetic material spec for an assembly with no material of its own, for its swatch and card.
+pub fn assembly_spec(house: bloodbrick.House, a: bloodbrick.Assembly) -> bloodbrick.MaterialSpec {
+    let cat = match a.applies_to {
+        "exterior_wall" => "facade",
+        "partition" => "partition",
+        "floor" => "floor",
+        "ceiling" => "ceiling",
+        "pitched_roof" => "roof",
+        "flat_roof" => "flat_roof",
+        "window" => "window",
+        "door" => "door",
+        "terrace" => "terrace",
+        _ => "other",
+    }.clone()
+    let color: str = "#c8c2b8".clone()
+    let roughness = 0.8
+    let pattern: str = "solid".clone()
+    let texture: str = "".clone()
+    let found = false
+    for l in a.layers {
+        if found { break }
+        if bloodbrick.find_material(house, l.material) is .Some(m) {
+            if !m.color.is_empty() { color = m.color.clone() }
+            roughness = m.roughness
+            if !m.pattern.is_empty() { pattern = m.pattern.clone() }
+            texture = m.texture.clone()
+            found = true
+        }
+    }
+    let unit = if a.applies_to == "door" { "pcs".clone() } else { "m²".clone() }
+    bloodbrick.MaterialSpec {
+        id: a.id.clone(),
+        name: if a.name.is_empty() { a.id.clone() } else { a.name.clone() },
+        category: cat,
+        kind: "assembly".clone(),
+        color,
+        roughness,
+        pattern,
+        texture,
+        unit,
+        waste: 0.0,
+    }
+}
+
+pub fn is_custom_entry(house: bloodbrick.House, id: str) -> bool {
+    for m in house.materials_catalog { if m.id == id { return true } }
+    for a in house.assemblies { if a.id == id { return true } }
+    false
+}
+
+pub fn custom_material_spec(house: bloodbrick.House, id: str) -> Option<bloodbrick.MaterialSpec> {
+    for m in house.materials_catalog { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+pub fn custom_assembly(house: bloodbrick.House, id: str) -> Option<bloodbrick.Assembly> {
+    for a in house.assemblies { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+pub fn catalog_has(house: bloodbrick.House, id: str) -> bool {
+    catalog_spec(house, id) is .Some(_)
+}
+
+fn ui_category_matches(ui_cat: u64, category: str) -> bool {
+    match ui_cat {
+        0 => category == "facade" || category == "partition" || category == "wall_finish" || category == "insulation" || category == "other",
+        1 => category == "floor" || category == "terrace",
+        2 => category == "ceiling",
+        3 => category == "roof" || category == "flat_roof",
+        4 => category == "door",
+        5 => category == "window" || category == "glass",
+        6 => category == "furniture" || category == "fabric" || category == "metal",
+        _ => true,
+    }
+}
+
+/// The materials of one category, or all those matching `query` by id or name when it is not empty.
+pub fn filtered_materials(house: bloodbrick.House, ui_cat: u64, query: str) -> Vec<bloodbrick.MaterialSpec> {
+    let out: Vec<bloodbrick.MaterialSpec> = []
+    let q = bloodbrick.ascii_lower(query.trim())
+    for m in all_materials(house) {
+        let hit = if q.is_empty() { ui_category_matches(ui_cat, m.category) } else {
+            bloodbrick.ascii_lower(m.id).contains(q.clone()) || bloodbrick.ascii_lower(m.name).contains(q.clone())
+        }
+        if hit { out.push(m.clone()) }
+    }
+    out
+}
+
+/// Default HouseMaterials fields offered for a category. Furniture has none: only a piece takes it.
+pub fn mat_category_fields(ui_cat: u64) -> Vec<str> {
+    match ui_cat {
+        0 => ["facade".clone(), "partition".clone(), "wall_finish".clone()].to_vec(),
+        1 => ["floor".clone(), "terrace".clone()].to_vec(),
+        2 => ["ceiling".clone()].to_vec(),
+        3 => ["roof".clone(), "flat_roof".clone()].to_vec(),
+        4 => ["door".clone()].to_vec(),
+        5 => ["window".clone()].to_vec(),
+        _ => Vec.new<str>(),
+    }
+}
+
+pub fn mat_field_label(field: str) -> str {
+    match field {
+        "facade" => "Facade".clone(),
+        "partition" => "Partition".clone(),
+        "wall_finish" => "Wall finish".clone(),
+        "floor" => "Floor".clone(),
+        "ceiling" => "Ceiling".clone(),
+        "roof" => "Roof".clone(),
+        "flat_roof" => "Flat roof".clone(),
+        "window" => "Window".clone(),
+        "door" => "Door".clone(),
+        "terrace" => "Terrace".clone(),
+        "material" => "Whole unit".clone(),
+        "frame" => "Frame".clone(),
+        "glass" => "Glass".clone(),
+        "whole" => "Whole piece".clone(),
+        "walls" => "All walls".clone(),
+        "wall_N" => "North face".clone(),
+        "wall_S" => "South face".clone(),
+        "wall_E" => "East face".clone(),
+        "wall_W" => "West face".clone(),
+        _ => if field.starts_with("part:") { field[5..].clone() } else { field.clone() },
+    }
+}
+
+pub fn mat_side_label(side: str) -> str {
+    match side { "N" => "North".clone(), "S" => "South".clone(), "E" => "East".clone(), "W" => "West".clone(), _ => side.clone() }
+}
+
+pub fn house_materials_field(m: Option<bloodbrick.HouseMaterials>, field: str) -> str {
+    let .Some(x) = m else { return "" }
+    match field {
+        "facade" => x.facade.clone(),
+        "partition" => x.partition.clone(),
+        "wall_finish" => x.wall_finish.clone(),
+        "floor" => x.floor.clone(),
+        "ceiling" => x.ceiling.clone(),
+        "roof" => x.roof.clone(),
+        "flat_roof" => x.flat_roof.clone(),
+        "window" => x.window.clone(),
+        "door" => x.door.clone(),
+        "terrace" => x.terrace.clone(),
+        _ => "".clone(),
+    }
+}
+
+/// Price of a material: an active price table row for it, otherwise its reference material price.
+pub fn material_price(house: bloodbrick.House, spec: bloodbrick.MaterialSpec) -> Option<MatPrice> {
+    for e in house.budget.price_table {
+        if e.active && e.material == spec.id {
+            let unit = if !e.unit.is_empty() { e.unit.clone() } else if !spec.unit.is_empty() { spec.unit.clone() } else { "m²".clone() }
+            return .Some(MatPrice { amount: e.price, unit })
+        }
+    }
+    if spec.ref_material is .Some(x) {
+        let unit = if !spec.unit.is_empty() { spec.unit.clone() } else { "m²".clone() }
+        return .Some(MatPrice { amount: x, unit })
+    }
+    .None
+}
+
+pub fn material_price_label(house: bloodbrick.House, spec: bloodbrick.MaterialSpec) -> str {
+    match material_price(house, spec) {
+        .Some(p) => "€${num_text(p.amount, 2)}/${p.unit}",
+        .None => "No price".clone(),
+    }
+}
+
+/// What a card says about the cost: its price, or at least the reference labor.
+pub fn material_card_cost(house: bloodbrick.House, spec: bloodbrick.MaterialSpec) -> str {
+    if material_price(house, spec) is .None && spec.ref_labor is .Some(x) && x > 0.0 {
+        return "Labor €${num_text(x, 0)}/${if spec.unit == "l" { "m²" } else { spec.unit.clone() }}"
+    }
+    material_price_label(house, spec)
+}
+
+pub fn material_price_entry(house: bloodbrick.House, id: str) -> Option<bloodbrick.PriceEntry> {
+    for e in house.budget.price_table { if e.material == id && e.active { return .Some(e.clone()) } }
+    for e in house.budget.price_table { if e.material == id { return .Some(e.clone()) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Target resolution
+
+fn room_choices() -> Vec<MatChoice> {
+    [
+        MatChoice { value: "floor".clone(), label: "Floor".clone() },
+        MatChoice { value: "ceiling".clone(), label: "Ceiling".clone() },
+        MatChoice { value: "walls".clone(), label: "All walls".clone() },
+        MatChoice { value: "wall_N".clone(), label: "North face".clone() },
+        MatChoice { value: "wall_S".clone(), label: "South face".clone() },
+        MatChoice { value: "wall_E".clone(), label: "East face".clone() },
+        MatChoice { value: "wall_W".clone(), label: "West face".clone() },
+    ].to_vec()
+}
+
+fn default_field_choices(ui_cat: u64) -> Vec<MatChoice> {
+    let out: Vec<MatChoice> = []
+    for f in mat_category_fields(ui_cat) { out.push(MatChoice { value: f.clone(), label: mat_field_label(f) }) }
+    out
+}
+
+fn opening_choices(glazed: bool) -> Vec<MatChoice> {
+    if glazed {
+        [
+            MatChoice { value: "material".clone(), label: "Whole unit".clone() },
+            MatChoice { value: "frame".clone(), label: "Frame".clone() },
+            MatChoice { value: "glass".clone(), label: "Glass".clone() },
+        ].to_vec()
+    } else {
+        [MatChoice { value: "material".clone(), label: "Whole unit".clone() }].to_vec()
+    }
+}
+
+fn cap_word(s: str) -> str {
+    if s.is_empty() { return "".clone() }
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        if i == 0 && b[i] >= 'a' && b[i] <= 'z' { out.push(b[i] - 32) } else { out.push(b[i]) }
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { _ => s.clone() }
+}
+
+fn furniture_choices(t: str) -> Vec<MatChoice> {
+    let out: Vec<MatChoice> = [MatChoice { value: "whole".clone(), label: "Whole".clone() }].to_vec()
+    for p in bloodbrick.furniture_parts(t) {
+        out.push(MatChoice { value: "part:$p".clone(), label: cap_word(p) })
+    }
+    out
+}
+
+fn room_target(house: bloodbrick.House, level: bloodbrick.Level, room: bloodbrick.Room, field: str) -> MatTarget {
+    let choices = room_choices()
+    let valid = field == "floor" || field == "ceiling" || field == "walls"
+        || field == "wall_N" || field == "wall_S" || field == "wall_E" || field == "wall_W"
+    let f = if valid { field.clone() } else if field == "material" { "walls".clone() } else { "floor".clone() }
+    let current = if f == "floor" { room.floor.clone() }
+        else if f == "ceiling" { room.ceiling.clone() }
+        else if f == "walls" { room.walls.clone() }
+        else {
+            let side = f[5..]
+            let out = ""
+            for wf in room.wall_faces { if wf.side == side { out = wf.material.clone() } }
+            out
+        }
+    let kind = if f.starts_with("wall_") { "wall_face".clone() } else { "room".clone() }
+    let detail = mat_field_label(f.clone())
+    MatTarget {
+        kind, level: level.id.clone(), id: room.id.clone(), field: f, part: "".clone(),
+        label: bloodbrick.name(room), detail, current, choices,
+    }
+}
+
+fn opening_target(s: State, level: bloodbrick.Level, o: bloodbrick.Opening, field: str) -> MatTarget {
+    let glazed = bloodbrick.opening_is_glazed(o)
+    let choices = opening_choices(glazed)
+    let f = field.clone()
+    let valid = f == "material" || (glazed && (f == "frame" || f == "glass"))
+    if !valid { f = "material".clone() }
+    let current = if f == "frame" { o.frame.clone() } else if f == "glass" { o.glass.clone() } else { o.material.clone() }
+    MatTarget {
+        kind: "opening".clone(), level: level.id.clone(), id: o.id.clone(), field: f.clone(), part: "".clone(),
+        label: "${o.type} ${o.id}", detail: mat_field_label(f), current, choices,
+    }
+}
+
+fn furniture_target(level: bloodbrick.Level, m: bloodbrick.Furniture, field: str) -> MatTarget {
+    let choices = furniture_choices(m.t)
+    let valid = field == "whole" || field.starts_with("part:")
+    let f = field.clone()
+    if !valid { f = "whole".clone() }
+    let part = if f.starts_with("part:") { f[5..].clone() } else { "".clone() }
+    let current = if f == "whole" { m.material.clone() } else {
+        let out = ""
+        for p in m.parts { if p.part == part { out = p.material.clone() } }
+        out
+    }
+    let detail = if part.is_empty() { "${m.t} · Whole piece" } else { "${m.t} · Part · $part" }
+    MatTarget {
+        kind: "furniture".clone(), level: level.id.clone(), id: m.id.clone(), field: f, part,
+        label: m.id.clone(), detail, current, choices,
+    }
+}
+
+fn find_room(level: bloodbrick.Level, id: str) -> Option<bloodbrick.Room> {
+    for r in level.rooms { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+fn find_opening(level: bloodbrick.Level, id: str) -> Option<bloodbrick.Opening> {
+    for o in level.openings { if o.id == id { return .Some(o.clone()) } }
+    .None
+}
+
+fn find_furniture(level: bloodbrick.Level, id: str) -> Option<bloodbrick.Furniture> {
+    for m in level.furniture { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+fn find_roof_plane(level: bloodbrick.Level, id: str) -> Option<bloodbrick.RoofPlane> {
+    for f in level.roof_planes { if f.id == id { return .Some(f.clone()) } }
+    .None
+}
+
+pub fn level_index(house: bloodbrick.House, id: str) -> Option<u64> {
+    for i in 0..house.levels.len() { if house.levels[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn default_target(s: State) -> MatTarget {
+    let house = s.ws.house
+    let choices = default_field_choices(s.mat_category)
+    let has_level = house.levels.len() > 0
+    let use_level = s.mat_where == "level" && has_level
+    let lname = if house.levels.len() > 0 { if house.levels[s.level].name.is_empty() { house.levels[s.level].id.clone() } else { house.levels[s.level].name.clone() } } else { "".clone() }
+    let label = if use_level { "Level $lname" } else { "Whole house".clone() }
+    if choices.len() == 0 {
+        return MatTarget {
+            kind: "none".clone(), level: if has_level { house.levels[s.level].id.clone() } else { "".clone() },
+            id: "".clone(), field: "".clone(), part: "".clone(), label, detail: "No house default for furniture".clone(),
+            current: "".clone(), choices,
+        }
+    }
+    let field = s.mat_field.clone()
+    let found = false
+    for c in choices { if c.value == field { found = true } }
+    if !found { field = choices[0].value.clone() }
+    let current = if use_level {
+        if s.level < house.levels.len() { house_materials_field(house.levels[s.level].materials, field.clone()) } else { "".clone() }
+    } else { house_materials_field(house.materials, field.clone()) }
+    MatTarget {
+        kind: if use_level { "level".clone() } else { "house".clone() },
+        level: if has_level { house.levels[s.level].id.clone() } else { "".clone() },
+        id: "".clone(), field, part: "".clone(), label,
+        detail: "${if use_level { "Level default" } else { "House default" }} · ${mat_field_label(field)}".clone(),
+        current, choices,
+    }
+}
+
+fn walk_level(s: State) -> Option<(u64, bloodbrick.Level)> {
+    let .Some(hit) = s.walk_hovered else { return .None }
+    let house = s.ws.house
+    if !hit.tag.level.is_empty() {
+        if level_index(house, hit.tag.level) is .Some(k) { return .Some((k, house.levels[k].clone())) }
+    }
+    if s.level < house.levels.len() { return .Some((s.level, house.levels[s.level].clone())) }
+    .None
+}
+
+fn walk_target(s: State, level: bloodbrick.Level) -> MatTarget {
+    let .Some(hit) = s.walk_hovered else {
+        return MatTarget { kind: "none".clone(), level: level.id.clone(), id: "".clone(), field: "".clone(), part: "".clone(), label: "Nothing under the center dot".clone(), detail: "Aim at a wall, floor, ceiling, roof, opening or furniture".clone(), current: "".clone(), choices: [] }
+    }
+    let tag = hit.tag
+    match tag.kind {
+        .Wall => {
+            if !tag.room.is_empty() && tag.room != "exterior" {
+                if find_room(level, tag.room) is .Some(room) {
+                    if tag.side == "N" || tag.side == "S" || tag.side == "E" || tag.side == "W" {
+                        return room_target(s.ws.house, level, room, "wall_${tag.side}".clone())
+                    }
+                    return room_target(s.ws.house, level, room, "walls".clone())
+                }
+            }
+            if tag.room == "exterior" || !tag.side.is_empty() {
+                let current = house_materials_field(level.materials, "facade")
+                let choices = [MatChoice { value: "facade".clone(), label: "Facade".clone() }].to_vec()
+                return MatTarget {
+                    kind: "level".clone(), level: level.id.clone(), id: "".clone(), field: "facade".clone(), part: "".clone(),
+                    label: "Level ${if level.name.is_empty() { level.id.clone() } else { level.name.clone() }}", detail: "Exterior wall · Facade default".clone(), current, choices,
+                }
+            }
+            MatTarget { kind: "none".clone(), level: level.id.clone(), id: tag.id.clone(), field: "".clone(), part: "".clone(), label: surface_label(tag), detail: "No material for this surface".clone(), current: "".clone(), choices: [] }
+        },
+        .Floor => {
+            if !tag.room.is_empty() && find_room(level, tag.room) is .Some(room) { return room_target(s.ws.house, level, room, "floor".clone()) }
+            let current = house_materials_field(level.materials, "floor")
+            let choices = [MatChoice { value: "floor".clone(), label: "Floor".clone() }].to_vec()
+            MatTarget { kind: "level".clone(), level: level.id.clone(), id: "".clone(), field: "floor".clone(), part: "".clone(), label: "Level ${if level.name.is_empty() { level.id.clone() } else { level.name.clone() }}", detail: "Floor default".clone(), current, choices }
+        },
+        .Ceiling => {
+            if !tag.room.is_empty() && find_room(level, tag.room) is .Some(room) { return room_target(s.ws.house, level, room, "ceiling".clone()) }
+            let current = house_materials_field(level.materials, "ceiling")
+            let choices = [MatChoice { value: "ceiling".clone(), label: "Ceiling".clone() }].to_vec()
+            MatTarget { kind: "level".clone(), level: level.id.clone(), id: "".clone(), field: "ceiling".clone(), part: "".clone(), label: "Level ${if level.name.is_empty() { level.id.clone() } else { level.name.clone() }}", detail: "Ceiling default".clone(), current, choices }
+        },
+        .Roof => {
+            if find_roof_plane(level, tag.id) is .Some(f) {
+                return MatTarget { kind: "roof_plane".clone(), level: level.id.clone(), id: f.id.clone(), field: "material".clone(), part: "".clone(), label: "Roof ${f.id}", detail: "Roof plane".clone(), current: f.material.clone(), choices: [MatChoice { value: "material".clone(), label: "Roof plane".clone() }].to_vec() }
+            }
+            let field = if tag.id.contains("flat_roof") || tag.name == "flat roof" { "flat_roof".clone() } else { "roof".clone() }
+            let current = house_materials_field(level.materials, field.clone())
+            MatTarget { kind: "level".clone(), level: level.id.clone(), id: "".clone(), field: field.clone(), part: "".clone(), label: "Level ${if level.name.is_empty() { level.id.clone() } else { level.name.clone() }}", detail: "${mat_field_label(field)} default", current, choices: [MatChoice { value: field.clone(), label: mat_field_label(field) }].to_vec() }
+        },
+        .Terrace => {
+            for t in s.ws.house.terraces {
+                if t.id == tag.id {
+                    return MatTarget { kind: "terrace".clone(), level: level.id.clone(), id: t.id.clone(), field: "material".clone(), part: "".clone(), label: "Terrace ${t.id}", detail: "Terrace".clone(), current: t.material.clone(), choices: [MatChoice { value: "material".clone(), label: "Terrace".clone() }].to_vec() }
+                }
+            }
+            MatTarget { kind: "none".clone(), level: level.id.clone(), id: "".clone(), field: "".clone(), part: "".clone(), label: tag.name.clone(), detail: "No material for this terrace".clone(), current: "".clone(), choices: [] }
+        },
+        .Opening | .Door => {
+            if find_opening(level, tag.id) is .Some(o) { return opening_target(s, level, o, s.mat_field.clone()) }
+            MatTarget { kind: "none".clone(), level: level.id.clone(), id: tag.id.clone(), field: "".clone(), part: "".clone(), label: surface_label(tag), detail: "No material for this opening".clone(), current: "".clone(), choices: [] }
+        },
+        .Furniture => {
+            if find_furniture(level, tag.id) is .Some(m) { return furniture_target(level, m, s.mat_field.clone()) }
+            MatTarget { kind: "none".clone(), level: level.id.clone(), id: tag.id.clone(), field: "".clone(), part: "".clone(), label: surface_label(tag), detail: "No material for this furniture".clone(), current: "".clone(), choices: [] }
+        },
+        _ => MatTarget { kind: "none".clone(), level: level.id.clone(), id: tag.id.clone(), field: "".clone(), part: "".clone(), label: surface_label(tag), detail: "This surface takes no finish".clone(), current: "".clone(), choices: [] },
+    }
+}
+
+/// What the Materials tab will change if a swatch is pressed now.
+pub fn material_target(s: State) -> MatTarget {
+    if s.mode == .Walk && s.mat_walk_open {
+        match walk_level(s) {
+            .Some((_, level)) => return walk_target(s, level),
+            .None => return MatTarget { kind: "none".clone(), level: "".clone(), id: "".clone(), field: "".clone(), part: "".clone(), label: "Wait for the walk view".clone(), detail: "Aim at a surface in the house".clone(), current: "".clone(), choices: [] },
+        }
+    }
+    let house = s.ws.house
+    if s.mode != .Plot && s.pick is .Some(p) && s.level < house.levels.len() {
+        let level = house.levels[s.level]
+        match p.kind {
+            .Room => if find_room(level, p.id) is .Some(r) {
+                let valid = s.mat_field == "floor" || s.mat_field == "ceiling" || s.mat_field == "walls"
+                    || s.mat_field == "wall_N" || s.mat_field == "wall_S" || s.mat_field == "wall_E" || s.mat_field == "wall_W"
+                let rf = if valid { s.mat_field.clone() }
+                    else if s.mat_category == 0 { "walls".clone() }
+                    else if s.mat_category == 2 { "ceiling".clone() }
+                    else { "floor".clone() }
+                return room_target(house, level, r, rf)
+            },
+            .Opening => if find_opening(level, p.id) is .Some(o) {
+                return opening_target(s, level, o, s.mat_field.clone())
+            },
+            .Furniture => if find_furniture(level, p.id) is .Some(m) {
+                return furniture_target(level, m, s.mat_field.clone())
+            },
+        }
+    }
+    default_target(s)
+}
+
+/// True when the target is a whole construction whose weight needs an assembly, not one material.
+pub fn target_weight_needs_assembly(t: MatTarget) -> bool {
+    if t.kind == "roof_plane" { return true }
+    if t.kind != "house" && t.kind != "level" { return false }
+    t.field == "facade" || t.field == "partition" || t.field == "roof" || t.field == "flat_roof"
+}
+
+// ---------------------------------------------------------------------------
+// Swatches
+
+pub fn swatch_key(spec: bloodbrick.MaterialSpec) -> str {
+    let wanted = if !spec.texture.is_empty() { spec.texture.clone() } else { bloodbrick.texture_for_pattern(spec.pattern, spec.category) }
+    let tex = if bloodbrick.texture_id(wanted) != 0 { wanted } else { "".clone() }
+    "${spec.id}|${spec.color}|$tex"
+}
+
+pub fn swatch_lookup(s: State, spec: bloodbrick.MaterialSpec) -> Option<ui.ImageId> {
+    let key = swatch_key(spec)
+    for e in s.mat_swatches { if e.key == key { return .Some(e.image) } }
+    .None
+}
+
+pub fn material_color_u32(spec: bloodbrick.MaterialSpec) -> u32 {
+    if bloodbrick.is_valid_hex_color(spec.color) { bloodbrick.color_u32(bloodbrick.hex_color(spec.color)) } else { 0xc8c2b8u32 }
+}
+
+fn swatch_texture_id(spec: bloodbrick.MaterialSpec) -> u32 {
+    let wanted = if !spec.texture.is_empty() { spec.texture.clone() } else { bloodbrick.texture_for_pattern(spec.pattern, spec.category) }
+    bloodbrick.texture_id(wanted)
+}
+
+/// Draws a small real preview of the material: its colour multiplied by its texture, mip-filtered.
+pub fn swatch_pixels(spec: bloodbrick.MaterialSpec) -> Vec<u8> {
+    let job = SwatchJob { seq: 0u64, color: material_color_u32(spec), tex: swatch_texture_id(spec), w: MAT_SWATCH_W, h: MAT_SWATCH_H }
+    render_swatch_job(job).pixels
+}
+
+pub fn materials_panel_active(s: State) -> bool {
+    if s.mode == .Walk { return s.mat_walk_open }
+    s.shows_tabs() && s.discipline == .House && s.tab == .Materials
+}
+
+fn grid_viewport_h(s: State) -> f32 { (s.window.y.to_f32() - 560.0).max(140.0) }
+
+/// Materials that can currently be seen in the grid (or the open page), with one row of overscan.
+pub fn visible_materials(s: State) -> Vec<bloodbrick.MaterialSpec> {
+    if !s.mat_open.is_empty() {
+        match catalog_spec(s.ws.house, s.mat_open) {
+            .Some(m) => return [m].to_vec(),
+            .None => return Vec.new<bloodbrick.MaterialSpec>(),
+        }
+    }
+    let all = filtered_materials(s.ws.house, s.mat_category, s.mat_query)
+    let total = all.len()
+    if total == 0 { return all }
+    let first_row = (s.mat_scroll.max(0.0) / MAT_ROW_H).floor().max(0.0).to_u64()
+    let rows = (grid_viewport_h(s) / MAT_ROW_H).ceil().max(1.0).to_u64() + 1u64
+    let first = std.num.min(first_row * MAT_COLS, total)
+    let last = std.num.min((first_row + rows) * MAT_COLS, total)
+    let out: Vec<bloodbrick.MaterialSpec> = []
+    for i in first..last { out.push(all[i].clone()) }
+    out
+}
+
+/// Builds at most one missing swatch of what can be seen, off the drawing path, and keeps it.
+pub fn update_swatches(mut s: State, mut sh: ui.Window, scroll_y: f32) -> bool needs { ui.WindowHost } {
+    s.mat_scroll = if std.f32.is_finite(scroll_y) { scroll_y.max(0.0) } else { 0.0 }
+    if !materials_panel_active(s) { return false }
+    let specs = visible_materials(s)
+    for spec in specs {
+        let key = swatch_key(spec)
+        let cached = false
+        for e in s.mat_swatches { if e.key == key { cached = true } }
+        if cached { continue }
+        let px = swatch_pixels(spec)
+        let at: Option<u64> = .None
+        for i in 0..s.mat_swatches.len() { if s.mat_swatches[i].mat_id == spec.id { at = .Some(i) } }
+        if at is .Some(i) {
+            let old = s.mat_swatches[i].image
+            let img = sh.replace_image(old, px, MAT_SWATCH_W, MAT_SWATCH_H)
+            let e = s.mat_swatches[i]
+            e.key = key
+            e.image = img
+            s.mat_swatches[i] = e
+        } else {
+            let img = sh.upload_image(px, MAT_SWATCH_W, MAT_SWATCH_H)
+            s.mat_swatches.push(SwatchEntry { mat_id: spec.id.clone(), key, image: img, w: MAT_SWATCH_W, h: MAT_SWATCH_H })
+        }
+        s.mat_swatch_builds += 1u64
+        return true
+    }
+    false
+}
+
+pub fn swatches_pending(s: State) -> bool {
+    if !materials_panel_active(s) { return false }
+    for spec in visible_materials(s) {
+        let key = swatch_key(spec)
+        let found = false
+        for e in s.mat_swatches { if e.key == key { found = true } }
+        if !found { return true }
+    }
+    false
+}
+
+pub fn materials_grid_id() -> ui.Id {
+    ui.key("page_stack").child("root").child("body").child("side").child("mat_grid")
+}
+
+// ---------------------------------------------------------------------------
+// Usage and deletion
+
+fn push_use(mut v: Vec<MaterialUse>, level: str, kind: str, id: str, field: str, label: str, detail: str, selectable: bool) {
+    v.push(MaterialUse { level: level.clone(), kind: kind.clone(), id: id.clone(), field: field.clone(), label: label.clone(), detail: detail.clone(), selectable })
+}
+
+fn house_materials_uses(house: bloodbrick.House, level_id: str, m: Option<bloodbrick.HouseMaterials>, id: str, mut out: Vec<MaterialUse>, selectable: bool, place: str) {
+    let .Some(x) = m else { return }
+    let fields: [str; 10] = ["facade", "partition", "wall_finish", "floor", "ceiling", "roof", "flat_roof", "window", "door", "terrace"]
+    for f in fields {
+        if house_materials_field(.Some(x.clone()), f) == id {
+            push_use(mut out, level_id.clone(), "default", "".clone(), f.clone(), place.clone(), "${mat_field_label(f)} default", selectable)
+        }
+    }
+}
+
+pub fn material_uses(house: bloodbrick.House, id: str) -> Vec<MaterialUse> {
+    let out: Vec<MaterialUse> = []
+    house_materials_uses(house, "".clone(), house.materials, id, mut out, false, "Whole house".clone())
+    for n in house.levels {
+        house_materials_uses(house, n.id.clone(), n.materials, id, mut out, false, "Level ${if n.name.is_empty() { n.id.clone() } else { n.name.clone() }}")
+        for r in n.rooms {
+            if r.floor == id { push_use(mut out, n.id.clone(), "room", r.id.clone(), "floor".clone(), bloodbrick.name(r), "Floor".clone(), true) }
+            if r.ceiling == id { push_use(mut out, n.id.clone(), "room", r.id.clone(), "ceiling".clone(), bloodbrick.name(r), "Ceiling".clone(), true) }
+            if r.walls == id { push_use(mut out, n.id.clone(), "room", r.id.clone(), "walls".clone(), bloodbrick.name(r), "All walls".clone(), true) }
+            for wf in r.wall_faces {
+                if wf.material == id {
+                    let side = wf.side.clone()
+                    push_use(mut out, n.id.clone(), "room", r.id.clone(), "wall_$side".clone(), bloodbrick.name(r), "${mat_side_label(side)} face".clone(), true)
+                }
+            }
+        }
+        for o in n.openings {
+            if o.material == id { push_use(mut out, n.id.clone(), "opening", o.id.clone(), "material".clone(), "${o.type} ${o.id}", "Whole unit".clone(), true) }
+            if o.frame == id { push_use(mut out, n.id.clone(), "opening", o.id.clone(), "frame".clone(), "${o.type} ${o.id}", "Frame".clone(), true) }
+            if o.glass == id { push_use(mut out, n.id.clone(), "opening", o.id.clone(), "glass".clone(), "${o.type} ${o.id}", "Glass".clone(), true) }
+        }
+        for m in n.furniture {
+            if m.material == id { push_use(mut out, n.id.clone(), "furniture", m.id.clone(), "whole".clone(), "${m.t} ${m.id}", "Whole piece".clone(), true) }
+            for p in m.parts {
+                if p.material == id {
+                    let field = "part:${p.part}".clone()
+                    push_use(mut out, n.id.clone(), "furniture", m.id.clone(), field, "${m.t} ${m.id}", "Part · ${p.part}", true)
+                }
+            }
+        }
+        for f in n.roof_planes {
+            if f.material == id { push_use(mut out, n.id.clone(), "roof_plane", f.id.clone(), "material".clone(), "Roof ${f.id}", "Roof plane".clone(), true) }
+        }
+    }
+    if house.structure is .Some(st) {
+        for w in st.walls {
+            if w.material == id { push_use(mut out, w.level.clone(), "bearing_wall", w.id.clone(), "material".clone(), "Bearing wall ${w.id}", "Structure".clone(), false) }
+        }
+    }
+    for t in house.terraces {
+        if t.material == id { push_use(mut out, "".clone(), "terrace", t.id.clone(), "material".clone(), "Terrace ${t.id}", "Terrace".clone(), true) }
+    }
+    for a in house.assemblies {
+        for i in 0..a.layers.len() {
+            if a.layers[i].material == id {
+                push_use(mut out, "".clone(), "material", a.id.clone(), "layer_${i + 1}".clone(), "Assembly ${if a.name.is_empty() { a.id.clone() } else { a.name.clone() }}", "Layer ${i + 1}", true)
+            }
+        }
+    }
+    for m in house.materials_catalog {
+        for c in m.components {
+            if c == id && m.id != id {
+                push_use(mut out, "".clone(), "material", m.id.clone(), "component".clone(), "Material ${if m.name.is_empty() { m.id.clone() } else { m.name.clone() }}", "Component", true)
+            }
+        }
+    }
+    out
+}
+
+pub fn material_use_count(house: bloodbrick.House, id: str) -> u64 { material_uses(house, id).len() }
+
+pub fn builtin_has_id(id: str) -> bool {
+    for m in bloodbrick.builtin_materials() { if m.id == id { return true } }
+    for a in bloodbrick.builtin_assemblies() { if a.id == id { return true } }
+    false
+}
+
+/// True when deleting `id` would remove it completely and it is still assigned somewhere.
+pub fn delete_needs_replacement(house: bloodbrick.House, id: str) -> bool {
+    if builtin_has_id(id) { return false }
+    material_use_count(house, id) > 0
+}
+
+pub fn material_display_name(house: bloodbrick.House, id: str) -> str {
+    if catalog_spec(house, id) is .Some(s) {
+        if !s.name.is_empty() { return s.name.clone() }
+        return id.clone()
+    }
+    id.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Layer weight helpers
+
+pub fn assembly_total(house: bloodbrick.House, id: str) -> bloodbrick.AssemblyWeight {
+    bloodbrick.assembly_weight(house, id)
+}
+
+pub fn layer_has_unknown_weight(house: bloodbrick.House, l: bloodbrick.AssemblyLayer) -> bool {
+    let w = bloodbrick.assembly_weight(house, l.material)
+    for u in w.unknown { if u == l.material { return true } }
+    false
+}
+
+pub fn layer_material_choices(house: bloodbrick.House) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in all_materials(house) {
+        if m.kind != "assembly" { out.push(m.id.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// State actions
+
+/// Applies a material to the current target. An empty id removes the local choice (Default).
+pub fn apply_material(mut s: State, id: str) {
+    let val = id.trim().clone()
+    if !val.is_empty() && catalog_spec(s.ws.house, val) is .None {
+        s.say("There is no material \"$val\".", true)
+        return
+    }
+    let t = material_target(s)
+    if t.kind == "none" {
+        s.say(if s.mat_category == 6 { "Select a piece of furniture in the plan first." } else { "Select a room, opening, piece of furniture or wall face first." }, false)
+        return
+    }
+    if t.kind == "house" || t.kind == "level" {
+        if t.field.is_empty() { s.say("This category has no house default. Select an element in the plan.", false); return }
+        if val.is_empty() && t.current.is_empty() { s.say("Nothing is chosen there.", false); return }
+        // Only this field: the other choices of the house or the level stay, and a null takes this one out.
+        let data = "{\"materials\":{\"${t.field}\":${if val.is_empty() { "null" } else { std.json.encode(val) }}}}"
+        let change = if t.kind == "house" {
+            bloodbrick.Change { op: "set".clone(), type: "house".clone(), data }
+        } else {
+            bloodbrick.Change { op: "set".clone(), type: "level".clone(), id: t.level.clone(), data }
+        }
+        let what = if val.is_empty() { "Cleared ${mat_field_label(t.field)} default" } else { "Set ${mat_field_label(t.field)} default" }
+        s.apply([change], what)
+        return
+    }
+    if t.kind == "room" {
+        let data = "{\"${t.field}\":${std.json.encode(val)}}"
+        let change = bloodbrick.Change { op: "set".clone(), type: "room".clone(), level: t.level.clone(), id: t.id.clone(), data }
+        let what = if val.is_empty() { "Cleared ${mat_field_label(t.field)} of ${t.label}" } else { "Set ${mat_field_label(t.field)} of ${t.label}" }
+        s.apply([change], what)
+        return
+    }
+    if t.kind == "wall_face" {
+        let side = if t.field.len() > 5 { t.field[5..].clone() } else { "".clone() }
+        if side.is_empty() { return }
+        if val.is_empty() {
+            let has = false
+            if level_index(s.ws.house, t.level) is .Some(k) {
+                for r in s.ws.house.levels[k].rooms {
+                    if r.id == t.id { for f in r.wall_faces { if f.side == side { has = true } } }
+                }
+            }
+            if !has { s.say("That wall face already uses the default.", false); return }
+            let change = bloodbrick.Change { op: "remove".clone(), type: "wall_face".clone(), level: t.level.clone(), room: t.id.clone(), side: side.clone() }
+            s.apply([change], "Cleared the ${mat_side_label(side)} wall face of ${t.label}")
+            return
+        }
+        let change = bloodbrick.Change { op: "set".clone(), type: "wall_face".clone(), level: t.level.clone(), room: t.id.clone(), side: side.clone(), material: val.clone() }
+        s.apply([change], "Set the ${mat_side_label(side)} wall face of ${t.label}")
+        return
+    }
+    if t.kind == "opening" {
+        let data = "{\"${t.field}\":${std.json.encode(val)}}"
+        let change = bloodbrick.Change { op: "set".clone(), type: "opening".clone(), level: t.level.clone(), id: t.id.clone(), data }
+        let what = if val.is_empty() { "Cleared ${mat_field_label(t.field)} of ${t.id}" } else { "Set ${mat_field_label(t.field)} of ${t.id}" }
+        s.apply([change], what)
+        return
+    }
+    if t.kind == "furniture" {
+        let .Some(k) = level_index(s.ws.house, t.level) else { return }
+        let .Some(m) = find_furniture(s.ws.house.levels[k], t.id) else { return }
+        if t.field == "whole" {
+            let data = "{\"material\":${std.json.encode(val)}}"
+            let change = bloodbrick.Change { op: "set".clone(), type: "furniture".clone(), level: t.level.clone(), id: t.id.clone(), data }
+            let what = if val.is_empty() { "Cleared material of ${m.id}" } else { "Set material of ${m.id}" }
+            s.apply([change], what)
+            return
+        }
+        if t.part.is_empty() { return }
+        let parts: Vec<bloodbrick.FurniturePart> = []
+        let existed = false
+        for p in m.parts {
+            if p.part == t.part {
+                existed = true
+                if !val.is_empty() { parts.push(bloodbrick.FurniturePart { part: t.part.clone(), material: val.clone() }) }
+            } else { parts.push(p.clone()) }
+        }
+        if val.is_empty() && !existed { s.say("That part already uses the piece material.", false); return }
+        if !val.is_empty() && !existed { parts.push(bloodbrick.FurniturePart { part: t.part.clone(), material: val.clone() }) }
+        let data = "{\"parts\":${std.json.encode(parts)}}"
+        let change = bloodbrick.Change { op: "set".clone(), type: "furniture".clone(), level: t.level.clone(), id: t.id.clone(), data }
+        let what = if val.is_empty() { "Cleared ${t.part} of ${m.id}" } else { "Set ${t.part} of ${m.id}" }
+        s.apply([change], what)
+        return
+    }
+    if t.kind == "roof_plane" {
+        let data = "{\"material\":${std.json.encode(val)}}"
+        let change = bloodbrick.Change { op: "set".clone(), type: "roof_plane".clone(), level: t.level.clone(), id: t.id.clone(), data }
+        s.apply([change], if val.is_empty() { "Cleared material of roof ${t.id}" } else { "Set material of roof ${t.id}" })
+        return
+    }
+    if t.kind == "terrace" {
+        let data = "{\"material\":${std.json.encode(val)}}"
+        let change = bloodbrick.Change { op: "set".clone(), type: "terrace".clone(), id: t.id.clone(), data }
+        s.apply([change], if val.is_empty() { "Cleared material of terrace ${t.id}" } else { "Set material of terrace ${t.id}" })
+    }
+}
+
+pub fn apply_variant(mut s: State, variant: str) {
+    let t = material_target(s)
+    if t.kind != "furniture" { s.say("Select a piece of furniture in the plan first.", false); return }
+    let .Some(k) = level_index(s.ws.house, t.level) else { return }
+    let .Some(m) = find_furniture(s.ws.house.levels[k], t.id) else { return }
+    if m.t != "wardrobe" { s.say("Only a wardrobe has a variant.", false); return }
+    let v = variant.trim().clone()
+    if !v.is_empty() && !bloodbrick.includes(bloodbrick.WARDROBE_VARIANTS, v.clone()) {
+        s.say("Unknown wardrobe variant \"$v\".", true)
+        return
+    }
+    let data = "{\"variant\":${std.json.encode(v)}}"
+    let change = bloodbrick.Change { op: "set".clone(), type: "furniture".clone(), level: t.level.clone(), id: t.id.clone(), data }
+    let what = if v.is_empty() { "Reset variant of ${m.id}" } else { "Set ${m.id} to $v" }
+    s.apply([change], what)
+}
+
+pub fn focus_materials(mut s: State, id: str, field: str) {
+    s.tab = .Materials
+    s.mat_open = "".clone()
+    s.mat_delete = "".clone()
+    s.mat_delete_replace = "".clone()
+    s.menu = ""
+    if s.ws.house.levels.len() == 0 { return }
+    let level = s.ws.house.levels[s.level]
+    let f = if field.is_empty() { "material".clone() } else { field.clone() }
+    if find_room(level, id) is .Some(_) {
+        s.pick = .Some(Pick { kind: .Room, id: id.clone() })
+        s.mat_field = if f == "material" { "floor".clone() } else { f }
+    } else if find_opening(level, id) is .Some(_) {
+        s.pick = .Some(Pick { kind: .Opening, id: id.clone() })
+        s.mat_field = f
+    } else if find_furniture(level, id) is .Some(_) {
+        s.pick = .Some(Pick { kind: .Furniture, id: id.clone() })
+        s.mat_field = if f == "material" { "whole".clone() } else { f }
+    }
+}
+
+pub fn select_material_use(mut s: State, level: str, kind: str, id: str, field: str) {
+    if kind == "material" {
+        s.mat_open = id.clone()
+        s.mat_delete = "".clone()
+        s.mat_delete_replace = "".clone()
+        s.drafts = []
+        s.menu = ""
+        return
+    }
+    if kind == "default" { return }
+    let .Some(k) = level_index(s.ws.house, level) else { return }
+    s.mode = .Plan
+    s.level = k
+    s.pick = .None
+    if kind == "room" { s.pick = .Some(Pick { kind: .Room, id: id.clone() }) }
+    else if kind == "opening" { s.pick = .Some(Pick { kind: .Opening, id: id.clone() }) }
+    else if kind == "furniture" { s.pick = .Some(Pick { kind: .Furniture, id: id.clone() }) }
+    if !field.is_empty() { s.mat_field = field.clone() }
+}
+
+pub fn open_material_page(mut s: State, id: str) {
+    s.mat_open = id.clone()
+    s.mat_delete = "".clone()
+    s.mat_delete_replace = "".clone()
+    s.drafts = []
+    s.menu = ""
+}
+
+pub fn mat_category_changed(mut s: State, i: u64) {
+    if i >= MAT_CATEGORIES_UI.len() { return }
+    s.mat_category = i
+    s.mat_field = "".clone()
+    s.mat_scroll = 0.0
+}
+
+pub fn mat_search_changed(mut s: State, q: str) {
+    s.mat_query = q.clone()
+    s.mat_scroll = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate and edit
+
+fn unique_catalog_id(house: bloodbrick.House, base: str) -> str {
+    let k = 1u64
+    loop {
+        let candidate = if k == 1 { "${base}_copy".clone() } else { "${base}_${k}" }
+        if catalog_spec(house, candidate.clone()) is .None { break candidate }
+        k += 1
+    }
+}
+
+pub fn duplicate_material(mut s: State, id: str) {
+    let house = s.ws.house
+    let spec = bloodbrick.find_material(house, id)
+    let asm = bloodbrick.find_assembly(house, id)
+    let custom_spec = custom_material_spec(house, id)
+    let custom_asm = custom_assembly(house, id)
+    let is_asm = if custom_asm is .Some(_) { true } else if custom_spec is .None {
+        if asm is .Some(_) && (spec is .None || (spec is .Some(sp) && sp.kind == "assembly")) { true } else { false }
+    } else { false }
+    let new_id = unique_catalog_id(house, if id.is_empty() { "material".clone() } else { id.clone() })
+    let before = s.rev
+    if is_asm {
+        let .Some(a0) = asm else { return }
+        let a = a0.clone()
+        a.id = new_id.clone()
+        a.name = if a.name.is_empty() { new_id.clone() } else { "${a.name} copy" }
+        let change = bloodbrick.Change { op: "set".clone(), type: "assembly".clone(), id: new_id.clone(), data: std.json.encode(a) }
+        s.apply([change], "Duplicated ${material_display_name(house, id)}")
+    } else {
+        let .Some(m0) = spec else { s.say("There is no material \"$id\".", true); return }
+        let m = m0.clone()
+        m.id = new_id.clone()
+        m.name = if m.name.is_empty() { new_id.clone() } else { "${m.name} copy" }
+        let change = bloodbrick.Change { op: "set".clone(), type: "material".clone(), id: new_id.clone(), data: std.json.encode(m) }
+        s.apply([change], "Duplicated ${material_display_name(house, id)}")
+    }
+    if s.rev > before { open_material_page(mut s, new_id) }
+}
+
+fn unique_price_id(house: bloodbrick.House, base: str) -> str {
+    let k = 1u64
+    loop {
+        let candidate = if k == 1 { base.clone() } else { "${base}_${k}" }
+        let used = false
+        for e in house.budget.price_table { if e.id == candidate { used = true } }
+        if !used { break candidate }
+        k += 1
+    }
+}
+
+fn edit_custom_price(mut s: State, id: str, value: str, unit: str, label: str, ref_labor: Option<f64>, default_vat: f64) {
+    let trimmed = value.trim().clone()
+    if trimmed.is_empty() { return }
+    let .Some(price) = parse_amount(trimmed.clone()) else { put_draft(mut s, id.clone(), "price".clone(), value); return }
+    if price < 0.0 { put_draft(mut s, id.clone(), "price".clone(), value); return }
+    let house = s.ws.house
+    let entry = material_price_entry(house, id)
+    let before = s.rev
+    if entry is .Some(e0) {
+        let e = e0.clone()
+        e.price = price
+        let change = bloodbrick.Change { op: "set".clone(), type: "price".clone(), id: e.id.clone(), data: std.json.encode(e) }
+        s.apply([change], "Changed price of $id")
+    } else {
+        let pid = unique_price_id(house, "mat_$id".clone())
+        let covers = if ref_labor is .Some(_) { "material".clone() } else { "installed".clone() }
+        let e = bloodbrick.PriceEntry {
+            id: pid.clone(), material: id.clone(), label: label.clone(), unit: unit.clone(), price, covers: covers.clone(), vat_rate: default_vat,
+            includes_vat: false, supplier: "", date: "", source: "ours", waste: .None, pack_size: .None, active: true,
+        }
+        let change = bloodbrick.Change { op: "set".clone(), type: "price".clone(), id: pid.clone(), data: std.json.encode(e) }
+        s.apply([change], "Added a price for $id")
+    }
+    if s.rev > before { drop_draft(mut s, id, "price".clone()) } else { put_draft(mut s, id, "price".clone(), value) }
+}
+
+pub fn edit_material_field(mut s: State, id: str, field: str, value: str) {
+    let house = s.ws.house
+    if custom_assembly(house, id) is .Some(a0) {
+        if field == "name" {
+            let t = value.trim().clone()
+            if t.is_empty() { put_draft(mut s, id.clone(), field, value); return }
+            let a = a0.clone()
+            a.name = t
+            let changes = replace_entry("assembly".clone(), id.clone(), std.json.encode(a))
+            let before = s.rev
+            s.apply(changes, "Renamed ${a.id}")
+            if s.rev > before { drop_draft(mut s, id, field) } else { put_draft(mut s, id, field, value) }
+            return
+        }
+        if field == "price" {
+            let unit = if a0.applies_to == "door" { "pcs".clone() } else { "m²".clone() }
+            edit_custom_price(mut s, id.clone(), value, unit, if a0.name.is_empty() { id.clone() } else { a0.name.clone() }, .None, 0.21)
+            return
+        }
+        if field == "assembly_weight" || field == "assembly_weight_source" {
+            let a = a0.clone()
+            if field == "assembly_weight_source" {
+                a.weight_source = value.clone()
+            } else {
+                let raw = value.trim().clone()
+                if raw.is_empty() {
+                    a.weight = .None
+                } else {
+                    match parse_amount(raw) {
+                        .Some(x) => if x <= 0.0 || x > 100.0 { put_draft(mut s, id.clone(), field, value); return } else { a.weight = .Some(x) },
+                        .None => { put_draft(mut s, id.clone(), field, value); return },
+                    }
+                }
+            }
+            let before = s.rev
+            let changes = replace_entry("assembly".clone(), id.clone(), std.json.encode(a))
+            s.apply(changes, "Changed $field of $id")
+            if s.rev > before { drop_draft(mut s, id, field) } else { put_draft(mut s, id, field, value) }
+            return
+        }
+        s.say("An assembly's looks come from its layers. Duplicate to make a material.", false)
+        return
+    }
+    let .Some(m0) = custom_material_spec(house, id) else {
+        s.say("Built-in materials cannot be changed. Duplicate to edit.", true)
+        return
+    }
+    if field == "price" {
+        let unit = if m0.unit.is_empty() { "m²".clone() } else { m0.unit.clone() }
+        let label = if m0.name.is_empty() { id.clone() } else { m0.name.clone() }
+        edit_custom_price(mut s, id.clone(), value, unit, label, m0.ref_labor, m0.default_vat)
+        return
+    }
+    let m = m0.clone()
+    let text = value.trim().clone()
+    let bad = false
+    match field {
+        "name" => if text.is_empty() { bad = true } else { m.name = text.clone() },
+        "color" => if !bloodbrick.is_valid_hex_color(text.clone()) { bad = true } else { m.color = text.clone() },
+        "texture" => {
+            if !text.is_empty() && bloodbrick.texture_id(text.clone()) == 0 { bad = true } else { m.texture = text.clone() }
+        },
+        "roughness" => match parse_amount(text.clone()) {
+            .Some(x) => if x < 0.0 || x > 1.0 { bad = true } else { m.roughness = x },
+            .None => { bad = true },
+        },
+        "unit" => if !bloodbrick.includes(bloodbrick.MATERIAL_UNITS, text.clone()) { bad = true } else { m.unit = text.clone() },
+        "waste" => {
+            let raw = if text.ends_with("%") { text[0..text.len() - 1].trim().clone() } else { text.clone() }
+            match parse_amount(raw) {
+                .Some(x) => if x < 0.0 || x > 100.0 { bad = true } else { m.waste = x / 100.0 },
+                .None => { bad = true },
+            }
+        },
+        "density" => match parse_amount(text.clone()) {
+            .Some(x) => if x <= 0.0 || x > 250.0 { bad = true } else { m.density = .Some(x); m.weight = .None },
+            .None => { bad = true },
+        },
+        "weight" => {
+            if text.is_empty() { m.weight = .None } else {
+                match parse_amount(text.clone()) {
+                    .Some(x) => if x <= 0.0 || x > 100.0 { bad = true } else { m.weight = .Some(x); m.density = .None },
+                    .None => { bad = true },
+                }
+            }
+        },
+        "weight_source" => m.weight_source = value.clone(),
+        "nominal_thickness" => {
+            if text.is_empty() { m.nominal_thickness = .None } else {
+                match parse_amount(text.clone()) {
+                    .Some(x) => if x <= 0.0 || x > 2.0 { bad = true } else { m.nominal_thickness = .Some(x) },
+                    .None => { bad = true },
+                }
+            }
+        },
+        _ => { s.say("Unknown material field \"$field\".", true); return },
+    }
+    if bad { put_draft(mut s, id.clone(), field, value); return }
+    let changes = replace_entry("material".clone(), id.clone(), std.json.encode(m))
+    let before = s.rev
+    s.apply(changes, "Changed ${field} of ${material_display_name(house, id)}")
+    if s.rev > before { drop_draft(mut s, id, field) } else { put_draft(mut s, id, field, value) }
+}
+
+// ---------------------------------------------------------------------------
+// Assemblies: layers
+
+/// Replaces a custom catalog entry in one undo step. Removing and setting writes the whole entry,
+/// so fields left empty are really gone instead of kept by the merge.
+fn replace_entry(kind: str, id: str, data: str) -> Vec<bloodbrick.Change> {
+    [
+        bloodbrick.Change { op: "remove".clone(), type: kind.clone(), id: id.clone() },
+        bloodbrick.Change { op: "set".clone(), type: kind.clone(), id: id.clone(), data: data.clone() },
+    ].to_vec()
+}
+
+fn custom_assembly_change(mut s: State, id: str, a: bloodbrick.Assembly, what: str) -> bool {
+    let before = s.rev
+    let changes = replace_entry("assembly".clone(), id.clone(), std.json.encode(a))
+    s.apply(changes, what)
+    s.rev > before
+}
+
+pub fn layer_add(mut s: State) {
+    let id = s.mat_open.clone()
+    let .Some(a0) = custom_assembly(s.ws.house, id) else { s.say("Duplicate the assembly to edit its layers.", false); return }
+    let a = a0.clone()
+    let mat = if bloodbrick.find_material(s.ws.house, "plasterboard") is .Some(_) { "plasterboard".clone() } else { "matte_paint".clone() }
+    a.layers.push(bloodbrick.AssemblyLayer { material: mat, thickness: 0.01, role: "core".clone(), side: "".clone() })
+    let _ = custom_assembly_change(mut s, id, a, "Added a layer")
+}
+
+pub fn layer_set_material(mut s: State, index: u64, value: str) {
+    let id = s.mat_open.clone()
+    let .Some(a0) = custom_assembly(s.ws.house, id) else { return }
+    if index >= a0.layers.len() { return }
+    let a = a0.clone()
+    a.layers[index].material = value.trim().clone()
+    let _ = custom_assembly_change(mut s, id, a, "Changed the layer material")
+}
+
+pub fn layer_set_thickness(mut s: State, index: u64, value: str) {
+    let id = s.mat_open.clone()
+    let .Some(a0) = custom_assembly(s.ws.house, id) else { return }
+    if index >= a0.layers.len() { return }
+    let key = "layer_$index".clone()
+    let raw = value.trim().clone()
+    let .Some(x) = parse_amount(raw.clone()) else { put_draft(mut s, id, key, value); return }
+    if x < 0.0 { put_draft(mut s, id, key, value); return }
+    let a = a0.clone()
+    a.layers[index].thickness = x
+    if custom_assembly_change(mut s, id.clone(), a, "Changed the layer thickness") { drop_draft(mut s, id, key) }
+    else { put_draft(mut s, id, key, value) }
+}
+
+pub fn layer_move(mut s: State, index: u64, up: bool) {
+    let id = s.mat_open.clone()
+    let .Some(a0) = custom_assembly(s.ws.house, id) else { return }
+    let n = a0.layers.len()
+    if index >= n { return }
+    if up && index == 0 { return }
+    if !up && index + 1 >= n { return }
+    let j = if up { index - 1 } else { index + 1 }
+    let a = a0.clone()
+    let tmp = a.layers[index].clone()
+    a.layers[index] = a.layers[j].clone()
+    a.layers[j] = tmp
+    let _ = custom_assembly_change(mut s, id, a, "Moved layer ${index + 1} ${if up { "up" } else { "down" }}")
+}
+
+pub fn layer_remove(mut s: State, index: u64) {
+    let id = s.mat_open.clone()
+    let .Some(a0) = custom_assembly(s.ws.house, id) else { return }
+    if index >= a0.layers.len() { return }
+    let a = a0.clone()
+    let _ = try a.layers.remove(index)
+    let _ = custom_assembly_change(mut s, id, a, "Removed layer ${index + 1}")
+}
+
+// ---------------------------------------------------------------------------
+// Deleting with a replacement
+
+fn replace_in_house_materials(m: bloodbrick.HouseMaterials, old: str, new: str) -> (bloodbrick.HouseMaterials, bool) {
+    let x = m.clone()
+    let changed = false
+    if x.facade == old { x.facade = new.clone(); changed = true }
+    if x.partition == old { x.partition = new.clone(); changed = true }
+    if x.wall_finish == old { x.wall_finish = new.clone(); changed = true }
+    if x.floor == old { x.floor = new.clone(); changed = true }
+    if x.ceiling == old { x.ceiling = new.clone(); changed = true }
+    if x.roof == old { x.roof = new.clone(); changed = true }
+    if x.flat_roof == old { x.flat_roof = new.clone(); changed = true }
+    if x.window == old { x.window = new.clone(); changed = true }
+    if x.door == old { x.door = new.clone(); changed = true }
+    if x.terrace == old { x.terrace = new.clone(); changed = true }
+    (x, changed)
+}
+
+fn replacement_changes(house: bloodbrick.House, old: str, new: str, mut out: Vec<bloodbrick.Change>) {
+    if house.materials is .Some(m) {
+        let (x, changed) = replace_in_house_materials(m, old, new)
+        if changed {
+            out.push(bloodbrick.Change { op: "set".clone(), type: "house".clone(), data: "{\"materials\":${std.json.encode(x)}}" })
+        }
+    }
+    for n in house.levels {
+        if n.materials is .Some(m) {
+            let (x, changed) = replace_in_house_materials(m, old, new)
+            if changed {
+                out.push(bloodbrick.Change { op: "set".clone(), type: "level".clone(), id: n.id.clone(), data: "{\"materials\":${std.json.encode(x)}}" })
+            }
+        }
+        for r0 in n.rooms {
+            let r = r0.clone()
+            let changed = false
+            if r.floor == old { r.floor = new.clone(); changed = true }
+            if r.ceiling == old { r.ceiling = new.clone(); changed = true }
+            if r.walls == old { r.walls = new.clone(); changed = true }
+            for f in mut r.wall_faces {
+                if f.material == old { f.material = new.clone(); changed = true }
+            }
+            if changed {
+                out.push(bloodbrick.Change { op: "set".clone(), type: "room".clone(), level: n.id.clone(), id: r.id.clone(), data: std.json.encode(r) })
+            }
+        }
+        for o0 in n.openings {
+            let o = o0.clone()
+            let changed = false
+            if o.material == old { o.material = new.clone(); changed = true }
+            if o.frame == old { o.frame = new.clone(); changed = true }
+            if o.glass == old { o.glass = new.clone(); changed = true }
+            if changed {
+                out.push(bloodbrick.Change { op: "set".clone(), type: "opening".clone(), level: n.id.clone(), id: o.id.clone(), data: std.json.encode(o) })
+            }
+        }
+        for m0 in n.furniture {
+            let m = m0.clone()
+            let changed = false
+            if m.material == old { m.material = new.clone(); changed = true }
+            for p in mut m.parts { if p.material == old { p.material = new.clone(); changed = true } }
+            if changed {
+                out.push(bloodbrick.Change { op: "set".clone(), type: "furniture".clone(), level: n.id.clone(), id: m.id.clone(), data: std.json.encode(m) })
+            }
+        }
+        for f0 in n.roof_planes {
+            if f0.material == old {
+                let f = f0.clone()
+                f.material = new.clone()
+                out.push(bloodbrick.Change { op: "set".clone(), type: "roof_plane".clone(), level: n.id.clone(), id: f.id.clone(), data: std.json.encode(f) })
+            }
+        }
+    }
+    if house.structure is .Some(st) {
+        for w0 in st.walls {
+            if w0.material != old { continue }
+            let data = "{\"material\":${std.json.encode(new)}}"
+            out.push(bloodbrick.Change { op: "set".clone(), type: "bearing_wall".clone(), id: w0.id.clone(), data })
+        }
+    }
+    for t0 in house.terraces {
+        if t0.material == old {
+            let t = t0.clone()
+            t.material = new.clone()
+            out.push(bloodbrick.Change { op: "set".clone(), type: "terrace".clone(), id: t.id.clone(), data: std.json.encode(t) })
+        }
+    }
+    for a0 in house.assemblies {
+        let a = a0.clone()
+        let changed = false
+        for l in mut a.layers { if l.material == old { l.material = new.clone(); changed = true } }
+        if changed {
+            out.push(bloodbrick.Change { op: "set".clone(), type: "assembly".clone(), id: a.id.clone(), data: std.json.encode(a) })
+        }
+    }
+    for m0 in house.materials_catalog {
+        if m0.id == old { continue }
+        let m = m0.clone()
+        let changed = false
+        for c in mut m.components { if c == old { c = new.clone(); changed = true } }
+        if changed {
+            out.push(bloodbrick.Change { op: "set".clone(), type: "material".clone(), id: m.id.clone(), data: std.json.encode(m) })
+        }
+    }
+}
+
+pub fn delete_start(mut s: State, id: str) {
+    if !is_custom_entry(s.ws.house, id) {
+        s.say("Built-in materials cannot be deleted.", true)
+        return
+    }
+    s.mat_delete = id.clone()
+    s.mat_delete_replace = "".clone()
+    s.menu = ""
+}
+
+pub fn delete_cancel(mut s: State) {
+    s.mat_delete = "".clone()
+    s.mat_delete_replace = "".clone()
+    s.menu = ""
+}
+
+pub fn delete_replace(mut s: State, id: str) {
+    s.mat_delete_replace = id.clone()
+    s.menu = ""
+}
+
+pub fn delete_confirm(mut s: State) {
+    let id = s.mat_delete.clone()
+    if id.is_empty() { return }
+    let house = s.ws.house
+    let custom_spec = custom_material_spec(house, id)
+    let custom_asm = custom_assembly(house, id)
+    if custom_spec is .None && custom_asm is .None {
+        s.say("Only custom materials and assemblies can be deleted.", true)
+        return
+    }
+    let replace = s.mat_delete_replace.trim().clone()
+    let need = delete_needs_replacement(house, id)
+    if need && replace.is_empty() {
+        s.say("This material is in use. Choose a replacement to delete it.", true)
+        return
+    }
+    if !replace.is_empty() && (replace == id || catalog_spec(house, replace.clone()) is .None) {
+        s.say("Choose a valid replacement material.", true)
+        return
+    }
+    let changes: Vec<bloodbrick.Change> = []
+    if !replace.is_empty() { replacement_changes(house, id.clone(), replace.clone(), mut changes) }
+    if custom_spec is .Some(_) {
+        changes.push(bloodbrick.Change { op: "remove".clone(), type: "material".clone(), id: id.clone() })
+    }
+    if custom_asm is .Some(_) {
+        changes.push(bloodbrick.Change { op: "remove".clone(), type: "assembly".clone(), id: id.clone() })
+    }
+    let before = s.rev
+    s.apply(changes, "Deleted $id")
+    if s.rev > before {
+        s.mat_open = "".clone()
+        s.mat_delete = "".clone()
+        s.mat_delete_replace = "".clone()
+        drop_drafts(mut s, id)
+    }
+}
+
+
+/// The current wardrobe variant when the target is a wardrobe, otherwise None.
+pub fn target_variant(s: State) -> Option<str> {
+    let t = material_target(s)
+    if t.kind != "furniture" { return .None }
+    let .Some(k) = level_index(s.ws.house, t.level) else { return .None }
+    let .Some(m) = find_furniture(s.ws.house.levels[k], t.id) else { return .None }
+    if m.t == "wardrobe" { .Some(m.variant.clone()) } else { .None }
+}
+
+/// Wall thickness an assembly must fit in, when it is a wall assembly.
+pub fn assembly_wall_limit(s: State, a: bloodbrick.Assembly) -> Option<f64> {
+    if a.applies_to == "exterior_wall" { return .Some(bloodbrick.wall_thickness(s.ws.c, true)) }
+    if a.applies_to == "partition" { return .Some(bloodbrick.wall_thickness(s.ws.c, false)) }
+    .None
+}
+
+
+// ---------------------------------------------------------------------------
+// Background swatch jobs
+
+@derive(Copy)
+pub struct SwatchJob {
+    pub seq: u64,
+    pub color: u32,
+    pub tex: u32,
+    pub w: u64,
+    pub h: u64
+}
+
+pub struct SwatchDone {
+    pub seq: u64,
+    pub w: u64,
+    pub h: u64,
+    pub pixels: Vec<u8>
+}
+
+pub struct SwatchPending {
+    pub seq: u64,
+    pub mat_id: str,
+    pub key: str
+}
+
+pub struct SwatchRequest {
+    pub pending: SwatchPending,
+    pub job: SwatchJob
+}
+
+/// Pure drawing of one swatch; runs on the swatch worker thread.
+pub fn render_swatch_job(job: SwatchJob) -> SwatchDone {
+    let w = job.w
+    let h = job.h
+    let r0 = ((job.color >> 16) & 255u32).to_f64()
+    let g0 = ((job.color >> 8) & 255u32).to_f64()
+    let b0 = (job.color & 255u32).to_f64()
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    if job.tex != 0 && job.tex.to_u64() <= bloodbrick.TEXTURE_NAMES.len() {
+        let name = bloodbrick.TEXTURE_NAMES[job.tex.to_u64() - 1].clone()
+        let tex = bloodbrick.draw_texture(name)
+        let span_v = tex.size_m
+        let span_u = span_v * w.to_f64() / h.to_f64()
+        for y in 0..h {
+            for x in 0..w {
+                let u = (x.to_f64() + 0.5) / w.to_f64() * span_u
+                let v = (y.to_f64() + 0.5) / h.to_f64() * span_v
+                let sm = bloodbrick.sample(tex, u, v, 2.0)
+                let i = (y * w + x) * 4
+                out[i] = (r0 * sm.r).max(0.0).min(255.0).round().to_u8()
+                out[i + 1] = (g0 * sm.g).max(0.0).min(255.0).round().to_u8()
+                out[i + 2] = (b0 * sm.b).max(0.0).min(255.0).round().to_u8()
+                out[i + 3] = 255u8
+            }
+        }
+        return SwatchDone { seq: job.seq, w, h, pixels: out }
+    }
+    for i in 0..(w * h) {
+        let k = i * 4
+        out[k] = r0.round().max(0.0).min(255.0).to_u8()
+        out[k + 1] = g0.round().max(0.0).min(255.0).to_u8()
+        out[k + 2] = b0.round().max(0.0).min(255.0).to_u8()
+        out[k + 3] = 255u8
+    }
+    SwatchDone { seq: job.seq, w, h, pixels: out }
+}
+
+/// The next visible swatch that has neither an image nor a job waiting. It does not draw anything.
+pub fn next_swatch_request(s: State, pending: [SwatchPending], seq: u64) -> Option<SwatchRequest> {
+    if !materials_panel_active(s) { return .None }
+    for spec in visible_materials(s) {
+        let key = swatch_key(spec.clone())
+        let cached = false
+        for e in s.mat_swatches { if e.key == key { cached = true } }
+        if cached { continue }
+        let already = false
+        for p in pending { if p.key == key || p.mat_id == spec.id { already = true } }
+        if already { continue }
+        let job = SwatchJob { seq, color: material_color_u32(spec.clone()), tex: swatch_texture_id(spec), w: MAT_SWATCH_W, h: MAT_SWATCH_H }
+        let p = SwatchPending { seq, mat_id: spec.id.clone(), key, }
+        return .Some(SwatchRequest { pending: p, job })
+    }
+    .None
+}
+
+/// Stores a swatch drawn by the worker, reusing the slot of an older image of the same material.
+pub fn accept_swatch(mut s: State, mut sh: ui.Window, done: SwatchDone, pending: SwatchPending) -> bool needs { ui.WindowHost } {
+    let at: Option<u64> = .None
+    for i in 0..s.mat_swatches.len() { if s.mat_swatches[i].mat_id == pending.mat_id { at = .Some(i) } }
+    if at is .Some(i) {
+        let old = s.mat_swatches[i].image
+        let img = sh.replace_image(old, done.pixels, done.w, done.h)
+        let e = s.mat_swatches[i]
+        e.key = pending.key.clone()
+        e.image = img
+        s.mat_swatches[i] = e
+    } else {
+        let img = sh.upload_image(done.pixels, done.w, done.h)
+        s.mat_swatches.push(SwatchEntry { mat_id: pending.mat_id.clone(), key: pending.key.clone(), image: img, w: done.w, h: done.h })
+    }
+    s.mat_swatch_builds += 1u64
+    true
+}
