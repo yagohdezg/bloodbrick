@@ -769,9 +769,15 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
                         beside.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } }
                         for t in lever(beside, c) {
                             if t.1 == 0.0 { continue }
+                            let weight = wide * bit * t.1 * (parts[q].2[0] + parts[q].2[1] + parts[q].2[2] + parts[q].2[3])
                             // Past the end of the wall, the load goes to its end.
-                            let shift = (at.max(sups[t.0].lo).min(sups[t.0].hi) - at) * wide * bit * t.1 * (parts[q].2[0] + parts[q].2[1] + parts[q].2[2] + parts[q].2[3])
+                            let shift = (at.max(sups[t.0].lo).min(sups[t.0].hi) - at) * weight
                             path.slip = if along_x { (path.slip.0 + shift, path.slip.1) } else { (path.slip.0, path.slip.1 + shift) }
+                            // With one wall beside the strip, the load moves all the way to it.
+                            if beside.len() == 1 {
+                                let across = (sups[t.0].pos - c) * weight
+                                path.slip = if along_x { (path.slip.0, path.slip.1 + across) } else { (path.slip.0 + across, path.slip.1) }
+                            }
                             hits.push(Hit { sup: t.0, c: at.max(sups[t.0].lo).min(sups[t.0].hi), v: plus4(four(0.0, 0.0, 0.0, 0.0), parts[q].2, wide * bit * t.1) })
                         }
                     }
@@ -805,21 +811,41 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
             }
             for t in here { on = on.max(sups[t.1].lo - 0.16).min(sups[t.1].hi + 0.16) }
             let got: Vec<[f64; 4]> = Vec.filled(sups.len(), four(0.0, 0.0, 0.0, 0.0))
+            let along_slip: f64 = 0.0
             for q in k..e {
                 let stops: Vec<f64> = [parts[q].0, parts[q].1]
                 for t in here { if t.0 > parts[q].0 && t.0 < parts[q].1 { stops.push(t.0) } }
                 let xs = cuts(move stops)
                 for j in 1..xs.len() {
-                    let share = lever(here, (xs[j] + xs[j - 1]) / 2.0)
-                    for t in share { got[t.0] = plus4(got[t.0], parts[q].2, wide * (xs[j] - xs[j - 1]) * t.1) }
+                    let mid_seg = (xs[j] + xs[j - 1]) / 2.0
+                    let share = lever(here, mid_seg)
+                    for t in share {
+                        got[t.0] = plus4(got[t.0], parts[q].2, wide * (xs[j] - xs[j - 1]) * t.1)
+                        // With one support across the strip, the load moves along the strip to it.
+                        if here.len() == 1 {
+                            let weight = (parts[q].2[0] + parts[q].2[1] + parts[q].2[2] + parts[q].2[3]) * wide * (xs[j] - xs[j - 1]) * t.1
+                            along_slip += (sups[t.0].pos - mid_seg) * weight
+                        }
+                    }
                 }
             }
             for p in on_slab {
                 let pc = if along_x { p.y } else { p.x }
                 let ps = if along_x { p.x } else { p.y }
                 if pc >= lines[i - 1] && pc < lines[i] && ps >= a - 0.05 && ps <= b + 0.05 {
-                    for t in lever(here, ps) { if t.1 != 0.0 { hits.push(Hit { sup: t.0, c: pc, v: plus4(four(0.0, 0.0, 0.0, 0.0), p.v, t.1) }) } }
+                    for t in lever(here, ps) {
+                        if t.1 != 0.0 {
+                            hits.push(Hit { sup: t.0, c: pc, v: plus4(four(0.0, 0.0, 0.0, 0.0), p.v, t.1) })
+                            if here.len() == 1 {
+                                let weight = (p.v[0] + p.v[1] + p.v[2] + p.v[3]) * t.1
+                                along_slip += (sups[t.0].pos - ps) * weight
+                            }
+                        }
+                    }
                 }
+            }
+            if here.len() == 1 {
+                path.slip = if along_x { (path.slip.0 + along_slip, path.slip.1) } else { (path.slip.0, path.slip.1 + along_slip) }
             }
             for t in here {
                 let g = got[t.1]
