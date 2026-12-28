@@ -1,0 +1,147 @@
+/// Tone mapping choices for live views and photos: the earlier shoulder, or AgX.
+///
+/// AgX is the exact `f64` Blender 5.2.2 LTS OCIO `AgX Base Rec.1886` view transform
+/// adapted from Bloodshot (`src/shading/grade/cinema_math.blood`, MIT, Anomaly).
+namespace bloodbrick
+
+@derive(Copy, Eq)
+pub enum ToneLook { Neutral, Agx }
+
+pub fn tone_id(t: ToneLook) -> str {
+    match t { .Neutral => "neutral".clone(), .Agx => "agx".clone() }
+}
+
+/// `neutral` or `agx`; empty means neutral.
+pub fn parse_tone(s: str) -> Option<ToneLook> {
+    let t = std.text.lower(s.trim())
+    if t.is_empty() || t == "neutral" { return .Some(.Neutral) }
+    if t == "agx" { return .Some(.Agx) }
+    .None
+}
+
+@inline(always)
+priv fn tone_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn tone_clamp01(x: f64) -> f64 { tone_clamp(x, 0.0, 1.0) }
+
+@inline(always)
+priv fn tone_mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+@inline(always)
+priv fn tone_max3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+@inline(always)
+priv fn tone_min3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+@inline(always)
+priv fn tone_scale(c: V3, s: f64) -> V3 { v3(c.x * s, c.y * s, c.z * s) }
+
+@inline(always)
+priv fn tone_add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+@inline(always)
+priv fn tone_mat(a: V3, b: V3, c: V3, x: V3) -> V3 {
+    tone_add(tone_add(tone_scale(a, x.x), tone_scale(b, x.y)), tone_scale(c, x.z))
+}
+
+@inline(always)
+priv fn tone_clamp01_v(c: V3) -> V3 { v3(tone_clamp01(c.x), tone_clamp01(c.y), tone_clamp01(c.z)) }
+
+priv const AGX_OCIO_LOG2_FLOOR: f64 = 1.0e-10
+priv const AGX_OCIO_LOG2_OFFSET: f64 = 12.473931188332412
+priv const AGX_OCIO_LOG2_CLAMP: f64 = 10.0
+priv const AGX_OCIO_GAMMA: f64 = 2.4
+priv const AGX_OCIO_HUE_KEEP: f64 = 0.4
+priv const AGX_OCIO_GUARD_POWER: f64 = 0.08
+priv const AGX_LOG2_RANGE: f64 = 16.5
+priv const AGX_LOG2_PIVOT_NUM: f64 = 10.0
+
+priv fn agx_ocio_hue(c: V3) -> f64 {
+    let mx = tone_max3(c.x, c.y, c.z)
+    let mn = tone_min3(c.x, c.y, c.z)
+    let d = mx - mn
+    if d <= 0.0 { return 0.0 }
+    let raw = if mx == c.x { (c.y - c.z) / d } else if mx == c.y { (c.z - c.x) / d + 2.0 } else { (c.x - c.y) / d + 4.0 }
+    let h = raw / 6.0
+    if h < 0.0 { h + 1.0 } else { h }
+}
+
+priv fn agx_ocio_curve(x: f64) -> f64 {
+    let xp = 0.6060606060606061
+    let yp = 0.4894370895738783
+    let s = if x < xp { -0.5656756066543746 } else { 0.7151982862790444 }
+    let t = tone_clamp(2.4 * (x - xp) / s, 0.0, 1.0e12)
+    s * (t / std.f64.pow(1.0 + t * t.sqrt(), 2.0 / 3.0)) + yp
+}
+
+priv fn agx_ocio_ch(v: f64, slope: f64) -> f64 {
+    let safe = if v > AGX_OCIO_LOG2_FLOOR { v } else { AGX_OCIO_LOG2_FLOOR }
+    let l0 = (std.f64.log2(safe) + AGX_OCIO_LOG2_OFFSET) / AGX_LOG2_RANGE
+    let pivot = AGX_LOG2_PIVOT_NUM / AGX_LOG2_RANGE
+    let l = tone_clamp(if slope != 1.0 { (l0 - pivot) * slope + pivot } else { l0 }, -AGX_OCIO_LOG2_CLAMP, AGX_OCIO_LOG2_CLAMP)
+    let s = agx_ocio_curve(l)
+    if s > 0.0 { std.f64.pow(s, AGX_OCIO_GAMMA) } else { 0.0 }
+}
+
+priv fn agx_ocio_lum(c: V3) -> f64 { c.x * 0.210351141 + c.y * 0.649797770 + c.z * 0.139851089 }
+
+priv fn agx_ocio_tri(h6: f64, off: f64) -> f64 {
+    let m = (h6 + off) - std.f64.floor((h6 + off) / 6.0) * 6.0
+    tone_clamp01((m - 3.0).abs() - 1.0)
+}
+
+/// Forward Blender 5.2.2 LTS OCIO `AgX Base Rec.1886` -> display-linear Rec.709.
+pub fn agx_ocio_forward(x: V3, slope: f64) -> V3 {
+    let inset0 = v3(0.544812996, 0.140415538, 0.088811903)
+    let inset1 = v3(0.373796137, 0.754143246, 0.178885106)
+    let inset2 = v3(0.081390866, 0.105441215, 0.732302991)
+    let outset0 = v3(1.964894029, -0.299309079, -0.164356444)
+    let outset1 = v3(-0.856007909, 1.326391892, -0.238207402)
+    let outset2 = v3(-0.108886120, -0.027082813, 1.402563846)
+    let pos = v3(x.x.max(0.0), x.y.max(0.0), x.z.max(0.0))
+    let c = tone_mat(inset0, inset1, inset2, pos)
+    let pre_h = agx_ocio_hue(c)
+    let y0 = v3(agx_ocio_ch(c.x, slope), agx_ocio_ch(c.y, slope), agx_ocio_ch(c.z, slope))
+    let y = y0
+    let mx = tone_max3(y.x, y.y, y.z)
+    let mn = tone_min3(y.x, y.y, y.z)
+    let d = mx - mn
+    if d > 1.0e-12 && mx > 0.0 {
+        let post_h = agx_ocio_hue(y)
+        let dh = post_h - pre_h
+        if dh > 0.5 { post_h = post_h - 1.0 } else if dh < -0.5 { post_h = post_h + 1.0 }
+        let hm = pre_h + AGX_OCIO_HUE_KEEP * (post_h - pre_h)
+        let h6 = (hm - std.f64.floor(hm)) * 6.0
+        y = v3(mn + agx_ocio_tri(h6, 0.0) * d, mn + agx_ocio_tri(h6, 4.0) * d, mn + agx_ocio_tri(h6, 2.0) * d)
+    }
+    let out = tone_mat(outset0, outset1, outset2, y)
+    let y_mn = tone_min3(out.x, out.y, out.z)
+    let fin = out
+    if y_mn < 0.0 {
+        let yy0 = agx_ocio_lum(out)
+        let a = if yy0 > 0.0 { tone_clamp01(std.f64.pow(yy0, AGX_OCIO_GUARD_POWER)) } else { 0.0 }
+        let yy = tone_mix(2.0 * yy0 - y_mn, yy0, a)
+        let yo = v3(out.x - y_mn, out.y - y_mn, out.z - y_mn)
+        let yn0 = agx_ocio_lum(yo)
+        let ao = if yn0 > 0.0 { tone_clamp01(std.f64.pow(yn0, AGX_OCIO_GUARD_POWER)) } else { 0.0 }
+        let yn = tone_mix(2.0 * yn0, yn0, ao)
+        let ratio = if yn > yy { yy / (if yn > 1.0e-12 { yn } else { 1.0e-12 }) } else { 1.0 }
+        fin = tone_scale(yo, ratio)
+    }
+    tone_clamp01_v(fin)
+}
+
+/// Maps linear light to display-linear RGB through the chosen tone look.
+@inline(always)
+pub fn tone_map_look(c: V3, tone: ToneLook) -> V3 {
+    if tone == .Agx { agx_ocio_forward(c, 1.0) } else { tone_map(c) }
+}
