@@ -1,0 +1,405 @@
+namespace bloodbrick_app
+
+priv fn st_json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => (x.as_str() ?? "").clone(),
+        .None => "",
+    }
+}
+
+test "app settings json round trip and provider helpers" {
+    let s = AppSettings {
+        provider: "codex"
+        model: "gpt-5-codex"
+        custom_binary: "/opt/codex"
+        walk_paste_send: false
+        open_chat_on_ask: false
+    }
+    let encoded = std.json.encode(s)
+    let back = std.json.decode<AppSettings>(encoded)?
+    assert back.provider == "codex"
+    assert back.model == "gpt-5-codex"
+    assert back.custom_binary == "/opt/codex"
+    assert !back.walk_paste_send
+    assert !back.open_chat_on_ask
+    let defaults = std.json.decode<AppSettings>("{}")?
+    assert defaults.provider == "claude"
+    assert defaults.model == "" && defaults.custom_binary == ""
+    assert defaults.walk_paste_send && defaults.open_chat_on_ask
+    assert parse_provider("claude") == .Claude
+    assert parse_provider("Codex") == .Codex
+    assert parse_provider("  OPENCODE  ") == .OpenCode
+    assert parse_provider("something-else") == .Claude
+    assert provider_id(.Claude) == "claude"
+    assert provider_id(.Codex) == "codex"
+    assert provider_id(.OpenCode) == "opencode"
+    assert provider_label(.Claude) == "Claude Code"
+    assert provider_label(.Codex) == "Codex"
+    assert provider_label(.OpenCode) == "OpenCode"
+}
+
+test "settings save and load use the user config folder" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("APPDATA", "/cfg")
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        let .Some(path) = settings_path() else { assert false; return }
+        assert path.ends_with("settings.json")
+        let s = AppSettings {
+            provider: "opencode"
+            model: "qwen3"
+            custom_binary: ""
+            walk_paste_send: false
+            open_chat_on_ask: true
+        }
+        save_settings(s)?
+        assert std.sys.Fs.exists(path)?
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("opencode") && text.contains("qwen3")
+        let loaded = load_settings()
+        assert loaded.provider == "opencode" && loaded.model == "qwen3"
+        assert !loaded.walk_paste_send && loaded.open_chat_on_ask
+        std.sys.write_text(path, "{ not valid json")?
+        let fallback = load_settings()
+        assert fallback.provider == "claude" && fallback.model == ""
+        assert fallback.walk_paste_send && fallback.open_chat_on_ask
+    }
+}
+
+test "tool detection finds binaries without starting them" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        std.sys.Env.Test.set("PATH", "")
+        std.sys.Env.Test.set("Path", "")
+        std.sys.Env.Test.set("APPDATA", "/appdata")
+        let bin = std.path.join(std.path.join("/home/ana", ".local"), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let suffix = if std.os.target_os() == 2u8 { ".exe" } else { "" }
+        std.sys.write_text(std.path.join(bin.clone(), "claude${suffix}"), "")?
+        std.sys.write_text(std.path.join(bin.clone(), "codex${suffix}"), "")?
+        std.sys.write_text(std.path.join(bin, "hex${suffix}"), "")?
+        let tools = detect_tools()
+        assert tools.claude && tools.codex && !tools.opencode && tools.hex
+    }
+}
+
+test "opencode config merge creates updates and preserves entries" {
+    let program = "/opt/bloodbrick/bloodbrick"
+    let folder = "/home/ana/Bloodbrick"
+    let fresh = merge_opencode_config("", program, folder)?
+    assert is_opencode_connected(fresh, program, folder)
+    assert !is_opencode_connected(fresh, "/other/program", folder)
+    assert !is_opencode_connected(fresh, program, "/other/folder")
+    let root = std.json.Value.parse(fresh)?
+    let .Some(mcp) = root.get_view("mcp") else { assert false; return }
+    let .Some(entry) = mcp.get_view("bloodbrick") else { assert false; return }
+    assert st_json_str(entry, "type") == "local"
+    let enabled = match entry.get_view("enabled") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    assert enabled
+    let .Some(command) = entry.get_view("command") else { assert false; return }
+    assert command.len() == 3
+    let .Some(a0) = command.at_view(0) else { assert false; return }
+    let .Some(a1) = command.at_view(1) else { assert false; return }
+    let .Some(a2) = command.at_view(2) else { assert false; return }
+    assert (a0.as_str() ?? "") == program && (a1.as_str() ?? "") == "mcp" && (a2.as_str() ?? "") == folder
+
+    let existing = r#"{
+        "theme": "dark",
+        "mcp": {
+            "filesystem": { "type": "local", "command": ["npx", "fs"], "enabled": true },
+            "bloodbrick": { "type": "local", "command": ["old", "mcp", "/old"], "enabled": true }
+        }
+    }"#
+    let merged = merge_opencode_config(existing, program, folder)?
+    assert is_opencode_connected(merged, program, folder)
+    let parsed = std.json.Value.parse(merged)?
+    assert st_json_str(parsed, "theme") == "dark"
+    let .Some(m) = parsed.get_view("mcp") else { assert false; return }
+    assert m.len() == 2
+    let .Some(fs) = m.get_view("filesystem") else { assert false; return }
+    assert st_json_str(fs, "type") == "local"
+    let .Some(fs_command) = fs.get_view("command") else { assert false; return }
+    assert fs_command.len() == 2
+    let .Some(fs_first) = fs_command.at_view(0) else { assert false; return }
+    assert (fs_first.as_str() ?? "") == "npx"
+    assert !merged.contains("/old")
+    // Merging again is idempotent.
+    let again = merge_opencode_config(merged, program, folder)?
+    assert again == merged
+    // Invalid JSON is rejected.
+    let bad: Option<str> = try { .Some(merge_opencode_config("{ bad", program, folder)?) } catch {
+        bloodbrick.Invalid { message } => { assert !message.is_empty(); .None }
+    }
+    assert bad is .None
+}
+
+test "codex config merge replaces the table and escapes windows paths" {
+    let program = r#"C:\Users\Ana\bloodbrick.exe"#
+    let folder = r#"C:\Users\Ana\Bloodbrick"#
+    let fresh = merge_codex_config("", program, folder)
+    assert fresh.contains("[mcp_servers.bloodbrick]")
+    assert fresh.contains(r#"command = "C:\\Users\\Ana\\bloodbrick.exe""#)
+    assert fresh.contains(r#"args = ["mcp", "C:\\Users\\Ana\\Bloodbrick"]"#)
+    assert fresh.contains("enabled = true")
+    assert is_codex_connected(fresh, program, folder)
+    assert !is_codex_connected(fresh, r#"C:\Other\bloodbrick.exe"#, folder)
+    assert !is_codex_connected(fresh, program, r#"C:\Other\Bloodbrick"#)
+
+    let existing = "model = \"gpt-5\"\n\n[other]\na = 1\n\n[mcp_servers.bloodbrick]\ncommand = \"old\"\nargs = [\"mcp\", \"/old\"]\nenabled = false\n\n[after]\nb = 2\n"
+    let merged = merge_codex_config(existing, program, folder)
+    assert merged.contains("model = \"gpt-5\"")
+    assert merged.contains("[other]\na = 1")
+    assert merged.contains("[after]\nb = 2")
+    assert !merged.contains("old")
+    assert merged.contains(r#"command = "C:\\Users\\Ana\\bloodbrick.exe""#)
+    assert is_codex_connected(merged, program, folder)
+    let again = merge_codex_config(merged, program, folder)
+    assert again == merged
+
+    let appended = merge_codex_config("[after]\nb = 2\n", "/opt/bb", "/h")
+    assert appended.contains("[after]\nb = 2")
+    assert appended.ends_with("enabled = true\n")
+    assert is_codex_connected(appended, "/opt/bb", "/h")
+}
+
+test "log buffer caps entries filters and clears" {
+    provide { std.sys.MemFs } {
+        let b = LogBuffer.new("")
+        b.push(.Info, "app", "started")
+        b.push(.Warn, "agent", "slow")
+        b.push(.Error, "agent", "failed")
+        assert b.next_seq == 4u64 && b.entries.len() == 3u64
+        let all = b.filtered(.All)
+        assert all.len() == 3 && all[0].seq == 1 && all[2].level == .Error
+        let agent = b.filtered(.Agent)
+        assert agent.len() == 2 && agent[0].source == "agent"
+        let errors = b.filtered(.Errors)
+        assert errors.len() == 1 && errors[0].message == "failed"
+        let text = b.format_text()
+        assert text.contains("#1 [INFO] [app] started")
+        assert text.contains("#3 [ERROR] [agent] failed")
+        b.clear()
+        assert b.entries.len() == 0 && b.filtered(.All).len() == 0
+
+        let ring = LogBuffer.new("")
+        ring.max_entries = 3u64
+        for i in 1..=5u64 { ring.push(.Info, "app", "m$i") }
+        assert ring.entries.len() == 3
+        assert ring.entries[0].seq == 3 && ring.entries[2].seq == 5
+        assert ring.next_seq == 6u64
+
+        let p = LogBuffer.new("/logs/bloodbrick.log")
+        p.push_and_persist(.Info, "app", "one")
+        p.push_and_persist(.Error, "agent", "two")
+        let content = std.sys.Fs.read_text("/logs/bloodbrick.log")?
+        assert content.contains("[app] one") && content.contains("[agent] two")
+        assert content.lines().len() == 2u64
+    }
+}
+
+test "conversation prompt includes the last six turns" {
+    let history: Vec<ChatTurn> = []
+    for i in 1..=8u64 {
+        history.push(ChatTurn { user: "q$i", assistant: "a$i", changed: i == 3u64 })
+    }
+    let prompt = format_conversation_prompt("Level house.", history, "move it 20 cm left")
+    assert prompt.contains("Level house.")
+    assert prompt.contains("Person: q3") && prompt.contains("(This turn changed the house.)")
+    assert prompt.contains("Person: q8") && prompt.contains("Assistant: a8")
+    assert !prompt.contains("Person: q1") && !prompt.contains("Person: q2")
+    assert prompt.contains("Request: move it 20 cm left")
+    let empty: [ChatTurn] = []
+    let simple = format_conversation_prompt("Level house.", empty, "hello")
+    assert simple == "Level house.\n\nRequest: hello\n"
+}
+
+test "provider command builders cover all three agents" {
+    let claude = claude_agent_args("")
+    let claude_text = std.text.join(claude, " ")
+    assert claude_text.contains("-p")
+    assert claude_text.contains("--mcp-config tools.json")
+    assert claude_text.contains("--allowedTools mcp__bloodbrick__*")
+    assert claude_text.contains("--append-system-prompt-file task.txt")
+    assert claude_text.contains("--output-format=text")
+    assert !claude_text.contains("--model")
+    let claude_model = std.text.join(claude_agent_args("claude-sonnet-4"), " ")
+    assert claude_model.contains("--model claude-sonnet-4")
+
+    let codex = codex_agent_args("/opt/bb", "/home/ana/Bloodbrick", "")
+    let codex_text = std.text.join(codex, "\n")
+    assert codex_text.starts_with("exec\n--skip-git-repo-check\n--sandbox\nread-only")
+    assert codex_text.contains("mcp_servers.bloodbrick.command=\"/opt/bb\"")
+    assert codex_text.contains("mcp_servers.bloodbrick.args=[\"mcp\",\"--auto-save\",\"result.json\",\"--log\",\"mcp.log\",\"/home/ana/Bloodbrick\"]")
+    assert codex_text.contains("mcp_servers.bloodbrick.enabled=true")
+    assert codex_text.contains("-o\nreply.txt\n-")
+    assert !codex_text.contains("\n-m\n")
+    let codex_model = std.text.join(codex_agent_args("/opt/bb", "/h", "gpt-5"), "\n")
+    assert codex_model.ends_with("-o\nreply.txt\n-m\ngpt-5\n-")
+    assert command_summary("codex", codex).starts_with("codex exec")
+
+    let opencode = opencode_agent_args("")
+    let opencode_text = std.text.join(opencode, " ")
+    assert opencode_text == "run --standalone --archived --auto"
+    let opencode_model = std.text.join(opencode_agent_args("qwen3"), " ")
+    assert opencode_model == "run --standalone --archived --auto -m qwen3"
+
+    let combo = combined_instructions("TASK TEXT", "PROMPT TEXT")
+    assert combo.contains("TASK TEXT") && combo.contains("PROMPT TEXT")
+}
+
+test "opencode agent config only enables the bloodbrick mcp server" {
+    let program = "/opt/bb/bloodbrick"
+    let folder = "/home/ana/Bloodbrick"
+    let text = opencode_agent_config(program, folder)
+    let root = std.json.Value.parse(text)?
+    let .Some(mcp) = root.get_view("mcp") else { assert false; return }
+    let .Some(entry) = mcp.get_view("bloodbrick") else { assert false; return }
+    assert st_json_str(entry, "type") == "local"
+    let enabled = match entry.get_view("enabled") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    assert enabled
+    let .Some(command) = entry.get_view("command") else { assert false; return }
+    let want: Vec<str> = [program.clone(), "mcp", "--auto-save", "result.json", "--log", "mcp.log", folder.clone()]
+    assert command.len() == want.len()
+    for i in 0..want.len() {
+        let .Some(x) = command.at_view(i) else { assert false; return }
+        assert (x.as_str() ?? "") == want[i]
+    }
+    // What the app itself reads when it is started that way.
+    let .Some(o) = parse_mcp_args(agent_mcp_args(folder)) else { assert false; return }
+    assert o.folder == folder && o.auto_save == "result.json" && o.log_file == "mcp.log"
+
+    // V2 permissions: deny everything by default, then allow only bloodbrick_* tools.
+    let .Some(permissions) = root.get_view("permissions") else { assert false; return }
+    assert permissions.is_array() && permissions.len() == 2
+    let .Some(deny) = permissions.at_view(0) else { assert false; return }
+    let .Some(allow) = permissions.at_view(1) else { assert false; return }
+    assert st_json_str(deny, "action") == "*" && st_json_str(deny, "resource") == "*" && st_json_str(deny, "effect") == "deny"
+    assert st_json_str(allow, "action") == "bloodbrick_*" && st_json_str(allow, "resource") == "*" && st_json_str(allow, "effect") == "allow"
+
+    // Legacy wildcard tools form: false for everything except bloodbrick_*.
+    let .Some(tools) = root.get_view("tools") else { assert false; return }
+    assert tools.len() == 2
+    let all_denied = match tools.get_view("*") {
+        .Some(v) => !(v.as_bool() ?? true),
+        .None => false,
+    }
+    let mcp_allowed = match tools.get_view("bloodbrick_*") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    assert all_denied && mcp_allowed
+    for key in ["bash", "write", "edit", "read", "glob", "grep", "webfetch", "task", "patch"] {
+        assert tools.get_view(key) is .None
+    }
+}
+
+test "tool resolver returns the full path used for launch" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        std.sys.Env.Test.set("APPDATA", "/appdata")
+        std.sys.Env.Test.set("PATH", "")
+        std.sys.Env.Test.set("Path", "")
+        let codex_path = if std.os.target_os() == 2u8 {
+            let dir = std.path.join("/appdata", "npm")
+            std.sys.Fs.make_dir_all(dir)?
+            let p = std.path.join(dir, "codex.cmd")
+            std.sys.write_text(p.clone(), "@echo off\r\n")?
+            p
+        } else {
+            let dir = std.path.join(std.path.join("/home/ana", ".local"), "bin")
+            std.sys.Fs.make_dir_all(dir)?
+            let p = std.path.join(dir, "codex")
+            std.sys.write_text(p.clone(), "#!/bin/sh\n")?
+            p
+        }
+        let opencode_path = if std.os.target_os() == 2u8 {
+            let dir = std.path.join("/appdata", "npm")
+            let p = std.path.join(dir, "opencode.cmd")
+            std.sys.write_text(p.clone(), "@echo off\r\n")?
+            p
+        } else {
+            let dir = std.path.join(std.path.join("/home/ana", ".local"), "bin")
+            let p = std.path.join(dir, "opencode")
+            std.sys.write_text(p.clone(), "#!/bin/sh\n")?
+            p
+        }
+        let .Some(found_codex) = resolve_tool("codex") else { assert false; return }
+        assert found_codex == codex_path
+        assert find_tool("codex")
+        assert codex_command() == codex_path
+        let .Some(found_opencode) = resolve_tool("opencode") else { assert false; return }
+        assert found_opencode == opencode_path
+        assert opencode_command() == opencode_path
+        assert provider_command(.Codex, "") == codex_path
+        assert provider_command(.OpenCode, "") == opencode_path
+        assert provider_command(.Codex, " /custom/codex ") == "/custom/codex"
+        let tools = detect_tools()
+        assert tools.codex && tools.opencode && !tools.claude && !tools.hex
+    }
+}
+
+test "opencode config path uses XDG config and user profile .config" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "/appdata")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        let .Some(with_xdg) = opencode_config_path() else { assert false; return }
+        let expected_xdg = std.path.join(std.path.join("/xdg", "opencode"), "opencode.json")
+        assert with_xdg == expected_xdg
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "/appdata")
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        let .Some(no_xdg) = opencode_config_path() else { assert false; return }
+        let expected = std.path.join(std.path.join(std.path.join("/home/ana", ".config"), "opencode"), "opencode.json")
+        assert no_xdg == expected
+    }
+}
+
+test "windows batch script quoting escapes quotes percent and command characters" {
+    let program = r#"C:\Users\Ana\AppData\Roaming\npm\codex.cmd"#
+    let arg = r#"mcp_servers.bloodbrick.command="C:\Users\Ana\codex.exe""#
+    let script = windows_batch_script(program, ["exec", "-c", arg, "100% & echo bad"])?
+    assert script.starts_with("setlocal DisableDelayedExpansion & ")
+    assert script.contains("\"C:\\Users\\Ana\\AppData\\Roaming\\npm\\codex.cmd\"")
+    assert script.contains("\"exec\" \"-c\"")
+    assert script.contains("mcp_servers.bloodbrick.command=\\\"C:\\Users\\Ana\\codex.exe\\\"")
+    assert script.contains("%%cd:~,%")
+    assert !script.contains("100% &")
+    // A line break cannot be represented safely in a cmd.exe command line.
+    let rejected: Option<str> = try {
+        .Some(windows_batch_script(program, ["bad\narg"])?)
+    } catch {
+        bloodbrick.Invalid { message } => { assert !message.is_empty(); .None }
+    }
+    assert rejected is .None
+}
+
+test "fallback house detection uses a changed house.json" {
+    let original = "{\"name\":\"A\"}"
+    assert house_after_agent(original, .None) is .None
+    assert house_after_agent(original, .Some(original.clone())) is .None
+    assert house_after_agent(original, .Some("  ".clone())) is .None
+    let changed = house_after_agent(original, .Some("{\"name\":\"B\"}".clone()))
+    if changed is .Some(v) {
+        assert v == "{\"name\":\"B\"}"
+    } else {
+        assert false
+    }
+}
+
+test "a result that is like the original is not a change" {
+    assert house_after_agent("{}", .Some("{}")) is .None
+    assert house_after_agent("{}", .Some("{\"name\":\"New\"}")) is .Some(_)
+}
