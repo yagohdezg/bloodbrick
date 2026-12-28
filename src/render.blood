@@ -210,6 +210,10 @@ priv struct RTri {
     is_terrain: bool,
     is_ceiling: bool,
     face_key: u32,
+    tex: u16,
+    relief: f32,
+    tanx: f32, tany: f32, tanz: f32,
+    bitx: f32, bity: f32, bitz: f32,
 }
 
 priv fn rt_a(t: RTri) -> V3 { v3(t.ax.to_f64(), t.ay.to_f64(), t.az.to_f64()) }
@@ -249,6 +253,9 @@ priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool, sun: V3) -> RTri {
     let ndl = if sun.z <= 0.0 { 0.0 } else { n.dot(sun).max(0.0) }
     let amb = 0.57 + 0.09 * n.z + 0.05 * n.x - 0.04 * n.y
     let dart = ((mxx - mnx) * (mxx - mnx) + (mxy - mny) * (mxy - mny) + (mxz - mnz) * (mxz - mnz)).sqrt() * 0.5
+    let tex_id = texture_id(sh.texture)
+    let relief = texture_relief(sh.texture)
+    let (tan, bit) = tri_basis(t, n)
     RTri {
         ax: t.a.x.to_f32(), ay: t.a.y.to_f32(), az: t.a.z.to_f32(),
         bx: t.b.x.to_f32(), by: t.b.y.to_f32(), bz: t.b.z.to_f32(),
@@ -263,7 +270,30 @@ priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool, sun: V3) -> RTri {
         ndl: ndl.to_f32(),
         ua: t.ua, va: t.va, ub: t.ub, vb: t.vb, uc: t.uc, vc: t.vc,
         mat: t.mat, tag: t.tag, opacity: sh.opacity.to_f32(), is_terrain: sh.is_terrain, is_ceiling, face_key,
+        tex: tex_id.to_u16(), relief: relief.to_f32(),
+        tanx: tan.x.to_f32(), tany: tan.y.to_f32(), tanz: tan.z.to_f32(),
+        bitx: bit.x.to_f32(), bity: bit.y.to_f32(), bitz: bit.z.to_f32(),
     }
+}
+
+/// Orthonormal tangent and bitangent along increasing u and v on a triangle.
+priv fn tri_basis(t: Tri, n: V3) -> (V3, V3) {
+    let e1 = t.b.minus(t.a)
+    let e2 = t.c.minus(t.a)
+    let du1 = t.ub.to_f64() - t.ua.to_f64()
+    let dv1 = t.vb.to_f64() - t.va.to_f64()
+    let du2 = t.uc.to_f64() - t.ua.to_f64()
+    let dv2 = t.vc.to_f64() - t.va.to_f64()
+    let det = du1 * dv2 - du2 * dv1
+    if det.abs() > 0.000000000001 {
+        let tan = e1.times(dv2).minus(e2.times(dv1)).times(1.0 / det).unit()
+        let bit = e2.times(du1).minus(e1.times(du2)).times(1.0 / det).unit()
+        if tan.dot(tan) > 0.5 && bit.dot(bit) > 0.5 { return (tan, bit) }
+    }
+    let a = if n.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+    let tan = a.cross(n).unit()
+    let bit = n.cross(tan).unit()
+    (tan, bit)
 }
 
 
@@ -290,6 +320,15 @@ pub struct Stage {
     sun: Shadow,
     sun_dir: V3,
     buf: RenderBuffers,
+    tex: TextureSet,
+}
+
+priv fn load_used_textures(used: [bool]) -> TextureSet {
+    let ts = TextureSet.new()
+    for i in 1..used.len() {
+        if used[i] { ts.load(i.to_u32()) }
+    }
+    ts
 }
 
 priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3) -> Shadow {
@@ -307,36 +346,46 @@ priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3) -> Shadow {
     shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0), sun)
 }
 
-pub fn Stage.new(move ts: Vec<Tri>) -> Stage {
+priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
     let palette = Palette.default()
     let sun_dir = SUN.unit()
     let rt: Vec<RTri> = []
+    let used: Vec<bool> = Vec.filled(TEXTURE_NAMES.len() + 1, false)
     for t in ts {
         let mi = t.mat.to_u64()
         if mi >= palette.shades.len() { continue }
         let sh = palette.shades[mi]
         let ceiling = t.m == .Ceiling
+        let id = texture_id(sh.texture)
+        if textured && id != 0 { used[id.to_u64()] = true }
         rt.push(make_rtri(t, sh, ceiling, sun_dir))
     }
     let sun = shadow_for(rt, palette, sun_dir)
-    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new() }
+    let tex = load_used_textures(used.view_of())
+    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex }
 }
+
+pub fn Stage.new(move ts: Vec<Tri>) -> Stage { stage_new(move ts, true) }
 
 /// Builds a stage from a tagged mesh with its dynamic material palette.
 pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
     let palette = m.palette.clone()
     let sun_dir = SUN.unit()
     let rt: Vec<RTri> = []
+    let used: Vec<bool> = Vec.filled(TEXTURE_NAMES.len() + 1, false)
     for t in m.tris {
         let mi = t.mat.to_u64()
         if mi >= palette.shades.len() { continue }
         let sh = palette.shades[mi]
         let ceiling = t.m == .Ceiling
         if t.tag.to_u64() < m.tags.len() && m.tags[t.tag].kind == .Ceiling { ceiling = true }
+        let id = texture_id(sh.texture)
+        if id != 0 { used[id.to_u64()] = true }
         rt.push(make_rtri(t, sh, ceiling, sun_dir))
     }
     let sun = shadow_for(rt, palette, sun_dir)
-    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new() }
+    let tex = load_used_textures(used.view_of())
+    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex }
 }
 
 priv fn rt_ndl(t: RTri, sun: V3) -> f32 {
@@ -629,6 +678,77 @@ priv fn pattern_factor(pat: u8, u: f32, v: f32) -> f32 {
     1.0
 }
 
+@derive(Copy)
+priv struct TexHit {
+    r: f64, g: f64, b: f64, a: f64,
+    ndl: f64,
+    da: f64,
+}
+
+priv fn tex_hit(st: Stage, view: View, t: RTri, u: f64, v: f64, i: u64, w: u64, fast: bool) -> TexHit {
+    let tx = st.tex.slots[t.tex.to_u64()]
+    let pz = st.buf.z[i].to_f64().max(0.000001)
+    let z = 1.0 / pz
+    let world = z / view.focal.to_f64()
+    let texels = 512.0 / tx.size_m
+    let ndv = (t.nx.to_f64() * view.fx.to_f64() + t.ny.to_f64() * view.fy.to_f64() + t.nz.to_f64() * view.fz.to_f64()).abs().max(0.12)
+    let level = 0.0
+    let smp = tex_sample_empty()
+    if fast {
+        let major = world * texels / ndv.max(0.22)
+        level = if major <= 1.0 { 0.0 } else { major.log2().min(9.0) }
+        smp = sample_fast_level(tx, u, v, level)
+    } else {
+        let minor = world * texels
+        level = if minor <= 1.0 { 0.0 } else { minor.log2().min(9.0) }
+        let ratio = 1.0 / ndv
+        let taps = if ratio < 2.0 { 1u64 } else { std.num.min(ratio.ceil().to_u64(), 4u64) }
+        if taps <= 1 {
+            smp = sample_fast_level(tx, u, v, level)
+        } else {
+            let sin = (1.0 - ndv * ndv).max(0.0001).sqrt()
+            let tu = t.tanx.to_f64() * view.fx.to_f64() + t.tany.to_f64() * view.fy.to_f64() + t.tanz.to_f64() * view.fz.to_f64()
+            let tv = t.bitx.to_f64() * view.fx.to_f64() + t.bity.to_f64() * view.fy.to_f64() + t.bitz.to_f64() * view.fz.to_f64()
+            let stepu = (world * texels / ndv) * (tu / sin) / taps.to_f64() / texels
+            let stepv = (world * texels / ndv) * (tv / sin) / taps.to_f64() / texels
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            let a = 0.0
+            let half = (taps.to_f64() - 1.0) * 0.5
+            for k in 0..taps {
+                let o = k.to_f64() - half
+                let q = sample_fast_level(tx, u + stepu * o, v + stepv * o, level)
+                r += q.r
+                g += q.g
+                b += q.b
+                a += q.a
+            }
+            let inv = 1.0 / taps.to_f64()
+            smp = Sample { r: r * inv, g: g * inv, b: b * inv, a: a * inv }
+        }
+    }
+    let ndl = t.ndl.to_f64()
+    let da = 0.0
+    if t.relief > 0.0001 {
+        let (hu, hv) = height_slope(tx, u, v, level)
+        let amp = t.relief.to_f64() * RELIEF_M
+        let nx = t.nx.to_f64() - (t.tanx.to_f64() * hu + t.bitx.to_f64() * hv) * amp
+        let ny = t.ny.to_f64() - (t.tany.to_f64() * hu + t.bity.to_f64() * hv) * amp
+        let nz = t.nz.to_f64() - (t.tanz.to_f64() * hu + t.bitz.to_f64() * hv) * amp
+        let len = (nx * nx + ny * ny + nz * nz).sqrt()
+        if len > 0.000000001 {
+            let px = nx / len
+            let py = ny / len
+            let pz = nz / len
+            let sun = st.sun_dir
+            ndl = (px * sun.x + py * sun.y + pz * sun.z).max(0.0)
+            da = 0.09 * (pz - t.nz.to_f64()) + 0.05 * (px - t.nx.to_f64()) - 0.04 * (py - t.ny.to_f64())
+        }
+    }
+    TexHit { r: smp.r, g: smp.g, b: smp.b, a: smp.a, ndl, da }
+}
+
 priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
     let w = st.buf.w
     let h = st.buf.h
@@ -649,45 +769,49 @@ priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
         let bu = st.buf.bu[i]
         let bv = st.buf.bv[i]
         let wa = 1.0 - bu - bv
-        if k < n_static {
-            let .Some(t) = st.tris.get_view(k) else { continue }
-            let u = wa * t.ua + bu * t.ub + bv * t.uc
-            let v = wa * t.va + bu * t.vb + bv * t.vc
-            let light = if view.interior { t.amb_in } else { t.amb_out }
-            let l2 = light
-            if t.ndl > 0.03 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx
-                let py = wa * t.ay + bu * t.by + bv * t.cy
-                let pz = wa * t.az + bu * t.bz + bv * t.cz
-                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
-                l2 = light + strength * t.ndl * shadowed
-            }
-            let pf = pattern_factor(t.pat, u, v)
-            let kk = l2 * pf
-            st.buf.rgba[base] = (t.cr * kk).max(0.0).min(255.0).to_u8()
-            st.buf.rgba[base + 1] = (t.cg * kk).max(0.0).min(255.0).to_u8()
-            st.buf.rgba[base + 2] = (t.cb * kk).max(0.0).min(255.0).to_u8()
-        } else {
-            let j = k - n_static
-            if j >= st.extra.len() { continue }
-            let t = st.extra[j]
-            let u = wa * t.ua + bu * t.ub + bv * t.uc
-            let v = wa * t.va + bu * t.vb + bv * t.vc
-            let light = if view.interior { t.amb_in } else { t.amb_out }
-            let l2 = light
-            if t.ndl > 0.03 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx
-                let py = wa * t.ay + bu * t.by + bv * t.cy
-                let pz = wa * t.az + bu * t.bz + bv * t.cz
-                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
-                l2 = light + strength * t.ndl * shadowed
-            }
-            let pf = pattern_factor(t.pat, u, v)
-            let kk = l2 * pf
-            st.buf.rgba[base] = (t.cr * kk).max(0.0).min(255.0).to_u8()
-            st.buf.rgba[base + 1] = (t.cg * kk).max(0.0).min(255.0).to_u8()
-            st.buf.rgba[base + 2] = (t.cb * kk).max(0.0).min(255.0).to_u8()
+        let static_tri = k < n_static
+        if !static_tri && k - n_static >= st.extra.len() { continue }
+        let t = if static_tri { st.tris[k] } else { st.extra[k - n_static] }
+        let u = wa * t.ua + bu * t.ub + bv * t.uc
+        let v = wa * t.va + bu * t.vb + bv * t.vc
+        let pf = pattern_factor(t.pat, u, v)
+        let sr = 1.0f64
+        let sg = 1.0f64
+        let sb = 1.0f64
+        let ndl_use = t.ndl
+        let da = 0.0f32
+        let cutout = false
+        if t.tex != 0u16 && t.tex.to_u64() < st.tex.slots.len() && st.tex.slots[t.tex.to_u64()].present {
+            let hit = tex_hit(st, view, t, u.to_f64(), v.to_f64(), i, w, fast_shadow)
+            sr = hit.r
+            sg = hit.g
+            sb = hit.b
+            ndl_use = hit.ndl.to_f32()
+            da = hit.da.to_f32()
+            pf = 1.0f32
+            if st.tex.slots[t.tex.to_u64()].alpha_cut && hit.a < 0.5 { cutout = true }
         }
+        if cutout {
+            let y = (i / w).to_f64()
+            let tt = if h > 1 { y / (h - 1).to_f64() } else { 0.0 }
+            st.buf.rgba[base] = (206.0 + 34.0 * tt).round().to_u8()
+            st.buf.rgba[base + 1] = (221.0 + 20.0 * tt).round().to_u8()
+            st.buf.rgba[base + 2] = (234.0 + 6.0 * tt).round().to_u8()
+            continue
+        }
+        let light = (if view.interior { t.amb_in } else { t.amb_out }) + da
+        let l2 = light
+        if ndl_use > 0.03 {
+            let px = wa * t.ax + bu * t.bx + bv * t.cx
+            let py = wa * t.ay + bu * t.by + bv * t.cy
+            let pz = wa * t.az + bu * t.bz + bv * t.cz
+            let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
+            l2 = light + strength * ndl_use * shadowed
+        }
+        let kk = l2 * pf
+        st.buf.rgba[base] = (t.cr * sr.to_f32() * kk).max(0.0).min(255.0).to_u8()
+        st.buf.rgba[base + 1] = (t.cg * sg.to_f32() * kk).max(0.0).min(255.0).to_u8()
+        st.buf.rgba[base + 2] = (t.cb * sb.to_f32() * kk).max(0.0).min(255.0).to_u8()
     }
 }
 
@@ -713,53 +837,49 @@ priv fn shade_band(st: Stage, view: View, fast_shadow: bool, start_pixel: u64, m
         let bu = st.buf.bu[i]
         let bv = st.buf.bv[i]
         let wa = 1.0 - bu - bv
-        let cr = 0.0f32
-        let cg = 0.0f32
-        let cb = 0.0f32
-        let pat = 0u8
-        let pf = 1.0f32
-        let l2 = 0.0f32
-        if k < n_static {
-            let .Some(t) = st.tris.get_view(k) else { continue }
-            let u = wa * t.ua + bu * t.ub + bv * t.uc
-            let v = wa * t.va + bu * t.vb + bv * t.vc
-            let light = if view.interior { t.amb_in } else { t.amb_out }
-            l2 = light
-            if t.ndl > 0.03 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx
-                let py = wa * t.ay + bu * t.by + bv * t.cy
-                let pz = wa * t.az + bu * t.bz + bv * t.cz
-                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
-                l2 = light + strength * t.ndl * shadowed
-            }
-            pf = pattern_factor(t.pat, u, v)
-            cr = t.cr
-            cg = t.cg
-            cb = t.cb
-        } else {
-            let jj = k - n_static
-            if jj >= st.extra.len() { continue }
-            let t = st.extra[jj]
-            let u = wa * t.ua + bu * t.ub + bv * t.uc
-            let v = wa * t.va + bu * t.vb + bv * t.vc
-            let light = if view.interior { t.amb_in } else { t.amb_out }
-            l2 = light
-            if t.ndl > 0.03 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx
-                let py = wa * t.ay + bu * t.by + bv * t.cy
-                let pz = wa * t.az + bu * t.bz + bv * t.cz
-                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
-                l2 = light + strength * t.ndl * shadowed
-            }
-            pf = pattern_factor(t.pat, u, v)
-            cr = t.cr
-            cg = t.cg
-            cb = t.cb
+        let static_tri = k < n_static
+        if !static_tri && k - n_static >= st.extra.len() { continue }
+        let t = if static_tri { st.tris[k] } else { st.extra[k - n_static] }
+        let u = wa * t.ua + bu * t.ub + bv * t.uc
+        let v = wa * t.va + bu * t.vb + bv * t.vc
+        let pf = pattern_factor(t.pat, u, v)
+        let sr = 1.0f64
+        let sg = 1.0f64
+        let sb = 1.0f64
+        let ndl_use = t.ndl
+        let da = 0.0f32
+        let cutout = false
+        if t.tex != 0u16 && t.tex.to_u64() < st.tex.slots.len() && st.tex.slots[t.tex.to_u64()].present {
+            let hit = tex_hit(st, view, t, u.to_f64(), v.to_f64(), i, w, fast_shadow)
+            sr = hit.r
+            sg = hit.g
+            sb = hit.b
+            ndl_use = hit.ndl.to_f32()
+            da = hit.da.to_f32()
+            pf = 1.0f32
+            if st.tex.slots[t.tex.to_u64()].alpha_cut && hit.a < 0.5 { cutout = true }
+        }
+        if cutout {
+            let y = (i / w).to_f64()
+            let tt = if h > 1 { y / (h - 1).to_f64() } else { 0.0 }
+            band[base] = (206.0 + 34.0 * tt).round().to_u8()
+            band[base + 1] = (221.0 + 20.0 * tt).round().to_u8()
+            band[base + 2] = (234.0 + 6.0 * tt).round().to_u8()
+            continue
+        }
+        let light = (if view.interior { t.amb_in } else { t.amb_out }) + da
+        let l2 = light
+        if ndl_use > 0.03 {
+            let px = wa * t.ax + bu * t.bx + bv * t.cx
+            let py = wa * t.ay + bu * t.by + bv * t.cy
+            let pz = wa * t.az + bu * t.bz + bv * t.cz
+            let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
+            l2 = light + strength * ndl_use * shadowed
         }
         let kk = l2 * pf
-        band[base] = (cr * kk).max(0.0).min(255.0).to_u8()
-        band[base + 1] = (cg * kk).max(0.0).min(255.0).to_u8()
-        band[base + 2] = (cb * kk).max(0.0).min(255.0).to_u8()
+        band[base] = (t.cr * sr.to_f32() * kk).max(0.0).min(255.0).to_u8()
+        band[base + 1] = (t.cg * sg.to_f32() * kk).max(0.0).min(255.0).to_u8()
+        band[base + 2] = (t.cb * sb.to_f32() * kk).max(0.0).min(255.0).to_u8()
     }
 }
 
@@ -970,6 +1090,12 @@ priv fn render_view(mut st: Stage, view: View, fast: bool, highlight_tag: u32) {
 /// Renders the mesh once. `w` and `h` in pixels.
 pub fn render(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image {
     let s = Stage.new(move ts)
+    s.paint(cam, w, h, 2)
+}
+
+/// Renders a flat-coloured mesh, for the structure view.
+pub fn render_flat(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image {
+    let s = stage_new(move ts, false)
     s.paint(cam, w, h, 2)
 }
 

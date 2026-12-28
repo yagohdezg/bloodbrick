@@ -1,0 +1,1282 @@
+/// Procedural textures drawn in code: the same 512 x 512 pixels on every machine.
+/// Each texture is a detail map around white: average balance comes from `Texture.gain`,
+/// so one stone serves any colour of stone. Fixed seeds and integer randomness keep
+/// Linux, Windows and the photo mode identical.
+namespace bloodbrick
+
+pub const TEX_SIZE: u64 = 512
+pub const TEX_LEVELS: u64 = 10
+/// Height amplitude in meters for a relief of 1.
+pub const RELIEF_M: f64 = 0.004
+
+pub const TEXTURE_NAMES: [str; 20] = [
+    "render", "stone", "brick_sand", "brick_gray", "concrete", "board_concrete",
+    "roof_tile_clay", "roof_tile_dark", "zinc", "wood_light", "wood_dark",
+    "wood_outdoor", "oak_floor", "tile", "paving", "fabric", "grass", "gravel",
+    "hedge", "leaves",
+]
+
+priv const TEX_SIZE_M: [f64; 20] = [
+    3.0, 2.4, 1.4, 1.25, 2.5, 1.5,
+    2.4, 2.4, 1.8, 1.0, 1.2,
+    1.4, 1.8, 0.6, 1.8, 0.5, 4.0, 1.5,
+    1.1, 1.0,
+]
+
+priv const TEX_ROUGHNESS: [f64; 20] = [
+    0.95, 0.95, 0.92, 0.92, 0.9, 0.92,
+    0.85, 0.75, 0.45, 0.6, 0.7,
+    0.8, 0.55, 0.35, 0.85, 0.95, 1.0, 1.0,
+    1.0, 0.95,
+]
+
+priv const TEX_RELIEF: [f64; 20] = [
+    0.4, 2.2, 1.4, 1.4, 0.5, 1.0,
+    2.5, 2.5, 2.0, 0.2, 0.5,
+    1.0, 0.2, 0.3, 0.5, 0.4, 0.0, 1.5,
+    3.0, 0.8,
+]
+
+priv const TEX_CUT: [bool; 20] = [
+    false, false, false, false, false, false,
+    false, false, false, false, false,
+    false, false, false, false, false, false, false,
+    false, true,
+]
+
+// Byte sizes of the mip chain, level 0 first.
+priv const COL_OFF: [u64; 10] = [0, 1048576, 1310720, 1376256, 1392640, 1396736, 1397760, 1398016, 1398080, 1398096]
+priv const HEI_OFF: [u64; 10] = [0, 262144, 327680, 344064, 348160, 349184, 349440, 349504, 349520, 349524]
+
+pub struct TextureInfo {
+    pub name: str,
+    pub size_m: f64,
+    pub roughness: f64,
+    pub relief: f64,
+    pub alpha_cut: bool,
+}
+
+/// 1-based slot in the texture catalog, or 0 when there is no such texture.
+pub fn texture_id(name: str) -> u32 {
+    for i in 0..TEXTURE_NAMES.len() {
+        if TEXTURE_NAMES[i] == name { return (i + 1).to_u32() }
+    }
+    0u32
+}
+
+pub fn texture_name(id: u32) -> str {
+    if id == 0 || id.to_u64() > TEXTURE_NAMES.len() { return "" }
+    TEXTURE_NAMES[id.to_u64() - 1].clone()
+}
+
+pub fn texture_info(name: str) -> Option<TextureInfo> {
+    for i in 0..TEXTURE_NAMES.len() {
+        if TEXTURE_NAMES[i] == name {
+            return .Some(TextureInfo {
+                name: TEXTURE_NAMES[i].clone(), size_m: TEX_SIZE_M[i], roughness: TEX_ROUGHNESS[i],
+                relief: TEX_RELIEF[i], alpha_cut: TEX_CUT[i],
+            })
+        }
+    }
+    .None
+}
+
+pub fn texture_size(name: str) -> f64 {
+    for i in 0..TEXTURE_NAMES.len() { if TEXTURE_NAMES[i] == name { return TEX_SIZE_M[i] } }
+    1.0
+}
+
+pub fn texture_relief(name: str) -> f64 {
+    for i in 0..TEXTURE_NAMES.len() { if TEXTURE_NAMES[i] == name { return TEX_RELIEF[i] } }
+    0.0
+}
+
+/// The texture that suits a material pattern when it names none.
+pub fn texture_for_pattern(pattern: str, category: str) -> str {
+    match pattern {
+        "stone" => "stone".clone(),
+        "brick" => "brick_sand".clone(),
+        "tile" => if category == "roof" { "roof_tile_clay".clone() } else if category == "terrace" { "paving".clone() } else { "tile".clone() },
+        "wood" => if category == "floor" { "oak_floor".clone() } else { "wood_light".clone() },
+        "plaster" | "paint" | "wallpaper" => "render".clone(),
+        _ => "".clone(),
+    }
+}
+
+/// A texture at all its mip levels, with its real size and relief.
+pub struct Texture {
+    pub name: str,
+    pub size_m: f64,
+    pub roughness: f64,
+    pub relief: f64,
+    pub alpha_cut: bool,
+    pub present: bool,
+    /// RGBA8 colour mips, level 0 first, flat.
+    pub colors: Vec<u8>,
+    /// One-byte height mips, level 0 first, flat.
+    pub heights: Vec<u8>,
+    pub gain_r: f64,
+    pub gain_g: f64,
+    pub gain_b: f64,
+}
+
+pub fn Texture.empty() -> Texture {
+    Texture {
+        name: "".clone(), size_m: 1.0, roughness: 1.0, relief: 0.0, alpha_cut: false, present: false,
+        colors: [], heights: [], gain_r: 1.0, gain_g: 1.0, gain_b: 1.0,
+    }
+}
+
+/// Textures that are drawn for a stage or export. Only requested names are generated.
+pub struct TextureSet {
+    pub slots: Vec<Texture>,
+}
+
+pub fn TextureSet.new() -> TextureSet {
+    let slots: Vec<Texture> = Vec.with_capacity<Texture>(TEXTURE_NAMES.len() + 1)
+    for i in 0..=TEXTURE_NAMES.len() { slots.push(Texture.empty()) }
+    TextureSet { slots }
+}
+
+pub fn TextureSet.load(mut s: TextureSet, id: u32) {
+    let k = id.to_u64()
+    if k == 0 || k > TEXTURE_NAMES.len() { return }
+    if s.slots[k].present { return }
+    let tex = draw_texture(TEXTURE_NAMES[k - 1])
+    s.slots[k] = move tex
+}
+
+pub fn TextureSet.load_name(mut s: TextureSet, name: str) -> u32 {
+    let id = texture_id(name)
+    if id != 0 { s.load(id) }
+    id
+}
+
+pub fn TextureSet.load_all(mut s: TextureSet, ids: [u32]) {
+    for id in ids { s.load(id) }
+}
+
+/// Colour sample as a multiplier around 1, plus coverage in `a`.
+@derive(Copy)
+pub struct Sample {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+pub fn tex_sample_empty() -> Sample { Sample { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }
+
+priv fn tx_col_off(l: u64) -> u64 {
+    match l {
+        0 => 0, 1 => 1048576, 2 => 1310720, 3 => 1376256, 4 => 1392640,
+        5 => 1396736, 6 => 1397760, 7 => 1398016, 8 => 1398080, _ => 1398096,
+    }
+}
+
+priv fn tx_hei_off(l: u64) -> u64 {
+    match l {
+        0 => 0, 1 => 262144, 2 => 327680, 3 => 344064, 4 => 348160,
+        5 => 349184, 6 => 349440, 7 => 349504, 8 => 349520, _ => 349524,
+    }
+}
+
+priv fn tx_wrap_i(v: i64, n: i64) -> i64 {
+    let m = v % n
+    if m < 0 { m + n } else { m }
+}
+
+@inline(always)
+priv fn tx_bilinear(t: Texture, l: u64, u_rep: f64, v_rep: f64) -> (f64, f64, f64, f64) {
+    let size = TEX_SIZE >> l
+    let fx = u_rep * size.to_f64()
+    let fy = v_rep * size.to_f64()
+    let ix = fx.floor().to_i64()
+    let iy = fy.floor().to_i64()
+    let tx = fx - ix.to_f64()
+    let ty = fy - iy.to_f64()
+    let si = size.to_i64()
+    let x0 = tx_wrap_i(ix, si).to_u64()
+    let y0 = tx_wrap_i(iy, si).to_u64()
+    let x1 = if x0 + 1 >= size { 0 } else { x0 + 1 }
+    let y1 = if y0 + 1 >= size { 0 } else { y0 + 1 }
+    let off = tx_col_off(l)
+    let i00 = off + (y0 * size + x0) * 4
+    let i10 = off + (y0 * size + x1) * 4
+    let i01 = off + (y1 * size + x0) * 4
+    let i11 = off + (y1 * size + x1) * 4
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    let c = t.colors
+    let r = c[i00].to_f64() * w00 + c[i10].to_f64() * w10 + c[i01].to_f64() * w01 + c[i11].to_f64() * w11
+    let g = c[i00 + 1].to_f64() * w00 + c[i10 + 1].to_f64() * w10 + c[i01 + 1].to_f64() * w01 + c[i11 + 1].to_f64() * w11
+    let b = c[i00 + 2].to_f64() * w00 + c[i10 + 2].to_f64() * w10 + c[i01 + 2].to_f64() * w01 + c[i11 + 2].to_f64() * w11
+    let a = c[i00 + 3].to_f64() * w00 + c[i10 + 3].to_f64() * w10 + c[i01 + 3].to_f64() * w01 + c[i11 + 3].to_f64() * w11
+    (r, g, b, a / 255.0)
+}
+
+@inline(always)
+priv fn sample_level(t: Texture, l: u64, u: f64, v: f64) -> Sample {
+    let inv = 1.0 / t.size_m
+    let (r, g, b, a) = tx_bilinear(t, l, u * inv, v * inv)
+    Sample { r: r * t.gain_r, g: g * t.gain_g, b: b * t.gain_b, a }
+}
+
+/// Single bilinear tap at a given continuous mip level (nearest level), for fast frames.
+@inline(always)
+pub fn sample_fast_level(t: Texture, u: f64, v: f64, level: f64) -> Sample {
+    if !t.present || t.colors.len() == 0 { return tex_sample_empty() }
+    let l = if level <= 0.5 { 0u64 } else if level >= 8.5 { 9u64 } else { (level + 0.5).floor().to_u64() }
+    sample_level(t, l, u, v)
+}
+
+/// Cheap moving-frame sample: one bilinear tap at the nearest mip defined by the larger footprint.
+/// It still filters and avoids moire, with fewer taps while the camera moves.
+@inline(always)
+pub fn sample_fast(t: Texture, u: f64, v: f64, dudx: f64, dvdx: f64, dudy: f64, dvdy: f64) -> Sample {
+    if !t.present || t.colors.len() == 0 { return tex_sample_empty() }
+    let k = TEX_SIZE.to_f64() / t.size_m
+    let la = ((dudx * dudx + dvdx * dvdx).sqrt()) * k
+    let lb = ((dudy * dudy + dvdy * dvdy).sqrt()) * k
+    let major = la.max(lb)
+    let l = if major <= 1.0 { 0u64 } else { std.num.min((major.log2() + 0.5).floor().to_u64(), 9u64) }
+    sample_level(t, l, u, v)
+}
+
+/// Samples at (u, v) in meters and fractional mip level, with bilinear filtering and trilinear mips.
+/// Useful for the photo mode, which casts rays in meters.
+pub fn sample(t: Texture, u: f64, v: f64, level: f64) -> Sample {
+    if !t.present || t.colors.len() == 0 { return tex_sample_empty() }
+    let l = level.max(0.0).min(9.0)
+    let l0 = std.num.min(l.floor().to_u64(), 9u64)
+    let l1 = if l0 >= 9 { 9 } else { l0 + 1 }
+    let f = l - l0.to_f64()
+    let inv = 1.0 / t.size_m
+    let ur = u * inv
+    let vr = v * inv
+    let (r0, g0, b0, a0) = tx_bilinear(t, l0, ur, vr)
+    let r = r0
+    let g = g0
+    let b = b0
+    let a = a0
+    if f > 0.0001 && l1 != l0 {
+        let (r1, g1, b1, a1) = tx_bilinear(t, l1, ur, vr)
+        return Sample {
+            r: ((r0 + (r1 - r0) * f) * t.gain_r),
+            g: ((g0 + (g1 - g0) * f) * t.gain_g),
+            b: ((b0 + (b1 - b0) * f) * t.gain_b),
+            a: a0 + (a1 - a0) * f,
+        }
+    }
+    Sample { r: r * t.gain_r, g: g * t.gain_g, b: b * t.gain_b, a }
+}
+
+/// Samples raw colour bytes (0..255) and height (0..1) at a mip level, for tests and small helpers.
+pub fn sample_height(t: Texture, u: f64, v: f64, level: f64) -> f64 {
+    if !t.present || t.heights.len() == 0 { return 0.5 }
+    let l = level.max(0.0).min(9.0)
+    let l0 = std.num.min(l.floor().to_u64(), 9u64)
+    let l1 = if l0 >= 9 { 9 } else { l0 + 1 }
+    let f = l - l0.to_f64()
+    let inv = 1.0 / t.size_m
+    let ur = u * inv
+    let vr = v * inv
+    let h0 = tx_bilinear_h(t, l0, ur, vr)
+    if f > 0.0001 && l1 != l0 { h0 + (tx_bilinear_h(t, l1, ur, vr) - h0) * f } else { h0 }
+}
+
+priv fn tx_bilinear_h(t: Texture, l: u64, u_rep: f64, v_rep: f64) -> f64 {
+    let size = TEX_SIZE >> l
+    let fx = u_rep * size.to_f64()
+    let fy = v_rep * size.to_f64()
+    let ix = fx.floor().to_i64()
+    let iy = fy.floor().to_i64()
+    let tx = fx - ix.to_f64()
+    let ty = fy - iy.to_f64()
+    let si = size.to_i64()
+    let x0 = tx_wrap_i(ix, si).to_u64()
+    let y0 = tx_wrap_i(iy, si).to_u64()
+    let x1 = if x0 + 1 >= size { 0 } else { x0 + 1 }
+    let y1 = if y0 + 1 >= size { 0 } else { y0 + 1 }
+    let off = tx_hei_off(l)
+    let h = t.heights
+    let h00 = h[off + y0 * size + x0].to_f64()
+    let h10 = h[off + y0 * size + x1].to_f64()
+    let h01 = h[off + y1 * size + x0].to_f64()
+    let h11 = h[off + y1 * size + x1].to_f64()
+    ((h00 * (1.0 - tx) + h10 * tx) * (1.0 - ty) + (h01 * (1.0 - tx) + h11 * tx) * ty) / 255.0
+}
+
+/// Height change per meter along u and v at the given mip level.
+@inline(always)
+pub fn height_slope(t: Texture, u: f64, v: f64, level: f64) -> (f64, f64) {
+    if !t.present || t.relief <= 0.0 || t.heights.len() == 0 { return (0.0, 0.0) }
+    let l = std.num.min((level + 0.5).floor().to_u64(), 9u64)
+    let size = TEX_SIZE >> l
+    let inv = 1.0 / t.size_m
+    let fx = u * inv * size.to_f64()
+    let fy = v * inv * size.to_f64()
+    let si = size.to_i64()
+    let x0 = tx_wrap_i(fx.floor().to_i64(), si).to_u64()
+    let y0 = tx_wrap_i(fy.floor().to_i64(), si).to_u64()
+    let x1 = if x0 + 1 >= size { 0 } else { x0 + 1 }
+    let y1 = if y0 + 1 >= size { 0 } else { y0 + 1 }
+    let off = tx_hei_off(l)
+    let h = t.heights
+    let h0 = h[off + y0 * size + x0].to_f64()
+    let hx = h[off + y0 * size + x1].to_f64()
+    let hy = h[off + y1 * size + x0].to_f64()
+    let scale = size.to_f64() / t.size_m
+    ((hx - h0) / 255.0 * scale, (hy - h0) / 255.0 * scale)
+}
+
+/// Isotropic mip level for a pixel footprint whose derivatives are in meters per pixel.
+pub fn lod_iso(t: Texture, dudx: f64, dvdx: f64, dudy: f64, dvdy: f64) -> f64 {
+    let k = TEX_SIZE.to_f64() / t.size_m
+    let la = ((dudx * dudx + dvdx * dvdx).sqrt()) * k
+    let lb = ((dudy * dudy + dvdy * dvdy).sqrt()) * k
+    let m = la.max(lb)
+    if m <= 1.0 { 0.0 } else { m.log2().min(9.0) }
+}
+
+/// Anisotropic sample with up to `max_taps` taps along the longer footprint axis.
+pub fn sample_aniso(t: Texture, u: f64, v: f64, dudx: f64, dvdx: f64, dudy: f64, dvdy: f64, max_taps: u64) -> Sample {
+    let (s, _) = sample_aniso_with_lod(t, u, v, dudx, dvdx, dudy, dvdy, max_taps)
+    s
+}
+
+/// Anisotropic sample plus the mip level it used, for matching relief slopes.
+pub fn sample_aniso_with_lod(t: Texture, u: f64, v: f64, dudx: f64, dvdx: f64, dudy: f64, dvdy: f64, max_taps: u64) -> (Sample, f64) {
+    if !t.present || t.colors.len() == 0 { return (tex_sample_empty(), 0.0) }
+    let k = TEX_SIZE.to_f64() / t.size_m
+    let ax = dudx * k
+    let ay = dvdx * k
+    let bx = dudy * k
+    let by = dvdy * k
+    let la = (ax * ax + ay * ay).sqrt()
+    let lb = (bx * bx + by * by).sqrt()
+    let mx = if la >= lb { ax } else { bx }
+    let my = if la >= lb { ay } else { by }
+    let major = la.max(lb)
+    let minor = la.min(lb)
+    if major < 0.000001 { return (sample_level(t, 0u64, u, v), 0.0) }
+    let ratio = if minor > 0.000001 { major / minor } else { max_taps.to_f64() }
+    let taps = if ratio < 2.0 { 1u64 } else { std.num.min(std.num.max(ratio.ceil().to_u64(), 1u64), std.num.max(max_taps, 1u64)) }
+    let per = (major / taps.to_f64()).max(0.000001)
+    let level = if per <= 1.0 { 0.0 } else { per.log2().min(9.0) }
+    let l = std.num.min((level + 0.5).floor().to_u64(), 9u64)
+    if taps <= 1 { return (sample_level(t, l, u, v), l.to_f64()) }
+    let stepx = (mx / major) * (major / taps.to_f64()) / k
+    let stepy = (my / major) * (major / taps.to_f64()) / k
+    let r = 0.0
+    let g = 0.0
+    let b = 0.0
+    let a = 0.0
+    let half = (taps.to_f64() - 1.0) * 0.5
+    for i in 0..taps {
+        let o = i.to_f64() - half
+        let s = sample_level(t, l, u + stepx * o, v + stepy * o)
+        r += s.r
+        g += s.g
+        b += s.b
+        a += s.a
+    }
+    let inv = 1.0 / taps.to_f64()
+    (Sample { r: r * inv, g: g * inv, b: b * inv, a: a * inv }, l.to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Drawing primitives
+
+priv struct TxCanvas {
+    n: u64,
+    c: Vec<u8>,
+    h: Vec<u8>,
+}
+
+priv fn tx_u8(v: f64) -> u8 {
+    (v + 0.5).max(0.0).min(255.0).to_u8()
+}
+
+priv fn tx_canvas(n: u64, transparent: bool) -> TxCanvas {
+    TxCanvas { n, c: Vec.filled(n * n * 4, if transparent { 0u8 } else { 255u8 }), h: Vec.filled(n * n, 128u8) }
+}
+
+priv fn tx_set_px(mut cv: TxCanvas, x: u64, y: u64, r: f64, g: f64, b: f64, h: f64, a: f64) {
+    let i = (y * cv.n + x) * 4
+    cv.c[i] = tx_u8(r)
+    cv.c[i + 1] = tx_u8(g)
+    cv.c[i + 2] = tx_u8(b)
+    cv.c[i + 3] = tx_u8(a)
+    cv.h[y * cv.n + x] = tx_u8(h)
+}
+
+priv fn tx_blend_px(mut cv: TxCanvas, x: u64, y: u64, r: f64, g: f64, b: f64, alpha: f64) {
+    let a = alpha.max(0.0).min(1.0)
+    if a <= 0.0 { return }
+    let i = (y * cv.n + x) * 4
+    let inv = 1.0 - a
+    cv.c[i] = tx_u8(cv.c[i].to_f64() * inv + r * a)
+    cv.c[i + 1] = tx_u8(cv.c[i + 1].to_f64() * inv + g * a)
+    cv.c[i + 2] = tx_u8(cv.c[i + 2].to_f64() * inv + b * a)
+}
+
+priv fn tx_blend_px_h(mut cv: TxCanvas, x: u64, y: u64, r: f64, g: f64, b: f64, h: f64, alpha: f64) {
+    let a = alpha.max(0.0).min(1.0)
+    if a <= 0.0 { return }
+    let i = (y * cv.n + x) * 4
+    let inv = 1.0 - a
+    cv.c[i] = tx_u8(cv.c[i].to_f64() * inv + r * a)
+    cv.c[i + 1] = tx_u8(cv.c[i + 1].to_f64() * inv + g * a)
+    cv.c[i + 2] = tx_u8(cv.c[i + 2].to_f64() * inv + b * a)
+    let hi = y * cv.n + x
+    cv.h[hi] = tx_u8(cv.h[hi].to_f64() * inv + h * a)
+}
+
+priv fn tx_fill_base(mut cv: TxCanvas, r: f64, g: f64, b: f64, h: f64) {
+    let n = cv.n
+    for y in 0..n {
+        for x in 0..n { tx_set_px(mut cv, x, y, r, g, b, h, 255.0) }
+    }
+}
+
+priv fn tx_fill_rect(mut cv: TxCanvas, x0: i64, y0: i64, x1: i64, y1: i64, r: f64, g: f64, b: f64, h: f64) {
+    let n = cv.n.to_i64()
+    let yy = y0
+    while yy < y1 {
+        let wy = tx_wrap_i(yy, n).to_u64()
+        let xx = x0
+        while xx < x1 {
+            let wx = tx_wrap_i(xx, n).to_u64()
+            tx_set_px(mut cv, wx, wy, r, g, b, h, 255.0)
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+priv fn tx_blend_rect(mut cv: TxCanvas, x0: i64, y0: i64, x1: i64, y1: i64, r: f64, g: f64, b: f64, alpha: f64) {
+    let n = cv.n.to_i64()
+    let yy = y0
+    while yy < y1 {
+        let wy = tx_wrap_i(yy, n).to_u64()
+        let xx = x0
+        while xx < x1 {
+            let wx = tx_wrap_i(xx, n).to_u64()
+            tx_blend_px(mut cv, wx, wy, r, g, b, alpha)
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+priv fn tx_fill_rect_f(mut cv: TxCanvas, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, g: f64, b: f64, h: f64) {
+    let n = cv.n.to_i64()
+    let ix0 = x0.floor().to_i64()
+    let ix1 = x1.ceil().to_i64()
+    let iy0 = y0.floor().to_i64()
+    let iy1 = y1.ceil().to_i64()
+    let yy = iy0
+    while yy < iy1 {
+        let py = yy.to_f64() + 0.5
+        if py >= y0 && py < y1 {
+            let wy = tx_wrap_i(yy, n).to_u64()
+            let xx = ix0
+            while xx < ix1 {
+                let px = xx.to_f64() + 0.5
+                if px >= x0 && px < x1 {
+                    let wx = tx_wrap_i(xx, n).to_u64()
+                    tx_set_px(mut cv, wx, wy, r, g, b, h, 255.0)
+                }
+                xx += 1
+            }
+        }
+        yy += 1
+    }
+}
+
+priv fn tx_blend_rect_f(mut cv: TxCanvas, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, g: f64, b: f64, alpha: f64) {
+    let n = cv.n.to_i64()
+    let ix0 = x0.floor().to_i64()
+    let ix1 = x1.ceil().to_i64()
+    let iy0 = y0.floor().to_i64()
+    let iy1 = y1.ceil().to_i64()
+    let yy = iy0
+    while yy < iy1 {
+        let py = yy.to_f64() + 0.5
+        if py >= y0 && py < y1 {
+            let wy = tx_wrap_i(yy, n).to_u64()
+            let xx = ix0
+            while xx < ix1 {
+                let px = xx.to_f64() + 0.5
+                if px >= x0 && px < x1 {
+                    let wx = tx_wrap_i(xx, n).to_u64()
+                    tx_blend_px(mut cv, wx, wy, r, g, b, alpha)
+                }
+                xx += 1
+            }
+        }
+        yy += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic randomness
+
+@overflow(wrap)
+priv fn tx_hash_u32(a: u32, b: u32, c: u32) -> u32 {
+    let x = a * 374761393u32 + b * 668265263u32 + c * 2246822519u32 + 1013904223u32
+    x = (x ^ (x >> 13)) * 1274126177u32
+    x ^ (x >> 16)
+}
+
+priv fn tx_hash_f(a: u32, b: u32, c: u32) -> f64 {
+    tx_hash_u32(a, b, c).to_f64() / 4294967296.0
+}
+
+@overflow(wrap)
+priv fn tx_name_seed(name: str) -> u64 {
+    let s = 2166136261u64
+    let bs: [u8] = name
+    for i in 0..bs.len() { s = (s ^ bs[i].to_u64()) * 16777619u64 }
+    (s % 2147483646u64) + 1u64
+}
+
+priv struct TxRng { s: u64 }
+
+priv fn TxRng.next(mut r: TxRng) -> f64 {
+    r.s = (r.s * 16807u64) % 2147483647u64
+    (r.s - 1u64).to_f64() / 2147483646.0
+}
+
+priv fn tx_rng_for(name: str) -> TxRng { TxRng { s: tx_name_seed(name) } }
+
+priv fn tx_blotches(mut cv: TxCanvas, mut r: TxRng, strength: f64, count: u64) {
+    let n = cv.n.to_i64()
+    let nf = cv.n.to_f64()
+    for k in 0..count {
+        let cx = r.next() * nf
+        let cy = r.next() * nf
+        let rad = nf * (0.08 + r.next() * 0.22)
+        let white = r.next() > 0.5
+        let cr = if white { 255.0 } else { 24.0 }
+        let cg = if white { 255.0 } else { 20.0 }
+        let cb = if white { 255.0 } else { 16.0 }
+        let x0 = (cx - rad).floor().to_i64()
+        let x1 = (cx + rad).ceil().to_i64()
+        let y0 = (cy - rad).floor().to_i64()
+        let y1 = (cy + rad).ceil().to_i64()
+        let yy = y0
+        while yy < y1 {
+            let dy = (yy.to_f64() + 0.5 - cy) / rad
+            let xx = x0
+            while xx < x1 {
+                let dx = (xx.to_f64() + 0.5 - cx) / rad
+                let d2 = dx * dx + dy * dy
+                if d2 < 1.0 {
+                    let a = strength * (1.0 - d2)
+                    let wx = tx_wrap_i(xx, n).to_u64()
+                    let wy = tx_wrap_i(yy, n).to_u64()
+                    tx_blend_px(mut cv, wx, wy, cr, cg, cb, a)
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+}
+
+priv fn tx_grain(mut cv: TxCanvas, mut r: TxRng, strength: f64, count: u64) {
+    let n = cv.n.to_i64()
+    let nf = cv.n.to_f64()
+    for k in 0..count {
+        let x = (r.next() * nf).floor().to_i64()
+        let y = (r.next() * nf).floor().to_i64()
+        let white = r.next() > 0.5
+        let a = strength * r.next()
+        let t = (1.0 + r.next() * 2.5).floor().to_i64()
+        let c = if white { 255.0 } else { 0.0 }
+        let yy = y
+        while yy < y + t {
+            let wy = tx_wrap_i(yy, n).to_u64()
+            let xx = x
+            while xx < x + t {
+                let wx = tx_wrap_i(xx, n).to_u64()
+                tx_blend_px(mut cv, wx, wy, c, c, c, a)
+                if white {
+                    let hi = wy * cv.n + wx
+                    cv.h[hi] = std.num.min(cv.h[hi].to_u64() + 2u64, 255u64).to_u8()
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+}
+
+// Smooth periodic value noise in [0, 1]. Frequencies are integer repeats.
+priv fn tx_vnoise(u: f64, v: f64, pu: u64, pv: u64, seed: u32) -> f64 {
+    let gu = u * pu.to_f64()
+    let gv = v * pv.to_f64()
+    let iu = gu.floor().to_i64()
+    let iv = gv.floor().to_i64()
+    let tu = gu - iu.to_f64()
+    let tv = gv - iv.to_f64()
+    let su = tu * tu * (3.0 - 2.0 * tu)
+    let sv = tv * tv * (3.0 - 2.0 * tv)
+    let u0 = tx_wrap_i(iu, pu.to_i64()).to_u32()
+    let u1 = tx_wrap_i(iu + 1, pu.to_i64()).to_u32()
+    let v0 = tx_wrap_i(iv, pv.to_i64()).to_u32()
+    let v1 = tx_wrap_i(iv + 1, pv.to_i64()).to_u32()
+    let a = tx_hash_f(u0, v0, seed)
+    let b = tx_hash_f(u1, v0, seed)
+    let c = tx_hash_f(u0, v1, seed)
+    let d = tx_hash_f(u1, v1, seed)
+    (a * (1.0 - su) + b * su) * (1.0 - sv) + (c * (1.0 - su) + d * su) * sv
+}
+
+// ---------------------------------------------------------------------------
+// Recipes, ported from the owner's three.js viewer and tuned in metres.
+
+priv fn draw_render(name: str) -> TxCanvas {
+    let n = TEX_SIZE
+    let cv = tx_canvas(n, false)
+    tx_fill_base(mut cv, 238.0, 235.0, 228.0, 150.0)
+    let r = tx_rng_for("render")
+    tx_blotches(mut cv, mut r, 0.018, 24)
+    tx_grain(mut cv, mut r, 0.045, 10000)
+    cv
+}
+
+priv fn draw_concrete(name: str) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    tx_fill_base(mut cv, 181.0, 178.0, 170.0, 145.0)
+    let r = tx_rng_for("concrete")
+    tx_blotches(mut cv, mut r, 0.035, 28)
+    tx_grain(mut cv, mut r, 0.08, 12000)
+    cv
+}
+
+priv fn draw_board_concrete() -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for("board_concrete")
+    tx_fill_base(mut cv, 153.0, 142.0, 128.0, 35.0)
+    let rows: u64 = 10
+    let bh = n.to_f64() / rows.to_f64()
+    for y in 0..n {
+        let yc = y.to_f64() + 0.5
+        let row = (yc / bh).floor().to_u64()
+        let fy = yc - row.to_f64() * bh
+        let tone = (tx_hash_f(row.to_u32(), 7u32, 91u32) - 0.5) * 0.075 * 255.0
+        for x in 0..n {
+            if fy < 1.6 || fy > bh - 1.6 {
+                tx_set_px(mut cv, x, y, 128.0, 121.0, 111.0, 40.0, 255.0)
+            } else {
+                let gx = (x.to_f64() + 0.5) / n.to_f64()
+                let gy = (y.to_f64() + 0.5) / n.to_f64()
+                let gv = (tx_vnoise(gx, gy, 3u64, 40u64, 33u32) - 0.5) * 16.0
+                tx_set_px(mut cv, x, y, 179.0 + tone + gv, 174.0 + tone + gv, 164.0 + tone + gv, 180.0 + tone * 0.4, 255.0)
+            }
+        }
+    }
+    // Fine horizontal tx_grain marks on each board.
+    for j in 0..rows {
+        for k in 0..9 {
+            let gy = (j.to_f64() * bh + 3.0 + r.next() * (bh - 6.0)).floor().to_i64()
+            let thick = (0.6 + r.next()).floor().max(1.0).to_i64()
+            let a = 0.03 + r.next() * 0.05
+            tx_blend_rect(mut cv, 0, gy, n.to_i64(), gy + thick, 20.0, 18.0, 14.0, a)
+        }
+    }
+    tx_blotches(mut cv, mut r, 0.035, 14)
+    tx_grain(mut cv, mut r, 0.06, 7000)
+    cv
+}
+
+priv fn draw_stone() -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    // Joint colour, then uneven courses whose heights add up to exactly the texture size.
+    tx_fill_base(mut cv, 169.0, 156.0, 134.0, 42.0)
+    let r = tx_rng_for("stone")
+    let alturas: [u64; 10] = [38, 58, 46, 72, 40, 62, 50, 44, 60, 42]
+    let nf = n.to_f64()
+    let y = 0u64
+    for ri in 0..alturas.len() {
+        let h = alturas[ri]
+        let ini = r.next() * 60.0
+        let xrel = 0.0
+        while xrel < nf {
+            let wmax = 60.0 + r.next() * 130.0
+            let w = if nf - xrel < wmax { nf - xrel } else { wmax }
+            let w = if nf - xrel - w < 45.0 && nf - xrel > wmax { nf - xrel } else { w }
+            let d = (r.next() - 0.5) * 0.15
+            let tone = d * 255.0
+            let r0 = 211.0 + tone
+            let g0 = 198.0 + tone
+            let b0 = 174.0 + tone
+            let hp = 160.0 + r.next() * 70.0
+            let x0 = ini + xrel + 1.5
+            let x1 = ini + xrel + w - 1.5
+            tx_fill_rect_f(mut cv, x0, y.to_f64() + 1.5, x1, (y + h).to_f64() - 1.5, r0, g0, b0, hp)
+            // Faint horizontal veins inside each stone.
+            for k in 0..12 {
+                let sx = x0 + r.next() * w * 0.8
+                let sy = y.to_f64() + 1.5 + r.next() * (h.to_f64() - 3.0) * 0.8
+                let sw = (w * (0.12 + r.next() * 0.18)).max(2.0)
+                let sh = 2.0 + r.next() * 5.0
+                if r.next() > 0.5 {
+                    tx_blend_rect_f(mut cv, sx, sy, sx + sw, sy + sh, 250.0, 246.0, 235.0, 0.07)
+                } else {
+                    tx_blend_rect_f(mut cv, sx, sy, sx + sw, sy + sh, 70.0, 52.0, 30.0, 0.07)
+                }
+            }
+            xrel += w
+        }
+        y += h
+    }
+    tx_blotches(mut cv, mut r, 0.04, 16)
+    tx_grain(mut cv, mut r, 0.10, 12000)
+    cv
+}
+
+priv fn draw_brick(name: str, gray: bool) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for(name)
+    let rows: u64 = if gray { 20 } else { 32 }
+    let cols: u64 = if gray { 5 } else { 6 }
+    let varia = if gray { 0.09 } else { 0.13 }
+    let br = if gray { 205.0 } else { 216.0 }
+    let bg = if gray { 199.0 } else { 196.0 }
+    let bb = if gray { 188.0 } else { 160.0 }
+    let jr = if gray { 181.0 } else { 196.0 }
+    let jg = if gray { 175.0 } else { 182.0 }
+    let jb = if gray { 164.0 } else { 155.0 }
+    tx_fill_base(mut cv, jr, jg, jb, 38.0)
+    let rh = n.to_f64() / rows.to_f64()
+    let cw = n.to_f64() / cols.to_f64()
+    for y in 0..n {
+        let yc = y.to_f64() + 0.5
+        let row = (yc / rh).floor().to_u64()
+        let fy = yc - row.to_f64() * rh
+        let odd = (row % 2u64) == 1u64
+        for x in 0..n {
+            let xc = x.to_f64() + 0.5
+            let xs = if odd { xc + cw * 0.5 } else { xc }
+            let xw = if xs >= n.to_f64() { xs - n.to_f64() } else { xs }
+            let col = (xw / cw).floor().to_u64()
+            let fx = xw - col.to_f64() * cw
+            if fx < 1.5 || fx > cw - 1.5 || fy < 1.5 || fy > rh - 1.5 {
+                tx_set_px(mut cv, x, y, jr, jg, jb, 38.0, 255.0)
+            } else {
+                let s = if gray {
+                    let k = ((col * 7u64 + row * 13u64) % 11u64).to_f64() / 11.0 - 0.5
+                    k + (tx_hash_f(col.to_u32(), row.to_u32(), 71u32) - 0.5) * 0.5
+                } else {
+                    tx_hash_f(col.to_u32(), row.to_u32(), 71u32) - 0.5
+                }
+                let tone = s * varia * 255.0
+                let hb = 165.0 + tx_hash_f(col.to_u32(), row.to_u32(), 12u32) * 45.0
+                tx_set_px(mut cv, x, y, br + tone, bg + tone, bb + tone, hb, 255.0)
+            }
+        }
+    }
+    tx_blotches(mut cv, mut r, 0.035, 14)
+    tx_grain(mut cv, mut r, 0.09, 9000)
+    cv
+}
+
+priv fn draw_roof_tile(name: str, dark: bool) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for(name)
+    let cols: u64 = 12
+    let rows: u64 = 8
+    let cw = n.to_f64() / cols.to_f64()
+    let ch = n.to_f64() / rows.to_f64()
+    let br = if dark { 82.0 } else { 150.0 }
+    let bg = if dark { 80.0 } else { 112.0 }
+    let bb = if dark { 80.0 } else { 88.0 }
+    for y in 0..n {
+        let yc = y.to_f64() + 0.5
+        let cj = (yc / ch).floor().to_u64()
+        let ly = yc - cj.to_f64() * ch
+        let ty = ly / ch
+        for x in 0..n {
+            let xc = x.to_f64() + 0.5
+            let ci = (xc / cw).floor().to_u64()
+            let lx = xc - ci.to_f64() * cw
+            let tx = lx / cw
+            let d = (tx_hash_f(ci.to_u32(), cj.to_u32(), 23u32) - 0.5) * 0.08
+            let g = if tx < 0.45 {
+                d - 0.12 + 0.21 * (tx / 0.45)
+            } else {
+                d + 0.09 - 0.23 * ((tx - 0.45) / 0.55)
+            }
+            let tone = g * 255.0
+            let mut_r = br + tone
+            let mut_g = bg + tone
+            let mut_b = bb + tone
+            if ty > 0.9375 {
+                mut_r *= 0.55
+                mut_g *= 0.55
+                mut_b *= 0.55
+            }
+            let chan = if tx < 0.45 { tx / 0.45 } else { (1.0 - tx) / 0.55 }
+            let arch = chan * (1.5 - 0.5 * chan)
+            let height = 60.0 + 115.0 * arch + 45.0 * ty - if ty > 0.9375 { 38.0 } else { 0.0 }
+            tx_set_px(mut cv, x, y, mut_r, mut_g, mut_b, height, 255.0)
+        }
+    }
+    tx_blotches(mut cv, mut r, 0.025, 12)
+    tx_grain(mut cv, mut r, 0.05, 5000)
+    cv
+}
+
+priv fn draw_zinc() -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for("zinc")
+    tx_fill_base(mut cv, 141.0, 151.0, 157.0, 125.0)
+    let period = n.to_f64() / 4.0
+    for y in 0..n {
+        for x in 0..n {
+            let xc = x.to_f64() + 0.5
+            let dx = xc % period
+            let mut_r: f64 = 141.0
+            let mut_g: f64 = 151.0
+            let mut_b: f64 = 157.0
+            let mut_h: f64 = 120.0
+            if dx >= 2.0 && dx < 11.0 {
+                mut_r = mut_r * 0.65 + 255.0 * 0.35
+                mut_g = mut_g * 0.65 + 255.0 * 0.35
+                mut_b = mut_b * 0.65 + 255.0 * 0.35
+                mut_h = 225.0
+            } else if dx >= 11.0 && dx < 20.0 {
+                mut_r *= 0.5
+                mut_g *= 0.5
+                mut_b *= 0.5
+                mut_h = 150.0
+            } else if dx >= 20.0 && dx < 24.0 {
+                mut_h = 185.0
+            }
+            tx_set_px(mut cv, x, y, mut_r, mut_g, mut_b, mut_h, 255.0)
+        }
+    }
+    tx_blotches(mut cv, mut r, 0.028, 14)
+    tx_grain(mut cv, mut r, 0.04, 5000)
+    cv
+}
+
+priv fn draw_wood_grain(name: str, dark: bool) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let br = if dark { 107.0 } else { 185.0 }
+    let bg = if dark { 74.0 } else { 141.0 }
+    let bb = if dark { 49.0 } else { 95.0 }
+    let seed = if dark { 941u32 } else { 317u32 }
+    let nf = n.to_f64()
+    for y in 0..n {
+        let v = (y.to_f64() + 0.5) / nf
+        for x in 0..n {
+            let u = (x.to_f64() + 0.5) / nf
+            let warp = (tx_vnoise(u, v, 4u64, 4u64, seed + 3u32) - 0.5) * 0.035
+            let uw = u + warp
+            let uw = if uw < 0.0 { uw + 1.0 } else if uw >= 1.0 { uw - 1.0 } else { uw }
+            let g1 = tx_vnoise(uw, v, 22u64, 3u64, seed) - 0.5
+            let g2 = tx_vnoise(uw, v, 48u64, 5u64, seed + 17u32) - 0.5
+            let g3 = tx_vnoise(uw, v, 11u64, 8u64, seed + 29u32) - 0.5
+            let amp = if dark { 0.26 } else { 0.20 }
+            let d = (g1 * amp + g2 * 0.09 + g3 * 0.06) * 255.0
+            let h = 165.0 + (g1 * 90.0 + g2 * 45.0 + g3 * 20.0) * 255.0 * 0.35
+            tx_set_px(mut cv, x, y, br + d, bg + d, bb + d * 0.85, h, 255.0)
+        }
+    }
+    let r = tx_rng_for(name)
+    tx_blotches(mut cv, mut r, 0.025, 10)
+    tx_grain(mut cv, mut r, 0.035, 4000)
+    cv
+}
+
+priv fn draw_wood_boards(name: str, oak: bool) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for(name)
+    let br = if oak { 195.0 } else { 169.0 }
+    let bg = if oak { 159.0 } else { 136.0 }
+    let bb = if oak { 115.0 } else { 99.0 }
+    let jr = if oak { 118.0 } else { 98.0 }
+    let jg = if oak { 94.0 } else { 78.0 }
+    let jb = if oak { 66.0 } else { 58.0 }
+    tx_fill_base(mut cv, jr, jg, jb, 35.0)
+    let cols: u64 = 10
+    let cw = n.to_f64() / cols.to_f64()
+    let nf = n.to_f64()
+    for j in 0..cols {
+        let split = nf * 0.5 * (((j % 3u64).to_f64() / 3.0) + 0.33)
+        let t0 = (tx_hash_f(j.to_u32(), 1u32, 113u32) - 0.5) * 0.08 * 255.0
+        let t1 = (tx_hash_f(j.to_u32(), 2u32, 113u32) - 0.5) * 0.08 * 255.0
+        let h0 = 180.0 + tx_hash_f(j.to_u32(), 3u32, 113u32) * 30.0
+        let h1 = 180.0 + tx_hash_f(j.to_u32(), 4u32, 113u32) * 30.0
+        let x0 = (j.to_f64() * cw).floor().to_i64()
+        let x1 = ((j + 1).to_f64() * cw).floor().to_i64()
+        let sx = (j.to_f64() * cw + split * 0.0).floor() // keep split in v
+        let ysplit = split.floor().to_i64()
+        for x in x0..x1 {
+            let xc = x.to_f64() + 0.5
+            let localx = xc - j.to_f64() * cw
+            let edge = localx < 1.6 || localx > cw - 1.6
+            for y in 0..n.to_i64() {
+                let yc = y.to_f64() + 0.5
+                let endjoint = (yc - split).abs() < 1.6
+                if edge || endjoint {
+                    tx_set_px(mut cv, x.to_u64(), y.to_u64(), jr, jg, jb, 35.0, 255.0)
+                } else {
+                    let seg: u64 = if yc < split { 0u64 } else { 1u64 }
+                    let t = if seg == 0 { t0 } else { t1 }
+                    let hh = if seg == 0 { h0 } else { h1 }
+                    let tx_grain = (tx_hash_f((x.to_u64() / 3u64).to_u32(), (y.to_u64() / 24u64).to_u32(), 57u32) - 0.5) * 14.0
+                    tx_set_px(mut cv, x.to_u64(), y.to_u64(), br + t + tx_grain, bg + t + tx_grain, bb + t + tx_grain, hh, 255.0)
+                }
+            }
+        }
+        // Fine lines along the board length (vertical).
+        for seg in 0..2u64 {
+            let ya = if seg == 0 { 0.0 } else { split }
+            let yb = if seg == 0 { split } else { nf }
+            for k in 0..9 {
+                let gx = (j.to_f64() * cw + 2.0 + r.next() * (cw - 4.0)).floor().to_i64()
+                let gw = (0.6 + r.next()).floor().max(1.0).to_i64()
+                let alpha = 0.03 + r.next() * 0.05
+                tx_blend_rect_f(mut cv, gx.to_f64(), ya + 1.0, (gx + gw).to_f64(), yb - 1.0, 35.0, 24.0, 16.0, alpha)
+            }
+        }
+    }
+    tx_blotches(mut cv, mut r, 0.03, 16)
+    tx_grain(mut cv, mut r, 0.05, 6000)
+    cv
+}
+
+priv fn draw_paving(name: str, paving: bool) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for(name)
+    let k: u64 = if paving { 3 } else { 1 }
+    let jw = if paving { 3.0 } else { 2.0 }
+    let br = if paving { 207.0 } else { 237.0 }
+    let bg = if paving { 197.0 } else { 239.0 }
+    let bb = if paving { 179.0 } else { 235.0 }
+    let jr = if paving { 174.0 } else { 205.0 }
+    let jg = if paving { 165.0 } else { 210.0 }
+    let jb = if paving { 146.0 } else { 205.0 }
+    tx_fill_base(mut cv, jr, jg, jb, 35.0)
+    let cw = n.to_f64() / k.to_f64()
+    let ch = cw
+    let varia = if paving { 0.05 } else { 0.015 }
+    let nf = n.to_f64()
+    for y in 0..n {
+        let yc = y.to_f64() + 0.5
+        let cj = (yc / ch).floor().to_u64()
+        let ly = yc - cj.to_f64() * ch
+        for x in 0..n {
+            let xc = x.to_f64() + 0.5
+            let ci = (xc / cw).floor().to_u64()
+            let lx = xc - ci.to_f64() * cw
+            if lx < jw || lx > cw - jw || ly < jw || ly > ch - jw {
+                tx_set_px(mut cv, x, y, jr, jg, jb, 35.0, 255.0)
+            } else {
+                let t = (tx_hash_f(ci.to_u32(), cj.to_u32(), 41u32) - 0.5) * varia * 255.0
+                let nz = (tx_vnoise((x.to_f64() + 0.5) / nf, (y.to_f64() + 0.5) / nf, 12u64, 12u64, 5u32) - 0.5) * 14.0
+                let edge = (lx - jw).min(cw - jw - lx).min((ly - jw).min(ch - jw - ly))
+                let bevel = edge.min(6.0) / 6.0
+                let h = 170.0 + bevel * 40.0
+                tx_set_px(mut cv, x, y, br + t + nz, bg + t + nz, bb + t + nz, h, 255.0)
+            }
+        }
+    }
+    tx_blotches(mut cv, mut r, if paving { 0.028 } else { 0.006 }, 16)
+    tx_grain(mut cv, mut r, if paving { 0.07 } else { 0.02 }, if paving { 8000 } else { 5000 })
+    cv
+}
+
+priv fn draw_fabric() -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let threads: u64 = 64
+    let br: f64 = 228.0
+    let bg: f64 = 223.0
+    let bb: f64 = 211.0
+    for y in 0..n {
+        let yc = y.to_f64() + 0.5
+        let vn = yc / n.to_f64() * threads.to_f64()
+        let j = vn.floor().to_i64()
+        let fv = vn - j.to_f64()
+        let wfp = 1.0 - (fv * 2.0 - 1.0).abs()
+        for x in 0..n {
+            let xc = x.to_f64() + 0.5
+            let un = xc / n.to_f64() * threads.to_f64()
+            let i = un.floor().to_i64()
+            let fu = un - i.to_f64()
+            let wp = 1.0 - (fu * 2.0 - 1.0).abs()
+            let warp_top = ((tx_wrap_i(i, threads.to_i64()) + tx_wrap_i(j, threads.to_i64())) % 2i64) == 0i64
+            let top = if warp_top { wp } else { wfp }
+            let shade = 0.78 + 0.22 * top
+            let ht = 95.0 + 95.0 * top
+            let r0 = 228.0 * shade
+            let g0 = 223.0 * shade
+            let b0 = 211.0 * shade
+            tx_set_px(mut cv, x, y, r0, g0, b0, ht, 255.0)
+        }
+    }
+    let r = tx_rng_for("fabric")
+    tx_grain(mut cv, mut r, 0.035, 4000)
+    cv
+}
+
+priv fn tx_stroke_line(mut cv: TxCanvas, x0: f64, y0: f64, x1: f64, y1: f64, r: f64, g: f64, b: f64, h: f64) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let steps = dx.abs().max(dy.abs()).ceil().max(1.0).to_i64()
+    let n = cv.n.to_i64()
+    let i = 0i64
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        let x = tx_wrap_i((x0 + dx * t).floor().to_i64(), n).to_u64()
+        let y = tx_wrap_i((y0 + dy * t).floor().to_i64(), n).to_u64()
+        tx_set_px(mut cv, x, y, r, g, b, h, 255.0)
+        i += 1
+    }
+}
+
+priv fn draw_grass(name: str, hedge: bool) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for(name)
+    let ar = if hedge { 93.0 } else { 134.0 }
+    let ag = if hedge { 122.0 } else { 151.0 }
+    let ab = if hedge { 62.0 } else { 90.0 }
+    let br = if hedge { 135.0 } else { 165.0 }
+    let bg = if hedge { 160.0 } else { 160.0 }
+    let bb = if hedge { 90.0 } else { 100.0 }
+    tx_fill_base(mut cv, ar, ag, ab, 115.0)
+    tx_blotches(mut cv, mut r, 0.06, 40)
+    let count: u64 = if hedge { 18000 } else { 15000 }
+    let nf = n.to_f64()
+    for k in 0..count {
+        let x = r.next() * nf
+        let y = r.next() * nf
+        let x1 = x + (r.next() - 0.5) * 5.0
+        let y1 = y - 3.0 - r.next() * 5.0
+        let lighter = r.next() > 0.5
+        let d = (r.next() - 0.5) * 0.14 * 255.0
+        let cr = if lighter { br + d } else { br * 0.55 + d }
+        let cg = if lighter { bg + d } else { bg * 0.55 + d }
+        let cb = if lighter { bb + d } else { bb * 0.55 + d }
+        let hh = 120.0 + r.next() * 110.0
+        tx_stroke_line(mut cv, x, y, x1, y1, cr, cg, cb, hh)
+    }
+    if hedge {
+        tx_blotches(mut cv, mut r, 0.035, 24)
+    }
+    cv
+}
+
+priv fn draw_gravel() -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let n = TEX_SIZE
+    let r = tx_rng_for("gravel")
+    tx_fill_base(mut cv, 135.0, 130.0, 119.0, 50.0)
+    let nf = n.to_f64()
+    for k in 0..1500 {
+        let cx = r.next() * nf
+        let cy = r.next() * nf
+        let rx = 2.2 + r.next() * 5.6
+        let ry = rx * (0.6 + r.next() * 0.35)
+        let tone = (r.next() - 0.5) * 0.14 * 255.0
+        let warm = (r.next() - 0.5) * 10.0
+        let br = 189.0 + tone + warm
+        let bg = 184.0 + tone
+        let bb = 172.0 + tone - warm * 0.5
+        let x0 = (cx - rx - 1.0).floor().to_i64()
+        let x1 = (cx + rx + 1.0).ceil().to_i64()
+        let y0 = (cy - ry - 1.0).floor().to_i64()
+        let y1 = (cy + ry + 1.0).ceil().to_i64()
+        let yy = y0
+        while yy < y1 {
+            let dy = (yy.to_f64() + 0.5 - cy) / ry
+            let xx = x0
+            while xx < x1 {
+                let dx = (xx.to_f64() + 0.5 - cx) / rx
+                let d2 = dx * dx + dy * dy
+                if d2 <= 1.0 {
+                    let light = 0.86 + 0.18 * (1.0 - d2) - 0.08 * dx - 0.06 * dy
+                    let hh = 80.0 + 155.0 * (1.0 - d2)
+                    let wx = tx_wrap_i(xx, n.to_i64()).to_u64()
+                    let wy = tx_wrap_i(yy, n.to_i64()).to_u64()
+                    tx_set_px(mut cv, wx, wy, br * light, bg * light, bb * light, hh, 255.0)
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+    tx_blotches(mut cv, mut r, 0.03, 14)
+    tx_grain(mut cv, mut r, 0.06, 9000)
+    cv
+}
+
+priv fn draw_leaves() -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, true)
+    let n = TEX_SIZE
+    // Clear pixels keep a leaf-green colour at zero alpha so mips do not make dark fringes.
+    for i in 0..(n * n) {
+        cv.c[i * 4] = 93u8
+        cv.c[i * 4 + 1] = 122u8
+        cv.c[i * 4 + 2] = 69u8
+        cv.c[i * 4 + 3] = 0u8
+        cv.h[i] = 40u8
+    }
+    let r = tx_rng_for("leaves")
+    let nf = n.to_f64()
+    for k in 0..820 {
+        let cx = r.next() * nf
+        let cy = r.next() * nf
+        let rx = 7.0 + r.next() * 9.0
+        let ry = rx * (0.32 + r.next() * 0.24)
+        let orient = (r.next() * 4.0).floor().to_u64() % 4u64
+        let tone = (r.next() - 0.5) * 0.20 * 255.0
+        let br = 93.0 + tone
+        let bg = 122.0 + tone
+        let bb = 69.0 + tone * 0.8
+        let hh = 145.0 + r.next() * 80.0
+        let reach = rx + 2.0
+        let x0 = (cx - reach).floor().to_i64()
+        let x1 = (cx + reach).ceil().to_i64()
+        let y0 = (cy - reach).floor().to_i64()
+        let y1 = (cy + reach).ceil().to_i64()
+        let yy = y0
+        while yy < y1 {
+            let dy = yy.to_f64() + 0.5 - cy
+            let xx = x0
+            while xx < x1 {
+                let dx = xx.to_f64() + 0.5 - cx
+                let lx = if orient == 0u64 { dx / rx } else if orient == 1u64 { dy / rx } else if orient == 2u64 { (dx + dy) * 0.70710678 / rx } else { (dx - dy) * 0.70710678 / rx }
+                let ly = if orient == 0u64 { dy / ry } else if orient == 1u64 { dx / ry } else if orient == 2u64 { (dx - dy) * 0.70710678 / ry } else { (dx + dy) * 0.70710678 / ry }
+                let d2 = lx * lx + ly * ly
+                if d2 <= 1.0 {
+                    let wx = tx_wrap_i(xx, n.to_i64()).to_u64()
+                    let wy = tx_wrap_i(yy, n.to_i64()).to_u64()
+                    let light = 0.82 + 0.25 * (1.0 - d2)
+                    let vein = if (lx.abs()) < 0.09 { 1.08 } else { 1.0 }
+                    tx_set_px(mut cv, wx, wy, br * light * vein, bg * light * vein, bb * light * vein, hh, 255.0)
+                }
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+    cv
+}
+
+priv fn draw_canvas(name: str) -> TxCanvas {
+    match name {
+        "render" => draw_render(name),
+        "stone" => draw_stone(),
+        "brick_sand" => draw_brick(name, false),
+        "brick_gray" => draw_brick(name, true),
+        "concrete" => draw_concrete(name),
+        "board_concrete" => draw_board_concrete(),
+        "roof_tile_clay" => draw_roof_tile(name, false),
+        "roof_tile_dark" => draw_roof_tile(name, true),
+        "zinc" => draw_zinc(),
+        "wood_light" => draw_wood_grain(name, false),
+        "wood_dark" => draw_wood_grain(name, true),
+        "wood_outdoor" => draw_wood_boards(name, false),
+        "oak_floor" => draw_wood_boards(name, true),
+        "tile" => draw_paving(name, false),
+        "paving" => draw_paving(name, true),
+        "fabric" => draw_fabric(),
+        "grass" => draw_grass(name, false),
+        "gravel" => draw_gravel(),
+        "hedge" => draw_grass(name, true),
+        "leaves" => draw_leaves(),
+        _ => draw_render(name),
+    }
+}
+
+/// Draws one texture and its mip chain. Pure: the same name always gives the same bytes.
+pub fn draw_texture(name: str) -> Texture {
+    let cv = draw_canvas(name)
+    let n = cv.n
+    let px = n * n
+    let sr = 0u64
+    let sg = 0u64
+    let sb = 0u64
+    for i in 0..px {
+        sr += cv.c[i * 4].to_u64()
+        sg += cv.c[i * 4 + 1].to_u64()
+        sb += cv.c[i * 4 + 2].to_u64()
+    }
+    let avg_r = (sr.to_f64() / px.to_f64()).max(1.0)
+    let avg_g = (sg.to_f64() / px.to_f64()).max(1.0)
+    let avg_b = (sb.to_f64() / px.to_f64()).max(1.0)
+    let colors: Vec<u8> = Vec.with_capacity<u8>(1398100u64)
+    let heights: Vec<u8> = Vec.with_capacity<u8>(349525u64)
+    colors.push_bytes(cv.c.view_of())
+    heights.push_bytes(cv.h.view_of())
+    let mut_s = n
+    let mut_prev_off = 0u64
+    for l in 1..10u64 {
+        let prev_size = TEX_SIZE >> (l - 1u64)
+        let cur = prev_size / 2u64
+        let prev_off = tx_col_off(l - 1u64)
+        let cur_off = colors.len()
+        let j = 0u64
+        while j < cur {
+            let i = 0u64
+            while i < cur {
+                let a = prev_off + ((j * 2u64) * prev_size + i * 2u64) * 4
+                let b = a + 4
+                let c = a + prev_size * 4
+                let d = c + 4
+                for ch in 0..4u64 {
+                    let s = colors[a + ch].to_u64() + colors[b + ch].to_u64() + colors[c + ch].to_u64() + colors[d + ch].to_u64()
+                    colors.push(((s + 2u64) / 4u64).to_u8())
+                }
+                i += 1
+            }
+            j += 1
+        }
+        let prev_h_off = tx_hei_off(l - 1u64)
+        let k = 0u64
+        while k < cur {
+            let i = 0u64
+            while i < cur {
+                let a = prev_h_off + (k * 2u64) * prev_size + i * 2u64
+                let b = a + 1u64
+                let c = a + prev_size
+                let d = c + 1u64
+                let s = heights[a].to_u64() + heights[b].to_u64() + heights[c].to_u64() + heights[d].to_u64()
+                heights.push(((s + 2u64) / 4u64).to_u8())
+                i += 1
+            }
+            k += 1
+        }
+        mut_prev_off = cur_off
+        mut_s = cur
+    }
+    let info = match texture_info(name) {
+        .Some(q) => q,
+        .None => TextureInfo { name: name.clone(), size_m: 1.0, roughness: 0.9, relief: 0.0, alpha_cut: false },
+    }
+    Texture {
+        name: info.name,
+        size_m: info.size_m, roughness: info.roughness, relief: info.relief, alpha_cut: info.alpha_cut,
+        present: true, colors, heights,
+        gain_r: 1.0 / avg_r, gain_g: 1.0 / avg_g, gain_b: 1.0 / avg_b,
+    }
+}

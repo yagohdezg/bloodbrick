@@ -73,17 +73,35 @@ pub fn Material.roughness(m: Material) -> f64 {
     }
 }
 
+/// The procedural texture that suits a built-in material.
+pub fn Material.texture(m: Material) -> str {
+    match m {
+        .Facade | .Partition | .White | .Ceiling => "render",
+        .Wood => "oak_floor",
+        .Tile => "tile",
+        .Roof => "roof_tile_clay",
+        .Soil => "grass",
+        .Street => "concrete",
+        .Door | .Furniture => "wood_light",
+        .Fabric => "fabric",
+        .Terrace => "paving",
+        .Stone => "stone",
+        _ => "",
+    }.clone()
+}
+
 /// One entry of the dynamic material palette.
 pub struct Shade {
     pub color: V3
     pub opacity: f64
     pub roughness: f64
     pub pattern: str
+    pub texture: str
     pub is_terrain: bool
 }
 
 pub fn Shade.of_material(m: Material) -> Shade {
-    Shade { color: m.color(), opacity: m.opacity(), roughness: m.roughness(), pattern: m.pattern().clone(), is_terrain: m == .Soil || m == .Street }
+    Shade { color: m.color(), opacity: m.opacity(), roughness: m.roughness(), pattern: m.pattern().clone(), texture: m.texture(), is_terrain: m == .Soil || m == .Street }
 }
 
 /// Dynamic palette: the 22 built-in materials first, then materials from the house catalog.
@@ -120,8 +138,10 @@ pub fn Palette.add_material(mut p: Palette, house: House, mat_id: str) -> u16 {
     let color = if is_valid_hex_color(spec.color) { hex_color(spec.color) } else { v3(210.0, 205.0, 198.0) }
     let glassy = spec.category == "glass" || spec.category == "window" || spec.id.contains("glass")
     let pat = if spec.pattern.is_empty() { "solid".clone() } else { spec.pattern.clone() }
+    let wanted = if !spec.texture.is_empty() { spec.texture.clone() } else { texture_for_pattern(pat, spec.category) }
+    let tex = if texture_id(wanted) != 0 { wanted } else { "".clone() }
     let shade = Shade {
-        color, opacity: if glassy { 0.45 } else { 1.0 }, roughness: spec.roughness, pattern: pat, is_terrain: false,
+        color, opacity: if glassy { 0.45 } else { 1.0 }, roughness: spec.roughness, pattern: pat, texture: tex, is_terrain: false,
     }
     let idx = (22 + p.ids.len()).to_u16()
     p.ids.push(mat_id.clone())
@@ -136,7 +156,7 @@ pub fn Palette.add_frame(mut p: Palette, house: House, mat_id: str) -> u16 {
     let key = "$mat_id frame"
     for i in 0..p.ids.len() { if p.ids[i] == key { return (22 + i).to_u16() } }
     let s = p.shades[whole.to_u64()]
-    let solid = Shade { color: s.color, opacity: 1.0, roughness: s.roughness, pattern: s.pattern.clone(), is_terrain: false }
+    let solid = Shade { color: s.color, opacity: 1.0, roughness: s.roughness, pattern: s.pattern.clone(), texture: s.texture.clone(), is_terrain: false }
     let idx = (22 + p.ids.len()).to_u16()
     p.ids.push(key)
     p.shades.push(solid)
@@ -183,25 +203,69 @@ pub struct Tri {
     pub vc: f32 = 0.0,
 }
 
-priv fn auto_uv(p: V3, n: V3, uv_z: f64) -> (f64, f64) {
-    let ax = n.x.abs()
-    let ay = n.y.abs()
-    let az = n.z.abs()
-    if az >= ax.max(ay) {
-        (p.x, p.y)
-    } else if ay >= ax {
-        (p.x, p.z - uv_z)
-    } else {
-        (p.y, p.z - uv_z)
+/// Texture coordinates in metres. Walls run horizontally along u and up along v;
+/// horizontal faces follow the grain vector along v, and roof slopes are measured on
+/// their own plane so tiles run down the slope without stretching.
+priv fn auto_uv(p: V3, n: V3, m: Material, gx: f64, gy: f64, uv_z: f64) -> (f64, f64) {
+    let len = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt()
+    if len < 0.0000000001 { return (p.x, p.y) }
+    let nx = n.x / len
+    let ny = n.y / len
+    let nz = n.z / len
+    let ax = nx.abs()
+    let ay = ny.abs()
+    let az = nz.abs()
+    let h = (nx * nx + ny * ny).sqrt()
+    if m == .Roof && h > 0.0001 && az > 0.0001 {
+        let mut_ux = -ny / h
+        let mut_uy = nx / h
+        if mut_ux < -0.000001 || (mut_ux.abs() <= 0.000001 && mut_uy < 0.0) {
+            mut_ux = -mut_ux
+            mut_uy = -mut_uy
+        }
+        let vx = -nz * mut_uy
+        let vy = nz * mut_ux
+        let vz = nx * mut_uy - ny * mut_ux
+        let u = p.x * mut_ux + p.y * mut_uy
+        let v = p.x * vx + p.y * vy + p.z * vz - uv_z * vz
+        return (u, v)
     }
+    if az < 0.0001 {
+        // A vertical face: u along the wall, v upward. Rotated doors keep their true width.
+        if ax < 0.000001 || ay < 0.000001 {
+            if ay >= ax { return (p.x, p.z - uv_z) } else { return (p.y, p.z - uv_z) }
+        }
+        let mut_ux = -ny / h
+        let mut_uy = nx / h
+        if mut_ux < -0.000001 || (mut_ux.abs() <= 0.000001 && mut_uy < 0.0) {
+            mut_ux = -mut_ux
+            mut_uy = -mut_uy
+        }
+        let u = p.x * mut_ux + p.y * mut_uy
+        return (u, p.z - uv_z)
+    }
+    if az >= ax.max(ay) || h < 0.0001 {
+        let gl = (gx * gx + gy * gy).sqrt()
+        if gl < 0.000001 { return (p.x, p.y) }
+        let gux = gx / gl
+        let guy = gy / gl
+        let u = guy * p.x - gux * p.y
+        let v = gux * p.x + guy * p.y
+        return (u, v)
+    }
+    if ay >= ax { (p.x, p.z - uv_z) } else { (p.y, p.z - uv_z) }
+}
+
+priv fn raw_tri_grain(a: V3, b: V3, c: V3, m: Material, mat: u16, tag: u32, uv_z: f64, grain: V3) -> Tri {
+    let n = b.minus(a).cross(c.minus(a))
+    let (ua, va) = auto_uv(a, n, m, grain.x, grain.y, uv_z)
+    let (ub, vb) = auto_uv(b, n, m, grain.x, grain.y, uv_z)
+    let (uc, vc) = auto_uv(c, n, m, grain.x, grain.y, uv_z)
+    Tri { a, b, c, m, mat, tag, ua: ua.to_f32(), va: va.to_f32(), ub: ub.to_f32(), vb: vb.to_f32(), uc: uc.to_f32(), vc: vc.to_f32() }
 }
 
 priv fn raw_tri(a: V3, b: V3, c: V3, m: Material, mat: u16, tag: u32, uv_z: f64) -> Tri {
-    let n = b.minus(a).cross(c.minus(a))
-    let (ua, va) = auto_uv(a, n, uv_z)
-    let (ub, vb) = auto_uv(b, n, uv_z)
-    let (uc, vc) = auto_uv(c, n, uv_z)
-    Tri { a, b, c, m, mat, tag, ua: ua.to_f32(), va: va.to_f32(), ub: ub.to_f32(), vb: vb.to_f32(), uc: uc.to_f32(), vc: vc.to_f32() }
+    raw_tri_grain(a, b, c, m, mat, tag, uv_z, v3(0.0, 1.0, 0.0))
 }
 
 /// Ergonomic triangle constructor for a built-in material.
@@ -244,6 +308,7 @@ priv struct Draft {
     tag: u32,
     uv_z: f64,
     mat_override: Option<u16>,
+    grain: V3,
 }
 
 priv fn dmat(d: Draft, m: Material) -> u16 {
@@ -252,8 +317,8 @@ priv fn dmat(d: Draft, m: Material) -> u16 {
 
 priv fn dface(mut d: Draft, a: V3, b: V3, c: V3, e: V3, m: Material) {
     let mat = dmat(d, m)
-    d.t.push(raw_tri(a, b, c, m, mat, d.tag, d.uv_z))
-    d.t.push(raw_tri(a, c, e, m, mat, d.tag, d.uv_z))
+    d.t.push(raw_tri_grain(a, b, c, m, mat, d.tag, d.uv_z, d.grain))
+    d.t.push(raw_tri_grain(a, c, e, m, mat, d.tag, d.uv_z, d.grain))
 }
 
 priv fn dprism(mut d: Draft, r: Rect, below: [f64; 4], above_z: [f64; 4], sides: Material, cover: Material) {
@@ -326,6 +391,7 @@ pub fn tagged_mesh(c: Compiled, e: Scene) -> TaggedMesh {
         tag: 0,
         uv_z: 0.0,
         mat_override: .None,
+        grain: v3(0.0, 1.0, 0.0),
     }
     for i in 0..c.levels.len() {
         if c.levels[i].n.z > cap { continue }
@@ -867,7 +933,7 @@ pub fn door_mesh(c: Compiled, s: Scene, open_ratios: [(str, f64)], mut palette: 
         cap = c.levels[i].n.z + 0.01
         cut = c.levels[i].n.z + 1.35
     }
-    let d = Draft { t: [], cut, palette: palette.clone(), tags: tags.clone(), tag: 0, uv_z: 0.0, mat_override: .None }
+    let d = Draft { t: [], cut, palette: palette.clone(), tags: tags.clone(), tag: 0, uv_z: 0.0, mat_override: .None, grain: v3(0.0, 1.0, 0.0) }
     for k in 0..c.levels.len() {
         let n = c.levels[k]
         if n.n.z > cap { continue }
@@ -926,6 +992,12 @@ priv fn part(mut d: Draft, house: House, m: Furniture, z: f64, x: f64, y: f64, z
         "E" => rect(r.x0 + y, r.y0 + x, r.x0 + y + f, r.y0 + x + w),
         "W" => rect(r.x1 - y - f, r.y1 - x - w, r.x1 - y, r.y1 - x),
         _ => rect(r.x0 + x, r.y1 - y - f, r.x0 + x + w, r.y1 - y),
+    }
+    d.grain = match m.f {
+        "N" => v3(-1.0, 0.0, 0.0),
+        "E" => v3(0.0, 1.0, 0.0),
+        "W" => v3(0.0, -1.0, 0.0),
+        _ => v3(1.0, 0.0, 0.0),
     }
     let id = furniture_part_material(m, name)
     if id.is_empty() {

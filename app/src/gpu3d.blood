@@ -5,6 +5,7 @@ namespace bloodbrick_app
 pub extern service GpuFfi {
     fn open() -> i32 = "bb_gpu_open"
     fn mesh(slot: i32, @ptr tris: [f32], @ptr tags: [u32], count: u64) -> i32 = "bb_gpu_mesh"
+    fn texture(slot: i32, @ptr color: [u8], @ptr height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 = "bb_gpu_texture"
     fn frame(@ptr cam: [f32], highlight: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn hide() = "bb_gpu_hide"
@@ -28,8 +29,8 @@ pub extern service WinFfi {
 
 /// Eye, right, up and forward, tangent of half the vertical field of view, and near plane.
 pub const CAM_FLOATS: u64 = 14
-/// Three corners, their texture coordinates, color, opacity, pattern and whether it is a ceiling.
-pub const TRI_FLOATS: u64 = 21
+/// Three corners, their texture coordinates, color, opacity, pattern, ceiling, texture id and relief.
+pub const TRI_FLOATS: u64 = 23
 
 /// How often the label under the pointer is written again while walking.
 priv const HUD_NS: u64 = 100_000_000
@@ -49,6 +50,7 @@ pub struct Gpu3d {
     hud_tag: u32 = 0
     hud_ns: u64 = 0
     hud_stale: bool = false
+    tex_loaded: Vec<bool> = []
 }
 
 priv fn pattern_number(p: str) -> f32 {
@@ -60,7 +62,13 @@ pub fn gpu_tris(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloo
     let out: Vec<f32> = Vec.with_capacity<f32>(tris.len() * TRI_FLOATS)
     let ids: Vec<u32> = Vec.with_capacity<u32>(tris.len())
     let patterns: Vec<f32> = []
-    for q in palette.shades { patterns.push(pattern_number(q.pattern)) }
+    let tex_ids: Vec<f32> = []
+    let reliefs: Vec<f32> = []
+    for q in palette.shades {
+        patterns.push(pattern_number(q.pattern))
+        tex_ids.push(bloodbrick.texture_id(q.texture).to_f64().to_f32())
+        reliefs.push(bloodbrick.texture_relief(q.texture).to_f32())
+    }
     for t in tris {
         let mi = t.mat.to_u64()
         if mi >= palette.shades.len() { continue }
@@ -78,6 +86,8 @@ pub fn gpu_tris(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloo
         out.push(patterns[mi])
         let ceiling = t.m == .Ceiling || (t.tag.to_u64() < tags.len() && tags[t.tag].kind == .Ceiling)
         out.push(if ceiling { 1.0f32 } else { 0.0f32 })
+        out.push(tex_ids[mi])
+        out.push(reliefs[mi])
         ids.push(t.tag)
     }
     (out, ids)
@@ -106,7 +116,29 @@ priv fn same_floats(a: [f32], b: [f32]) -> bool {
     true
 }
 
-priv fn Gpu3d.send(slot: i32, tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> bool needs { GpuFfi } {
+priv fn send_textures(mut g: Gpu3d, tris: [bloodbrick.Tri], palette: bloodbrick.Palette) needs { GpuFfi } {
+    let n = bloodbrick.TEXTURE_NAMES.len() + 1
+    if g.tex_loaded.len() != n {
+        let flags: Vec<bool> = Vec.filled(n, false)
+        g.tex_loaded = flags
+    }
+    let used: Vec<bool> = Vec.filled(n, false)
+    for t in tris {
+        let mi = t.mat.to_u64()
+        if mi >= palette.shades.len() { continue }
+        let id = bloodbrick.texture_id(palette.shades[mi].texture)
+        if id != 0 { used[id.to_u64()] = true }
+    }
+    for i in 1..n {
+        if !used[i] || g.tex_loaded[i] { continue }
+        let tex = bloodbrick.draw_texture(bloodbrick.TEXTURE_NAMES[i - 1])
+        let _ = GpuFfi.texture(i.to_i32(), tex.colors, tex.heights, 512u32, (1.0 / tex.size_m).to_f32(), (tex.gain_r * 255.0).to_f32(), (tex.gain_g * 255.0).to_f32(), (tex.gain_b * 255.0).to_f32())
+        g.tex_loaded[i] = true
+    }
+}
+
+priv fn Gpu3d.send(mut g: Gpu3d, slot: i32, tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> bool needs { GpuFfi } {
+    send_textures(mut g, tris, palette)
     let (v, ids) = gpu_tris(tris, palette, tags)
     GpuFfi.mesh(slot, v, ids, ids.len()) == 1
 }
@@ -118,6 +150,7 @@ priv fn Gpu3d.drop(mut g: Gpu3d) {
     g.scene = .None
     g.doors = .None
     g.last = []
+    g.tex_loaded = []
 }
 
 /// Draws the 3D view of the moment if it is not on the screen already. `scale` is pixels per point, without the screen's own.
@@ -141,13 +174,13 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
         shot = walk_cam_floats(cam)
         let key = SceneKey { rev: s.rev, mode: s.mode }
         if g.scene != .Some(key) {
-            sent = p.walk_still.len() == 0 || (p.walk_mesh is .Some(m) && Gpu3d.send(0, p.walk_still, m.palette, m.tags))
+            sent = p.walk_still.len() == 0 || (p.walk_mesh is .Some(m) && Gpu3d.send(mut g, 0, p.walk_still, m.palette, m.tags))
             g.scene = .Some(key)
             g.doors = .None
             g.last = []
         }
         if sent && g.doors != p.door_key {
-            sent = p.walk_mesh is .Some(m) && Gpu3d.send(1, p.door_tris, m.palette, m.tags)
+            sent = p.walk_mesh is .Some(m) && Gpu3d.send(mut g, 1, p.door_tris, m.palette, m.tags)
             g.doors = p.door_key
             g.last = []
         }
@@ -155,7 +188,7 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
         let key = scene_key(s)
         if g.scene != .Some(key) {
             let m = scene_mesh(s)
-            sent = Gpu3d.send(0, m.tris, m.palette, m.tags) && Gpu3d.send(1, [], m.palette, m.tags)
+            sent = Gpu3d.send(mut g, 0, m.tris, m.palette, m.tags) && Gpu3d.send(mut g, 1, [], m.palette, m.tags)
             g.scene = .Some(key)
             g.doors = .None
             g.last = []
