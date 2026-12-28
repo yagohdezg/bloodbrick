@@ -274,12 +274,12 @@ test "simulate: a scenario runs as a job, shows its steps and labels the bending
         let sim: bloodbrick.Simulation = match s.sim.result { .Some(x) => x.clone(), .None => { assert false; return } }
         assert sim.steps.len() >= 2 && s.sim.step == .Some(0u64)
         let text = sim_summary(sim)
-        assert text.starts_with("The first to fail is") && text.contains("times the use and snow of the rules") && text.contains("bends too much")
+        assert text.starts_with("The first to fail is") && text.contains("times the use and snow of the rules") && text.contains("bending breaks it")
         let step = sim.steps[0]
-        assert sim_step_area(step) >= 0.0 && sim_failure_reason(step.failure) == "it bends too much"
+        assert sim_step_area(step) >= 0.0 && sim_failure_reason(step.failure) == "bending breaks it"
         // The floating label is the one of the frame state of the chosen step.
         let .Some(frame) = s.sim_shown() else { assert false; return }
-        assert s.sim_label() == frame.label && frame.label.contains("Bending drawn") && frame.label.contains("times larger")
+        assert s.sim_label() == "${frame.label}. Red has fallen" && frame.label.contains("Bending drawn") && frame.label.contains("times larger")
         // Moving between steps changes the scene key and makes a new shot.
         s.area = Spot { x: 420.0, y: 300.0 }
         let sh = ui.Window.headless(.Light)
@@ -2065,5 +2065,36 @@ test "materials: a bearing wall counts as a use, and gets the replacement" {
         assert st.walls[0].material == "brick_14" && !catalog_has(s.ws.house, id)
         send(mut s, .Undo)
         assert m_house(s) == before
+    }
+}
+
+test "simulate: the worker answers through its thread, and a stopped run is not taken" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = open()?
+        send(mut s, .Propose(0))
+        let jobs = std.sync.Channel.new<SimJob>(8)
+        let results = std.sync.Channel.new<SimDone>(8)
+        scope {
+            let task = fork { sim_worker(jobs, results) }
+            send(mut s, .Simulate)
+            sim_tick(mut s, jobs, results)
+            assert s.sim.running
+            // Stopped and started again: only the second answer counts.
+            send(mut s, .SimStop)
+            assert !s.sim.running
+            send(mut s, .Simulate)
+            let wanted = s.sim.seq
+            for _ in 0..4000 {
+                sim_tick(mut s, jobs, results)
+                if !s.sim.running { break }
+                std.tasks.sleep(std.time.millis(5)) catch { _ => () }
+            }
+            assert !s.sim.running && s.sim.seq == wanted && s.sim.result is .Some(_)
+            std.sync.Channel.close(jobs)
+            task.join_ok()
+        }
+        std.sync.Channel.close(results)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move results)
     }
 }
