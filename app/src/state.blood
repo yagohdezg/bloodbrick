@@ -1,11 +1,50 @@
 /// What the window knows, and what each action does to it. No drawing, files or processes here.
 namespace bloodbrick_app
 
-@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices }
+@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices, Walk }
 /// What the ground view shows.
 @derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
 @derive(Copy, Eq) pub enum Tab { Details, Problems, Price }
 @derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
+/// A walk-mode key or action.
+@derive(Copy, Eq) pub enum WalkKey { Forward, Back, Left, Right, Shift, Interact, Pin, Talk }
+
+/// A reference locked in walk mode: what the center dot pointed at, and the camera at that moment.
+pub struct WalkPin {
+    pub hit: bloodbrick.PickHit
+    pub cam: bloodbrick.WalkCamera
+}
+
+/// Keys held in walk mode, plus mouse-capture and drag-to-look fallback state.
+///
+/// Upstream `pkg/ui` gap: Windows already emits `UI_EV_KEY_UP`, while Linux as of Blood 0.0.25
+/// only delivers key presses (no `UI_EV_KEY_UP`) and has no cross-platform
+/// `blood_ui_set_pointer_lock`. This abstraction supports the native key-up/pointer-lock path
+/// as well as the drag-to-look and timed-hold fallbacks used on Linux and older hosts.
+@derive(Copy)
+pub struct WalkKeyState {
+    pub forward: bool = false,
+    pub back: bool = false,
+    pub left: bool = false,
+    pub right: bool = false,
+    pub shift: bool = false,
+    pub talk: bool = false,
+    pub mouse_captured: bool = false,
+    pub dragging_look: bool = false,
+    pub last_x: f64 = 0.0,
+    pub last_y: f64 = 0.0,
+    forward_until: u64 = 0u64,
+    back_until: u64 = 0u64,
+    left_until: u64 = 0u64,
+    right_until: u64 = 0u64,
+    talk_until: u64 = 0u64,
+    interact_until: u64 = 0u64,
+    pin_until: u64 = 0u64,
+}
+
+priv const WALK_MOVE_HOLD_NS: u64 = 650_000_000u64
+priv const WALK_TALK_HOLD_NS: u64 = 1_200_000_000u64
+priv const WALK_ACTION_NS: u64 = 220_000_000u64
 
 /// What is selected in the open level.
 @derive(Eq) pub struct Pick { pub kind: Kind, pub id: str }
@@ -14,7 +53,7 @@ namespace bloodbrick_app
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8) }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Talk, Hush }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Talk, TalkStart, TalkStop, Hush }
 
 /// What the voice is doing.
 @derive(Copy, Eq) pub enum Ear { Off, Download, Listen, Write }
@@ -74,6 +113,20 @@ pub enum Msg {
     SetOpeningMaterial { id: str, value: str }
     SetMaterial { id: str, field: str, value: str }
     SetSelectedMaterial { field: str, value: str }
+    /// Walk mode: keys, mouse look, pins and hold-to-talk.
+    WalkKey { key: WalkKey, down: bool }
+    WalkLook { dx: f64, dy: f64 }
+    WalkDown { x: f64, y: f64 }
+    WalkMove { x: f64, y: f64 }
+    WalkRelease
+    WalkMods { shift: bool }
+    WalkBlur
+    Pin
+    HoldTalk(bool)
+    EyeUp
+    EyeDown
+    EyeHeight(f64)
+    Nop
     Quit
 }
 
@@ -152,6 +205,16 @@ pub struct State {
     pub opened: u64 = 0
     /// Size of the drawing area, in points.
     pub area: Spot = Spot {}
+    /// First-person walker, walk collision world and point-and-talk state.
+    pub walker: Option<bloodbrick.Walker> = .None
+    pub walk_world: Option<bloodbrick.Walk> = .None
+    pub walk_world_rev: u64 = 0u64
+    pub walk_hovered: Option<bloodbrick.PickHit> = .None
+    pub walk_pins: Vec<WalkPin> = []
+    pub walk_talk_locked: Option<WalkPin> = .None
+    pub walk_keys: WalkKeyState = WalkKeyState {}
+    pub walk_auto_send: bool = false
+    pub walk_interact: bool = false
 }
 
 /// Where the plan is drawn inside the area: its corner and size in points, and the scale from meters to points.
@@ -226,6 +289,256 @@ priv fn State.reframe(mut s: State, material: str) {
 }
 
 pub fn State.has_house(s: State) -> bool { s.ws.house.levels.len() > 0 }
+
+/// The walk camera for a walker: house yaw (0 = +x) turned into camera yaw (0 = +y, 90 = +x).
+pub fn walker_camera(w: bloodbrick.Walker) -> bloodbrick.WalkCamera {
+    bloodbrick.WalkCamera {
+        eye: w.eye(),
+        yaw: 90.0 - w.yaw * 180.0 / std.f64.PI,
+        pitch: w.pitch * 180.0 / std.f64.PI,
+        fov_deg: 70.0,
+        near: 0.08,
+        far: 120.0,
+    }
+}
+
+pub fn State.walk_camera(s: State) -> Option<bloodbrick.WalkCamera> {
+    match s.walker {
+        .Some(w) => .Some(walker_camera(w)),
+        .None => .None,
+    }
+}
+
+/// Small lowercase name of a picked surface kind.
+pub fn surface_kind_name(k: bloodbrick.SurfaceKind) -> str {
+    match k {
+        .Wall => "wall",
+        .Opening => "opening",
+        .Furniture => "furniture",
+        .Floor => "floor",
+        .Ceiling => "ceiling",
+        .Roof => "roof",
+        .Beam => "beam",
+        .Column => "column",
+        .Terrace => "terrace",
+        .Terrain => "terrain",
+        .Railing => "railing",
+        .Door => "door",
+        .None => "none",
+    }
+}
+
+/// A short human-readable label for the HUD badge.
+pub fn surface_label(t: bloodbrick.SurfaceTag) -> str {
+    match t.kind {
+        .Wall => if !t.room.is_empty() && !t.side.is_empty() { "Wall (${t.room}, ${t.side})" } else if !t.id.is_empty() { "Wall ${t.id}" } else { t.name.clone() },
+        .Opening => "Opening ${t.id}",
+        .Door => "Door ${t.id}",
+        .Furniture => "Furniture ${t.id}",
+        .Floor => if !t.room.is_empty() { "Floor (${t.room})" } else if !t.id.is_empty() { "Floor ${t.id}" } else { t.name.clone() },
+        .Ceiling => if !t.room.is_empty() { "Ceiling (${t.room})" } else { t.name.clone() },
+        .Roof => if !t.id.is_empty() { "Roof ${t.id}" } else { t.name.clone() },
+        .Beam => "Beam ${t.id}",
+        .Column => "Column ${t.id}",
+        .Terrace => "Terrace ${t.id}",
+        .Terrain => "Terrain",
+        .Railing => "Railing ${t.id}",
+        .None => t.name.clone(),
+    }
+}
+
+priv fn State.sync_walk_world(mut s: State) {
+    if s.walk_world is .None || s.walk_world_rev != s.rev {
+        s.walk_world = .Some(bloodbrick.Walk.new(s.ws.c))
+        s.walk_world_rev = s.rev
+    }
+}
+
+/// Stops any movement, look capture or voice hold and clears walk references.
+pub fn State.clear_walk(mut s: State) {
+    let k = s.walk_keys
+    s.walk_keys = WalkKeyState {}
+    s.walk_keys.mouse_captured = false
+    s.walk_keys.dragging_look = false
+    if k.talk {
+        if s.ear == .Listen { s.job = .Some(.TalkStop) }
+        s.walk_auto_send = false
+    }
+    s.walk_interact = false
+    s.walk_pins = []
+    s.walk_talk_locked = .None
+}
+
+/// Enters Walk mode where the person is looking: inside the selected room, or at the entrance.
+pub fn State.enter_walk(mut s: State) {
+    s.sync_walk_world()
+    let spawned: Option<bloodbrick.Walker> = .None
+    if s.pick is .Some(p) && p.kind == .Room && s.level < s.ws.house.levels.len() {
+        let lid = s.ws.house.levels[s.level].id.clone()
+        let rid = p.id.clone()
+        if s.walk_world is .Some(world) { spawned = bloodbrick.spawn_in_room(s.ws.c, world, lid, rid) }
+    }
+    let w = match spawned {
+        .Some(x) => x,
+        .None => if s.walk_world is .Some(world) { bloodbrick.spawn_at_entrance(s.ws.c, world) } else { return },
+    }
+    s.walker = .Some(w)
+    s.walk_hovered = .None
+    s.walk_pins = []
+    s.walk_talk_locked = .None
+    s.walk_keys = WalkKeyState {}
+    s.walk_auto_send = false
+    s.walk_interact = false
+}
+
+/// Sets the eye height, clamped by the walker to a sensible range.
+pub fn State.set_eye_height(mut s: State, h: f64) {
+    if s.walker is .Some(w) {
+        let n = w.set_eye_height(h)
+        s.walker = .Some(n)
+    }
+}
+
+pub fn State.walk_eye_up(mut s: State) {
+    if s.walker is .Some(w) { s.set_eye_height(w.eye_height + 0.1) }
+}
+
+pub fn State.walk_eye_down(mut s: State) {
+    if s.walker is .Some(w) { s.set_eye_height(w.eye_height - 0.1) }
+}
+
+/// Looks around by a pointer delta, in points.
+pub fn State.walk_look(mut s: State, dx: f64, dy: f64) {
+    if s.mode != .Walk { return }
+    if s.walker is .Some(w) {
+        let n = w.clone()
+        n.yaw = w.yaw - dx * 0.004
+        n.pitch = (w.pitch - dy * 0.004).clamp(-1.45, 1.45)
+        s.walker = .Some(n)
+    }
+}
+
+/// Pins the element under the center dot, for commands such as "move this over here".
+pub fn State.pin_walk(mut s: State) {
+    if s.mode != .Walk { return }
+    let hit = match s.walk_hovered { .Some(h) => h.clone(), .None => return }
+    let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
+    s.walk_pins.push(WalkPin { hit, cam })
+}
+
+priv fn State.lock_talk_target(mut s: State) {
+    let hit = match s.walk_hovered { .Some(h) => h.clone(), .None => { s.walk_talk_locked = .None; return } }
+    let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
+    s.walk_talk_locked = .Some(WalkPin { hit, cam })
+}
+
+/// Press or release the hold-to-talk control.
+pub fn State.walk_hold_talk(mut s: State, down: bool, now: u64) {
+    if down {
+        if s.walk_keys.talk {
+            s.walk_keys.talk_until = now + WALK_TALK_HOLD_NS
+            return
+        }
+        let k = s.walk_keys
+        k.talk = true
+        k.talk_until = now + WALK_TALK_HOLD_NS
+        s.walk_keys = k
+        if s.mode == .Walk { s.lock_talk_target() }
+        s.walk_auto_send = false
+        if s.ear == .Off && !s.busy { s.job = .Some(.TalkStart) }
+    } else {
+        if !s.walk_keys.talk { return }
+        let k = s.walk_keys
+        k.talk = false
+        k.talk_until = 0u64
+        s.walk_keys = k
+        if s.ear == .Listen {
+            if s.mode == .Walk { s.walk_auto_send = true }
+            s.job = .Some(.TalkStop)
+        }
+    }
+}
+
+/// A key press/release in walk mode. Action keys are throttled to ignore host auto-repeat.
+pub fn State.walk_key_at(mut s: State, key: WalkKey, down: bool, now: u64) {
+    let k = s.walk_keys
+    match key {
+        .Forward => { k.forward = down; k.forward_until = if down { now + WALK_MOVE_HOLD_NS } else { 0u64 } },
+        .Back => { k.back = down; k.back_until = if down { now + WALK_MOVE_HOLD_NS } else { 0u64 } },
+        .Left => { k.left = down; k.left_until = if down { now + WALK_MOVE_HOLD_NS } else { 0u64 } },
+        .Right => { k.right = down; k.right_until = if down { now + WALK_MOVE_HOLD_NS } else { 0u64 } },
+        .Shift => k.shift = down,
+        .Interact => {
+            s.walk_keys = k
+            if down && now >= k.interact_until {
+                k.interact_until = now + WALK_ACTION_NS
+                s.walk_interact = true
+            }
+            s.walk_keys = k
+            return
+        }
+        .Pin => {
+            if down && now >= k.pin_until {
+                k.pin_until = now + WALK_ACTION_NS
+                s.walk_keys = k
+                s.pin_walk()
+            }
+            s.walk_keys = k
+            return
+        }
+        .Talk => { s.walk_keys = k; s.walk_hold_talk(down, now); return },
+    }
+    s.walk_keys = k
+}
+
+pub fn State.walk_moving(s: State) -> bool {
+    let k = s.walk_keys
+    k.forward || k.back || k.left || k.right || k.dragging_look
+}
+
+/// Advances walking physics and door animation. `dt` in seconds.
+pub fn State.walk_tick(mut s: State, dt: f64, now: u64) {
+    if s.mode != .Walk { return }
+    let k = s.walk_keys
+    if k.forward && k.forward_until != 0u64 && now > k.forward_until { k.forward = false; k.forward_until = 0u64 }
+    if k.back && k.back_until != 0u64 && now > k.back_until { k.back = false; k.back_until = 0u64 }
+    if k.left && k.left_until != 0u64 && now > k.left_until { k.left = false; k.left_until = 0u64 }
+    if k.right && k.right_until != 0u64 && now > k.right_until { k.right = false; k.right_until = 0u64 }
+    s.walk_keys = k
+    if k.talk && k.talk_until != 0u64 && now > k.talk_until { s.walk_hold_talk(false, now) }
+    let w = match s.walker { .Some(x) => x.clone(), .None => return }
+    let f = (if k.forward { 1.0 } else { 0.0 }) - (if k.back { 1.0 } else { 0.0 })
+    let st = (if k.right { 1.0 } else { 0.0 }) - (if k.left { 1.0 } else { 0.0 })
+    let inp = bloodbrick.WalkInput { forward: f, strafe: st, sprint: k.shift, interact: s.walk_interact, auto_open_doors: true }
+    s.walk_interact = false
+    s.sync_walk_world()
+    let next = if s.walk_world is .Some(world) { w.step(s.ws.c, world, dt.clamp(0.001, 0.05), inp) } else { w }
+    s.walker = .Some(next)
+}
+
+/// The references sent to the agent in Walk mode: pins in order, then the target locked while
+/// talking, or the current center target if nothing was pinned.
+pub fn State.walk_targets(s: State) -> Vec<WalkPin> {
+    let v: Vec<WalkPin> = []
+    for p in s.walk_pins { v.push(WalkPin { hit: p.hit.clone(), cam: p.cam }) }
+    if s.walk_talk_locked is .Some(q) { v.push(WalkPin { hit: q.hit.clone(), cam: q.cam }) }
+    if v.len() == 0 && s.walk_hovered is .Some(h) {
+        let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
+        v.push(WalkPin { hit: h.clone(), cam })
+    }
+    v
+}
+
+/// Window lost focus: let go of keys and mouse look, but keep pinned references.
+pub fn State.walk_blur(mut s: State) {
+    let k = s.walk_keys
+    s.walk_keys = WalkKeyState {}
+    if k.talk {
+        s.walk_auto_send = false
+        if s.ear == .Listen { s.job = .Some(.TalkStop) }
+    }
+    s.walk_interact = false
+}
 
 /// Puts a survey under the open house, as one edit.
 pub fn State.lay(mut s: State, file: str, text: str) {
@@ -383,6 +696,15 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.csv_preview = .None
     s.drafts = []
     s.menu = ""
+    s.walker = .None
+    s.walk_world = .None
+    s.walk_hovered = .None
+    s.walk_pins = []
+    s.walk_talk_locked = .None
+    s.walk_keys = WalkKeyState {}
+    s.walk_auto_send = false
+    s.walk_interact = false
+    if s.mode == .Walk { s.mode = .Exterior }
     s.say("", false)
 }
 
@@ -755,13 +1077,17 @@ priv fn set_material(mut s: State, id: str, field: str, value: str) {
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
     s.sync_today()
     match move msg {
-        .Show(m) => {
-            if s.has_house() || m == .Exterior || m == .Plot || m == .Ground || m == .Prices {
-                s.mode = m
-                s.menu = ""
-                if m == .Prices { s.csv_files = csvs_in(s.folder) }
-            } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
-        }
+        .Show(m) => if m == .Walk && s.has_house() {
+            if s.mode == .Walk { s.clear_walk() }
+            s.mode = .Walk
+            s.menu = ""
+            s.enter_walk()
+        } else if m != .Walk && (s.has_house() || m == .Exterior || m == .Plot || m == .Ground || m == .Prices) {
+            if s.mode == .Walk { s.clear_walk() }
+            s.mode = m
+            s.menu = ""
+            if m == .Prices { s.csv_files = csvs_in(s.folder) }
+        } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
         .Level(i) => {
             s.level = i
             s.pick = .None
@@ -855,6 +1181,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Clear => {
             s.pick = .None
             s.choosing = false
+            if s.mode == .Walk { s.clear_walk() }
         }
         .Type(c) => { let _ = s.command.apply_change(c) }
         .Ask => {
@@ -926,6 +1253,48 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .Talk => s.job = .Some(if s.ear == .Off || s.ear == .Listen { .Talk } else { .Hush })
+        .WalkKey { key, down } => {
+            let now = std.perf.now_ns()
+            s.walk_key_at(key, down, now)
+        }
+        .WalkLook { dx, dy } => s.walk_look(dx, dy)
+        .WalkDown { x, y } => if s.mode == .Walk {
+            let k = s.walk_keys
+            k.mouse_captured = true
+            k.dragging_look = true
+            k.last_x = x
+            k.last_y = y
+            s.walk_keys = k
+        }
+        .WalkMove { x, y } => if s.mode == .Walk && s.walk_keys.dragging_look {
+            let k = s.walk_keys
+            let dx = x - k.last_x
+            let dy = y - k.last_y
+            k.last_x = x
+            k.last_y = y
+            s.walk_keys = k
+            s.walk_look(dx, dy)
+        }
+        .WalkRelease => if s.mode == .Walk {
+            let k = s.walk_keys
+            k.dragging_look = false
+            s.walk_keys = k
+        }
+        .WalkMods { shift } => {
+            let k = s.walk_keys
+            k.shift = shift
+            s.walk_keys = k
+        }
+        .WalkBlur => if s.mode == .Walk { s.walk_blur() }
+        .Pin => s.pin_walk()
+        .HoldTalk(down) => {
+            let now = std.perf.now_ns()
+            s.walk_hold_talk(down, now)
+        }
+        .EyeUp => s.walk_eye_up()
+        .EyeDown => s.walk_eye_down()
+        .EyeHeight(h) => s.set_eye_height(h)
+        .Nop => ()
         .Quit => cmds.quit()
     }
     move cmds

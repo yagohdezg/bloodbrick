@@ -435,3 +435,194 @@ test "prices: stale quotes warn when s.today is over 90 days later" {
         assert !has_finding(s, "stale_price")
     }
 }
+
+priv fn walk_of(s: State) -> bloodbrick.Walker {
+    match s.walker {
+        .Some(w) => w.clone(),
+        .None => bloodbrick.Walker { x: 0.0, y: 0.0, z: 0.0 },
+    }
+}
+
+priv fn place_walker(mut s: State, x: f64, y: f64, z: f64, yaw: f64, pitch: f64) {
+    let cur = walk_of(s)
+    s.walker = .Some(bloodbrick.Walker {
+        x, y, z, vz: 0.0, yaw, pitch,
+        eye_height: cur.eye_height,
+        grounded: true,
+        doors: cur.doors.clone(),
+    })
+    s.walk_hovered = .None
+}
+
+test "walk mode spawns at the entrance or inside the selected room" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Exterior
+        s.pick = .None
+        send(mut s, .Show(.Walk))
+        assert s.mode == .Walk && s.walker is .Some(_)
+        let w = walk_of(s)
+        assert (w.eye_height - bloodbrick.DEFAULT_EYE_HEIGHT).abs() < 0.0001 && (w.eye_height - 1.6).abs() < 0.0001
+        // Selecting a room in Plan and switching to Walk spawns inside that room.
+        let s2 = open()?
+        drag(mut s2, 5.5, 3.5, 5.5, 3.5)
+        assert s2.pick == .Some(Pick { kind: .Room, id: "living" })
+        send(mut s2, .Show(.Walk))
+        let q = walk_of(s2)
+        assert q.x >= 0.3 && q.x <= 6.0 && q.y >= 0.3 && q.y <= 8.2
+        assert (q.z - 0.1).abs() < 0.05
+    }
+}
+
+test "walk keys move without crossing walls, eye height clamps and Escape releases the mouse" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        place_walker(mut s, 4.8, 2.0, 0.1, 0.0, 0.0)
+        let x0 = walk_of(s).x
+        send(mut s, .WalkKey { key: .Forward, down: true })
+        assert s.walk_keys.forward
+        for i in 0..180 { s.walk_tick(1.0 / 60.0, 0u64) }
+        let w = walk_of(s)
+        assert w.x > x0 && w.x <= 6.0 - bloodbrick.RADIUS + 0.001
+        send(mut s, .WalkKey { key: .Forward, down: false })
+        assert !s.walk_keys.forward
+        let x1 = walk_of(s).x
+        s.walk_tick(1.0 / 60.0, 0u64)
+        assert (walk_of(s).x - x1).abs() < 0.0001
+        // Eye height adjusts and clamps.
+        send(mut s, .EyeHeight(9.0))
+        assert (walk_of(s).eye_height - 2.2).abs() < 0.0001
+        send(mut s, .EyeHeight(-1.0))
+        assert (walk_of(s).eye_height - 0.8).abs() < 0.0001
+        send(mut s, .EyeHeight(1.6))
+        assert (walk_of(s).eye_height - 1.6).abs() < 0.0001
+        send(mut s, .EyeUp)
+        assert (walk_of(s).eye_height - 1.7).abs() < 0.0001
+        send(mut s, .EyeDown)
+        assert (walk_of(s).eye_height - 1.6).abs() < 0.0001
+        // Drag-to-look captures the mouse on viewport click and Escape releases it.
+        send(mut s, .WalkDown { x: 100.0, y: 100.0 })
+        assert s.walk_keys.mouse_captured && s.walk_keys.dragging_look
+        let yaw0 = walk_of(s).yaw
+        send(mut s, .WalkMove { x: 130.0, y: 100.0 })
+        assert (walk_of(s).yaw - yaw0).abs() > 0.001
+        send(mut s, .WalkRelease)
+        assert !s.walk_keys.dragging_look && s.walk_keys.mouse_captured
+        send(mut s, .Clear)
+        assert !s.walk_keys.mouse_captured && !s.walk_keys.dragging_look
+        send(mut s, .WalkMods { shift: true })
+        assert s.walk_keys.shift
+        send(mut s, .WalkMods { shift: false })
+        assert !s.walk_keys.shift
+    }
+}
+
+test "walk hovering picks surfaces and hold-to-talk locks the original target" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let p = Picture {}
+        // Wall face.
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) {
+            assert h.tag.kind == .Wall && h.tag.room == "living" && h.tag.side == "N" && h.tag.level == "house"
+        } else { assert false }
+        // Opening (kitchen window).
+        place_walker(mut s, 2.2, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) {
+            assert h.tag.kind == .Opening && h.tag.id == "w-kitchen" && h.tag.room == "living"
+        } else { assert false }
+        // Furniture (sofa).
+        place_walker(mut s, 3.0, 2.0, -1.1, std.f64.PI, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) {
+            assert h.tag.kind == .Furniture && h.tag.id == "sofa" && h.tag.room == "living"
+        } else { assert false }
+        // Hold-to-talk locks the wall target at press; turning/moving before release keeps it.
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        let want_id = if s.walk_hovered is .Some(h) { h.tag.id.clone() } else { "".clone() }
+        let want_x = if s.walk_hovered is .Some(h) { h.point.x } else { 0.0 }
+        send(mut s, .HoldTalk(true))
+        assert s.walk_keys.talk && s.walk_talk_locked is .Some(_)
+        place_walker(mut s, 2.2, 4.0, 0.1, std.f64.PI, -0.4)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .HoldTalk(false))
+        assert s.walk_talk_locked is .Some(_)
+        if s.walk_talk_locked is .Some(q) {
+            assert q.hit.tag.id == want_id && (q.hit.point.x - want_x).abs() < 0.0001
+        } else { assert false }
+    }
+}
+
+test "multiple pinned references and the walk prompt describe each target" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let p = Picture {}
+        // Pin #1: north wall face of the living room.
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .Pin)
+        // Pin #2: sofa.
+        place_walker(mut s, 3.0, 2.0, -1.1, std.f64.PI, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .Pin)
+        assert s.walk_pins.len() == 2
+        let prompt = format_walk_prompt("move this over here", s.walk_pins, true)
+        assert prompt.contains("#1") && prompt.contains("#2")
+        assert prompt.contains("id: living:N") && prompt.contains("kind: wall") && prompt.contains("wall_side: N")
+        assert prompt.contains("level: house") && prompt.contains("room: living")
+        assert prompt.contains("kind: furniture") && prompt.contains("id: sofa")
+        assert prompt.contains("point: [") && prompt.contains("height_above_floor:")
+        assert prompt.contains("wall_face") && prompt.contains("walk_shot")
+        let no_image = format_walk_prompt("move this over here", s.walk_pins, false)
+        assert !no_image.contains("walk_shot")
+    }
+}
+
+test "agent edits can be reviewed and undone in walk mode" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let rev0 = s.rev
+        let other = s.ws.house.clone()
+        other.name = "Walk name"
+        s.answer("Done walking", .Some(std.json.encode(other)), false)
+        assert s.mode == .Walk && s.review && s.rev == rev0 + 1 && s.ws.house.name == "Walk name"
+        assert s.walker is .Some(_)
+        send(mut s, .Undo)
+        assert s.mode == .Walk && !s.review && s.ws.house.name != "Walk name"
+        s.asked = s.rev
+        let other2 = s.ws.house.clone()
+        other2.name = "Walk keep"
+        s.answer("Changed", .Some(std.json.encode(other2)), false)
+        assert s.mode == .Walk && s.review && s.ws.house.name == "Walk keep"
+        send(mut s, .Keep)
+        assert s.mode == .Walk && !s.review && s.reply == ""
+    }
+}
+
+test "the agent can read the annotated walk screenshot through the MCP view" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.write("/agent/walk.png", b"\x89PNG\r\n\x1a\nfake")?
+        let t = open()?
+        let state: Option<bloodbrick.Workspace> = .Some(t.ws)
+        let r = bloodbrick.handle(mut state, "/agent", "view", "{\"view\":\"walk_shot\"}")?
+        assert r.content.len() == 1
+        if r.content[0] is .Image { data_base64, mime_type } {
+            assert mime_type == "image/png" && !data_base64.is_empty()
+        } else { assert false }
+        let _ = try std.sys.Fs.remove("/agent/walk.png")
+        let missing = try bloodbrick.handle(mut state, "/agent", "view", "{\"view\":\"walk_shot\"}")
+        assert missing.is_err()
+    }
+}
