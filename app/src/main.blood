@@ -46,6 +46,9 @@ priv fn start(o: Options) -> State needs { Machine } fails { bloodbrick.Invalid 
     let ws = if o.file.is_empty() { parse_house_on(bloodbrick.EXAMPLE, today)? } else { read_house_on(o.file, today)? }
     let folder = if o.file.is_empty() { home_folder() } else { std.path.parent(o.file) ?? "." }
     let s = State { ws, path: o.file.clone(), files: houses_in(folder), surveys: surveys_in(folder), csv_files: csvs_in(folder), folder, today }
+    let program = own_path() ?? ""
+    s.claude_connected = check_claude_desktop_connected(program, s.folder)
+    s.record_disk()
     if !s.has_house() { s.mode = .Ground }
     match o.show { "plan" => s.mode = .Plan, "cutaway" => s.mode = .Cutaway, "plot" => s.mode = .Plot, "prices" => s.mode = .Prices, "structure" => s.mode = .Frame, "structure-plan" => { s.mode = .Frame; s.flat = true }, "contours" => s.mode = .Ground, "dig" => { s.mode = .Ground; s.chart = .Dig }, "footings" => { s.mode = .Ground; s.chart = .Footings }, "section" => { s.mode = .Ground; s.chart = .Section }, "walk" => s.mode = .Walk, _ => () }
     match o.tab { "price" => s.tab = .Price, "problems" => s.tab = .Problems, "solar" => s.tab = .Solar, _ => () }
@@ -91,6 +94,7 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
                 }
                 write_house(s.path, s.ws.house)?
                 s.dirty = false
+                s.record_disk()
                 s.files = houses_in(s.folder)
                 s.surveys = surveys_in(s.folder)
                 s.csv_files = csvs_in(s.folder)
@@ -101,6 +105,7 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
                 let next = read_house_on(path, s.today)?
                 let kept = rescue(s)
                 s.enter(move next, path)
+                s.record_disk()
                 s.files = houses_in(s.folder)
                 s.surveys = surveys_in(s.folder)
                 s.csv_files = csvs_in(s.folder)
@@ -113,6 +118,7 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
             .Example => {
                 let kept = rescue(s)
                 s.enter(parse_house_on(bloodbrick.EXAMPLE, s.today)?, "")
+                s.record_disk()
                 s.files = houses_in(s.folder)
                 s.surveys = surveys_in(s.folder)
                 s.csv_files = csvs_in(s.folder)
@@ -143,6 +149,23 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
                 if std.mem.replace(mut agent, .None) is .Some(old) { old.stop() }
                 s.busy = false
                 s.say("Stopped. The house has not changed.", false)
+            }
+            .ConnectClaude => {
+                let program = own_path()?
+                let _ = connect_claude_desktop(program, s.folder)?
+                s.claude_connected = true
+                s.say("Connected to Claude Desktop. Restart Claude Desktop to edit houses here.", false)
+            }
+            .ReloadDisk => {
+                if s.path.is_empty() { fail bloodbrick.Invalid { message: "There is no house file to reload." } }
+                let next = read_house_on(s.path, s.today)?
+                let house = next.house.clone()
+                let kept = rescue(s)
+                if s.reload_disk(move house, true) {
+                    s.record_disk()
+                    s.files = houses_in(s.folder)
+                    if !kept.is_empty() { s.say("Reloaded changes from disk · unsaved kept in $kept", false) }
+                }
             }
             .Update => {
                 let .Some(rel) = s.update_available.clone() else {
@@ -213,6 +236,65 @@ priv fn update_tick(mut s: State, mut updater: Option<Updater>) -> bool needs { 
     }
 }
 
+/// Checks the open house file and folder about every 500 ms and 2 s for changes made outside Bloodbrick.
+/// Returns true when the interface should be redrawn.
+priv fn watch_tick(mut s: State, now: u64) -> bool needs { std.sys.Fs } {
+    let ui = false
+    if !s.path.is_empty() && now >= s.last_watch_ns + 500_000_000u64 {
+        s.last_watch_ns = now
+        let info: Option<std.sys.Stat> = try std.sys.Fs.stat(s.path)
+        match info {
+            .Some(st) => {
+                let mtime = st.modified.ns
+                let changed = match s.disk_mtime_ns {
+                    .Some(m) => m != mtime || s.disk_len != st.len,
+                    .None => false,
+                }
+                if changed && !s.disk_changed {
+                    if s.dirty {
+                        s.disk_mtime_ns = .Some(mtime)
+                        s.disk_len = st.len
+                        s.disk_changed = true
+                        ui = true
+                    } else {
+                        let text: Option<str> = try std.sys.Fs.read_text(s.path)
+                        match text {
+                            .Some(t) => {
+                                let parsed: Option<bloodbrick.House> = try {
+                                    let ws = parse_house_on(t, s.today)?
+                                    .Some(ws.house.clone())
+                                } catch { _ => .None }
+                                match parsed {
+                                    .Some(h) => {
+                                        if s.reload_disk(move h, false) {
+                                            s.disk_mtime_ns = .Some(mtime)
+                                            s.disk_len = st.len
+                                            s.files = houses_in(s.folder)
+                                            ui = true
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    if now >= s.last_folder_ns + 2_000_000_000u64 {
+        s.last_folder_ns = now
+        let next = houses_in(s.folder)
+        if std.text.join(next, "\n") != std.text.join(s.files, "\n") {
+            s.files = next
+            ui = true
+        }
+    }
+    ui
+}
+
 struct App {
     s: State
     id: ui.ImageId = ui.ImageId.none()
@@ -276,7 +358,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
     app.s.look = app.s.mouse_look && app.s.mode == .Walk
     let last_ns = std.perf.now_ns()
     loop {
-        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.focus_command, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.walk_paste_send)
+        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.focus_command, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.walk_paste_send, app.s.claude_connected, app.s.disk_changed)
         let now = std.perf.now_ns()
         let dt = (now - last_ns).to_f64() / 1_000_000_000.0
         last_ns = now
@@ -288,6 +370,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         work(mut app.s, mut agent, mut updater, mut p)
         collect(mut app.s, mut agent)
         if update_tick(mut app.s, mut updater) { break }
+        let watched = false
+        if live && !app.s.busy { watched = watch_tick(mut app.s, now) }
         let size = w.vp()
         app.s.resize(size.w, size.h)
         app.s.sync_solar()
@@ -298,7 +382,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         if !native && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
         app.id = p.id
         let id = app.id
-        if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send { w.invalidate() }
+        if watched || painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send || before.9 != app.s.claude_connected || before.10 != app.s.disk_changed { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw(q, id, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
         if !native { gpu.hide() }

@@ -1,0 +1,129 @@
+namespace bloodbrick_app
+
+priv fn json_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+test "claude desktop config is created from an empty string" {
+    let out = merge_claude_desktop_config("", "C:/Bloodbrick/bloodbrick.exe", "C:/Users/Ana/Bloodbrick")?
+    let root = std.json.Value.parse(out)?
+    assert root.is_object()
+    let .Some(servers) = root.get_view("mcpServers") else { assert false; return }
+    assert servers.is_object()
+    let .Some(entry) = servers.get_view("bloodbrick") else { assert false; return }
+    assert json_at(entry, "command") == "C:/Bloodbrick/bloodbrick.exe"
+    let .Some(args) = entry.get_view("args") else { assert false; return }
+    assert args.is_array() && args.len() == 2
+    let .Some(a0) = args.at_view(0) else { assert false; return }
+    let .Some(a1) = args.at_view(1) else { assert false; return }
+    assert (a0.as_str() ?? "") == "mcp"
+    assert (a1.as_str() ?? "") == "C:/Users/Ana/Bloodbrick"
+    // Whitespace-only configs are treated as empty too.
+    let trimmed = merge_claude_desktop_config("  \n\t ", "bb.exe", "/home/ana/Bloodbrick")?
+    assert is_claude_desktop_connected(trimmed, "bb.exe", "/home/ana/Bloodbrick")
+}
+
+test "claude desktop config preserves other settings and other mcp servers" {
+    let existing = r#"{
+        "globalShortcut": "Ctrl+Shift+Space",
+        "theme": "dark",
+        "mcpServers": {
+            "filesystem": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+            },
+            "github": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-github"]
+            },
+            "bloodbrick": {
+                "command": "old-bloodbrick",
+                "args": ["mcp", "/old/folder"]
+            }
+        }
+    }"#
+    let out = merge_claude_desktop_config(existing, "C:/Bloodbrick/bloodbrick.exe", "C:/Users/Ana/Bloodbrick")?
+    let root = std.json.Value.parse(out)?
+    assert json_at(root, "globalShortcut") == "Ctrl+Shift+Space"
+    assert json_at(root, "theme") == "dark"
+    let .Some(servers) = root.get_view("mcpServers") else { assert false; return }
+    assert servers.is_object() && servers.len() == 3
+    let .Some(fs) = servers.get_view("filesystem") else { assert false; return }
+    assert json_at(fs, "command") == "npx"
+    let .Some(fs_args) = fs.get_view("args") else { assert false; return }
+    assert fs_args.len() == 3
+    let .Some(fs_last) = fs_args.at_view(2) else { assert false; return }
+    assert (fs_last.as_str() ?? "") == "/tmp"
+    let .Some(gh) = servers.get_view("github") else { assert false; return }
+    assert json_at(gh, "command") == "npx"
+    let .Some(entry) = servers.get_view("bloodbrick") else { assert false; return }
+    assert json_at(entry, "command") == "C:/Bloodbrick/bloodbrick.exe"
+    let .Some(args) = entry.get_view("args") else { assert false; return }
+    let .Some(a1) = args.at_view(1) else { assert false; return }
+    assert (a1.as_str() ?? "") == "C:/Users/Ana/Bloodbrick"
+    assert is_claude_desktop_connected(out, "C:/Bloodbrick/bloodbrick.exe", "C:/Users/Ana/Bloodbrick")
+}
+
+test "claude desktop config rejects malformed or non-object json" {
+    let bad: Option<str> = try { .Some(merge_claude_desktop_config("{ not json", "bb.exe", "/h")?) } catch {
+        bloodbrick.Invalid { message } => { assert !message.is_empty(); .None }
+    }
+    assert bad is .None
+    let arr: Option<str> = try { .Some(merge_claude_desktop_config("[]", "bb.exe", "/h")?) } catch {
+        bloodbrick.Invalid { message } => { assert !message.is_empty(); .None }
+    }
+    assert arr is .None
+    let wrong_servers: Option<str> = try { .Some(merge_claude_desktop_config(r#"{"mcpServers":[]}"#, "bb.exe", "/h")?) } catch {
+        bloodbrick.Invalid { message } => { assert !message.is_empty(); .None }
+    }
+    assert wrong_servers is .None
+}
+
+test "claude desktop connection check matches program and folder" {
+    let cfg = merge_claude_desktop_config("", "/opt/bloodbrick/bloodbrick-app", "/home/ana/Bloodbrick")?
+    assert is_claude_desktop_connected(cfg, "/opt/bloodbrick/bloodbrick-app", "/home/ana/Bloodbrick")
+    assert !is_claude_desktop_connected(cfg, "/opt/bloodbrick/other", "/home/ana/Bloodbrick")
+    assert !is_claude_desktop_connected(cfg, "/opt/bloodbrick/bloodbrick-app", "/home/ana/Other")
+    assert !is_claude_desktop_connected("", "/opt/bloodbrick/bloodbrick-app", "/home/ana/Bloodbrick")
+    assert !is_claude_desktop_connected("not json", "/opt/bloodbrick/bloodbrick-app", "/home/ana/Bloodbrick")
+    // A config without our server entry is not connected.
+    let other = r#"{"mcpServers":{"filesystem":{"command":"npx","args":[]}}}"#
+    assert !is_claude_desktop_connected(other, "/opt/bloodbrick/bloodbrick-app", "/home/ana/Bloodbrick")
+}
+
+test "disk reload adopts clean changes with undo, and protects dirty edits" {
+    let original = parse_house(bloodbrick.EXAMPLE)?
+    let s = State { ws: original, path: "/h/house.json", folder: "/h", mode: .Plan }
+    let old_name = s.ws.house.name.clone()
+    // Clean state: the house on disk is adopted as one undoable edit.
+    let from_disk = s.ws.house.clone()
+    from_disk.name = "Changed by Claude"
+    assert s.reload_disk(move from_disk, false)
+    assert s.ws.house.name == "Changed by Claude"
+    assert !s.dirty && !s.disk_changed
+    assert s.rev == 1 && s.ws.can_undo()
+    let _ = s.ws.undo()?
+    assert s.ws.house.name == old_name
+    // Dirty state: the external change is flagged and nothing unsaved is overwritten.
+    let s2 = State { ws: parse_house(bloodbrick.EXAMPLE)?, path: "/h/house.json", folder: "/h", mode: .Plan }
+    let mine = s2.ws.house.clone()
+    mine.name = "My unsaved work"
+    let _ = s2.ws.adopt(mine)?
+    s2.dirty = true
+    let theirs = s2.ws.house.clone()
+    theirs.name = "Claude saved this"
+    assert !s2.reload_disk(move theirs, false)
+    assert s2.disk_changed
+    assert s2.dirty
+    assert s2.ws.house.name == "My unsaved work"
+    // Forced reload (the user chose Reload disk) replaces the dirty house.
+    let forced = s2.ws.house.clone()
+    forced.name = "Claude saved this"
+    assert s2.reload_disk(move forced, true)
+    assert !s2.disk_changed && !s2.dirty
+    assert s2.ws.house.name == "Claude saved this"
+    assert s2.ws.can_undo()
+}
