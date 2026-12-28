@@ -1,0 +1,336 @@
+/// Updates Bloodbrick from its GitHub releases. The check runs in the background, never blocks startup,
+/// and stays quiet when there is no internet connection.
+namespace bloodbrick_app
+
+pub const APP_VERSION: str = "0.7.0"
+pub const RELEASES_API: str = "https://api.github.com/repos/yagohdezg/bloodbrick/releases/latest"
+priv const EXE_NAME: str = "bloodbrick.exe"
+priv const SUMS_NAME: str = "SHA256SUMS.txt"
+
+/// What a GitHub release says about the newest version.
+pub struct ReleaseInfo {
+    pub version: str = ""
+    pub tag: str = ""
+    pub exe_url: str = ""
+    pub sums_url: str = ""
+    pub html_url: str = ""
+}
+
+/// What the updater has to say to the main loop after a poll.
+pub enum UpdateEvent {
+    Wait
+    Found(ReleaseInfo)
+    Done
+    Failed(str)
+    Restart
+}
+
+@derive(Copy, Eq)
+priv enum UpdateStage { Check, Sums, Exe }
+
+/// A curl process in flight, and what it is for.
+pub linear struct Updater {
+    run: Option<Run>,
+    stage: UpdateStage,
+    rel: ReleaseInfo,
+    own: str,
+    expected: Option<str>,
+}
+
+/// Parses `major.minor.patch`, with an optional leading v and an optional `-pre` or `+build` suffix.
+pub fn parse_semver(s: str) -> Option<(u64, u64, u64)> {
+    let t = s.trim()
+    let body: str = if t.starts_with("v") || t.starts_with("V") { t[1..t.len()].clone() } else { t.clone() }
+    if body.is_empty() { return .None }
+    let b: [u8] = body
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == '-' || b[i] == '+' {
+            end = i
+            break
+        }
+    }
+    let core = body[0..end].clone()
+    let parts = std.text.split(core, ".")
+    if parts.len() != 3 { return .None }
+    if !digits(parts[0]) || !digits(parts[1]) || !digits(parts[2]) { return .None }
+    let a: Option<u64> = try std.num.parse_u64(parts[0])
+    let b2: Option<u64> = try std.num.parse_u64(parts[1])
+    let c: Option<u64> = try std.num.parse_u64(parts[2])
+    let .Some(major) = a else { return .None }
+    let .Some(minor) = b2 else { return .None }
+    let .Some(patch) = c else { return .None }
+    .Some((major, minor, patch))
+}
+
+priv fn digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+/// Whether `candidate` is a newer version than `current`.
+pub fn is_newer(current: str, candidate: str) -> bool {
+    let a = parse_semver(current)
+    let b = parse_semver(candidate)
+    match (a, b) {
+        (.Some(x), .Some(y)) => y.0 > x.0 || (y.0 == x.0 && (y.1 > x.1 || (y.1 == x.1 && y.2 > x.2))),
+        _ => false,
+    }
+}
+
+/// Reads GitHub's `releases/latest` JSON. Missing assets leave their URL empty.
+pub fn parse_release_json(text: str) -> Option<ReleaseInfo> {
+    let root: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(v) = root else { return .None }
+    let tag = match v.get_view("tag_name") {
+        .Some(t) => t.as_str() ?? "",
+        .None => "",
+    }
+    if tag.is_empty() { return .None }
+    let html = match v.get_view("html_url") {
+        .Some(u) => u.as_str() ?? "",
+        .None => "",
+    }
+    let exe_url = ""
+    let sums_url = ""
+    if v.get_view("assets") is .Some(assets) {
+        let n = assets.len()
+        for i in 0..n {
+            let .Some(item) = assets.at_view(i) else { continue }
+            let name = match item.get_view("name") {
+                .Some(x) => x.as_str() ?? "",
+                .None => "",
+            }
+            let url = match item.get_view("browser_download_url") {
+                .Some(x) => x.as_str() ?? "",
+                .None => "",
+            }
+            if name == EXE_NAME {
+                exe_url = url
+            } else if name == SUMS_NAME {
+                sums_url = url
+            }
+        }
+    }
+    let version = if tag.starts_with("v") || tag.starts_with("V") { tag[1..tag.len()].clone() } else { tag.clone() }
+    .Some(ReleaseInfo { version, tag, exe_url, sums_url, html_url: html })
+}
+
+priv fn lower_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= '0' && c <= '9' { out.push_byte(c) }
+        else if c >= 'a' && c <= 'f' { out.push_byte(c) }
+        else if c >= 'A' && c <= 'F' { out.push_byte(c + 32u8) }
+        else { return "" }
+    }
+    out.to_str() ?? ""
+}
+
+/// Finds the SHA-256 of `filename` in `sha256sum` output, matching both `  name` and `*name`.
+pub fn parse_sha256_for(sums_text: str, filename: str) -> Option<str> {
+    for line in sums_text.lines() {
+        let t = line.trim()
+        let b: [u8] = t
+        if b.len() < 64 { continue }
+        let digest = lower_hex(b[0..64])
+        if digest.len() != 64 { continue }
+        let i: u64 = 64
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        if i < b.len() && b[i] == '*' { i += 1 }
+        if i >= b.len() { continue }
+        let name = t[i..b.len()].trim()
+        if name == filename { return .Some(digest) }
+    }
+    .None
+}
+
+/// Removes the previous executable left behind by an update, silently.
+pub fn cleanup_old_exe() needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target_os() != 2u8 { return }
+    let path: Option<str> = try own_path()
+    if path is .Some(own) {
+        let _ = try std.sys.Fs.remove("${own}.old")
+    }
+}
+
+priv fn check_command() -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "8")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Accept: application/vnd.github+json")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "User-Agent: Bloodbrick")
+    std.sys.arg(mut cmd, RELEASES_API)
+    cmd
+}
+
+priv fn download_command(url: str, dest: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "300")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, dest)
+    std.sys.arg(mut cmd, url)
+    cmd
+}
+
+/// Starts the background check for a newer release.
+pub fn Updater.check() -> Updater needs { std.sys.Process } fails { bloodbrick.Invalid } {
+    let run = Run.start(check_command(), "", "curl was not found.")?
+    Updater { run: .Some(run), stage: .Check, rel: ReleaseInfo {}, own: "", expected: .None }
+}
+
+/// Starts downloading and installing `rel` over `own`.
+pub fn Updater.install(move rel: ReleaseInfo, own: str) -> Updater needs { std.sys.Process } fails { bloodbrick.Invalid } {
+    let has_sums = !rel.sums_url.is_empty() && !own.is_empty()
+    let stage: UpdateStage = if has_sums { .Sums } else { .Exe }
+    let cmd = if has_sums {
+        download_command(rel.sums_url, "${own}.sums")
+    } else {
+        download_command(rel.exe_url, "${own}.new")
+    }
+    let run = Run.start(cmd, "", "curl was not found.")?
+    Updater { run: .Some(run), stage, rel, own: own.clone(), expected: .None }
+}
+
+priv fn Updater.ready(mut u: Updater) -> bool needs { std.sys.Process } {
+    let held = std.mem.replace(mut u.run, .None)
+    match move held {
+        .Some(r) => {
+            let done = r.done()
+            let old = std.mem.replace(mut u.run, .Some(r))
+            match move old {
+                .Some(other) => other.stop(),
+                .None => (),
+            }
+            done
+        },
+        .None => false,
+    }
+}
+
+/// Spawns the freshly installed copy in its own session and lets this one exit.
+priv fn launch_new(program: str, file: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    if !file.is_empty() { std.sys.arg(mut cmd, file) }
+    let opts = std.sys.SpawnOptions { detached: true, ..std.sys.SpawnOptions.piped() }
+    let child: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, opts)
+    let .Some(c) = child else { return false }
+    match std.sys.IoChild.detach(move c) {
+        .Ok(_) => true,
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = e
+            std.sys.IoChild.abort(move child)
+            false
+        },
+    }
+}
+
+/// Checks on the running curl command, advancing to the next step or reporting what happened.
+pub fn Updater.poll(mut u: Updater, file: str) -> UpdateEvent needs { std.sys.Fs, std.sys.Process } {
+    if !u.ready() { return .Wait }
+    let held = std.mem.replace(mut u.run, .None)
+    let .Some(r) = move held else { return .Done }
+    let (ok, said) = r.finish()
+    match u.stage {
+        .Check => {
+            if !ok { return .Done }
+            let .Some(rel) = parse_release_json(said) else { return .Done }
+            if is_newer(APP_VERSION, rel.version) { .Found(rel) } else { .Done }
+        },
+        .Sums => {
+            let path = "${u.own}.sums"
+            let want: Option<str> = if ok {
+                let text: Option<str> = try std.sys.Fs.read_text(path)
+                match text {
+                    .Some(t) => parse_sha256_for(t, EXE_NAME),
+                    .None => .None,
+                }
+            } else { .None }
+            let _ = try std.sys.Fs.remove(path)
+            let .Some(digest) = want else {
+                return .Failed("The update checksum could not be downloaded.")
+            }
+            u.expected = .Some(digest)
+            u.stage = .Exe
+            let cmd = download_command(u.rel.exe_url, "${u.own}.new")
+            let started: Option<Run> = try Run.start(cmd, "", "curl was not found.")
+            match move started {
+                .Some(run) => {
+                    let old = std.mem.replace(mut u.run, .Some(run))
+                    match move old {
+                        .Some(other) => other.stop(),
+                        .None => (),
+                    }
+                    .Wait
+                },
+                .None => .Failed("The update could not be downloaded."),
+            }
+        },
+        .Exe => {
+            let path = "${u.own}.new"
+            if !ok {
+                let _ = try std.sys.Fs.remove(path)
+                return .Failed("The update could not be downloaded.")
+            }
+            let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            let .Some(bytes) = data else {
+                let _ = try std.sys.Fs.remove(path)
+                return .Failed("The update could not be read.")
+            }
+            if u.expected is .Some(want) {
+                if hex(std.crypto.sha256(bytes)) != want {
+                    let _ = try std.sys.Fs.remove(path)
+                    return .Failed("The update did not pass its checksum. Nothing was changed.")
+                }
+            }
+            if std.os.target_os() != 2u8 {
+                let _ = try std.sys.Fs.remove(path)
+                return .Failed("Automatic updates are only available on Windows.")
+            }
+            let old = "${u.own}.old"
+            let _ = try std.sys.Fs.remove(old)
+            let moved: bool = try {
+                std.sys.Fs.rename(u.own, old)?
+                true
+            } catch { _ => false }
+            if !moved { return .Failed("The running program could not be replaced.") }
+            let placed: bool = try {
+                std.sys.Fs.rename(path, u.own)?
+                true
+            } catch { _ => false }
+            if !placed {
+                let _ = try std.sys.Fs.rename(old, u.own)
+                return .Failed("The new version could not be put in place.")
+            }
+            if !launch_new(u.own, file) {
+                let _ = try std.sys.Fs.remove(u.own)
+                let _ = try std.sys.Fs.rename(old, u.own)
+                return .Failed("The new version could not be started. Keeping this one.")
+            }
+            .Restart
+        },
+    }
+}
+
+/// Stops the running process, if any, and removes unfinished downloads.
+pub fn Updater.stop(move u: Updater) needs { std.sys.Fs, std.sys.Process } {
+    let Updater { run, own, .. } = move u
+    match move run {
+        .Some(r) => r.stop(),
+        .None => (),
+    }
+    if !own.is_empty() {
+        let _ = try std.sys.Fs.remove("${own}.sums")
+        let _ = try std.sys.Fs.remove("${own}.new")
+    }
+}
