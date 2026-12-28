@@ -77,6 +77,22 @@ try {
   r = await use('prices', { action: 'export_csv' }); assert.match(r.content[0].text, /^material,label,unit,price,covers/)
   await use('undo')
   r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
+  // Materials, prices and systems go in the same batch, and each discipline can be seen.
+  r = await use('edit', { changes: [
+    { op: 'set', type: 'material', id: 'our_tile', data: { name: 'Our tile', category: 'wall_finish', unit: 'm²' } },
+    { op: 'set', type: 'wall_face', level: 'house', room: 'living', side: 'N', material: 'our_tile' },
+    { op: 'set', type: 'price', data: { material: 'facade', unit: 'm²', price: 100, covers: 'installed' } },
+    { op: 'set', type: 'system_group', id: 'c1', data: { kind: 'electricity', circuit_type: 'C1', breaker_a: 10, section_mm2: 1.5, conduit_mm: 16 } },
+    { op: 'set', type: 'system_node', id: 'light', data: { system: 'c1', kind: 'light', level: 'house', at: [3, 3] } }] })
+  assert.ok(!r.isError, r.content[0].text)
+  r = await use('edit', { changes: [{ op: 'move', type: 'system_node', id: 'light', dx: 0.5, dy: 0 }] }); assert.ok(!r.isError, r.content[0].text)
+  r = JSON.parse((await use('read')).content[0].text); assert.equal(r.systems.nodes[0].at[0], 3.5); assert.equal(r.budget.price_table.length, 1)
+  for (const discipline of ['house', 'plumbing', 'electricity', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
+  assert.ok((await use('view', { discipline: 'gas' })).isError)
+  const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.discipline.enum.length === 4)
+  assert.ok((await use('view', { view: 'walk_shot' })).isError)
+  writeFileSync(join(dir, 'walk.png'), Buffer.from('iVBORw0KGgo=', 'base64')); assert.equal((await use('view', { view: 'walk_shot' })).content[0].mimeType, 'image/png')
+  await use('undo'); r = await use('undo'); assert.equal(r.structuredContent.errors, 0)
   r = await use('create', { house: { name: 'x' } }); assert.ok(r.isError); assert.match(r.content[0].text, /plot/)
   r = await use('check'); assert.equal(r.structuredContent.errors, 0)
   console.log('MCP OK')

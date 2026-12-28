@@ -49,11 +49,27 @@ pub fn number(mut c: House) {
         number_structure(mut q)
         c.structure = .Some(q)
     }
+    number_systems(mut c)
     for o in mut c.obstacles { if o.id.is_empty() { o.id = clear(mut used, "obstacle") } }
     let price_used: Vec<str> = []
     for e in c.budget.price_table { price_used.push(e.id.clone()) }
     for e in mut c.budget.price_table {
         if e.id.is_empty() { e.id = clear(mut price_used, "p") }
+    }
+}
+
+/// Gives an id to every MEP group, node and run without one: g1..., n1..., r1....
+pub fn number_systems(mut c: House) {
+    if c.systems is .Some(s) {
+        let q = s.clone()
+        let used: Vec<str> = []
+        for g in q.groups { used.push(g.id.clone()) }
+        for n in q.nodes { used.push(n.id.clone()) }
+        for r in q.runs { used.push(r.id.clone()) }
+        for g in mut q.groups { if g.id.is_empty() { g.id = clear(mut used, "g") } }
+        for n in mut q.nodes { if n.id.is_empty() { n.id = clear(mut used, "n") } }
+        for r in mut q.runs { if r.id.is_empty() { r.id = clear(mut used, "r") } }
+        c.systems = .Some(q)
     }
 }
 
@@ -120,6 +136,7 @@ pub fn validate(c: House) -> Vec<str> {
         check_rect(p.r, "obstacle ${p.id}", mut bad)
     }
     if c.structure is .Some(s) { validate_structure(s, ids, mut bad) }
+    if c.systems is .Some(_) { for e in validate_systems(c.clone()) { bad.push(e.clone()) } }
     check_ids(site_ids, "stairs, platforms, terraces and obstacles", mut bad)
     for e in validate_materials(c) { bad.push(e.clone()) }
     bad
@@ -237,6 +254,71 @@ pub fn validate_materials(c: House) -> Vec<str> {
         if !t.material.is_empty() && !material_exists(c, t.material) { bad.push("terrace ${t.id}: unknown material \"${t.material}\"" ) }
     }
     bad
+}
+
+pub fn validate_systems(c: House) -> Vec<str> {
+    let bad: Vec<str> = []
+    let .Some(s) = c.systems else { return bad }
+    let levels: Vec<str> = []
+    for n in c.levels { levels.push(n.id.clone()) }
+    let groups: Vec<str> = []
+    for g in s.groups { groups.push(g.id.clone()) }
+    let nodes: Vec<str> = []
+    for n in s.nodes { nodes.push(n.id.clone()) }
+    let all: Vec<str> = []
+    for id in groups { all.push(id.clone()) }
+    for id in nodes { all.push(id.clone()) }
+    for r in s.runs { all.push(r.id.clone()) }
+    check_ids(all, "systems", mut bad)
+    for g in s.groups {
+        let d = "system group ${g.id}"
+        if !includes(SYSTEM_GROUP_KINDS, g.kind) { bad.push("$d: unknown kind \"${g.kind}\"; use one of ${std.text.join(list(SYSTEM_GROUP_KINDS), ", ")}") }
+        if !g.circuit_type.is_empty() && !includes(CIRCUIT_TYPES, g.circuit_type) { bad.push("$d: unknown circuit_type \"${g.circuit_type}\"; use C1 to C13") }
+        if !g.parent.is_empty() && !includes(groups, g.parent) { bad.push("$d: there is no parent group \"${g.parent}\"") }
+        check_positive(g.iga_a, "$d: iga_a", mut bad)
+        check_positive(g.breaker_a, "$d: breaker_a", mut bad)
+        check_positive(g.section_mm2, "$d: section_mm2", mut bad)
+        check_positive(g.default_dn_mm, "$d: default_dn_mm", mut bad)
+    }
+    for n in s.nodes {
+        let d = "system node ${n.id}"
+        if !includes(groups, n.system) { bad.push("$d: there is no system group \"${n.system}\"") }
+        if !includes(SYSTEM_NODE_KINDS, n.kind) { bad.push("$d: unknown kind \"${n.kind}\"; use one of ${std.text.join(list(SYSTEM_NODE_KINDS), ", ")}") }
+        if !includes(levels, n.level) { bad.push("$d: there is no level \"${n.level}\"") }
+        else {
+            for k in c.levels {
+                if k.id != n.level { continue }
+                if !n.room.is_empty() {
+                    let found = false
+                    for e in k.rooms { if e.id == n.room { found = true } }
+                    if !found { bad.push("$d: there is no room \"${n.room}\" on level \"${n.level}\"") }
+                }
+                if !n.fixture.is_empty() {
+                    let found = false
+                    for m in k.furniture { if m.id == n.fixture { found = true } }
+                    if !found { bad.push("$d: there is no furniture \"${n.fixture}\" on level \"${n.level}\"") }
+                }
+            }
+        }
+        if n.at.len() != 2 && n.at.len() != 3 { bad.push("$d: `at` is [x, y] or [x, y, z]") }
+        check_positive(n.dn_mm, "$d: dn_mm", mut bad)
+    }
+    for r in s.runs {
+        let d = "system run ${r.id}"
+        if !includes(groups, r.system) { bad.push("$d: there is no system group \"${r.system}\"") }
+        if !includes(nodes, r.from) { bad.push("$d: there is no node \"${r.from}\"") }
+        if !includes(nodes, r.to) { bad.push("$d: there is no node \"${r.to}\"") }
+        for p in r.path {
+            if p.len() != 3 { bad.push("$d: each point of `path` is [x, y, z]"); break }
+        }
+        check_positive(r.dn_mm, "$d: dn_mm", mut bad)
+        check_positive(r.section_mm2, "$d: section_mm2", mut bad)
+    }
+    bad
+}
+
+priv fn check_positive(v: Option<f64>, what: str, mut bad: Vec<str>) {
+    if v is .Some(x) && x <= 0.0 { bad.push("$what must be greater than zero") }
 }
 
 priv fn validate_structure(s: Structure, levels: [str], mut bad: Vec<str>) {

@@ -1,0 +1,832 @@
+/// Spanish MEP checks: REBT (RD 842/2002 ITC-BT-17, 25, 27, 52) and CTE DB-HS 4 & HS 5.
+/// Every check runs only when the house has a `systems` object.
+namespace bloodbrick
+
+/// Findings from all opt-in MEP checks. Empty when `house.systems` is absent.
+pub fn mep_findings(c: Compiled, m: Measures) -> Vec<Finding> {
+    let v: Vec<Finding> = []
+    let .Some(sys) = c.house.systems else { return v }
+    if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
+    if has_plumbing(sys) { check_plumbing(c, sys, mut v) }
+    v
+}
+
+priv fn mep_finding(code: str, severity: str, level: str, move ids: Vec<str>, move message: str, move fix: str) -> Finding {
+    Finding { code: code.clone(), severity: severity.clone(), level: level.clone(), ids, message, fix }
+}
+
+priv fn set_ml(move h: Finding, measured: f64, limit: f64) -> Finding {
+    h.measured = .Some(cm(measured))
+    h.limit = .Some(limit)
+    h
+}
+
+priv fn set_at(move h: Finding, x: f64, y: f64) -> Finding {
+    h.at = [cm(x), cm(y)]
+    h
+}
+
+priv fn group_kind(sys: Systems, id: str) -> str {
+    for g in sys.groups { if g.id == id { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn has_electrical(sys: Systems) -> bool {
+    for g in sys.groups { if g.kind == "electricity" { return true } }
+    for n in sys.nodes {
+        if group_kind(sys, n.system) == "" && (n.kind == "panel" || n.kind == "socket_16a" || n.kind == "socket_25a" || n.kind == "socket_20a" || n.kind == "light" || n.kind == "switch" || n.kind == "ev_charger" || n.kind == "ac") { return true }
+    }
+    false
+}
+
+priv fn has_plumbing(sys: Systems) -> bool {
+    for g in sys.groups {
+        if g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" { return true }
+    }
+    for n in sys.nodes {
+        if group_kind(sys, n.system) == "" && (n.kind == "manifold" || n.kind == "shutoff" || n.kind == "stack" || n.kind == "siphon_box" || n.kind == "manhole" || n.kind == "fixture_in" || n.kind == "fixture_out" || n.kind == "sink") { return true }
+    }
+    false
+}
+
+priv fn node_xy(n: SystemNode) -> (f64, f64) {
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    (x, y)
+}
+
+priv fn node_local_z(c: Compiled, n: SystemNode) -> f64 {
+    let h: f64 = 2.6
+    for k in c.levels { if k.n.id == n.level { h = k.n.height } }
+    node_height(n, h)
+}
+
+priv fn node_room_id(c: Compiled, sys: Systems, n: SystemNode) -> str {
+    if !n.room.is_empty() { return n.room.clone() }
+    let .Some(k) = c.level(n.level) else { return "".clone() }
+    let (x, y) = node_xy(n)
+    for r in c.levels[k].n.rooms {
+        if in_any(r.r.rs, x, y) { return r.id.clone() }
+    }
+    "".clone()
+}
+
+priv fn in_room(c: Compiled, sys: Systems, n: SystemNode, level_id: str, room_id: str) -> bool {
+    if n.level != level_id { return false }
+    node_room_id(c, sys, n) == room_id
+}
+
+priv fn is_socket_kind(k: str) -> bool { k == "socket_16a" || k == "socket_25a" || k == "socket_20a" }
+
+priv fn has_circuit(sys: Systems, ct: str) -> bool {
+    for g in sys.groups { if g.kind == "electricity" && g.circuit_type == ct { return true } }
+    false
+}
+
+priv fn has_extra_circuit(sys: Systems) -> bool {
+    for ct in ["C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13"] { if has_circuit(sys, ct) { return true } }
+    false
+}
+
+priv fn any_heat_pump(c: Compiled) -> bool {
+    for k in c.levels { for m in k.n.furniture { if m.t == "heat_pump" { return true } } }
+    false
+}
+
+priv fn node_fixture_is_heat_pump(c: Compiled, n: SystemNode) -> bool {
+    if node_fixture_type(c, n) == "heat_pump" { return true }
+    !n.fixture.is_empty() && furniture_type(c, n.level, n.fixture) == "heat_pump"
+}
+
+priv fn node_in_explicit_wet_room(c: Compiled, sys: Systems, n: SystemNode) -> bool {
+    let rid = node_room_id(c, sys, n)
+    let .Some(k) = c.level(n.level) else { return false }
+    for r in c.levels[k].n.rooms {
+        if r.id == rid && is_wet_use(r.use) { return true }
+    }
+    false
+}
+
+priv fn node_in_electrical(sys: Systems, n: SystemNode) -> bool {
+    if group_kind(sys, n.system) == "electricity" { return true }
+    !node_circuit_type(sys, n).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Electricity (REBT)
+
+priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Finding>) {
+    // 1. Panel location, ITC-BT-17 1.1.
+    for n in sys.nodes {
+        if n.kind != "panel" { continue }
+        let .Some(k) = c.level(n.level) else { continue }
+        let rid = node_room_id(c, sys, n)
+        let use = room_use(c.levels[k].n, rid)
+        let z = node_height(n, c.levels[k].n.height)
+        let forbidden = use == "double" || use == "single" || use == "bathroom" || use == "toilet"
+        if forbidden || z < 1.40 - EPS || z > 2.00 + EPS {
+            let why = if forbidden { "is in ${use}, a forbidden room" } else { "is at ${dec(z)} m above the floor, outside 1.40-2.00 m" }
+            let (x, y) = node_xy(n)
+            let h = mep_finding("elec_panel_location", "error", n.level.clone(), [n.id.clone()], "Electrical panel ${n.id} $why.", "Put the panel in a hallway, kitchen, living room or garage, at 1.40-2.00 m above the floor.")
+            v.push(set_at(set_ml(move h, z, 1.60), x, y))
+        }
+    }
+
+    // 2. Grade of electrification and extra circuits, ITC-BT-25 2.3 and ITC-BT-52.
+    let missing: Vec<str> = []
+    for ct in ["C1", "C2", "C3", "C4", "C5"] { if !has_circuit(sys, ct) { missing.push(ct.clone()) } }
+    if missing.len() > 0 {
+        let names = std.text.join(missing.clone(), ", ")
+        v.push(mep_finding("elec_grade_circuits", "error", "", missing.clone(), "Missing mandatory basic circuits: $names.", "Add the basic circuits C1 (lighting), C2 (general sockets), C3 (kitchen), C4 (laundry/other) and C5 (bathrooms/kitchen wet sockets)."))
+    }
+    let lights: u64 = count_elec_kind(sys, "light")
+    let general_sockets: u64 = count_circuit_sockets(sys, "C2") + count_circuit_sockets(sys, "C7")
+    let wet_sockets: u64 = 0
+    for n in sys.nodes {
+        if is_socket_kind(n.kind) {
+            let ct = node_circuit_type(sys, n)
+            if ct == "C5" || ct == "C12" || node_in_explicit_wet_room(c, sys, n) { wet_sockets += 1 }
+        }
+    }
+    let ev_present = false
+    let ac_present = false
+    for n in sys.nodes {
+        if n.kind == "ev_charger" { ev_present = true }
+        if n.kind == "ac" { ac_present = true }
+    }
+    let heat_pump = any_heat_pump(c) || any_heat_pump_node(c, sys)
+    let usable = m.usable > 160.0 + EPS
+    let elevated = usable || ev_present || ac_present || heat_pump || has_circuit(sys, "C8") || has_circuit(sys, "C9") || has_circuit(sys, "C10") || has_circuit(sys, "C11") || has_circuit(sys, "C13") || lights > 30 || general_sockets > 20 || wet_sockets > 6
+    if elevated {
+        if lights > 30 && !has_circuit(sys, "C6") {
+            let h = mep_finding("elec_grade_circuits", "error", "", ["C6".clone()], "More than 30 lighting points need the additional circuit C6.", "Add a second lighting circuit C6.")
+            v.push(set_ml(move h, lights.to_f64(), 30.0))
+        }
+        if general_sockets > 20 && !has_circuit(sys, "C7") {
+            let h = mep_finding("elec_grade_circuits", "error", "", ["C7".clone()], "More than 20 general sockets need the additional circuit C7.", "Add a second general socket circuit C7.")
+            v.push(set_ml(move h, general_sockets.to_f64(), 20.0))
+        }
+        if wet_sockets > 6 && !has_circuit(sys, "C12") {
+            let h = mep_finding("elec_grade_circuits", "error", "", ["C12".clone()], "More than 6 wet-zone sockets need the additional circuit C12.", "Add a second wet-zone circuit C12.")
+            v.push(set_ml(move h, wet_sockets.to_f64(), 6.0))
+        }
+        if (usable || heat_pump || ac_present) && !has_extra_circuit(sys) {
+            let h = mep_finding("elec_grade_circuits", "error", "", ["extra".clone()], "Elevated electrification needs an additional circuit (C6-C13).", "Add the applicable additional circuit: C6/C7/C12 for extra points, or C8-C11/C13 for heating, AC, hot water, dryer or EV charging.")
+            if usable { v.push(set_ml(move h, m.usable, 160.0)) } else { v.push(move h) }
+        }
+        if ev_present && !has_circuit(sys, "C13") {
+            v.push(mep_finding("elec_grade_circuits", "error", "", ["C13".clone()], "An EV charger needs the dedicated circuit C13.", "Add circuit C13 with a dedicated 30 mA RCD (ITC-BT-52)."))
+        }
+        for g in sys.groups {
+            if g.kind == "electricity" && g.circuit_type == "C13" && !g.dedicated_rcd {
+                v.push(mep_finding("elec_grade_circuits", "error", "", [g.id.clone(), "C13_rcd".clone()], "Circuit C13 (EV charger) needs a dedicated 30 mA RCD.", "Set `dedicated_rcd: true` on the C13 group, or give it its own RCD."))
+            }
+        }
+    }
+
+    // 3. Number of 30 mA RCDs, ITC-BT-25 2.1 and 2.3.2.
+    let main_id = main_electrical(sys)
+    let n_circuits: u64 = 0
+    for g in sys.groups { if g.kind == "electricity" && !g.circuit_type.is_empty() { n_circuits += 1 } }
+    let required = (n_circuits + 4) / 5
+    let rcds: u64 = 0
+    for g in sys.groups { if g.id == main_id { rcds = g.rcds ?? 0 } }
+    if rcds < required {
+        let h = mep_finding("elec_rcd_count", "error", "", [main_id.clone()], "The main electrical system has $rcds RCD(s) and needs at least $required for $n_circuits circuits.", "Add one 30 mA RCD for every 5 circuits to the main electrical group.")
+        v.push(set_ml(move h, rcds.to_f64(), required.to_f64()))
+    }
+
+    // 4. Circuit breaker, section, conduit and point limits, ITC-BT-25 Table 1.
+    for g in sys.groups {
+        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        let .Some(lim) = circuit_limits(g.circuit_type) else { continue }
+        let nominal_a = lim.0
+        let min_section = lim.1
+        let min_conduit = lim.2
+        let max_points = lim.3
+        if nominal_a > 0.0 && g.breaker_a is .Some(b) && (b - nominal_a).abs() > 0.01 {
+            let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "breaker".clone()], "Circuit ${g.id} (${g.circuit_type}) has a ${dec(b)} A breaker; the table gives ${dec(nominal_a)} A.", "Set `breaker_a` to the nominal value for ${g.circuit_type}.")
+            v.push(set_ml(move h, b, nominal_a))
+        }
+        if g.section_mm2 is .Some(s) && s < min_section - EPS {
+            let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "section".clone()], "Circuit ${g.id} (${g.circuit_type}) uses ${dec(s)} mm² copper; the minimum is ${dec(min_section)} mm².", "Increase `section_mm2` to at least ${dec(min_section)}.")
+            v.push(set_ml(move h, s, min_section))
+        }
+        if g.conduit_mm is .Some(con) && con < min_conduit - EPS {
+            let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "conduit".clone()], "Circuit ${g.id} (${g.circuit_type}) uses a ${dec(con)} mm conduit; the minimum is ${dec(min_conduit)} mm.", "Increase `conduit_mm` to at least ${dec(min_conduit)}.")
+            v.push(set_ml(move h, con, min_conduit))
+        }
+        let pts = circuit_points(sys, g)
+        if max_points > 0.0 && pts.to_f64() > max_points + 0.0001 {
+            let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "points".clone()], "Circuit ${g.id} (${g.circuit_type}) has $pts points; the maximum is ${dec(max_points)}.", "Split the points over another circuit.")
+            v.push(set_ml(move h, pts.to_f64(), max_points))
+        }
+    }
+
+    // 5. Minimum points per room, ITC-BT-25 Table 2.
+    check_room_minimums(c, sys, mut v)
+
+    // 6. Wet zones, ITC-BT-27 and ITC-BT-25 Table 2 note 2.
+    check_wet_zones(c, sys, mut v)
+
+    // 7. Voltage drop, ITC-BT-25 3.
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "electricity" { continue }
+        let .Some(cg) = circuit_for_run(sys, r) else { continue }
+        let i_a = cg.breaker_a ?? 0.0
+        let s_mm2 = r.section_mm2 ?? cg.section_mm2 ?? 0.0
+        if i_a <= 0.0 || s_mm2 <= 0.0 { continue }
+        let vd = voltage_drop_pct(c, sys, r.clone(), i_a, s_mm2)
+        if vd > VOLTAGE_DROP_LIMIT_PCT + 0.0001 {
+            let routed = r.path.len() >= 2
+            let severity = if routed { "error".clone() } else { "warning".clone() }
+            let level = "".clone()
+            let at_x = 0.0
+            let at_y = 0.0
+            for n in sys.nodes {
+                if n.id == r.from { level = n.level.clone(); let (x, y) = node_xy(n); at_x = x; at_y = y }
+            }
+            for n in sys.nodes {
+                if n.id == r.to { let (x, y) = node_xy(n); at_x = (at_x + x) / 2.0; at_y = (at_y + y) / 2.0 }
+            }
+            let l = run_length(c, sys, r.clone())
+            let h = mep_finding("elec_voltage_drop", severity, level, [r.id.clone(), cg.id.clone()], "Run ${r.id} on ${cg.circuit_type} has ${dec(vd)}% voltage drop over ${dec(l)} m (limit 3%).", "Use a larger `section_mm2`, shorten the route, or split the circuit.")
+            v.push(set_at(set_ml(move h, vd, VOLTAGE_DROP_LIMIT_PCT), at_x, at_y))
+        }
+    }
+}
+
+priv fn room_use(level: Level, id: str) -> str {
+    for r in level.rooms { if r.id == id { return r.use.clone() } }
+    "".clone()
+}
+
+priv fn count_elec_kind(sys: Systems, kind: str) -> u64 {
+    let k: u64 = 0
+    for n in sys.nodes { if n.kind == kind && node_in_electrical(sys, n) { k += 1 } }
+    k
+}
+
+priv fn count_circuit_sockets(sys: Systems, ct: str) -> u64 {
+    let k: u64 = 0
+    for n in sys.nodes {
+        if is_socket_kind(n.kind) && node_circuit_type(sys, n) == ct { k += 1 }
+    }
+    k
+}
+
+priv fn any_heat_pump_node(c: Compiled, sys: Systems) -> bool {
+    for n in sys.nodes { if node_fixture_is_heat_pump(c, n) { return true } }
+    false
+}
+
+priv fn main_electrical(sys: Systems) -> str {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() { return g.id.clone() }
+    }
+    for g in sys.groups { if g.kind == "electricity" && g.circuit_type.is_empty() { return g.id.clone() } }
+    for g in sys.groups { if g.kind == "electricity" { return g.id.clone() } }
+    "".clone()
+}
+
+priv fn circuit_limits(ct: str) -> Option<(f64, f64, f64, f64)> {
+    match ct {
+        "C1" | "C6" => .Some((10.0, 1.5, 16.0, 30.0)),
+        "C2" | "C7" => .Some((16.0, 2.5, 20.0, 20.0)),
+        "C3" => .Some((25.0, 6.0, 25.0, 2.0)),
+        "C4" => .Some((20.0,4.0,20.0,3.0)),
+        "C5" | "C12" => .Some((16.0, 2.5, 20.0, 6.0)),
+        "C8" | "C9" => .Some((25.0, 6.0, 25.0, 0.0)),
+        "C10" => .Some((16.0, 2.5, 20.0, 1.0)),
+        "C11" => .Some((10.0, 1.5, 16.0, 0.0)),
+        "C13" => .Some((0.0, 2.5, 20.0, 3.0)),
+        _ => .None,
+    }
+}
+
+priv struct RoomCounts {
+    lights_c1: u64
+    switches_c1: u64
+    sockets_c2: u64
+    pts_c3: u64
+    pts_c4: u64
+    sockets_c5: u64
+}
+
+priv fn room_counts(c: Compiled, sys: Systems, level_id: str, room_id: str) -> RoomCounts {
+    let lights: u64 = 0
+    let switches: u64 = 0
+    let sockets: u64 = 0
+    let c3: u64 = 0
+    let c4: u64 = 0
+    let c5: u64 = 0
+    for n in sys.nodes {
+        if !node_in_electrical(sys, n) { continue }
+        if !in_room(c, sys, n, level_id, room_id) { continue }
+        let ct = node_circuit_type(sys, n)
+        if n.kind == "light" && ct == "C1" { lights += 1 }
+        if (n.kind == "switch" || n.kind == "bell_push") && ct == "C1" { switches += 1 }
+        if is_socket_kind(n.kind) && ct == "C2" { sockets += 1 }
+        if ct == "C3" { c3 += 1 }
+        if ct == "C4" { c4 += 1 }
+        if is_socket_kind(n.kind) && ct == "C5" { c5 += 1 }
+    }
+    RoomCounts { lights_c1: lights, switches_c1: switches, sockets_c2: sockets, pts_c3: c3, pts_c4: c4, sockets_c5: c5 }
+}
+
+priv fn room_center(e: Room) -> (f64, f64) {
+    if e.r.rs.len() == 0 { return (0.0, 0.0) }
+    let r = e.r.rs[0]
+    (r.cx(), r.cy())
+}
+
+priv fn need_room(mut v: Vec<Finding>, level: str, room: str, x: f64, y: f64, tag: str, have: u64, want: u64, what: str, fix: str) {
+    if have >= want { return }
+    let msg = "${room}: $have $what, needs $want."
+    let h = Finding {
+        code: "elec_room_minimums".clone(), severity: "error".clone(), level: level.clone(), ids: [room.clone(), tag.clone()],
+        message: msg, measured: .Some(have.to_f64()), limit: .Some(want.to_f64()), at: [cm(x), cm(y)], fix: fix.clone(),
+    }
+    v.push(h)
+}
+
+priv fn check_room_minimums(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for i in 0..c.levels.len() {
+        let k = c.levels[i]
+        for j in 0..k.n.rooms.len() {
+            let e = k.n.rooms[j]
+            let m2 = k.m2[j]
+            let (cx, cy) = room_center(e)
+            let rc = room_counts(c, sys, k.n.id, e.id)
+            let light_want: u64 = if m2 > 10.0 + 0.001 { 2 } else { 1 }
+            let socket_want: u64 = (m2 / 6.0).ceil().max(3.0).to_u64()
+            let kitchen = is_kitchen_room(k.n, e)
+            let use = e.use.clone()
+            if use == "hallway" {
+                let maxdim: f64 = 0.0
+                for r in e.r.rs { maxdim = maxdim.max(r.width()).max(r.depth()) }
+                let want = if maxdim > 5.0 + 0.001 { 2 } else { 1 }
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, 1, "C1 lights".clone(), "Add a light on C1.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C2_socket".clone(), rc.sockets_c2, want, "C2 sockets".clone(), "Add general sockets on C2.")
+            }
+            if use == "living" || use == "double" || use == "single" {
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, light_want, "C1 lights".clone(), "Add lighting points on C1 (one up to 10 m², two above).")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C2_socket".clone(), rc.sockets_c2, socket_want, "C2 sockets".clone(), "Add general sockets on C2: at least 3, and one per 6 m².")
+            }
+            if use == "bathroom" || use == "toilet" {
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, 1, "C1 lights".clone(), "Add a light on C1.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C5_socket".clone(), rc.sockets_c5, 1, "C5 sockets".clone(), "Add a C5 wet-zone socket.")
+            }
+            if use == "kitchen" || kitchen {
+                if use == "kitchen" {
+                    need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, light_want, "C1 lights".clone(), "Add lighting points on C1 (one up to 10 m², two above).")
+                }
+                need_room(mut v, k.n.id, e.id, cx, cy, "C2_socket".clone(), rc.sockets_c2, 2, "C2 sockets".clone(), "Add at least two general sockets on C2.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C3_point".clone(), rc.pts_c3, 1, "C3 points".clone(), "Add a C3 point for the hob or oven.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C4_point".clone(), rc.pts_c4, 3, "C4 points".clone(), "Add at least three C4 points for kitchen appliances.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C5_socket".clone(), rc.sockets_c5, 3, "C5 sockets".clone(), "Add at least three C5 wet-zone sockets.")
+            }
+            if use == "garage" {
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, 1, "C1 lights".clone(), "Add a light on C1.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C2_socket".clone(), rc.sockets_c2, 1, "C2 sockets".clone(), "Add a general socket on C2.")
+            }
+        }
+    }
+}
+
+priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    // Bathroom volumes 0/1/2: sockets and switches near a shower or bathtub up to 2.25 m high.
+    for n in sys.nodes {
+        if !(is_socket_kind(n.kind) || n.kind == "switch") { continue }
+        let .Some(k) = c.level(n.level) else { continue }
+        let z = node_height(n, c.levels[k].n.height)
+        if z > 2.25 + EPS { continue }
+        let (x, y) = node_xy(n)
+        let hit = false
+        for m in c.levels[k].n.furniture {
+            if m.t != "shower" && m.t != "bathtub" { continue }
+            let d = m.r().distance(x, y)
+            if d <= 0.60 + EPS && !hit {
+                hit = true
+                let h = mep_finding("elec_wet_zone", "error", n.level.clone(), [n.id.clone(), m.id.clone()], "${n.id} is within ${dec(d)} m of ${m.id} in the bathroom wet zone (limit 0.60 m, z <= 2.25 m).", "Move the socket or switch outside the 0.60 m wet zone around the shower or bathtub.")
+                v.push(set_at(set_ml(move h, d, 0.60), x, y))
+            }
+        }
+    }
+    // Kitchen: sockets near a sink or cooktop.
+    for n in sys.nodes {
+        if !is_socket_kind(n.kind) { continue }
+        let (x, y) = node_xy(n)
+        for q in sys.nodes {
+            if q.kind != "sink" && q.kind != "cooktop" { continue }
+            if q.level != n.level { continue }
+            let (qx, qy) = node_xy(q)
+            let dx = qx - x
+            let dy = qy - y
+            let d = (dx * dx + dy * dy).sqrt()
+            if d <= 0.50 + EPS {
+                let h = mep_finding("elec_wet_zone", "error", n.level.clone(), [n.id.clone(), q.id.clone()], "Socket ${n.id} is within ${dec(d)} m of ${q.kind} ${q.id} (limit 0.50 m).", "Move the socket away from the sink or cooktop.")
+                v.push(set_at(set_ml(move h, d, 0.50), x, y))
+            }
+        }
+    }
+}
+
+priv fn circuit_for_run(sys: Systems, r: SystemRun) -> Option<SystemGroup> {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.id == r.system && !g.circuit_type.is_empty() { return .Some(g.clone()) }
+    }
+    for id in [r.from.clone(), r.to.clone()] {
+        let .Some(n) = find_node(sys, id) else { continue }
+        if !n.circuit.is_empty() {
+            for g in sys.groups {
+                if g.kind == "electricity" && !g.circuit_type.is_empty() && (g.id == n.circuit || g.circuit_type == n.circuit) { return .Some(g.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Plumbing and drainage (CTE DB-HS 4 and DB-HS 5)
+
+priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    // 8. Independent cold and hot shutoffs in each wet room, HS 4 3.2.1.3.
+    for i in 0..c.levels.len() {
+        let k = c.levels[i]
+        for j in 0..k.n.rooms.len() {
+            let e = k.n.rooms[j]
+            let wet = is_wet_use(e.use) || is_kitchen_room(k.n, e)
+            if !wet { continue }
+            let cold = false
+            let hot = false
+            for n in sys.nodes {
+                if n.kind != "shutoff" { continue }
+                if !in_room(c, sys, n, k.n.id, e.id) { continue }
+                let gk = group_kind(sys, n.system)
+                if gk == "cold_water" { cold = true }
+                if gk == "hot_water" { hot = true }
+            }
+            if !cold || !hot {
+                let miss = if !cold && !hot { "cold and hot" } else if !cold { "cold" } else { "hot" }
+                let (cx, cy) = room_center(e)
+                let h = mep_finding("plumb_shutoff_missing", "warning", k.n.id.clone(), [e.id.clone(), "shutoff".clone()], "${e.id} has no independent $miss water shutoff valve.", "Add a `shutoff` node on the cold-water group and one on the hot-water group inside ${e.id}.")
+                v.push(set_at(move h, cx, cy))
+            }
+        }
+    }
+
+    // 9. Minimum pipe diameters for branches, feeders and the main distributor, HS 4 Tables 4.2 and 4.3.
+    for r in sys.runs {
+        let gk = group_kind(sys, r.system)
+        if gk != "cold_water" && gk != "hot_water" { continue }
+        let d = plumbing_min_dn(c, sys, r.clone())
+        if d <= 0.0 { continue }
+        let dn = effective_dn(sys, r.clone())
+        if dn is .Some(x) && x < d - EPS {
+            let level = "".clone()
+            let at_x = 0.0
+            let at_y = 0.0
+            for n in sys.nodes { if n.id == r.from { level = n.level.clone(); let (px, py) = node_xy(n); at_x = px; at_y = py } }
+            let h = mep_finding("plumb_pipe_diameter", "error", level, [r.id.clone(), "dn".clone()], "Run ${r.id} has dn ${dec(x)} mm; the minimum for this branch, feeder or main distributor is ${dec(d)} mm.", "Increase `dn_mm` to at least ${dec(d)} mm.")
+            v.push(set_at(set_ml(move h, x, d), at_x, at_y))
+        }
+    }
+    for n in sys.nodes {
+        let d = fixture_min_dn(c, n)
+        if d > 0.0 && n.dn_mm is .Some(x) && x < d - EPS {
+            let (px, py) = node_xy(n)
+            let h = mep_finding("plumb_pipe_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Fixture ${n.id} has dn ${dec(x)} mm; the minimum is ${dec(d)} mm.", "Increase `dn_mm` to at least ${dec(d)} mm.")
+            v.push(set_at(set_ml(move h, x, d), px, py))
+        }
+    }
+
+    // 10. Hot-water return loop for long runs, HS 4 3.2.2.1.
+    for g in sys.groups {
+        if g.kind != "hot_water" || g.has_return_loop { continue }
+        let longest = longest_hot_path(c, sys, g.id)
+        if longest >= 15.0 - EPS {
+            let h = mep_finding("plumb_acs_return", "warning", "", [g.id.clone(), "return_loop".clone()], "Hot water reaches ${dec(longest)} m from the heater or manifold without a return loop (limit 15 m).", "Add a return loop (`has_return_loop: true`) or split the hot-water system.")
+            v.push(set_ml(move h, longest, 15.0))
+        }
+    }
+
+    // 11. Maximum horizontal distances in drainage, HS 5 3.3.1.2.
+    check_drain_distances(c, sys, mut v)
+
+    // 12. Drainage slopes, downstream diameters and minimum diameters, HS 5.
+    check_drain_slopes_and_diameters(c, sys, mut v)
+}
+
+priv fn fixture_min_dn(c: Compiled, n: SystemNode) -> f64 {
+    if !is_fixture_node(c, n) { return 0.0 }
+    let t = node_fixture_type(c, n)
+    if t == "wc" { return 12.0 }
+    if t == "bathtub" || t == "washer" { return 20.0 }
+    if t == "washbasin" || t == "shower" || t == "sink" || t == "dishwasher" || t == "bidet" { return 12.0 }
+    if t == "" { return 12.0 }
+    0.0
+}
+
+priv fn plumbing_min_dn(c: Compiled, sys: Systems, r: SystemRun) -> f64 {
+    let from: Option<SystemNode> = find_node(sys, r.from)
+    let to: Option<SystemNode> = find_node(sys, r.to)
+    let from_fix = match from { .Some(n) => is_fixture_node(c, n), .None => false }
+    let to_fix = match to { .Some(n) => is_fixture_node(c, n), .None => false }
+    if from_fix || to_fix {
+        let need: f64 = 0.0
+        if from is .Some(n) && is_fixture_node(c, n) { need = need.max(node_min_dn(c, n)) }
+        if to is .Some(n) && is_fixture_node(c, n) { need = need.max(node_min_dn(c, n)) }
+        return if need > 0.0 { need } else { 12.0 }
+    }
+    let from_kind = match from { .Some(n) => n.kind.clone(), .None => "".clone() }
+    let to_kind = match to { .Some(n) => n.kind.clone(), .None => "".clone() }
+    let shutoff = from_kind == "shutoff" || to_kind == "shutoff"
+    if !shutoff { return 25.0 }
+    20.0
+}
+
+priv fn node_min_dn(c: Compiled, n: SystemNode) -> f64 {
+    let t = node_fixture_type(c, n)
+    if t == "bathtub" || t == "washer" { return 20.0 }
+    if t == "washbasin" || t == "shower" || t == "wc" || t == "sink" || t == "dishwasher" || t == "bidet" { return 12.0 }
+    12.0
+}
+
+priv fn effective_dn(sys: Systems, r: SystemRun) -> Option<f64> {
+    if r.dn_mm is .Some(x) { return .Some(x) }
+    for g in sys.groups { if g.id == r.system && g.default_dn_mm is .Some(x) { return .Some(x) } }
+    if find_node(sys, r.to) is .Some(n) && n.dn_mm is .Some(x) { return .Some(x) }
+    if find_node(sys, r.from) is .Some(n) && n.dn_mm is .Some(x) { return .Some(x) }
+    .None
+}
+
+priv fn longest_hot_path(c: Compiled, sys: Systems, group_id: str) -> f64 {
+    let ids: Vec<str> = []
+    for n in sys.nodes {
+        if !includes(ids, n.id) && group_kind(sys, n.system) == "hot_water" { ids.push(n.id.clone()) }
+    }
+    let runs: Vec<SystemRun> = []
+    for r in sys.runs {
+        if r.system != group_id { continue }
+        runs.push(r.clone())
+        if !includes(ids, r.from) { ids.push(r.from.clone()) }
+        if !includes(ids, r.to) { ids.push(r.to.clone()) }
+    }
+    if ids.len() == 0 || runs.len() == 0 { return 0.0 }
+    let dist: Vec<f64> = []
+    for _ in 0..ids.len() { dist.push(-1.0) }
+    let sources: Vec<u64> = []
+    for i in 0..ids.len() {
+        let .Some(n) = find_node(sys, ids[i]) else { continue }
+        if n.kind == "manifold" || n.kind == "heater" { sources.push(i) }
+    }
+    if sources.len() == 0 {
+        for i in 0..ids.len() {
+            let is_to = false
+            for r in runs { if r.to == ids[i] { is_to = true } }
+            if !is_to { sources.push(i) }
+        }
+    }
+    for i in sources { dist[i] = 0.0 }
+    for _ in 0..ids.len() {
+        for r in runs {
+            let .Some(a) = mep_index_of(ids, r.from) else { continue }
+            let .Some(b) = mep_index_of(ids, r.to) else { continue }
+            if dist[a] < 0.0 { continue }
+            let nd = dist[a] + run_length(c, sys, r.clone())
+            if nd > dist[b] { dist[b] = nd }
+        }
+    }
+    let far: f64 = 0.0
+    let any_fix = false
+    for i in 0..ids.len() {
+        let .Some(n) = find_node(sys, ids[i]) else { continue }
+        if dist[i] > 0.0 && is_fixture_node(c, n) {
+            any_fix = true
+            far = far.max(dist[i])
+        }
+    }
+    if !any_fix {
+        for d in dist { if d > far { far = d } }
+    }
+    far
+}
+
+priv fn mep_index_of(xs: [str], x: str) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == x { return .Some(i) } }
+    .None
+}
+
+priv struct DEdge { a: str, b: str, w: f64 }
+
+priv fn drainage_edges(c: Compiled, sys: Systems) -> Vec<DEdge> {
+    let v: Vec<DEdge> = []
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "drainage" { continue }
+        v.push(DEdge { a: r.from.clone(), b: r.to.clone(), w: run_horizontal(c, sys, r.clone()) })
+    }
+    v
+}
+
+/// Shortest horizontal distance from `from` to any of `targets` along drainage runs.
+priv fn drain_dist(ids: Vec<str>, edges: Vec<DEdge>, from: str, targets: Vec<str>) -> Option<(str, f64)> {
+    if targets.len() == 0 { return .None }
+    let .Some(start) = mep_index_of(ids, from) else { return .None }
+    let big = 1000000.0
+    let dist: Vec<f64> = []
+    for _ in 0..ids.len() { dist.push(big) }
+    dist[start] = 0.0
+    for _ in 0..ids.len() {
+        for e in edges {
+            let .Some(a) = mep_index_of(ids, e.a) else { continue }
+            let .Some(b) = mep_index_of(ids, e.b) else { continue }
+            if dist[a] + e.w < dist[b] { dist[b] = dist[a] + e.w }
+            if dist[b] + e.w < dist[a] { dist[a] = dist[b] + e.w }
+        }
+    }
+    let best = big
+    let which = "".clone()
+    for t in targets {
+        if mep_index_of(ids, t) is .Some(i) && dist[i] < best {
+            best = dist[i]
+            which = t.clone()
+        }
+    }
+    if best >= big { return .None }
+    .Some((which, best))
+}
+
+priv fn has_siphon_neighbor(sys: Systems, fixture_id: str) -> bool {
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "drainage" { continue }
+        let other = "".clone()
+        if r.from == fixture_id { other = r.to.clone() } else if r.to == fixture_id { other = r.from.clone() } else { continue }
+        if find_node(sys, other) is .Some(n) && n.kind == "siphon_box" { return true }
+    }
+    false
+}
+
+priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let edges = drainage_edges(c, sys)
+    if edges.len() == 0 { return }
+    let ids: Vec<str> = []
+    for n in sys.nodes { ids.push(n.id.clone()) }
+    let stacks: Vec<str> = []
+    let siphons: Vec<str> = []
+    for n in sys.nodes {
+        if n.kind == "stack" { stacks.push(n.id.clone()) }
+        if n.kind == "siphon_box" { siphons.push(n.id.clone()) }
+    }
+    // WC to stack: max 1.00 m.
+    for n in sys.nodes {
+        if node_fixture_type(c, n) != "wc" { continue }
+        if drain_dist(ids, edges, n.id.clone(), stacks.clone()) is .Some(hit) {
+            if hit.1 > 1.00 + EPS {
+                let (x, y) = node_xy(n)
+                let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "WC ${n.id} is ${dec(hit.1)} m from stack ${hit.0}; the maximum is 1.00 m.", "Move the WC closer to the stack or use a siphon box.")
+                v.push(set_at(set_ml(move h, hit.1, 1.00), x, y))
+            }
+        }
+    }
+    // Siphon box to stack: max 2.00 m.
+    for n in sys.nodes {
+        if n.kind != "siphon_box" { continue }
+        if drain_dist(ids, edges, n.id.clone(), stacks.clone()) is .Some(hit) {
+            if hit.1 > 2.00 + EPS {
+                let (x, y) = node_xy(n)
+                let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "Siphon box ${n.id} is ${dec(hit.1)} m from stack ${hit.0}; the maximum is 2.00 m.", "Move the siphon box closer to the stack.")
+                v.push(set_at(set_ml(move h, hit.1, 2.00), x, y))
+            }
+        }
+    }
+    // Fixture to siphon box: max 2.50 m; individual trap to stack: max 4.00 m.
+    for n in sys.nodes {
+        if !is_fixture_node(c, n) { continue }
+        let is_wc = node_fixture_type(c, n) == "wc"
+        let (x, y) = node_xy(n)
+        if has_siphon_neighbor(sys, n.id.clone()) {
+            if drain_dist(ids, edges, n.id.clone(), siphons.clone()) is .Some(hit) {
+                if hit.1 > 2.50 + EPS {
+                    let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "Fixture ${n.id} is ${dec(hit.1)} m from siphon box ${hit.0}; the maximum is 2.50 m.", "Move the fixture or the siphon box closer.")
+                    v.push(set_at(set_ml(move h, hit.1, 2.50), x, y))
+                }
+            }
+        } else if !is_wc {
+            if drain_dist(ids, edges, n.id.clone(), stacks.clone()) is .Some(hit) {
+                if hit.1 > 4.00 + EPS {
+                    let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "Fixture ${n.id} with an individual trap is ${dec(hit.1)} m from stack ${hit.0}; the maximum is 4.00 m.", "Move the fixture closer to the stack or add a siphon box.")
+                    v.push(set_at(set_ml(move h, hit.1, 4.00), x, y))
+                }
+            }
+        }
+    }
+}
+
+/// HS 5 stack with a WC: 90 mm up to 20 summed UDs, 110 mm above that.
+pub const STACK_UD_SPLIT: f64 = 20.0
+pub const STACK_DN_SMALL: f64 = 90.0
+pub const STACK_DN_LARGE: f64 = 110.0
+
+priv fn drain_min_fixture_dn(c: Compiled, n: SystemNode) -> f64 {
+    if !is_fixture_node(c, n) { return 0.0 }
+    let t = node_fixture_type(c, n)
+    if t == "wc" { return 100.0 }
+    if t == "washbasin" || t == "bidet" { return 32.0 }
+    if t == "shower" || t == "bathtub" || t == "sink" || t == "washer" || t == "dishwasher" { return 40.0 }
+    32.0
+}
+
+priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "drainage" { continue }
+        let from: Option<SystemNode> = find_node(sys, r.from)
+        let to: Option<SystemNode> = find_node(sys, r.to)
+        let from_kind = match from { .Some(n) => n.kind.clone(), .None => "".clone() }
+        let to_kind = match to { .Some(n) => n.kind.clone(), .None => "".clone() }
+        let from_fix = match from { .Some(n) => is_fixture_node(c, n), .None => false }
+        let to_fix = match to { .Some(n) => is_fixture_node(c, n), .None => false }
+        let level = "".clone()
+        let at_x = 0.0
+        let at_y = 0.0
+        if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(n); at_x = px; at_y = py }
+        // Slope bounds.
+        if r.slope is .Some(sl) {
+            let into_siphon = (from_kind == "siphon_box" || to_kind == "siphon_box") && (from_fix || to_fix)
+            let individual = !into_siphon && (from_fix || to_fix) && (from_kind == "stack" || to_kind == "stack")
+            let lo: f64 = 0.01
+            let hi: f64 = 0.0
+            if r.buried { lo = 0.02 } else if into_siphon { lo = 0.02; hi = 0.04 } else if individual { lo = 0.025; hi = 0.05 }
+            let bad_lo = sl < lo - EPS
+            let bad_hi = hi > 0.0 && sl > hi + EPS
+            if bad_lo || bad_hi {
+                let lim = if bad_lo { lo } else { hi }
+                let kind = if r.buried { "buried collector" } else if into_siphon { "run into a siphon box" } else if individual { "individual-trap run" } else { "suspended collector" }
+                let text = if bad_lo { "Run ${r.id} has slope ${dec(sl * 100.0)}% and needs at least ${dec(lo * 100.0)}% for a $kind." } else { "Run ${r.id} has slope ${dec(sl * 100.0)}% and the maximum is ${dec(hi * 100.0)}% for a $kind." }
+                let h = mep_finding("drain_slope_diameter", "error", level.clone(), [r.id.clone(), "slope".clone()], text, "Set `slope` within the HS 5 bounds for this kind of drainage run.")
+                v.push(set_at(set_ml(move h, sl, lim), at_x, at_y))
+            }
+        }
+        // Minimum diameter for fixture branches.
+        let need: f64 = 0.0
+        if from is .Some(n) { need = need.max(drain_min_fixture_dn(c, n)) }
+        if to is .Some(n) { need = need.max(drain_min_fixture_dn(c, n)) }
+        let dn = effective_dn(sys, r.clone())
+        if need > 0.0 && dn is .Some(x) && x < need - EPS {
+            let h = mep_finding("drain_slope_diameter", "error", level.clone(), [r.id.clone(), "dn".clone()], "Drainage run ${r.id} has dn ${dec(x)} mm; the minimum is ${dec(need)} mm.", "Increase `dn_mm` to at least ${dec(need)} mm.")
+            v.push(set_at(set_ml(move h, x, need), at_x, at_y))
+        }
+    }
+    // Fixture node diameters.
+    for n in sys.nodes {
+        let need = drain_min_fixture_dn(c, n)
+        if need > 0.0 && n.dn_mm is .Some(x) && x < need - EPS {
+            let (px, py) = node_xy(n)
+            let h = mep_finding("drain_slope_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Fixture ${n.id} has dn ${dec(x)} mm; the minimum is ${dec(need)} mm.", "Increase `dn_mm` to at least ${dec(need)} mm.")
+            v.push(set_at(set_ml(move h, x, need), px, py))
+        }
+    }
+    // Stack diameter with WC, 90 or 110 mm according to summed UDs.
+    for n in sys.nodes {
+        if n.kind != "stack" { continue }
+        let .Some(dn) = n.dn_mm else { continue }
+        let has_wc = false
+        let ud = 0.0
+        for q in sys.nodes {
+            if q.system != n.system { continue }
+            if !is_fixture_node(c, q) { continue }
+            if node_fixture_type(c, q) == "wc" { has_wc = true }
+            ud += node_ud(c, q)
+        }
+        if !has_wc { continue }
+        let need = if ud > STACK_UD_SPLIT { STACK_DN_LARGE } else { STACK_DN_SMALL }
+        if dn < need - EPS {
+            let (px, py) = node_xy(n)
+            let h = mep_finding("drain_slope_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Stack ${n.id} has dn ${dec(dn)} mm with a WC and ${dec(ud)} UDs; the minimum is ${dec(need)} mm.", "Increase the stack `dn_mm` to ${dec(need)} mm.")
+            v.push(set_at(set_ml(move h, dn, need), px, py))
+        }
+    }
+    // Diameter never decreases downstream along directed drainage runs.
+    for a in sys.runs {
+        if group_kind(sys, a.system) != "drainage" { continue }
+        let da = effective_dn(sys, a.clone())
+        if da is .None { continue }
+        let d1 = da ?? 0.0
+        for b in sys.runs {
+            if group_kind(sys, b.system) != "drainage" { continue }
+            if a.to != b.from { continue }
+            let db = effective_dn(sys, b.clone())
+            if db is .None { continue }
+            let d2 = db ?? 0.0
+            if d2 < d1 - EPS {
+                let level = "".clone()
+                for n in sys.nodes { if n.id == b.from { level = n.level.clone() } }
+                let h = mep_finding("drain_slope_diameter", "error", level, [a.id.clone(), b.id.clone(), "dn".clone()], "Drainage diameter decreases downstream from ${dec(d1)} mm (${a.id}) to ${dec(d2)} mm (${b.id}).", "Keep the same or a larger diameter downstream.")
+                v.push(set_ml(move h, d2, d1))
+            }
+        }
+    }
+}

@@ -4,6 +4,7 @@ namespace bloodbrick_app
 pub const SIDE: f32 = 340.0
 pub const TOP: f32 = 56.0
 pub const BOTTOM: f32 = 108.0
+pub const SUBBAR: f32 = 40.0
 
 priv fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 priv const T: ui.tokens.Theme = .Light
@@ -38,17 +39,21 @@ priv fn button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.ButtonKind
     ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind, disabled: off }, T, move msg)
 }
 
+pub fn State.show_discipline(s: State) -> bool { s.mode == .Plan || s.mode == .Cutaway || s.mode == .Exterior }
+
 pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
     let k = look(mut v)
     let line = c(0xdfe1e5)
     let page = v.style(ui.Style { bg: .Some(c(0xf4f5f7)) })
     let bar = v.style(ui.Style { bg: .Some(c(0xffffff)), pad: ui.Insets.xy(16.0, 10.0), border_w: 1.0, border: .Some(line) })
+    let sub = v.style(ui.Style { bg: .Some(c(0xffffff)), pad: ui.Insets.xy(16.0, 5.0), border_w: 1.0, border: .Some(line) })
     keys(mut v, s)
     v.stack("page_stack", ui.Box.fill()) { mut v =>
         v.col("root", ui.Box { h: .Fill, style: page }) { mut v =>
             v.row("top", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, style: bar }) { mut v => top(mut v, s, k) }
             v.row("body", ui.Box { h: .Fill }) { mut v =>
                 v.col("left", ui.Box { h: .Fill }) { mut v =>
+                    if s.show_discipline() { v.row("discbar", ui.Box { h: .Fixed { pt: SUBBAR }, gap: 12.0, align: .Center, style: sub }) { mut v => discipline_bar(mut v, s, k) } }
                     if s.mode == .Prices { prices_page(mut v, s, k) } else { stage(mut v, s, p) }
                     v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: bar }) { mut v => ask(mut v, s, k) }
                 }
@@ -58,6 +63,7 @@ pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
                     else if s.mode == .Frame { structure(mut v, s, k) }
                     else if s.mode == .Ground { ground(mut v, s, k) }
                     else if s.mode == .Prices { prices_side(mut v, s, k) }
+                    else if s.show_discipline() && s.discipline != .House { mep_panel(mut v, s, k) }
                     else { panel(mut v, s, k) }
                 }
             }
@@ -91,13 +97,160 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
     button(mut v, "undo", "Undo", .Ghost, !s.ws.can_undo(), .Undo)
     button(mut v, "redo", "Redo", .Ghost, !s.ws.can_redo(), .Redo)
     v.space()
-    if s.mode == .Plan || s.mode == .Cutaway || (s.mode == .Frame && s.flat) {
-        let names: Vec<str> = []
-        for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
-        if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, 92.0 * names.len().to_f32(), T) { i => .Level(i) } }
-    }
     let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4, .Ground => 5, .Prices => 6, .Walk => 7 }
     ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure", "Ground", "Prices", "Walk"], at, 620.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, 4 => .Frame, 5 => .Ground, 6 => .Prices, _ => .Walk }) }
+}
+
+/// Chooses the level, no wider than `most`. Nothing to choose with one level.
+priv fn level_picker(mut v: ui.View<Msg>, s: State, most: f32) {
+    let names: Vec<str> = []
+    for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
+    if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, (92.0 * names.len().to_f32()).min(most), T) { i => .Level(i) } }
+}
+
+priv fn discipline_bar(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.text("dlabel", "Discipline", k.small)
+    let at: u64 = match s.discipline { .House => 0, .Plumbing => 1, .Electricity => 2, .Coordination => 3 }
+    ui.kit.segments(mut v, "discipline", ["House", "Plumbing", "Electricity", "Coordination"], at, 472.0, T) { i =>
+        .Discipline(match i { 0 => .House, 1 => .Plumbing, 2 => .Electricity, _ => .Coordination })
+    }
+    // The level goes here and not in the top bar, which the modes fill.
+    if s.mode != .Exterior && s.ws.house.levels.len() > 1 {
+        v.space()
+        level_picker(mut v, s, 330.0)
+    } else if s.discipline != .House {
+        v.text_box("dnote", if s.ws.house.systems is .None { "No systems in this house yet" } else { "MEP overlay · click a finding to switch discipline" }, .Fill, .Hug, k.small)
+    }
+}
+
+priv fn group_name(g: bloodbrick.SystemGroup) -> str {
+    match g.kind {
+        "cold_water" => "Cold water".clone(),
+        "hot_water" => "Hot water".clone(),
+        "drainage" => "Drainage".clone(),
+        "vent" => "Ventilation".clone(),
+        "electricity" => if g.circuit_type.is_empty() { "Electricity".clone() } else { g.circuit_type.clone() },
+        "heating" => "Heating".clone(),
+        _ => g.kind.replace("_", " "),
+    }
+}
+
+priv fn material_label(house: bloodbrick.House, id: str) -> str {
+    if id.is_empty() { return "".clone() }
+    if bloodbrick.find_material(house, id) is .Some(m) {
+        if !m.name.is_empty() && m.name != id { return "$id (${m.name})" }
+        return id.clone()
+    }
+    if bloodbrick.find_assembly(house, id) is .Some(a) {
+        if !a.name.is_empty() && a.name != id { return "$id (${a.name})" }
+        return id.clone()
+    }
+    id.clone()
+}
+
+priv fn system_dn(sys: bloodbrick.Systems, id: str) -> Option<f64> {
+    let found = false
+    let best: f64 = 0.0
+    for r in sys.runs {
+        if r.system != id { continue }
+        if r.dn_mm is .Some(x) {
+            if !found || x > best { found = true; best = x }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn legend_row(mut v: ui.View<Msg>, key: str, text: str, col: bloodbrick.V3, k: Look) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let sw = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.from_rgb(bloodbrick.color_u32(col), 1.0)) })
+        v.rect("sw", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw })
+        v.text_box("t", text, .Fill, .Hug, k.ink)
+    }
+}
+
+priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    let title = match s.discipline { .House => "House", .Plumbing => "Plumbing", .Electricity => "Electricity", .Coordination => "Coordination" }
+    v.text("title", title, k.title)
+    let .Some(sys) = s.ws.house.systems else {
+        v.text_box("none", "This house has no MEP systems yet. Ask the agent to add cold and hot water, drainage and electrical circuits (`systems`) to see discipline views and checks.", .Fill, .Hug, k.soft)
+        return
+    }
+    v.scroll("page", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.text("legend", "Color legend", k.strong)
+        if s.discipline == .Electricity {
+            let shown: u64 = 0
+            for i in 0..sys.groups.len() {
+                let g = sys.groups[i]
+                if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+                shown += 1
+                legend_row(mut v, "l$i", "${g.circuit_type} · ${g.id}", bloodbrick.system_color(g), k)
+            }
+            legend_row(mut v, "lpanel", "Panel / board", bloodbrick.circuit_color(""), k)
+            if shown == 0 { v.label_styled("No electrical circuits defined.", k.small) }
+        } else {
+            let shown: u64 = 0
+            for i in 0..sys.groups.len() {
+                let g = sys.groups[i]
+                if !bloodbrick.group_visible(s.discipline, g) { continue }
+                let name = if g.kind == "electricity" && g.circuit_type.is_empty() { "Main electrical board".clone() } else if g.kind == "electricity" { "${g.circuit_type} · ${g.id}" } else { "${group_name(g)} · ${g.id}" }
+                shown += 1
+                legend_row(mut v, "l$i", name, bloodbrick.system_color(g), k)
+            }
+            if shown == 0 { v.label_styled("No groups for this discipline.", k.small) }
+        }
+        if s.discipline == .Electricity || s.discipline == .Coordination {
+            v.text("circuits", "Circuits", k.strong)
+            let .Some(mep) = s.ws.report.mep else { return }
+            if mep.circuits.len() == 0 { v.label_styled("No circuits defined.", k.small) }
+            for i in 0..mep.circuits.len() {
+                let q = mep.circuits[i]
+                let ct = if q.circuit_type.is_empty() { q.id.clone() } else { q.circuit_type.clone() }
+                let amp = match q.breaker_a { .Some(a) => "${bloodbrick.dec(a)} A", .None => "no breaker" }
+                let card = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, bg: .Some(c(0xf7f8fa)) })
+                v.col_ix(i, ui.Box { gap: 2.0, style: card }) { mut v =>
+                    v.text_box("a", "$ct · $amp · ${q.points} points", .Fill, .Hug, k.ink)
+                    v.text_box("b", "max ${bloodbrick.dec(q.max_length)} m · drop ${bloodbrick.dec(q.voltage_drop_pct)}%", .Fill, .Hug, k.small)
+                }
+            }
+        }
+        if s.discipline == .Plumbing || s.discipline == .Coordination {
+            let .Some(mep) = s.ws.report.mep else { return }
+            v.text("water", "Cold and hot water", k.strong)
+            if mep.plumbing.len() == 0 { v.label_styled("No water pipes defined.", k.small) }
+            for i in 0..mep.plumbing.len() {
+                let q = mep.plumbing[i]
+                let dn = match system_dn(sys, q.system) { .Some(x) => " · DN ${bloodbrick.dec(x)}", .None => "" }
+                v.text_box("p$i", "${q.system} · ${q.material} · ${bloodbrick.dec(q.length)} m · ${q.runs} runs$dn", .Fill, .Hug, k.ink)
+            }
+            v.text("drainage", "Drainage", k.strong)
+            if mep.drainage.len() == 0 { v.label_styled("No drainage pipes defined.", k.small) }
+            for i in 0..mep.drainage.len() {
+                let q = mep.drainage[i]
+                let dn = match system_dn(sys, q.system) { .Some(x) => " · DN ${bloodbrick.dec(x)}", .None => "" }
+                v.text_box("d$i", "${q.system} · ${q.material} · ${bloodbrick.dec(q.length)} m · ${q.runs} runs · ${bloodbrick.dec(q.ud)} UD$dn", .Fill, .Hug, k.ink)
+            }
+        }
+        v.text("findings", "MEP findings", k.strong)
+        let count: u64 = 0
+        let card = v.style(ui.Style { pad: ui.Insets.all(9.0), radius: 8.0, bg: .Some(c(0xf7f8fa)), hover_bg: .Some(c(0xeef1f5)), border_w: 1.0, border: .Some(c(0xe3e5e9)) })
+        for i in 0..s.ws.report.findings.len() {
+            let h = s.ws.report.findings[i]
+            let show = match s.discipline {
+                .Plumbing => bloodbrick.finding_visible(.Plumbing, h.code),
+                .Electricity => bloodbrick.finding_visible(.Electricity, h.code),
+                .Coordination => bloodbrick.finding_is_mep(h.code),
+                .House => false,
+            }
+            if !show { continue }
+            count += 1
+            v.col_ix(i, ui.Box { gap: 4.0, style: card }) { mut v =>
+                v.on_click(.Finding(i))
+                v.text_box("m", "${i + 1}. ${h.message}", .Fill, .Hug, if h.is_error() { k.red } else { k.ink })
+                v.text_box("f", h.fix, .Fill, .Hug, k.small)
+            }
+        }
+        if count == 0 { v.text_box("no_findings", "No MEP findings for this discipline.", .Fill, .Hug, k.soft) }
+    }
 }
 
 priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
@@ -409,6 +562,16 @@ priv fn details(mut v: ui.View<Msg>, s: State, k: Look) {
             material_picker(mut v, s, k, "floor_${r.id}", "Floor material", r.floor, material_ids(s.ws.house, "floor"), r.id, "floor", false)
             material_picker(mut v, s, k, "walls_${r.id}", "Wall material", r.walls, material_ids(s.ws.house, "wall_finish"), r.id, "walls", false)
             material_picker(mut v, s, k, "ceil_${r.id}", "Ceiling material", r.ceiling, material_ids(s.ws.house, "ceiling"), r.id, "ceiling", false)
+            // What applies when the room leaves the choice to the level or the house, and the walls with their own finish.
+            let lvl = s.ws.house.levels[s.level]
+            let fl = bloodbrick.resolve_floor_material(s.ws.house, lvl, r)
+            if r.floor.is_empty() && !fl.is_empty() { pair(mut v, "floor", "Default floor", material_label(s.ws.house, fl), k) }
+            let ce = bloodbrick.resolve_ceiling_material(s.ws.house, lvl, r)
+            if r.ceiling.is_empty() && !ce.is_empty() { pair(mut v, "ceiling", "Default ceiling", material_label(s.ws.house, ce), k) }
+            for j in 0..r.wall_faces.len() {
+                let f = r.wall_faces[j]
+                pair(mut v, "wf$j", "${f.side} wall", material_label(s.ws.house, f.material), k)
+            }
             v.text("walls", "Move a wall by 10 cm", k.strong)
             step(mut v, "n", "North", k, .Wall { side: .N, by: -0.1 }, .Wall { side: .N, by: 0.1 })
             step(mut v, "s", "South", k, .Wall { side: .S, by: -0.1 }, .Wall { side: .S, by: 0.1 })
@@ -425,6 +588,13 @@ priv fn details(mut v: ui.View<Msg>, s: State, k: Look) {
             for o in s.ws.house.levels[s.level].openings { if o.id == h.id { cur_mat = o.material.clone() } }
             let glazed = h.type == "window" || h.type == "sliding" || h.type == "patio_door"
             material_picker(mut v, s, k, "omat_${h.id}", "Material", cur_mat, material_ids(s.ws.house, if glazed { "window" } else { "door" }), h.id, "material", true)
+            let lvl = s.ws.house.levels[s.level]
+            for o in lvl.openings {
+                if o.id == h.id && o.material.is_empty() {
+                    let mat = bloodbrick.resolve_opening_material(s.ws.house, lvl, o)
+                    if !mat.is_empty() { pair(mut v, "mat", "Default material", material_label(s.ws.house, mat), k) }
+                }
+            }
             step(mut v, "w", "Width", k, .Wider(-0.1), .Wider(0.1))
             button(mut v, "del", "Remove", .Danger, false, .Delete)
         },
@@ -449,6 +619,7 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
     v.text("title", "Structure", k.title)
     let .Some(f) = s.ws.report.frame else {
         v.text_box("none", "This house has no structure yet. Bloodbrick can lay out beams, columns and footings, hide them in the walls when possible, and choose the smallest sections that meet the rules.", .Fill, .Hug, k.soft)
+        if s.flat { level_picker(mut v, s, SIDE - 32.0) }
         materials(mut v)
         return
     }
@@ -461,6 +632,7 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
         v.text_box("balance", if r.balance.ok { "Balance: ${thousands(r.balance.applied)} kN of house, ${thousands(r.balance.arrived)} kN reach the ground." } else { "The loads do not add up. Do not trust these results." }, .Fill, .Hug, if r.balance.ok { k.small } else { k.red })
     }
     ui.kit.segments(mut v, "how", ["3D", "Plan"], if s.flat { 1 } else { 0 }, SIDE - 32.0, T) { i => .Flat(i == 1) }
+    if s.flat { level_picker(mut v, s, SIDE - 32.0) }
     v.scroll("page", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
         v.text("test", "Stress test", k.strong)
         v.row("live", ui.Box { gap: 6.0, align: .Center }) { mut v =>

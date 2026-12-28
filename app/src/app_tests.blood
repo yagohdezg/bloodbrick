@@ -626,3 +626,115 @@ test "the agent can read the annotated walk screenshot through the MCP view" {
         assert missing.is_err()
     }
 }
+
+
+priv fn with_mep() -> State fails { bloodbrick.Invalid } {
+    let s = open()?
+    let changes = std.json.decode<Vec<bloodbrick.Change>>(r#"[
+      {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","circuit_type":"C1","breaker_a":10.0,"section_mm2":1.5,"conduit_mm":16.0}},
+      {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water"}},
+      {"op":"set","type":"system_group","id":"dr","data":{"kind":"drainage"}},
+      {"op":"set","type":"system_node","id":"stack_bad","data":{"system":"dr","kind":"stack","level":"house","at":[7.7,6.4],"dn_mm":50}},
+      {"op":"set","type":"system_node","id":"wc_bad","data":{"system":"dr","kind":"fixture_in","level":"house","at":[7.4,6.9],"fixture":"wc","dn_mm":100}}
+    ]"#) catch { e => fail bloodbrick.Invalid { message: "test changes are invalid" } }
+    s.apply(changes, "Add MEP")
+    s
+}
+
+priv fn finding_index(s: State, prefix: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.ws.report.findings.len() {
+        if found is .None && s.ws.report.findings[i].code.starts_with(prefix) { found = .Some(i) }
+    }
+    found
+}
+
+test "discipline state switches cleanly" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        assert s.discipline == .House
+        send(mut s, .Discipline(.Plumbing))
+        assert s.discipline == .Plumbing
+        send(mut s, .Discipline(.Electricity))
+        assert s.discipline == .Electricity
+        send(mut s, .Discipline(.Coordination))
+        assert s.discipline == .Coordination
+        send(mut s, .Discipline(.House))
+        assert s.discipline == .House
+    }
+}
+
+test "clicking an MEP finding switches to its discipline" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        let ei = finding_index(s, "elec_")
+        let pi = finding_index(s, "plumb_")
+        let di = finding_index(s, "drain_")
+        assert ei is .Some(_) && pi is .Some(_) && di is .Some(_)
+        if ei is .Some(i) {
+            send(mut s, .Finding(i))
+            assert s.discipline == .Electricity && s.mode == .Plan
+        }
+        if pi is .Some(i) {
+            send(mut s, .Discipline(.House))
+            send(mut s, .Finding(i))
+            assert s.discipline == .Plumbing && s.mode == .Plan
+        }
+        if di is .Some(i) {
+            send(mut s, .Discipline(.House))
+            send(mut s, .Finding(i))
+            assert s.discipline == .Plumbing && s.mode == .Plan
+        }
+    }
+}
+
+test "picture redraws when the discipline changes" {
+    provide { ui.WindowHost } {
+        let s = open()?
+        s.area = Spot { x: 300.0, y: 220.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 2.0)
+        assert !p.update(mut s, mut sh, 2.0)
+        s.discipline = .Plumbing
+        assert p.update(mut s, mut sh, 2.0)
+        assert !p.update(mut s, mut sh, 2.0)
+        s.discipline = .Electricity
+        assert p.update(mut s, mut sh, 2.0)
+    }
+}
+
+test "disciplines, prices, wall finishes and walk mode work in the same house" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        assert s.ws.house.systems is .Some(_) && s.ws.report.mep is .Some(_)
+        // The discipline bar only belongs to the plan and the 3D views, and the choice survives the other modes.
+        send(mut s, .Discipline(.Plumbing))
+        let modes: [Mode; 8] = [.Exterior, .Cutaway, .Plan, .Plot, .Frame, .Ground, .Prices, .Walk]
+        for m in modes {
+            send(mut s, .Show(m))
+            assert s.mode == m && s.discipline == .Plumbing
+            assert s.show_discipline() == (m == .Exterior || m == .Cutaway || m == .Plan)
+        }
+        // Walking shows the finished house, whatever the discipline.
+        let p = Picture {}
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) { assert h.tag.kind == .Wall && h.tag.side == "N" } else { assert false }
+        send(mut s, .Pin)
+        assert s.walk_pins.len() == 1
+        // Leaving for the prices lets go of the walk; edits there keep the installations and their findings.
+        send(mut s, .Show(.Prices))
+        assert s.walk_pins.len() == 0
+        send(mut s, .AddPrice)
+        send(mut s, .SetRoomMaterial { id: "living", field: "wall_N", value: "ceramic_wall_tile" })
+        assert !s.bad && s.ws.house.budget.price_table.len() == 1
+        assert finding_index(s, "elec_") is .Some(_) && finding_index(s, "drain_") is .Some(_)
+        // A finding opened from the prices goes to its discipline.
+        if finding_index(s, "elec_") is .Some(i) { send(mut s, .Finding(i)) }
+        assert s.mode == .Plan && s.discipline == .Electricity
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.ws.house.budget.price_table.len() == 0 && s.ws.house.systems is .Some(_)
+    }
+}
