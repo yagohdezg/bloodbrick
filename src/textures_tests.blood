@@ -1,0 +1,208 @@
+namespace bloodbrick
+
+priv fn tx_same_tex(a: Texture, b: Texture) -> bool {
+    if a.colors.len() != b.colors.len() || a.heights.len() != b.heights.len() { return false }
+    for i in 0..a.colors.len() { if a.colors[i] != b.colors[i] { return false } }
+    for i in 0..a.heights.len() { if a.heights[i] != b.heights[i] { return false } }
+    true
+}
+
+test "textures: same name draws the same bytes" {
+    let a = draw_texture("stone")
+    let b = draw_texture("stone")
+    assert tx_same_tex(a, b)
+    assert a.colors.len() == 1398100 && a.heights.len() == 349525
+    let c = draw_texture("brick_sand")
+    assert a.colors[100] != c.colors[100] || a.colors[101] != c.colors[101] || a.colors[102] != c.colors[102]
+}
+
+test "textures: all named finishes exist and keep their average around the material colour" {
+    for name in TEXTURE_NAMES {
+        let info = texture_info(name)
+        assert info is .Some(i) && i.size_m > 0.0 && i.relief >= 0.0 && i.roughness > 0.0
+        let t = draw_texture(name)
+        assert t.present && t.colors.len() == 1398100 && t.heights.len() == 349525
+        assert t.gain_r > 0.0 && t.gain_g > 0.0 && t.gain_b > 0.0
+        let sr = 0.0
+        let sg = 0.0
+        let sb = 0.0
+        let count: u64 = 0
+        for j in 0..24u64 {
+            for i in 0..24u64 {
+                let u = (i.to_f64() + 0.5) / 24.0 * t.size_m
+                let v = (j.to_f64() + 0.5) / 24.0 * t.size_m
+                let s = sample(t, u, v, 0.0)
+                sr += s.r
+                sg += s.g
+                sb += s.b
+                count += 1
+            }
+        }
+        assert (sr / count.to_f64() - 1.0).abs() < 0.18
+        assert (sg / count.to_f64() - 1.0).abs() < 0.18
+        assert (sb / count.to_f64() - 1.0).abs() < 0.18
+    }
+}
+
+test "textures: edges repeat without a visible seam" {
+    for name in TEXTURE_NAMES {
+        let t = draw_texture(name)
+        let n = 512u64
+        let seam = 0.0
+        let inner = 0.0
+        for y in 0..n {
+            let a = (y * n) * 4
+            let b = (y * n + n - 1) * 4
+            let c = (y * n + 255) * 4
+            let d = (y * n + 256) * 4
+            seam += (t.colors[a].to_f64() - t.colors[b].to_f64()).abs() + (t.colors[a + 1].to_f64() - t.colors[b + 1].to_f64()).abs() + (t.colors[a + 2].to_f64() - t.colors[b + 2].to_f64()).abs()
+            inner += (t.colors[c].to_f64() - t.colors[d].to_f64()).abs() + (t.colors[c + 1].to_f64() - t.colors[d + 1].to_f64()).abs() + (t.colors[c + 2].to_f64() - t.colors[d + 2].to_f64()).abs()
+        }
+        let avg_seam = seam / n.to_f64()
+        let avg_inner = inner / n.to_f64()
+        assert avg_seam <= avg_inner * 3.0 + 18.0
+    }
+}
+
+test "textures: a 60 cm tile measures 60 cm" {
+    assert texture_size("tile") == 0.6
+    let t = draw_texture("tile")
+    let a = sample(t, 0.12, 0.25, 0.0)
+    let b = sample(t, 0.72, 0.25, 0.0)
+    assert (a.r - b.r).abs() < 0.000001 && (a.g - b.g).abs() < 0.000001 && (a.b - b.b).abs() < 0.000001
+    let joint = sample(t, 0.001, 0.3, 0.0)
+    let inside = sample(t, 0.3, 0.3, 0.0)
+    assert (joint.r - inside.r).abs() > 0.01
+}
+
+test "textures: mip levels average the detail and fade to one tone" {
+    let t = draw_texture("brick_sand")
+    let a = sample(t, 0.1, 0.2, 0.0)
+    let b = sample(t, 0.4, 0.7, 0.0)
+    assert (a.r - b.r).abs() > 0.01 || (a.g - b.g).abs() > 0.01
+    let c = sample(t, 0.1, 0.2, 9.0)
+    let d = sample(t, 0.4, 0.7, 9.0)
+    assert (c.r - d.r).abs() < 0.000001 && (c.g - d.g).abs() < 0.000001
+    assert (c.r - 1.0).abs() < 0.03 && (c.g - 1.0).abs() < 0.03 && (c.b - 1.0).abs() < 0.03
+    assert sample_height(t, 0.1, 0.2, 0.0) >= 0.0 && sample_height(t, 0.1, 0.2, 0.0) <= 1.0
+    assert sample_height(t, 0.1, 0.2, 9.0) == sample_height(t, 0.4, 0.7, 9.0)
+}
+
+test "textures: leaves carry cut-out alpha" {
+    let t = draw_texture("leaves")
+    assert t.alpha_cut && t.present
+    let clear: u64 = 0
+    let solid: u64 = 0
+    for i in 0..(512u64 * 512u64) {
+        let a = t.colors[i * 4 + 3]
+        if a == 0 { clear += 1 } else if a == 255 { solid += 1 }
+    }
+    assert clear > 20000 && solid > 20000
+    let texset = TextureSet.new()
+    assert !texset.slots[texture_id("stone").to_u64()].present
+    let id = texset.load_name("stone")
+    assert id != 0 && texset.slots[id.to_u64()].present && !texset.slots[texture_id("leaves").to_u64()].present
+}
+
+test "textures: material texture round-trips and old files stay identical" {
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.materials_catalog.push(MaterialSpec { id: "old_stone", name: "Old stone", category: "wall_finish", color: "#808080", pattern: "stone" })
+    let old_text = std.json.encode(h)
+    assert !old_text.contains("\"texture\"")
+    let back = std.json.decode<House>(old_text)?
+    assert std.json.encode(back) == old_text
+    h.materials_catalog[0].texture = "stone".clone()
+    let new_text = std.json.encode(h)
+    assert new_text.contains("\"texture\":\"stone\"")
+    assert std.json.encode(std.json.decode<House>(new_text)?) == new_text
+
+    let bad = std.json.decode<House>(EXAMPLE)?
+    bad.materials_catalog.push(MaterialSpec { id: "bad_tex", texture: "nope" })
+    let errs = validate_materials(bad)
+    let found = false
+    for e in errs { if e.contains("unknown texture") { found = true } }
+    assert found
+
+    let h2 = std.json.decode<House>(EXAMPLE)?
+    h2.materials_catalog.push(MaterialSpec { id: "pattern_stone", category: "wall_finish", pattern: "stone" })
+    h2.materials_catalog.push(MaterialSpec { id: "explicit_zinc", category: "roof", pattern: "solid", texture: "zinc" })
+    let pal = Palette.default()
+    let s1 = pal.add_material(h2, "pattern_stone")
+    let s2 = pal.add_material(h2, "explicit_zinc")
+    let s3 = pal.add_material(h2, "oak_wood")
+    let s4 = pal.add_material(h2, "floor_oak")
+    let s5 = pal.add_material(h2, "walnut_wood")
+    assert pal.shades[s1.to_u64()].texture == "stone"
+    assert pal.shades[s2.to_u64()].texture == "zinc"
+    assert pal.shades[s3.to_u64()].texture == "wood_light"
+    assert pal.shades[s4.to_u64()].texture == "oak_floor"
+    assert pal.shades[s5.to_u64()].texture == "wood_dark"
+    let .Some(sand) = find_material(h2, "sand_stone") else { assert false; return }
+    let .Some(gray) = find_material(h2, "gray_brick") else { assert false; return }
+    let .Some(dark) = find_material(h2, "dark_roof_tile") else { assert false; return }
+    assert sand.texture == "stone" && gray.texture == "brick_gray" && dark.texture == "roof_tile_dark"
+    assert !sand.weight_source.is_empty() && !gray.weight_source.is_empty() && !dark.weight_source.is_empty()
+    assert sand.density is .Some(_) && gray.density is .Some(_) && dark.weight is .Some(_)
+}
+
+test "textures: wall, door, furniture and roof coordinates are in metres" {
+    // A vertical door: u across its width, v up its height.
+    let door = tri(v3(0.0, 0.0, 0.0), v3(0.9, 0.0, 0.0), v3(0.9, 0.0, 2.1), .Door)
+    assert (door.ua - 0.0).abs() < 0.0001 && (door.va - 0.0).abs() < 0.0001
+    assert (door.ub - 0.9).abs() < 0.0001 && (door.vb - 0.0).abs() < 0.0001
+    assert (door.uc - 0.9).abs() < 0.0001 && (door.vc - 2.1).abs() < 0.0001
+
+    // A wall split into two pieces keeps the same coordinates at the shared edge.
+    let w1 = tri(v3(0.0, 0.0, 0.0), v3(2.0, 0.0, 0.0), v3(2.0, 0.0, 2.5), .Facade)
+    let w2 = tri(v3(2.0, 0.0, 0.0), v3(4.0, 0.0, 0.0), v3(4.0, 0.0, 2.5), .Facade)
+    assert (w1.ub - 2.0).abs() < 0.0001 && (w1.vc - 2.5).abs() < 0.0001
+    assert (w2.ua - 2.0).abs() < 0.0001 && (w2.va - 0.0).abs() < 0.0001
+
+    // A roof slope measures true length on its plane, with v running down the slope.
+    let r = tri(v3(0.0, 0.0, 0.0), v3(0.0, 3.0, 0.0), v3(4.0, 3.0, 2.0), .Roof)
+    let du_bc = (r.uc - r.ub).to_f64()
+    let dv_bc = (r.vc - r.vb).to_f64()
+    let len_uv = (du_bc * du_bc + dv_bc * dv_bc).sqrt()
+    let len_3d = 20.0f64.sqrt()
+    assert (len_uv - len_3d).abs() < 0.001
+    let du_ab = (r.ub - r.ua).to_f64()
+    let dv_ab = (r.vb - r.va).to_f64()
+    assert ((du_ab * du_ab + dv_ab * dv_ab).sqrt() - 3.0).abs() < 0.001
+
+    // A roofless example mesh still has roof UVs without stretching and wall coordinates in metres.
+    let c = compile(std.json.decode<House>(EXAMPLE)?)
+    let tm = tagged_mesh(c, Scene { terrain: false })
+    let roofs: u64 = 0
+    for t in tm.tris {
+        let tag = tm.tags[t.tag]
+        if tag.kind == .Roof {
+            roofs += 1
+            let e1 = t.b.minus(t.a)
+            let e2 = t.c.minus(t.a)
+            let l1 = e1.dot(e1).sqrt()
+            let l2 = e2.dot(e2).sqrt()
+            let du1 = (t.ub - t.ua).to_f64()
+            let dv1 = (t.vb - t.va).to_f64()
+            let du2 = (t.uc - t.ua).to_f64()
+            let dv2 = (t.vc - t.va).to_f64()
+            let u1 = (du1 * du1 + dv1 * dv1).sqrt()
+            let u2 = (du2 * du2 + dv2 * dv2).sqrt()
+            assert (l1 - u1).abs() < 0.001 || l1 < 0.001
+            assert (l2 - u2).abs() < 0.001 || l2 < 0.001
+        }
+    }
+    assert roofs > 0
+}
+
+test "textures: GLB embeds texcoords and PNG images" {
+    let c = compile(std.json.decode<House>(EXAMPLE)?)
+    let out = glb(tagged_mesh(c, Scene { terrain: false }))
+    let jlen = out[12].to_u64() + out[13].to_u64() * 256 + out[14].to_u64() * 65536 + out[15].to_u64() * 16777216
+    let js = std.text.from_utf8(out.slice(20, 20 + jlen)) ?? ""
+    assert js.contains("\"TEXCOORD_0\"")
+    assert js.contains("\"baseColorTexture\"")
+    assert js.contains("\"mimeType\":\"image/png\"")
+    assert js.contains("\"minFilter\":9987")
+    assert js.contains("\"wrapS\":10497")
+    assert js.contains("\"VEC2\"")
+}

@@ -78,11 +78,15 @@ static const char SHADERS[] =
     "  float4 px;       // xy: size of a pixel, z: width of the outline, w: size of a shadow texel\n"
     "  float4 tone;     // rgb: color of the hour, w: 1 with the sun up and 0 without it\n"
     "  uint4 pick;      // x: highlighted tag\n"
+    "  float4 tex_info[32]; // x: 1 / repeat in meters, yzw: colour balance\n"
     "};\n"
     "Texture2D<float> shadow_map : register(t0);\n"
     "Texture2D<float> mask : register(t1);\n"
+    "Texture2DArray<float4> tex_color : register(t2);\n"
+    "Texture2DArray<float> tex_height : register(t3);\n"
     "SamplerComparisonState shadow_cmp : register(s0);\n"
     "SamplerState bilinear : register(s1);\n"
+    "SamplerState aniso : register(s2);\n"
     "struct VIn { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR0; uint2 k : TEXCOORD1; };\n"
     "struct VOut { float4 pos : SV_Position; float3 p : TEXCOORD0; nointerpolation float3 n : NORMAL; float2 uv : TEXCOORD1;\n"
     "  nointerpolation float4 c : COLOR0; nointerpolation uint2 k : TEXCOORD2; };\n"
@@ -132,11 +136,38 @@ static const char SHADERS[] =
     "  return s / 9;\n"
     "}\n"
     "float4 scene_ps(VOut i) : SV_Target {\n"
-    "  float3 n = i.n; float ndl = saturate(dot(n, sun.xyz)) * tone.w; float pat = pattern(i.k.x & 255, i.uv);\n"
-    "  if (i.c.a < 0.999) return float4(i.c.rgb * (0.72 + 0.22 * ndl) * pat * tone.rgb, i.c.a);\n"
+    "  float3 n = normalize(i.n);\n"
+    "  uint texid = (i.k.x >> 9) & 127u;\n"
+    "  float relief = (float)((i.k.x >> 16) & 255u) / 80.0;\n"
+    "  float3 base = i.c.rgb;\n"
+    "  float a = i.c.a;\n"
+    "  float pat = pattern(i.k.x & 255, i.uv);\n"
+    // The size of a pixel on the texture has to be known before any `if`.
+    "  float2 du = ddx(i.uv); float2 dv = ddy(i.uv); float3 dp = ddx(i.p); float3 dq = ddy(i.p);\n"
+    "  if (texid > 0 && texid <= 20u) {\n"
+    "    float4 ti = tex_info[texid - 1u];\n"
+    "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
+    "    float slice = (float)(texid - 1u);\n"
+    "    float4 s = tex_color.SampleGrad(aniso, float3(uv, slice), gx, gy);\n"
+    "    if (s.a < 0.5) discard;\n"
+    "    float det = du.x * dv.y - dv.x * du.y;\n"
+    "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
+    "      float3 T = normalize((dp * dv.y - dq * du.y) / det); float3 B = normalize((dq * du.x - dp * dv.x) / det);\n"
+    // Half a texel, or half a pixel if it is larger, to each side.
+    "      float e = max(1.0 / 512.0, max(length(gx), length(gy))) * 0.5;\n"
+    "      float hu = tex_height.SampleGrad(aniso, float3(uv + float2(e, 0), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(e, 0), slice), gx, gy);\n"
+    "      float hv = tex_height.SampleGrad(aniso, float3(uv + float2(0, e), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(0, e), slice), gx, gy);\n"
+    "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
+    "    }\n"
+    "    base *= s.rgb * float3(ti.y, ti.z, ti.w);\n"
+    "    a *= s.a;\n"
+    "    pat = 1.0;\n"
+    "  }\n"
+    "  float ndl = saturate(dot(n, sun.xyz)) * tone.w;\n"
+    "  if (a < 0.999) return float4(saturate(base * (0.72 + 0.22 * ndl) * pat * tone.rgb), a);\n"
     "  float light = 0.57 + 0.09 * n.z + 0.05 * n.x - 0.04 * n.y + ((i.k.x & 256) ? 0.26 : 0);\n"
     "  if (ndl > 0.03) light += 0.47 * ndl * sunlight(i.p, n, ndl);\n"
-    "  return float4(saturate(i.c.rgb * light * pat) * tone.rgb, 1);\n"
+    "  return float4(saturate(base * light * pat) * tone.rgb, 1);\n"
     "}\n"
     "float4 mask_ps(VOut i) : SV_Target { if (i.k.y != pick.x) discard; return 1; }\n"
     "struct Full { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -154,6 +185,7 @@ static const char SHADERS[] =
 typedef struct FrameData {
     float eye[4], right[4], up[4], fwd[4], sun_u[4], sun_v[4], sun_w[4], sun[4], px[4], tone[4];
     uint32_t pick[4];
+    float tex_info[32][4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
 
@@ -165,10 +197,14 @@ typedef struct Vertex {
 } Vertex;
 _Static_assert(sizeof(Vertex) == 44u, "Vertex must match the input layout");
 
-// Numbers per triangle that Blood sends: three corners, three texture coordinates, color, opacity, pattern, ceiling.
-#define TRI_FLOATS 21u
+// Numbers per triangle that Blood sends: three corners, three texture coordinates, color, opacity, pattern,
+// ceiling, texture catalog slot (1..20) and relief strength.
+#define TRI_FLOATS 23u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
+#define TEX_COUNT 20u
+#define TEX_LEVELS 10u
+#define TEX_SIZE 512u
 
 typedef struct Mesh {
     ID3D11Buffer *buf;
@@ -193,11 +229,16 @@ typedef struct Gpu {
     ID3D11DepthStencilView *shadow_dsv;
     ID3D11ShaderResourceView *shadow_srv;
 
+    ID3D11Texture2D *tex_color, *tex_height;
+    ID3D11ShaderResourceView *tex_color_srv, *tex_height_srv;
+    bool tex_ready, tex_failed;
+    float tex_info[32][4];
+
     ID3D11VertexShader *scene_vs, *shadow_vs, *full_vs;
     ID3D11PixelShader *scene_ps, *mask_ps, *sky_ps, *edge_ps;
     ID3D11InputLayout *layout;
     ID3D11Buffer *frame;
-    ID3D11SamplerState *shadow_cmp, *bilinear;
+    ID3D11SamplerState *shadow_cmp, *bilinear, *aniso;
     ID3D11RasterizerState *solid, *both_sides;
     ID3D11DepthStencilState *depth_write, *depth_read, *depth_off, *depth_sun;
     ID3D11BlendState *blend;
@@ -256,6 +297,10 @@ void bb_gpu_close(void) {
     RELEASE(g.shadow_srv);
     RELEASE(g.shadow_dsv);
     RELEASE(g.shadow);
+    RELEASE(g.tex_color_srv);
+    RELEASE(g.tex_height_srv);
+    RELEASE(g.tex_color);
+    RELEASE(g.tex_height);
     RELEASE(g.scene_vs);
     RELEASE(g.shadow_vs);
     RELEASE(g.full_vs);
@@ -267,6 +312,7 @@ void bb_gpu_close(void) {
     RELEASE(g.frame);
     RELEASE(g.shadow_cmp);
     RELEASE(g.bilinear);
+    RELEASE(g.aniso);
     RELEASE(g.solid);
     RELEASE(g.both_sides);
     RELEASE(g.depth_write);
@@ -354,6 +400,12 @@ static bool make_states(void) {
     s.AddressU = s.AddressV = s.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     s.ComparisonFunc = D3D11_COMPARISON_NEVER;
     if (FAILED(ID3D11Device_CreateSamplerState(g.dev, &s, &g.bilinear))) return false;
+    s.Filter = D3D11_FILTER_ANISOTROPIC;
+    s.AddressU = s.AddressV = s.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    s.MaxAnisotropy = 8u;
+    s.MinLOD = 0.0f;
+    s.MaxLOD = 3.402823466e+38F;
+    if (FAILED(ID3D11Device_CreateSamplerState(g.dev, &s, &g.aniso))) return false;
 
     D3D11_RASTERIZER_DESC r;
     memset(&r, 0, sizeof r);
@@ -549,7 +601,16 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 q->color[1] = to_byte(t[16]);
                 q->color[2] = to_byte(t[17]);
                 q->color[3] = to_byte(t[18] * 255.0f);
-                q->kind = (uint32_t)t[19] | (t[20] > 0.5f ? 256u : 0u);
+                uint32_t texid = 0u, rel = 0u;
+                if (g.tex_ready && t[21] >= 1.0f) {
+                    texid = (uint32_t)(t[21] + 0.5f);
+                    if (texid > TEX_COUNT) texid = 0u;
+                    if (texid && t[22] > 0.0f) {
+                        float rv = t[22] * 80.0f + 0.5f;
+                        rel = rv <= 0.0f ? 0u : (rv >= 255.0f ? 255u : (uint32_t)rv);
+                    }
+                }
+                q->kind = ((uint32_t)t[19] & 255u) | (t[20] > 0.5f ? 256u : 0u) | (texid << 9) | (rel << 16);
                 q->tag = tags[i];
             }
         }
@@ -579,6 +640,70 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     }
     free(v);
     return ok ? 1 : 0;
+}
+
+// Uploads one 512 x 512 texture and all its mips into slice `slot - 1` of the texture arrays.
+// Returns 0 if textures are not available; the caller then keeps the flat pattern look.
+int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
+                       float inv_size, float gain_r, float gain_g, float gain_b) {
+    if (!g.dev || g.tex_failed || slot < 1 || slot > (int32_t)TEX_COUNT || !color || !height || size != TEX_SIZE) return 0;
+    if (!g.tex_color || !g.tex_height) {
+        D3D11_TEXTURE2D_DESC t;
+        memset(&t, 0, sizeof t);
+        t.Width = size;
+        t.Height = size;
+        t.MipLevels = TEX_LEVELS;
+        t.ArraySize = TEX_COUNT;
+        t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        t.SampleDesc.Count = 1u;
+        t.Usage = D3D11_USAGE_DEFAULT;
+        t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_TEXTURE2D_DESC th = t;
+        th.Format = DXGI_FORMAT_R8_UNORM;
+        bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &t, NULL, &g.tex_color))
+            && SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &th, NULL, &g.tex_height));
+        if (ok) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC s;
+            memset(&s, 0, sizeof s);
+            s.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+            s.Texture2DArray.MostDetailedMip = 0u;
+            s.Texture2DArray.MipLevels = TEX_LEVELS;
+            s.Texture2DArray.FirstArraySlice = 0u;
+            s.Texture2DArray.ArraySize = TEX_COUNT;
+            ok = SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.tex_color, &s, &g.tex_color_srv));
+            if (ok) {
+                s.Format = DXGI_FORMAT_R8_UNORM;
+                ok = SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.tex_height, &s, &g.tex_height_srv));
+            }
+        }
+        if (!ok) {
+            g.tex_failed = true;
+            g.tex_ready = false;
+            RELEASE(g.tex_color_srv);
+            RELEASE(g.tex_height_srv);
+            RELEASE(g.tex_color);
+            RELEASE(g.tex_height);
+            return 0;
+        }
+    }
+    uint64_t coff = 0u, hoff = 0u;
+    uint32_t w = size;
+    for (uint32_t l = 0u; l < TEX_LEVELS; l++) {
+        // The same as D3D11CalcSubresource, which only exists for C++.
+        UINT sub = l + (UINT)(slot - 1) * TEX_LEVELS;
+        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_color, sub, NULL, color + coff, w * 4u, 0u);
+        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_height, sub, NULL, height + hoff, w, 0u);
+        coff += (uint64_t)w * w * 4u;
+        hoff += (uint64_t)w * w;
+        w >>= 1u;
+    }
+    g.tex_info[slot - 1][0] = inv_size;
+    g.tex_info[slot - 1][1] = gain_r;
+    g.tex_info[slot - 1][2] = gain_g;
+    g.tex_info[slot - 1][3] = gain_b;
+    g.tex_ready = true;
+    return 1;
 }
 
 static void draw(const Mesh *m, UINT first, UINT count) {
@@ -679,6 +804,7 @@ static void render(const float *cam, uint32_t highlight, float outline) {
     f.px[3] = 1.0f / (float)SHADOW_SIZE;
     memcpy(f.tone, tone, sizeof tone);
     f.pick[0] = highlight;
+    memcpy(f.tex_info, g.tex_info, sizeof f.tex_info);
 
     ID3D11DeviceContext *c = g.ctx;
     ID3D11DeviceContext_UpdateSubresource(c, (ID3D11Resource *)g.frame, 0u, NULL, &f, 0u, 0u);
@@ -713,9 +839,10 @@ static void render(const float *cam, uint32_t highlight, float outline) {
     ID3D11DeviceContext_PSSetShader(c, g.sky_ps, NULL, 0u);
     ID3D11DeviceContext_Draw(c, 3u, 0u);
 
-    ID3D11SamplerState *samplers[2] = { g.shadow_cmp, g.bilinear };
-    ID3D11DeviceContext_PSSetSamplers(c, 0u, 2u, samplers);
-    ID3D11DeviceContext_PSSetShaderResources(c, 0u, 1u, &g.shadow_srv);
+    ID3D11SamplerState *samplers[3] = { g.shadow_cmp, g.bilinear, g.aniso };
+    ID3D11DeviceContext_PSSetSamplers(c, 0u, 3u, samplers);
+    ID3D11ShaderResourceView *srvs[4] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_height_srv };
+    ID3D11DeviceContext_PSSetShaderResources(c, 0u, 4u, srvs);
     ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
     ID3D11DeviceContext_PSSetShader(c, g.scene_ps, NULL, 0u);
     ID3D11DeviceContext_RSSetState(c, g.solid);
@@ -1159,6 +1286,19 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     (void)tris;
     (void)tags;
     (void)count;
+    return 0;
+}
+
+int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
+                       float inv_size, float gain_r, float gain_g, float gain_b) {
+    (void)slot;
+    (void)color;
+    (void)height;
+    (void)size;
+    (void)inv_size;
+    (void)gain_r;
+    (void)gain_g;
+    (void)gain_b;
     return 0;
 }
 

@@ -10,6 +10,21 @@ pub fn glb(m: TaggedMesh) -> Vec<u8> {
     let views: Vec<str> = []
     let accessors: Vec<str> = []
     let materials: Vec<str> = []
+    let images: Vec<str> = []
+    let textures: Vec<str> = []
+    let img_tex_id: Vec<u32> = []
+
+    // Only the textures the mesh uses are drawn once and embedded.
+    let used: Vec<bool> = Vec.filled(TEXTURE_NAMES.len() + 1, false)
+    for t in m.tris {
+        let mi = t.mat.to_u64()
+        if mi >= m.palette.shades.len() { continue }
+        let id = texture_id(m.palette.shades[mi].texture)
+        if id != 0 { used[id.to_u64()] = true }
+    }
+    let texset = TextureSet.new()
+    for i in 1..used.len() { if used[i] { texset.load(i.to_u32()) } }
+
     for mi in 0..m.palette.shades.len() {
         let shade = m.palette.shades[mi]
         let begin = bin.len()
@@ -35,23 +50,80 @@ pub fn glb(m: TaggedMesh) -> Vec<u8> {
             let k = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
             for i in 0..3 { vertex(mut bin, v3(k.x, k.z, -(k.y))) }
         }
-        let a = accessors.len()
+        let uv_begin = bin.len()
+        for t in m.tris {
+            if t.mat.to_u64() != mi { continue }
+            for x in [t.ua, t.va, t.ub, t.vb, t.uc, t.vc] { bin.push_u32_le(x.to_bits()) }
+        }
+        let vp = views.len()
         views.push("{\"buffer\":0,\"byteOffset\":$begin,\"byteLength\":${middle - begin},\"target\":34962}")
-        views.push("{\"buffer\":0,\"byteOffset\":$middle,\"byteLength\":${bin.len() - middle},\"target\":34962}")
-        accessors.push("{\"bufferView\":$a,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${lo.x},${lo.y},${lo.z}],\"max\":[${hi.x},${hi.y},${hi.z}]}")
-        accessors.push("{\"bufferView\":${a + 1},\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"}")
+        let vn = views.len()
+        views.push("{\"buffer\":0,\"byteOffset\":$middle,\"byteLength\":${uv_begin - middle},\"target\":34962}")
+        let vu = views.len()
+        views.push("{\"buffer\":0,\"byteOffset\":$uv_begin,\"byteLength\":${bin.len() - uv_begin},\"target\":34962}")
+        let a = accessors.len()
+        accessors.push("{\"bufferView\":$vp,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${lo.x},${lo.y},${lo.z}],\"max\":[${hi.x},${hi.y},${hi.z}]}")
+        accessors.push("{\"bufferView\":$vn,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"}")
+        accessors.push("{\"bufferView\":$vu,\"componentType\":5126,\"count\":$n,\"type\":\"VEC2\"}")
+        let ti: Option<u64> = .None
+        let tid = texture_id(shade.texture)
+        if tid != 0 && tid.to_u64() < texset.slots.len() && texset.slots[tid.to_u64()].present {
+            let found: Option<u64> = .None
+            for k in 0..img_tex_id.len() {
+                if img_tex_id[k] == tid { found = .Some(k) }
+            }
+            if found is .Some(idx) {
+                ti = .Some(idx)
+            } else {
+                let tex = texset.slots[tid.to_u64()]
+                let pix = tex.colors.slice(0, 512u64 * 512u64 * 4u64)
+                let png: Vec<u8> = try { image.png_encode(image.Image { w: 512u32, h: 512u32, pixels: pix })? } catch { _ => [] }
+                if png.len() > 0 {
+                    while bin.len() % 4u64 != 0 { bin.push_byte(0) }
+                    let img_begin = bin.len()
+                    let img_view = views.len()
+                    views.push("{\"buffer\":0,\"byteOffset\":$img_begin,\"byteLength\":${png.len()}}")
+                    bin.push_bytes(png.view_of())
+                    while bin.len() % 4u64 != 0 { bin.push_byte(0) }
+                    let img_index = images.len()
+                    images.push("{\"bufferView\":$img_view,\"mimeType\":\"image/png\"}")
+                    textures.push("{\"sampler\":0,\"source\":$img_index}")
+                    img_tex_id.push(tid)
+                    ti = .Some(img_index)
+                }
+            }
+        }
         let mat_index = materials.len()
-        prims.push("{\"attributes\":{\"POSITION\":$a,\"NORMAL\":${a + 1}},\"material\":$mat_index}")
+        let mut_attrs = "\"POSITION\":$a,\"NORMAL\":${a + 1},\"TEXCOORD_0\":${a + 2}"
+        prims.push("{\"attributes\":{$mut_attrs},\"material\":$mat_index}")
         let c = shade.color.times(1.0 / 255.0)
-        let r = c.x * c.x
-        let g = c.y * c.y
-        let b = c.z * c.z
+        let mut_r = c.x * c.x
+        let mut_g = c.y * c.y
+        let mut_b = c.z * c.z
+        if ti is .Some(ti_idx) && ti_idx < img_tex_id.len() {
+            let tex = texset.slots[tid.to_u64()]
+            let ar = 1.0 / (tex.gain_r * 255.0)
+            let ag = 1.0 / (tex.gain_g * 255.0)
+            let ab = 1.0 / (tex.gain_b * 255.0)
+            let lr = (ar * ar).max(0.000001)
+            let lg = (ag * ag).max(0.000001)
+            let lb = (ab * ab).max(0.000001)
+            mut_r = (mut_r / lr).max(0.0).min(1.0)
+            mut_g = (mut_g / lg).max(0.0).min(1.0)
+            mut_b = (mut_b / lb).max(0.0).min(1.0)
+        }
         let glass = shade.opacity < 1.0
+        let cut = ti is .Some(_) && tid != 0 && tid.to_u64() < texset.slots.len() && texset.slots[tid.to_u64()].alpha_cut
         let alpha = shade.opacity
         let rough = shade.roughness
-        materials.push("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[$r,$g,$b,$alpha],\"metallicFactor\":0,\"roughnessFactor\":$rough},\"doubleSided\":true${if glass { ",\"alphaMode\":\"BLEND\"" } else { "" }}}")
+        let tex_json = match ti {
+            .Some(t) => ",\"baseColorTexture\":{\"index\":$t}",
+            .None => "",
+        }
+        let mode = if cut { ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5" } else if glass { ",\"alphaMode\":\"BLEND\"" } else { "" }
+        materials.push("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[$mut_r,$mut_g,$mut_b,$alpha],\"metallicFactor\":0,\"roughnessFactor\":$rough$tex_json},\"doubleSided\":true$mode}")
     }
-    let j = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Bloodbrick\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[${std.text.join(prims, ",")}]}],\"materials\":[${std.text.join(materials, ",")}],\"accessors\":[${std.text.join(accessors, ",")}],\"bufferViews\":[${std.text.join(views, ",")}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    let j = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Bloodbrick\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[${std.text.join(prims, ",")}]}],\"materials\":[${std.text.join(materials, ",")}],\"textures\":[${std.text.join(textures, ",")}],\"images\":[${std.text.join(images, ",")}],\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}],\"accessors\":[${std.text.join(accessors, ",")}],\"bufferViews\":[${std.text.join(views, ",")}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
     while j.len() % 4 != 0 { j.push(" ") }
     let s = std.bytes.Bytes.new()
     s.push_str("glTF")

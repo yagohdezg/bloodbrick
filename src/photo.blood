@@ -136,6 +136,9 @@ priv struct PMat {
     pat: u8
     glass: bool
     tint: V3
+    /// Slot of its texture, or 0.
+    tex: u32
+    relief: f64
 }
 
 @derive(Copy)
@@ -155,6 +158,8 @@ priv struct PTri {
     cent: V3
     mat: u16
     room: u32
+    tan: V3
+    bit: V3
 }
 
 @derive(Copy)
@@ -220,6 +225,7 @@ pub struct Photo {
     nodes: Vec<BvhNode>
     order: Vec<u32>
     portals: Vec<Portal>
+    tex: TextureSet
     /// Area of the windows of each room, by its number.
     room_glass: Vec<f64>
     /// Most light that one bounced ray can bring, against isolated bright dots.
@@ -236,13 +242,18 @@ priv fn intern_room(mut rooms: Vec<str>, s: str) -> u32 {
 
 pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: PhotoSettings) -> Photo {
     let mats: Vec<PMat> = []
+    let tex = TextureSet.new()
+    let used: Vec<bool> = Vec.filled(m.palette.shades.len(), false)
+    for t in m.tris { if t.mat.to_u64() < used.len() { used[t.mat.to_u64()] = true } }
     for sh in m.palette.shades {
         let lin = srgb_to_linear(sh.color)
         let glass = sh.opacity < 0.999
         let tint = if glass { v_lerp(v3(1.0, 1.0, 1.0), lin, 0.05).times(0.98) } else { v3(1.0, 1.0, 1.0) }
+        let id = if glass { 0u32 } else { texture_id(sh.texture) }
+        if used[mats.len()] { tex.load(id) }
         // Grass and pavement give back less light than their drawing colors say.
         let own = if sh.is_terrain { lin.times(0.55) } else { lin }
-        mats.push(PMat { albedo: v_min1(v_max0(own)), rough: sh.roughness.clamp(0.0, 1.0), pat: pattern_code(sh.pattern), glass, tint })
+        mats.push(PMat { albedo: v_min1(v_max0(own)), rough: sh.roughness.clamp(0.0, 1.0), pat: if id != 0u32 { 0u8 } else { pattern_code(sh.pattern) }, glass, tint, tex: id, relief: texture_relief(sh.texture) * RELIEF_M })
     }
     let tris: Vec<PTri> = []
     let rooms: Vec<str> = []
@@ -255,10 +266,11 @@ pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: Photo
         let lo = v3(t.a.x.min(t.b.x).min(t.c.x), t.a.y.min(t.b.y).min(t.c.y), t.a.z.min(t.b.z).min(t.c.z))
         let hi = v3(t.a.x.max(t.b.x).max(t.c.x), t.a.y.max(t.b.y).max(t.c.y), t.a.z.max(t.b.z).max(t.c.z))
         let cent = lo.plus(hi).times(0.5)
+        let (tan, bit) = tri_basis(t, n)
         tris.push(PTri {
             a: t.a, b: t.b, c: t.c, n,
             ua: t.ua.to_f64(), va: t.va.to_f64(), ub: t.ub.to_f64(), vb: t.vb.to_f64(), uc: t.uc.to_f64(), vc: t.vc.to_f64(),
-            lo, hi, cent, mat: t.mat, room,
+            lo, hi, cent, mat: t.mat, room, tan, bit,
         })
     }
     let nodes: Vec<BvhNode> = []
@@ -287,7 +299,7 @@ pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: Photo
     Photo {
         w: 0, h: 0, samples: 0, target: settings.quality.samples(), bounces: settings.quality.bounces(),
         seed: settings.seed, exposure: settings.exposure, filter: settings.filter,
-        cam, env: env.clone(), tris, mats, nodes, order, portals, room_glass, brightest,
+        cam, env: env.clone(), tris, mats, nodes, order, portals, tex, room_glass, brightest,
         buf: [], row_cursor: 0,
     }
 }
@@ -617,6 +629,9 @@ fn shadow_transmit(p: Photo, o: V3, d: V3, tmax: f64) -> f64 {
                 let .Some(q) = tri_intersect(t, o, d) else { continue }
                 if q.0 >= tmax { continue }
                 let mat = p.mats[t.mat.to_u64()]
+                if mat.tex != 0u32 && p.tex.slots[mat.tex.to_u64()].alpha_cut {
+                    if sample(p.tex.slots[mat.tex.to_u64()], ua_interp(t, q.1, q.2), va_interp(t, q.1, q.2), 0.0).a < 0.5 { continue }
+                }
                 if !mat.glass { return 0.0 }
                 tr *= (mat.tint.x + mat.tint.y + mat.tint.z) / 3.0
             }
@@ -630,14 +645,15 @@ fn shadow_transmit(p: Photo, o: V3, d: V3, tmax: f64) -> f64 {
     tr
 }
 
-fn env_direct(p: Photo, pt: V3, n: V3, albedo: V3, mut rng: std.rand.Rng, room: u32) -> V3 {
+/// Light that arrives straight from the sun, the lamps and the windows. `ng` is the normal of the triangle and `n` the one with the relief of its texture.
+fn env_direct(p: Photo, pt: V3, ng: V3, n: V3, albedo: V3, mut rng: std.rand.Rng, room: u32) -> V3 {
     let sum = v3(0.0, 0.0, 0.0)
     let sun = p.env.sun
     if sun.x + sun.y + sun.z > 0.0 {
         let to_sun = p.env.sun_dir.plus(sample_sphere(mut rng).times(SUN_SPREAD)).unit()
         let ndl = n.dot(to_sun)
         if ndl > 0.0 {
-            let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), to_sun, 100000.0)
+            let vis = shadow_transmit(p, pt.plus(ng.times(PHOTO_EPS)), to_sun, 100000.0)
             if vis > 0.0 {
                 let s = v_mul(sun, albedo).times(ndl * vis / std.f64.PI)
                 sum = sum.plus(s)
@@ -652,7 +668,7 @@ fn env_direct(p: Photo, pt: V3, n: V3, albedo: V3, mut rng: std.rand.Rng, room: 
         let l = v.times(1.0 / dist)
         let ndl = n.dot(l)
         if ndl <= 0.0 { continue }
-        let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), l, dist - 0.001)
+        let vis = shadow_transmit(p, pt.plus(ng.times(PHOTO_EPS)), l, dist - 0.001)
         if vis > 0.0 {
             let s = v_mul(light.color, albedo).times(ndl * vis / (std.f64.PI * d2))
             sum = sum.plus(s)
@@ -690,7 +706,7 @@ fn env_direct(p: Photo, pt: V3, n: V3, albedo: V3, mut rng: std.rand.Rng, room: 
                     let cos_l = t.n.dot(l).abs()
                     if ndl > 0.0 && cos_l > 0.0001 {
                         // Beyond the window there can be an eave, a wall or the ground: those are found by the bounced rays.
-                        let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), l, 100000.0)
+                        let vis = shadow_transmit(p, pt.plus(ng.times(PHOTO_EPS)), l, 100000.0)
                         if vis > 0.0 {
                             let outside = sky_radiance(p.env, l)
                             let k = ndl * vis * room_area * cos_l / (d2 * std.f64.PI)
@@ -705,19 +721,36 @@ fn env_direct(p: Photo, pt: V3, n: V3, albedo: V3, mut rng: std.rand.Rng, room: 
     sum
 }
 
-@inline(always)
-fn mat_albedo(mat: PMat, u: f64, v: f64) -> V3 {
-    let pf = if mat.pat == 0u8 { 1.0 } else { pattern_factor(mat.pat, u.to_f32(), v.to_f32()).to_f64() }
-    v_min1(v_max0(mat.albedo.times(pf)))
+/// Color, coverage and normal of a point of a surface. `wide` is what a pixel covers there, in meters: far away, or after a bounce, the texture is read smoother.
+@derive(Copy)
+priv struct Look { albedo: V3, solid: bool, normal: V3 }
+
+fn look_at(p: Photo, t: PTri, mat: PMat, u: f64, v: f64, n: V3, dir: V3, wide: f64) -> Look {
+    if mat.tex == 0u32 {
+        let pf = if mat.pat == 0u8 { 1.0 } else { pattern_factor(mat.pat, u.to_f32(), v.to_f32()).to_f64() }
+        return Look { albedo: v_min1(v_max0(mat.albedo.times(pf))), solid: true, normal: n }
+    }
+    let tx = p.tex.slots[mat.tex.to_u64()]
+    let texels = wide * TEX_SIZE.to_f64() / tx.size_m
+    let level = if texels <= 1.0 { 0.0 } else { texels.log2().min(9.0) }
+    let q = sample(tx, u, v, level)
+    let solid = !tx.alpha_cut || q.a >= 0.5
+    // The texture was made to multiply a color of the screen: here colors are of light.
+    let k = v3(lift(q.r), lift(q.g), lift(q.b))
+    let bent = n
+    if mat.relief > 0.0 {
+        let (hu, hv) = height_slope(tx, u, v, level)
+        let face = if t.n.dot(n) > 0.0 { 1.0 } else { -1.0 }
+        let tilt = t.tan.times(hu).plus(t.bit.times(hv)).times(mat.relief * face)
+        let m = n.minus(tilt).unit()
+        // Never tilted away from where it is seen.
+        if m.dot(dir) < -0.02 { bent = m }
+    }
+    Look { albedo: v_min1(v_max0(v_mul(mat.albedo, k))), solid, normal: bent }
 }
 
 @inline(always)
-fn mat_guide_albedo(mat: PMat, u: f64, v: f64) -> V3 {
-    // Paint and plaster have only a faint high-frequency grain: keep the guide smooth so noise is removed,
-    // while tile, wood, brick, stone and wallpaper keep their pattern in the guide.
-    if mat.pat == 1u8 || mat.pat == 2u8 { return mat.albedo }
-    mat_albedo(mat, u, v)
-}
+fn lift(x: f64) -> f64 { std.f64.pow(x.max(0.0), 2.2) }
 
 /// The sky as the camera sees it: below the horizon, the land gets lost in the haze.
 fn sky_seen(env: PhotoEnv, d: V3) -> V3 {
@@ -743,6 +776,8 @@ fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
     let g_pos = v3(0.0, 0.0, 0.0)
     let g_albedo = v3(0.0, 0.0, 0.0)
     let first = true
+    let path: f64 = 0.0
+    let spread_of_pixel = 2.0 * p.cam.tan_half_y / p.h.to_f64()
     // The room whose windows were already asked for sky light at the last bounce, and whether the ray has crossed one of them.
     let asked: Option<u32> = .None
     let crossed = false
@@ -766,11 +801,19 @@ fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
         let vv = va_interp(t, u, v)
         let ng = t.n
         let n = if ng.dot(dir) < 0.0 { ng } else { ng.times(-1.0) }
+        path += h.t
+        let wide = path * spread_of_pixel / (-dir.dot(n)).max(0.15) + bounces.to_f64() * 0.02
+        let look = if mat.glass { Look { albedo: mat.tint, solid: true, normal: n } } else { look_at(p, t, mat, uu, vv, n, dir, wide) }
+        if !look.solid {
+            // Between the leaves.
+            origin = hitp.plus(dir.times(0.0005))
+            continue
+        }
         if first {
             first = false
             g_normal = n
             g_pos = hitp
-            if mat.glass { g_albedo = mat.tint } else { g_albedo = mat_guide_albedo(mat, uu, vv) }
+            g_albedo = look.albedo
         }
         if mat.glass {
             let cos = (-dir.dot(n)).clamp(0.0, 1.0)
@@ -795,8 +838,8 @@ fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
             }
             continue
         }
-        let albedo = mat_albedo(mat, uu, vv)
-        let direct = env_direct(p, hitp, n, albedo, mut rng, t.room)
+        let albedo = look.albedo
+        let direct = env_direct(p, hitp, n, look.normal, albedo, mut rng, t.room)
         rad = rad.plus(tamed(p, v_mul(thr, direct), bounces))
         if bounces >= p.bounces { break }
         let cos = (-dir.dot(n)).clamp(0.0, 1.0)
@@ -813,7 +856,8 @@ fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
             origin = hitp.plus(n.times(PHOTO_EPS))
             asked = .None
         } else {
-            dir = sample_cosine(n, mut rng)
+            dir = sample_cosine(look.normal, mut rng)
+            if dir.dot(n) <= 0.000001 { break }
             thr = v_mul(thr, albedo)
             origin = hitp.plus(n.times(PHOTO_EPS))
             asked = if p.room_glass[t.room.to_u64()] > 0.0 { .Some(t.room) } else { .None }
