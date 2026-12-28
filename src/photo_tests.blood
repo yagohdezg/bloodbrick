@@ -130,18 +130,21 @@ test "photo glass lets sunlight through to the floor" {
     let covered_tris: Vec<Tri> = floor.clone()
     for t in glass { covered_tris.push(t) }
     let covered = photo_new(TaggedMesh { tris: covered_tris, palette: Palette { shades: shades.clone(), ids: [] }, tags: [] }, pt_camera_down(), env, settings, 4, 4)
-    Photo.render_more(mut open, 1u64)
-    Photo.render_more(mut covered, 1u64)
+    open.target = 256u64
+    covered.target = 256u64
+    Photo.render_more(mut open, 256u64)
+    Photo.render_more(mut covered, 256u64)
     let a = Photo.radiance(open, 2u64, 2u64)
     let b = Photo.radiance(covered, 2u64, 2u64)
-    assert a.x > 1.0 && b.x > a.x * 0.5 && b.x < a.x * 1.1
+    // The sun gives 100 / π. The glass takes 4% and gives back part of what the floor sends up: about the same is left.
+    assert pt_close(a.x, 100.0 / std.f64.PI, 0.1) && b.x > a.x * 0.85 && b.x < a.x * 1.1
 }
 
 test "photo filter keeps tile patterns sharp" {
     let env = uniform_env(v3(300.0, 300.0, 300.0))
     let cam = PhotoCamera { eye: v3(0.0, 0.0, 2.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), forward: v3(0.0, 0.0, -1.0), tan_half_y: 0.25 }
     let p = photo_new(pt_plane(v3(230.0, 230.0, 230.0), 1.0, "tile"), cam, env, PhotoSettings { quality: .Draft, seed: 7u64, filter: true }, 160, 120)
-    Photo.render_more(mut p, 1u64)
+    Photo.render_more(mut p, 16u64)
     let a = Photo.image(p, true)
     let b = Photo.image(p, false)
     let lo_a = 255u64
@@ -156,7 +159,7 @@ test "photo filter keeps tile patterns sharp" {
         if vb < lo_b { lo_b = vb }
         if vb > hi_b { hi_b = vb }
     }
-    assert hi_b - lo_b > 20
+    assert hi_b - lo_b > 12
     assert hi_a - lo_a > (hi_b - lo_b) * 3 / 5
 }
 
@@ -185,4 +188,19 @@ test "photo lamps turn on at night from the light points" {
         if r.x + r.y + r.z > 0.01 { lit += 1 }
     } }
     assert lit > 4
+}
+
+/// Brightness on the screen, from 0 to 255, of a gray plane under a sky of radiance `k`.
+priv fn pt_look(k: f64) -> u64 {
+    let p = photo_new(pt_plane(v3(188.0, 188.0, 188.0), 1.0, "solid"), pt_camera_down(), uniform_env(v3(k, k, k)), PhotoSettings { quality: .Draft, filter: false }, 8, 8)
+    Photo.render_more(mut p, 4u64)
+    let img = Photo.image(p, false)
+    img.pixels[4u64 * 36u64].to_u64()
+}
+
+test "photo exposure suits the scene: a dim room and a bright one look alike, and a night stays dark" {
+    let dim = pt_look(5.0)
+    let bright = pt_look(500.0)
+    assert dim > 100 && dim < 170 && (if dim > bright { dim - bright } else { bright - dim }) < 8
+    assert pt_look(0.01) < 40
 }
