@@ -68,6 +68,20 @@ priv const BOX: str = r#"{"name":"box","plot":{"outline":[[0,0],[30,0],[30,30],[
     "beams":[{"id":"b1","level":"g","a":[0.15,0],"b":[0.15,6],"section":"IPE 360"},{"id":"b2","level":"g","a":[5,0],"b":[5,6],"section":"IPE 360"},{"id":"b3","level":"g","a":[9.85,0],"b":[9.85,6],"section":"IPE 360"}],
     "columns":[{"id":"c1","level":"g","at":[0.15,0],"section":"HEB 140"},{"id":"c2","level":"g","at":[0.15,6],"section":"HEB 140"},{"id":"c3","level":"g","at":[5,0],"section":"HEB 140"},{"id":"c4","level":"g","at":[5,6],"section":"HEB 140"},{"id":"c5","level":"g","at":[9.85,0],"section":"HEB 140"},{"id":"c6","level":"g","at":[9.85,6],"section":"HEB 140"}]}}"#
 
+/// A 1 × 6 m roof over one beam at x = 0.2, with beams across its ends so that it spans along x.
+priv const STRIP: str = r#"{"name":"strip","plot":{"outline":[[0,0],[20,0],[20,20],[0,20]]},"site":{"x":5,"y":5},"start":[0.5,0.5],
+  "levels":[{"id":"g","z":0.2,"height":2.6,"outline":[[0,0,1,6]],"rooms":[{"id":"a","r":[0.15,0.15,0.85,5.85],"use":"living"}]}],
+  "structure":{"loads":"manual","slab":4,"flat_roof":2.5,"snow":1,"facades":false,
+    "beams":[{"id":"b","level":"g","a":[0.2,0],"b":[0.2,6],"section":"IPE 360"},{"id":"h1","level":"g","a":[0,0],"b":[1,0],"section":"IPE 360"},{"id":"h2","level":"g","a":[0,6],"b":[1,6],"section":"IPE 360"}],
+    "columns":[{"id":"c1","level":"g","at":[0,0],"section":"HEB 140"},{"id":"c2","level":"g","at":[1,0],"section":"HEB 140"},{"id":"c3","level":"g","at":[0,6],"section":"HEB 140"},{"id":"c4","level":"g","at":[1,6],"section":"HEB 140"}]}}"#
+
+/// A 10 × 6 m roof carried by a single beam line at x = 4, off its center.
+priv const CANOPY: str = r#"{"name":"canopy","plot":{"outline":[[0,0],[30,0],[30,30],[0,30]]},"site":{"x":10,"y":10},"start":[1,1],
+  "levels":[{"id":"g","z":0.2,"height":2.6,"outline":[[0,0,10,6]],"rooms":[{"id":"a","r":[0.3,0.3,9.7,5.7],"use":"living"}]}],
+  "structure":{"loads":"manual","slab":4,"flat_roof":2.5,"snow":1,"facades":false,
+    "beams":[{"id":"b","level":"g","a":[4,0],"b":[4,6],"section":"IPE 360"}],
+    "columns":[{"id":"c1","level":"g","at":[4,0],"section":"HEB 140"},{"id":"c2","level":"g","at":[4,6],"section":"HEB 140"}]}}"#
+
 priv fn load(text: str) -> (Compiled, Structure) fails { Invalid, std.json.Bad } {
     let t = Workspace.open(std.json.decode<House>(text)?)?
     let .Some(s) = t.house.structure else { fail Invalid { message: "no structure" } }
@@ -232,6 +246,30 @@ test "the example house, with bearing walls, loses no load on the way" {
     assert r.balance.ok && r.balance.error < 0.0000001 && r.balance.applied > 1000.0
     // It is 8.5 m deep and has no inner support: the slab span is too long.
     assert trace(t.c, s, "").slabs[0].span > 7.0
+}
+
+test "a slab strip with one support moves its turning to that support" {
+    // STRIP roof: 1 × 6 = 6 m² at 4 + 2.5 + 1 = 7.5 kN/m² gives 45 kN at its center x = 0.5.
+    // The only support across the strip is the beam at x = 0.2, so 45 kN moves 0.3 m:
+    // turn changes by 45 × (0.2 − 0.5) = −13.5 kNm. Total applied is 138.48 kN, so before
+    // counting that move the error was 13.5 / (138.48 × 10) = 0.00975, over the 0.005 limit.
+    let (c, s) = load(STRIP)?
+    let t = trace(c, s, "")
+    let r = structure_report(c, s, t)
+    assert r.balance.ok && r.balance.error < 0.0000001
+    assert (t.turn.0 - t.arrived_turn.0).abs() < 0.000001 && (t.turn.1 - t.arrived_turn.1).abs() < 0.000001
+}
+
+test "a slab strip beside one beam moves its turning to that beam" {
+    // CANOPY roof: 10 × 6 = 60 m² at 7.5 kN/m² gives 450 kN at x = 5.
+    // Its only beam line is at x = 4, so 450 kN moves 1 m: turn changes by 450 × (4 − 5) = −450 kNm.
+    // Total applied is 649.55 kN, so before counting that move the error was
+    // 450 / (649.55 × 10) = 0.06928, over the 0.005 limit.
+    let (c, s) = load(CANOPY)?
+    let t = trace(c, s, "")
+    let r = structure_report(c, s, t)
+    assert r.balance.ok && r.balance.error < 0.0000001
+    assert (t.turn.0 - t.arrived_turn.0).abs() < 0.000001 && (t.turn.1 - t.arrived_turn.1).abs() < 0.000001
 }
 
 test "concrete against worked values" {
