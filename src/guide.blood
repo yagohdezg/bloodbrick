@@ -24,12 +24,17 @@ priv const GUIDE: str = """
     `budget` in the house; everything is optional. It is measured from the geometry and shown by the `budget` tool; each `edit` says how much the price goes up or down.
     - `cap`: maximum all-in price, in euros. Going over it is an error. `quality`: basic, standard or high.
     - `items` [{text, amount}], without VAT: work that is not measured automatically (terraces, fence, utility connections, pool). `extras` [{text, amount}], with VAT: things bought ready-made.
-    - `timber_roof`, `unfinished` [levels left as a shell], `retaining_wall` (m² of wall in the garden), `own_building_engineer`, `flat_roof` and `stairs` (calculated if you do not set them), `prices` to change unit prices.
+    - `timber_roof`, `unfinished` [levels left as a shell], `retaining_wall` (m² of wall in the garden), `own_building_engineer`, `flat_roof` and `stairs` (calculated if you do not set them), `prices` to change the default macro unit prices, and `price_table` for quoted prices by material.
+    - `price_table`: [{id, material, label, unit, price, covers, vat_rate, includes_vat, supplier, date, source, waste, pack_size, active}]. `material` is a catalog material/assembly id (porcelain_tile, facade, lime_render, window) or a budget row key (excavate, haul_away, backfill, bring_soil, earth_wall, structure, top_slab, basement, facade, roof, flat_roof, window, interior, garage, unfinished, kitchen, stair, services, heating, bathroom, office_wiring; pitched_roof is an alias of roof).
+      `covers: "installed"` prices material and labor together and replaces the whole work row (no extra waste, packs or labor). `covers: "material"` is a shop purchase: waste comes from `waste` or the catalog, the exact whole number of `pack_size` packs is billed, and reference labor from the catalog (`ref_labor`) or macro table is added on the net quantity at the contractor VAT rate `prices.vat` (10% by default). Without reference labor the row is marked `incomplete`, a warning is shown and the row is kept even under €50.
+      Every price is stripped of VAT first with `price / (1 + vat_rate)` when `includes_vat: true`; row amounts and subtotal are always net. Each row uses its `vat_rate` (shop 21%, contractor 10%, etc.), the estimate lists one `vat_breakdown` line per rate, contingency is distributed proportionally by `sum_r * (1 + contingency)`, and `ours_share` is the fraction of net work backed by `source: "ours"` (reference labor added to a material price is excluded). `source` is `ours`, `reference` or `mixed`.
+      Takeoff materials priced in `price_table` replace the default macro row for their category when the macro row is not priced installed (floor/wall_finish/partition/ceiling/door → interior; facade/insulation → facade; roof → roof; flat_roof → flat_roof; window → window; pipe/cable → services), so nothing is counted twice. `check` reports `price_double_count` (duplicate active entries or installed parent plus priced descendant), `price_unit_mismatch`, `incomplete_price` (warning) and `stale_price` (ours quote older than 90 days, warning).
+      Use `prices` tool actions `catalog`, `list`, `import_csv` (`csv` or `.csv` file, `replace`, `apply: false` previews and returns counts, conflicts, stale warnings and cost delta; `apply: true` commits with undo) and `export_csv`. CSV columns: material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active; it accepts BOM, CRLF, quoted fields, `;` with decimal commas, VAT as 0.21/21/21%, and header aliases. Edit single entries with `type: "price"` (`set`/`remove`).
 
     ## Level
     `id`, `z` (floor height), `height` (clear height), `outline` (rectangles [x0, y0, x1, y1], walls included), and optionally `underground`, `elevated`.
     There is a 0.35 m slab between levels: z of the one above = z + height + 0.35.
-    - room: `r` (one or more rectangles), `use`, `name`. Uses: living, double, single, office, bathroom, toilet, hallway, stair, utility, garage, basement, porch, cinema.
+    - room: `r` (one or more rectangles), `use`, `name`. Uses: living, double, single, office, bathroom, toilet, hallway, stair, utility, garage, basement, porch, cinema, kitchen.
       double and single are bedrooms. `void: true` if there is no floor (above a stair). `ensuite: true` if it is a bedroom's own bathroom.
     - opening: `type` (door, sliding, passage, entrance, garage, patio_door, window), `at` [x, y] in the center of the wall, `dir` (x if the wall runs from west to east, y if it runs from south to north), `width`; optionally `height` and `base` (sill height).
       Doors: `opens` + towards the north or east, - towards the south or west. `hinge`: - at the end with the lowest coordinate, + at the highest.
@@ -48,6 +53,22 @@ priv const GUIDE: str = """
       `n` counts every riser in the flight, including the one that reaches the landing or floor: rise of each one = (z1 - z0) / n, depth = length / (n - 1).
       Railings around interior voids are added automatically.
 
+    ## Materials and assemblies
+    All of this is optional: a house without materials stays exactly as it was.
+    - `materials_catalog`: custom materials or macro assemblies, each `{id, name, category, kind, color, roughness, pattern, unit, waste, pack_size, consumption_per_m2, ref_material, ref_labor, default_vat, components}`.
+      `kind` is `material` or `assembly`; `category` is facade, partition, wall_finish, floor, ceiling, roof, flat_roof, window, door, terrace, insulation, pipe, cable or other.
+      `color` is `#rrggbb`; `pattern` is solid, paint, wallpaper, tile, wood, brick, stone or plaster; `unit` is m², m³, m, pcs, kg, l or lump.
+      `components` lists child material ids for parent-to-child double-counting checks. `waste` is a fraction (0.10 is 10%); `pack_size` is in the material's unit; `consumption_per_m2` converts an area into the material's unit (for example 0.25 l/m² of paint).
+    - `assemblies`: layered constructions `{id, name, applies_to, deduct_openings_over_m2, layers: [{material, thickness, role, side}]}`.
+      `applies_to` is exterior_wall, partition, floor, ceiling, pitched_roof, flat_roof, window, door or terrace; `thickness` is in meters; `role` is core, insulation, finish or membrane; `side` is ext or int.
+      `deduct_openings_over_m2` leaves openings up to that area out of the deduction (0 deducts every opening). If the layers add up to more than the compiled wall thickness, `check` warns `assembly_thickness_mismatch`.
+      Built-in ids include facade, facade_sate, partition, interior, roof, flat_roof, window, lime_render, xps_100, brick_14, plasterboard, matte_paint, wallpaper, ceramic_wall_tile, stone_cladding, floor_oak, porcelain_tile, microcement, gypsum_ceiling, clay_roof_tile, epdm_membrane, terrace_tile, window_pvc, window_alu, door_wood, pex_20, pvc_110, cu_1_5, cu_2_5 and cu_6_0.
+    - `materials`: defaults on the house or on a level, with optional fields facade, partition, wall_finish, floor, ceiling, roof, flat_roof, window, door and terrace. Each is a material or assembly id.
+    - Rooms can override `floor`, `ceiling` and `walls` (all four faces), and `wall_faces`: `[{side: N|S|E|W, material, z0?, z1?, r?}]` for a single face or height band.
+    - Openings, roof planes and terraces take an optional `material` id.
+    - `measure` adds `wall_faces` (gross and net m² per room and side), `partition_area` and `takeoffs`: one row per material with `net_qty`, `waste`, `with_waste`, `pack_size`, `packs` and `order_qty`, expanding assemblies into their leaf materials.
+    - With `edit`, add or change catalog entries with `type: "material"` or `"assembly"` (`set`/`remove`, `id` and `data`). Set or clear one wall face with `{op: "set", type: "wall_face", level, room (or id), side: N|S|E|W, material, z0?, z1?, r?}`; `remove` clears that side.
+
     ## Structure
     `structure` in the house; optional. Without it nothing is said about beams and columns. Design the rooms first, and the structure when they are settled.
     - The `structure` tool does the work: `propose` lays out a frame in steel, timber or concrete, `resize` adjusts only the sections, `report` says how hard each piece works and `test` tries more load or takes a piece away.
@@ -63,6 +84,18 @@ priv const GUIDE: str = """
     - The `ground` tool gives the steps, volumes, trucks, slopes, shoring and footings. Look at the views `contours`, `dig`, `footings` and `section`.
     - Footings are sized by the load of the `structure`, the weakest layer under them, 25 mm of settlement and 1/500 between neighbors. They enter the firm layer and never rest on soil that was dug.
     - To move less soil, try the floor height and the platforms, and compare `ground` before and after. Soil that stays is much cheaper than soil that leaves.
+
+    ## MEP systems
+    `systems` in the house; optional and strictly opt-in. When absent no MEP check runs. It has `groups`, `nodes` and `runs`:
+    - group: {id, kind}. Kinds: cold_water, hot_water, drainage, vent, electricity, plus reserved heating, ventilation and structure. Electrical circuits are groups with `kind: "electricity"`, a `circuit_type` (C1-C13) and `parent` pointing at the main electrical group. Optional fields: `iga_a`, `rcds`, `rcd_id`, `dedicated_rcd`, `breaker_a`, `section_mm2`, `conduit_mm`, `default_dn_mm`, `min_slope`, `material`, `has_return_loop`.
+    - node: {system, kind, level, at: [x, y] or [x, y, z]}. `z` is height above the level floor; defaults by kind: sockets 0.30, switches 1.10, panels 1.60, lights the clear height, drains 0. Optional `room`, `fixture` (furniture id), `circuit`, `dn_mm`, `controls`, `ud`. Kinds: panel, socket_16a, socket_25a, socket_20a, light, switch, bell_push, junction_box, manifold, shutoff, stack, siphon_box, manhole, fixture_in, fixture_out, sink, cooktop, ev_charger, heater, ac.
+    - run: {system, from, to} between node ids, optionally `path` [[x, y, z], ...], `dn_mm`, `section_mm2`, `slope`, `buried`, `material`. Without `path` the length is schematic Manhattan plus vertical drop; with `path` it is the 3D polyline.
+    The `systems` command prints grouped circuits, pipe lengths and drainage UD counts; `check` surfaces the same summary as `mep` and adds these checks:
+    - REBT (RD 842/2002): panel location (ITC-BT-17), grade of electrification and C6/C7/C12/C13 (ITC-BT-25 2.3, ITC-BT-52), RCD count, circuit breaker/section/conduit/point limits (Table 1), room minimum points (Table 2), wet-zone sockets and switches around showers, bathtubs, sinks and cooktops (ITC-BT-27), and voltage drop (3%, warning if schematic, error if routed).
+    - CTE DB-HS 4: independent cold and hot shutoffs in wet rooms, minimum pipe diameters, and hot-water return loop at 15 m.
+    - CTE DB-HS 5: maximum horizontal distances (WC 1 m, siphon box 2 m, fixture to siphon 2.5 m, individual trap 4 m), slope bounds, downstream diameter monotonicity, and minimum drainage diameters including stacks with WC (90/110 mm by summed UDs).
+    Only use `systems` when asked to design or check MEP installations.
+    To see the installations, pass `discipline` to `view`: house (architecture only), plumbing, electricity or coordination (all systems). It works with `plan`, `exterior`, `cutaway` and `interior`, and the 3D model exported to .glb uses the same ghosted shell and colored systems.
 
     ## What is checked
     - Doors 0.75 m wide or more, with 0.55 m clear in front, that open without hitting anything. Hallways 0.90 m wide. Walking needs 0.40 m of clear width.

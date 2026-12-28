@@ -6,6 +6,7 @@ priv const TASK: str = """
     Steps: call `guide` if you need the format, `open` the file "house.json", make the change with `edit`, use `check` to make sure you have not introduced errors, and `save` it as "result.json". Always save, unless you changed nothing.
     To make a room bigger or smaller, use the `stretch` operation.
     If the house has a structure and you move or remove walls, look at `structure` afterwards: keep it working with `resize` or `propose`, or say what is left to solve.
+    If the house has `systems` (MEP) and you modify rooms or walls, keep `systems` updated too (move or add nodes and runs with `edit`), or say what is left to solve.
     Change only what was asked. If it cannot be done without breaking something, do the closest valid thing and say so.
     Finish with one or two short sentences in the language of the request, saying what changed. No Markdown, no file names, no tool names.
     """
@@ -22,11 +23,49 @@ priv struct Config { mcpServers: Servers }
 /// How it ended: what it said, and the new house if it changed it.
 pub struct Outcome { pub said: str, pub house: Option<str>, pub failed: bool }
 
-/// `program` is this same app, which is also the MCP server.
-pub fn Agent.start(ws: bloodbrick.Workspace, level: str, pick: str, request: str, program: str) -> Agent needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+/// Builds the prompt sent to the agent from Walk mode, including every pinned or locked
+/// reference with its id, kind, level, room, wall side, exact 3D point and height.
+pub fn format_walk_prompt(user_text: str, pins: [WalkPin], has_image: bool) -> str {
+    let s = "The person is in first-person Walk mode inside the house and pointed at the following references:\n"
+    if pins.len() == 0 {
+        s.push("No target was locked. Ask what they mean if the request says \"this\" or \"here\".\n")
+    }
+    for i in 0..pins.len() {
+        let t = pins[i].hit.tag
+        let p = pins[i].hit.point
+        s.push("Reference #${i + 1}:\n")
+        s.push("  id: ${t.id}\n")
+        s.push("  kind: ${surface_kind_name(t.kind)}\n")
+        s.push("  level: ${t.level}\n")
+        s.push("  room: ${t.room}\n")
+        if !t.side.is_empty() { s.push("  wall_side: ${t.side}\n") }
+        s.push("  point: [${bloodbrick.dec(p.x)}, ${bloodbrick.dec(p.y)}, ${bloodbrick.dec(p.z)}] (house axes, meters)\n")
+        s.push("  height_above_floor: ${bloodbrick.dec(pins[i].hit.height_above_floor)} m\n")
+    }
+    s.push("\nHow to interpret the request:\n")
+    s.push("- \"this\" refers to the pointed-at element (the reference id, kind and wall_side when it is a wall face).\n")
+    s.push("- \"here\" refers to the exact 3D point [x, y, z] and height_above_floor of the reference.\n")
+    s.push("- For requests like \"put wallpaper on this wall\", edit ONLY that single wall face using a `wall_face` change with level, room, side (wall_side) and material.\n")
+    s.push("- For requests like \"this should have a window here\", place the opening in the referenced wall, centered within 10 cm of the pointed-at coordinates at the appropriate sill/height.\n")
+    if has_image {
+        s.push("- An annotated first-person image with the marked target point(s) is available: call `view` with {\"view\": \"walk_shot\"} to inspect it.\n")
+    }
+    s.push("\nRequest: ${user_text}\n")
+    s
+}
+
+/// `program` is this same app, which is also the MCP server. `walk_png`, when present, is the
+/// annotated first-person screenshot the agent can inspect with `view: "walk_shot"`.
+pub fn Agent.start(ws: bloodbrick.Workspace, level: str, pick: str, request: str, program: str, walk_png: Option<Vec<u8>>) -> Agent needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
     let folder = std.path.join(std.path.join(std.sys.cache_dir() ?? ".", "bloodbrick"), "agent")
     std.sys.Fs.make_dir_all(folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $folder" } }
     write_house(std.path.join(folder, "house.json"), ws.house)?
+    let shot = std.path.join(folder, "walk.png")
+    if walk_png is .Some(bytes) {
+        std.sys.Fs.write(shot, bytes) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+    } else {
+        let _ = try std.sys.Fs.remove(shot)
+    }
     let result = std.path.join(folder, "result.json")
     let _ = try std.sys.Fs.remove(result)
     let config = std.json.encode(Config { mcpServers: Servers { bloodbrick: Server { command: program.clone(), args: ["mcp", folder.clone()] } } })

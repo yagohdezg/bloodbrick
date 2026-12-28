@@ -1,0 +1,240 @@
+/// 3D raycast picking and annotated screenshots.
+namespace bloodbrick
+
+pub struct PickHit {
+    pub tag_index: u32
+    pub tag: SurfaceTag
+    pub dist: f64
+    pub point: V3
+    pub normal: V3
+    pub height_above_floor: f64
+}
+
+priv struct PickChunk {
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    start: u64,
+    end: u64,
+}
+
+/// Lightweight acceleration structure: triangles in AABB chunks with per-tag provenance.
+pub struct PickIndex {
+    tris: Vec<Tri>,
+    tags: Vec<SurfaceTag>,
+    chunks: Vec<PickChunk>,
+}
+
+pub fn PickIndex.new(m: TaggedMesh) -> PickIndex {
+    let tris: Vec<Tri> = []
+    for t in m.tris {
+        if t.tag.to_u64() < m.tags.len() && m.tags[t.tag].kind != .None { tris.push(t) }
+    }
+    let chunks: Vec<PickChunk> = []
+    let step: u64 = 16
+    let i: u64 = 0
+    while i < tris.len() {
+        let end = if i + step < tris.len() { i + step } else { tris.len() }
+        let x0 = UNBOUNDED
+        let y0 = UNBOUNDED
+        let z0 = UNBOUNDED
+        let x1 = -UNBOUNDED
+        let y1 = -UNBOUNDED
+        let z1 = -UNBOUNDED
+        for k in i..end {
+            let t = tris[k]
+            let ps: [V3; 3] = [t.a, t.b, t.c]
+            for p in ps {
+                x0 = x0.min(p.x)
+                y0 = y0.min(p.y)
+                z0 = z0.min(p.z)
+                x1 = x1.max(p.x)
+                y1 = y1.max(p.y)
+                z1 = z1.max(p.z)
+            }
+        }
+        chunks.push(PickChunk { x0, y0, z0, x1, y1, z1, start: i, end })
+        i = end
+    }
+    PickIndex { tris, tags: m.tags.clone(), chunks }
+}
+
+priv fn chunk_hit(c: PickChunk, o: V3, d: V3, max_dist: f64) -> bool {
+    let tmin: f64 = 0.0
+    let tmax: f64 = max_dist
+    // X slab.
+    if d.x.abs() < 0.000000001 {
+        if o.x < c.x0 || o.x > c.x1 { return false }
+    } else {
+        let inv = 1.0 / d.x
+        let a = (c.x0 - o.x) * inv
+        let b = (c.x1 - o.x) * inv
+        let lo = a.min(b)
+        let hi = a.max(b)
+        tmin = tmin.max(lo)
+        tmax = tmax.min(hi)
+        if tmin > tmax { return false }
+    }
+    if d.y.abs() < 0.000000001 {
+        if o.y < c.y0 || o.y > c.y1 { return false }
+    } else {
+        let inv = 1.0 / d.y
+        let a = (c.y0 - o.y) * inv
+        let b = (c.y1 - o.y) * inv
+        let lo = a.min(b)
+        let hi = a.max(b)
+        tmin = tmin.max(lo)
+        tmax = tmax.min(hi)
+        if tmin > tmax { return false }
+    }
+    if d.z.abs() < 0.000000001 {
+        if o.z < c.z0 || o.z > c.z1 { return false }
+    } else {
+        let inv = 1.0 / d.z
+        let a = (c.z0 - o.z) * inv
+        let b = (c.z1 - o.z) * inv
+        let lo = a.min(b)
+        let hi = a.max(b)
+        tmin = tmin.max(lo)
+        tmax = tmax.min(hi)
+        if tmin > tmax { return false }
+    }
+    true
+}
+
+pub fn PickIndex.raycast(idx: PickIndex, c: Compiled, origin: V3, dir: V3, max_dist: f64) -> Option<PickHit> {
+    let dl = dir.dot(dir)
+    if dl < 0.000000000001 { return .None }
+    let d = dir.times(1.0 / dl.sqrt())
+    let hit: Option<u64> = .None
+    let best: f64 = max_dist
+    for ch in idx.chunks {
+        if !chunk_hit(ch, origin, d, best) { continue }
+        for k in ch.start..ch.end {
+            let t = idx.tris[k]
+            let e1 = t.b.minus(t.a)
+            let e2 = t.c.minus(t.a)
+            let pvec = d.cross(e2)
+            let det = e1.dot(pvec)
+            if det.abs() < 0.000000001 { continue }
+            let inv = 1.0 / det
+            let tvec = origin.minus(t.a)
+            let u = tvec.dot(pvec) * inv
+            if u < -0.0000001 || u > 1.0000001 { continue }
+            let qvec = tvec.cross(e1)
+            let v = d.dot(qvec) * inv
+            if v < -0.0000001 || u + v > 1.0000001 { continue }
+            let dist = e2.dot(qvec) * inv
+            if dist <= 0.0001 || dist >= best { continue }
+            best = dist
+            hit = .Some(k)
+        }
+    }
+    let .Some(k) = hit else { return .None }
+    let t = idx.tris[k]
+    let n = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
+    let point = origin.plus(d.times(best))
+    let dist = best
+    let tag = idx.tags[t.tag].clone()
+    let z = match c.level(tag.level) { .Some(i) => c.levels[i].n.z, .None => 0.0 }
+    let height = if tag.kind == .Terrain || tag.kind == .Terrace || tag.level.is_empty() { point.z } else { point.z - z }
+    .Some(PickHit { tag_index: t.tag, tag, dist, point, normal: n, height_above_floor: height })
+}
+
+/// Casts along the center of a walk camera's view.
+pub fn pick_center(idx: PickIndex, c: Compiled, eye: V3, target: V3) -> Option<PickHit> {
+    let d = target.minus(eye)
+    if d.dot(d) < 0.00000001 { return .None }
+    idx.raycast(c, eye, d.unit(), 1000.0)
+}
+
+/// A 3D marker to draw on a rendered frame.
+pub struct PinMarker {
+    pub point: V3
+    pub label: str,
+}
+
+priv const DIGITS: [str; 10] = [
+    "111101101101111", "001001001001001", "111001111100111", "111001111001111", "101101111001001",
+    "111100111001111", "111100111101111", "111001001010010", "111101111101111", "111101111001111",
+]
+
+priv fn put_px(mut img: image.Image, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    if x < 0 || y < 0 || x >= w || y >= h { return }
+    let i = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    img.pixels[i] = r
+    img.pixels[i + 1] = g
+    img.pixels[i + 2] = b
+    img.pixels[i + 3] = 255
+}
+
+priv fn digit_on(d: u8, col: u64, row: u64) -> bool {
+    if d > 9 { return false }
+    let s = DIGITS[d]
+    s.byte(row * 3 + col) == '1'
+}
+
+/// Draws target rings and numbered labels on a rendered PNG so that the agent sees what "this" and "here" mean.
+pub fn annotate_pins(mut img: image.Image, cam: WalkCamera, pins: [PinMarker]) {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w == 0 || h == 0 { return }
+    let f = cam.forward()
+    let rdir = cam.right()
+    let udir = rdir.cross(f)
+    let focal = h.to_f64() / 2.0 / (cam.fov_deg * std.f64.PI / 360.0).tan()
+    for k in 0..pins.len() {
+        let q = pins[k].point.minus(cam.eye)
+        let z = q.dot(f)
+        if z <= cam.near { continue }
+        let sx = w.to_f64() / 2.0 + q.dot(rdir) * focal / z
+        let sy = h.to_f64() / 2.0 - q.dot(udir) * focal / z
+        if sx < -20.0 || sy < -20.0 || sx > w.to_f64() + 20.0 || sy > h.to_f64() + 20.0 { continue }
+        let x0 = (sx - 16.0).floor().to_i64()
+        let x1 = (sx + 16.0).ceil().to_i64()
+        let y0 = (sy - 16.0).floor().to_i64()
+        let y1 = (sy + 16.0).ceil().to_i64()
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let dx = px.to_f64() + 0.5 - sx
+                let dy = py.to_f64() + 0.5 - sy
+                let d2 = dx * dx + dy * dy
+                let ring = d2 >= 81.0 && d2 <= 144.0
+                let cross = (dx.abs() < 1.4 && dy.abs() < 17.0) || (dy.abs() < 1.4 && dx.abs() < 17.0)
+                if ring || cross {
+                    if d2 >= 100.0 && d2 <= 144.0 { put_px(mut img, px, py, 16, 16, 18) } else { put_px(mut img, px, py, 255, 220, 40) }
+                }
+            }
+        }
+        // Numbered label on a dark plate.
+        let lab = "${k + 1}"
+        let b: [u8] = lab
+        let scale = 2u64
+        let tw = b.len() * 4 * scale
+        let th = 5 * scale
+        let lx = sx.round().to_i64() + 14
+        let ly = sy.round().to_i64() - 22
+        for py in (ly - 3)..(ly + th.to_i64() + 3) {
+            for px in (lx - 3)..(lx + tw.to_i64() + 3) { put_px(mut img, px, py, 16, 16, 18) }
+        }
+        for ci in 0..b.len() {
+            let d = b[ci] - '0'
+            for row in 0..5u64 {
+                for col in 0..3u64 {
+                    if digit_on(d, col, row) {
+                        let bx = lx + ((ci * 4 + col) * scale).to_i64()
+                        let by = ly + (row * scale).to_i64()
+                        for yy in 0..scale {
+                            for xx in 0..scale { put_px(mut img, bx + xx.to_i64(), by + yy.to_i64(), 255, 220, 40) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

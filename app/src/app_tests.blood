@@ -4,10 +4,24 @@ priv fn open() -> State fails { bloodbrick.Invalid } {
     State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Plan, area: Spot { x: 900.0, y: 640.0 } }
 }
 
-priv fn send(mut s: State, move msg: Msg) { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
+priv fn open_on(today: Option<std.time.Date>) -> State fails { bloodbrick.Invalid } {
+    State { ws: parse_house_on(bloodbrick.EXAMPLE, today)?, mode: .Plan, today, area: Spot { x: 900.0, y: 640.0 } }
+}
+
+priv fn price_of(s: State, id: str) -> bloodbrick.PriceEntry fails { bloodbrick.Invalid } {
+    for e in s.ws.house.budget.price_table { if e.id == id { return e.clone() } }
+    fail bloodbrick.Invalid { message: "no price $id" }
+}
+
+priv fn has_finding(s: State, code: str) -> bool {
+    for f in s.ws.report.findings { if f.code == code { return true } }
+    false
+}
+
+priv fn send(mut s: State, move msg: Msg) needs { std.sys.Fs } { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
 
 /// Presses at one place of the house, drags to another and lets go.
-priv fn drag(mut s: State, x0: f64, y0: f64, x1: f64, y1: f64) {
+priv fn drag(mut s: State, x0: f64, y0: f64, x1: f64, y1: f64) needs { std.sys.Fs } {
     let f = s.fit()
     let a = f.point(x0, y0)
     let b = f.point(x1, y1)
@@ -19,92 +33,114 @@ priv fn drag(mut s: State, x0: f64, y0: f64, x1: f64, y1: f64) {
 priv fn close(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
 
 test "screen and house coordinates are each other's inverse" {
-    let s = open()?
-    let f = s.fit()
-    let p = f.point(3.2, 5.7)
-    let q = f.house(p.0, p.1)
-    assert close(q.0, 3.2) && close(q.1, 5.7)
-    assert f.w <= 900.0 && f.h <= 641.0
+    provide { std.sys.MemFs } {
+        let s = open()?
+        let f = s.fit()
+        let p = f.point(3.2, 5.7)
+        let q = f.house(p.0, p.1)
+        assert close(q.0, 3.2) && close(q.1, 5.7)
+        assert f.w <= 900.0 && f.h <= 641.0
+    }
 }
 
 test "clicking selects the piece, the opening or the room" {
-    let s = open()?
-    drag(mut s, 0.7, 2.4, 0.7, 2.4)
-    assert s.pick == .Some(Pick { kind: .Furniture, id: "sofa" })
-    drag(mut s, 7.7, 0.15, 7.7, 0.15)
-    assert s.pick == .Some(Pick { kind: .Opening, id: "w-bed1" })
-    drag(mut s, 5.5, 3.5, 5.5, 3.5)
-    assert s.pick == .Some(Pick { kind: .Room, id: "living" })
-    assert s.rev == 0 && !s.dirty
+    provide { std.sys.MemFs } {
+        let s = open()?
+        drag(mut s, 0.7, 2.4, 0.7, 2.4)
+        assert s.pick == .Some(Pick { kind: .Furniture, id: "sofa" })
+        drag(mut s, 7.7, 0.15, 7.7, 0.15)
+        assert s.pick == .Some(Pick { kind: .Opening, id: "w-bed1" })
+        drag(mut s, 5.5, 3.5, 5.5, 3.5)
+        assert s.pick == .Some(Pick { kind: .Room, id: "living" })
+        assert s.rev == 0 && !s.dirty
+    }
 }
 
 test "dragging moves furniture in steps of 5 cm, and it can be undone" {
-    let s = open()?
-    drag(mut s, 0.7, 2.4, 0.7, 2.61)
-    let m = s.ws.house.levels[0].furniture
-    for q in m { if q.id == "sofa" { assert close(q.x, 0.3) && close(q.y, 1.5) } }
-    assert s.dirty && s.rev == 1
-    send(mut s, .Undo)
-    for q in s.ws.house.levels[0].furniture { if q.id == "sofa" { assert close(q.y, 1.3) } }
+    provide { std.sys.MemFs } {
+        let s = open()?
+        drag(mut s, 0.7, 2.4, 0.7, 2.61)
+        let m = s.ws.house.levels[0].furniture
+        for q in m { if q.id == "sofa" { assert close(q.x, 0.3) && close(q.y, 1.5) } }
+        assert s.dirty && s.rev == 1
+        send(mut s, .Undo)
+        for q in s.ws.house.levels[0].furniture { if q.id == "sofa" { assert close(q.y, 1.3) } }
+    }
 }
 
 test "openings only slide along their wall" {
-    let s = open()?
-    drag(mut s, 7.7, 0.15, 7.9, 1.4)
-    for q in s.ws.house.levels[0].openings { if q.id == "w-bed1" { assert close(q.at[0], 7.9) && close(q.at[1], 0.15) } }
+    provide { std.sys.MemFs } {
+        let s = open()?
+        drag(mut s, 7.7, 0.15, 7.9, 1.4)
+        for q in s.ws.house.levels[0].openings { if q.id == "w-bed1" { assert close(q.at[0], 7.9) && close(q.at[1], 0.15) } }
+    }
 }
 
 test "dragging the edge of the selected room moves its wall" {
-    let s = open()?
-    drag(mut s, 5.5, 3.5, 5.5, 3.5)
-    drag(mut s, 6.0, 3.5, 6.3, 3.5)
-    let n = s.ws.house.levels[0]
-    assert close(n.rooms[0].r.rs[0].x1, 6.3) && close(n.rooms[1].r.rs[0].x0, 6.4)
-    assert s.ws.report.errors() == 0
+    provide { std.sys.MemFs } {
+        let s = open()?
+        drag(mut s, 5.5, 3.5, 5.5, 3.5)
+        drag(mut s, 6.0, 3.5, 6.3, 3.5)
+        let n = s.ws.house.levels[0]
+        assert close(n.rooms[0].r.rs[0].x1, 6.3) && close(n.rooms[1].r.rs[0].x0, 6.4)
+        assert s.ws.report.errors() == 0
+    }
 }
 
 test "an impossible change leaves the house as it was and says why" {
-    let s = open()?
-    drag(mut s, 5.5, 3.5, 5.5, 3.5)
-    drag(mut s, 6.0, 3.5, 10.0, 3.5)
-    assert s.rev == 0 && s.bad && !s.note.is_empty()
+    provide { std.sys.MemFs } {
+        let s = open()?
+        drag(mut s, 5.5, 3.5, 5.5, 3.5)
+        drag(mut s, 6.0, 3.5, 10.0, 3.5)
+        assert s.rev == 0 && s.bad && !s.note.is_empty()
+    }
 }
 
 test "the agent's house enters as one edit" {
-    let s = open()?
-    let other = s.ws.house.clone()
-    other.name = "New"
-    s.answer("Done", .Some(std.json.encode(other)), false)
-    assert s.review && s.reply == "Done" && s.ws.house.name == "New"
-    send(mut s, .Undo)
-    assert !s.review && s.ws.house.name != "New"
+    provide { std.sys.MemFs } {
+        let s = open()?
+        let other = s.ws.house.clone()
+        other.name = "New"
+        s.answer("Done", .Some(std.json.encode(other)), false)
+        assert s.review && s.reply == "Done" && s.ws.house.name == "New"
+        send(mut s, .Undo)
+        assert !s.review && s.ws.house.name != "New"
+    }
 }
 
 test "a house changed meanwhile is not overwritten by the agent" {
-    let s = open()?
-    let old = std.json.encode(s.ws.house)
-    drag(mut s, 0.7, 2.4, 0.7, 2.6)
-    let mine = std.json.encode(s.ws.house)
-    s.answer("Done", .Some(old), false)
-    assert std.json.encode(s.ws.house) == mine && s.bad && !s.review
+    provide { std.sys.MemFs } {
+        let s = open()?
+        let old = std.json.encode(s.ws.house)
+        drag(mut s, 0.7, 2.4, 0.7, 2.6)
+        let mine = std.json.encode(s.ws.house)
+        s.answer("Done", .Some(old), false)
+        assert std.json.encode(s.ws.house) == mine && s.bad && !s.review
+    }
 }
 
 test "what is heard waits in the box until it is sent" {
-    let s = open()?
-    s.heard("make the hall wider")
-    assert s.command.value == "make the hall wider" && s.job is .None
-    send(mut s, .Ask)
-    assert s.job is .Some(.Ask(_))
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.heard("make the hall wider")
+        assert s.command.value == "make the hall wider" && s.job is .None
+        send(mut s, .Ask)
+        assert s.job is .Some(.Ask(_))
+    }
 }
 
 test "money" {
-    assert thousands(411111.4) == "411,111" && thousands(999.0) == "999" && thousands(1000000.0) == "1,000,000" && thousands(-1500.0) == "-1,500"
+    provide { std.sys.MemFs } {
+        assert thousands(411111.4) == "411,111" && thousands(999.0) == "999" && thousands(1000000.0) == "1,000,000" && thousands(-1500.0) == "-1,500"
+    }
 }
 
 test "the recording is a valid WAV" {
-    let b = wav(b"\x01\x02\x03\x04")
-    assert b.len() == 48 && b[4] == 40 && b[20] == 1 && b[22] == 1 && b[34] == 16 && b[40] == 4 && b[44] == 1
-    assert hex(std.crypto.sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    provide { std.sys.MemFs } {
+        let b = wav(b"\x01\x02\x03\x04")
+        assert b.len() == 48 && b[4] == 40 && b[20] == 1 && b[22] == 1 && b[34] == 16 && b[40] == 4 && b[44] == 1
+        assert hex(std.crypto.sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
 }
 
 test "houses get a free file name" {
@@ -131,54 +167,574 @@ test "unsaved changes are kept when leaving a house" {
 }
 
 test "a structure can be designed, tested and undone" {
-    let s = open()?
-    assert s.members().len() == 0
-    send(mut s, .Propose(2))
-    assert s.ws.report.errors() == 0 && s.members().len() > 5 && s.dirty
-    // With twenty times the load something fails, and the house stays as it was.
-    let rev = s.rev
-    send(mut s, .Live(19.0))
-    assert s.rev == rev && s.trial is .Some(_)
-    let failing = false
-    for m in s.members() { if m.used > 1.0 { failing = true } }
-    assert failing
-    send(mut s, .EndTest)
-    assert s.trial is .None && s.live == 1.0
-    for i in 0..s.members().len() { if s.members()[i].kind == "column" && s.piece is .None { send(mut s, .Piece(i)) } }
-    send(mut s, .TakeAway)
-    assert !s.without.is_empty() && s.trial is .Some(_)
-    send(mut s, .Undo)
-    assert s.members().len() == 0 && s.trial is .None
+    provide { std.sys.MemFs } {
+        let s = open()?
+        assert s.members().len() == 0
+        send(mut s, .Propose(2))
+        assert s.ws.report.errors() == 0 && s.members().len() > 5 && s.dirty
+        // With twenty times the load something fails, and the house stays as it was.
+        let rev = s.rev
+        send(mut s, .Live(19.0))
+        assert s.rev == rev && s.trial is .Some(_)
+        let failing = false
+        for m in s.members() { if m.used > 1.0 { failing = true } }
+        assert failing
+        send(mut s, .EndTest)
+        assert s.trial is .None && s.live == 1.0
+        for i in 0..s.members().len() { if s.members()[i].kind == "column" && s.piece is .None { send(mut s, .Piece(i)) } }
+        send(mut s, .TakeAway)
+        assert !s.without.is_empty() && s.trial is .Some(_)
+        send(mut s, .Undo)
+        assert s.members().len() == 0 && s.trial is .None
+    }
 }
 
 test "the ground can be described, seen and read from a survey" {
-    let s = open()?
-    for x in [Chart.Natural, Chart.Finished, Chart.Dig, Chart.Footings, Chart.Section] {
-        send(mut s, .Show(.Ground))
-        send(mut s, .Chart(x))
-        let i = ground_picture(s, 300, 200)
-        assert i.w == 300 && i.h == 200
+    provide { std.sys.MemFs } {
+        let s = open()?
+        for x in [Chart.Natural, Chart.Finished, Chart.Dig, Chart.Footings, Chart.Section] {
+            send(mut s, .Show(.Ground))
+            send(mut s, .Chart(x))
+            let i = ground_picture(s, 300, 200)
+            assert i.w == 300 && i.h == 200
+        }
+        send(mut s, .Soil("firm_clay"))
+        assert s.ws.report.earth is .Some(_) && s.dirty && !s.bad
+        // The plot is 22 × 18.5 m: a survey over it, one meter higher to the east.
+        let text = ""
+        for i in 0..12u64 { for j in 0..10u64 { text.push("${i * 2} ${j * 2} ${i.to_f64() * 0.1 + 0.05}\n") } }
+        s.lay("a.txt", text)
+        assert !s.bad && s.ws.house.plot.survey is .Some(_) && s.ws.house.plot.outline.len() == 4
+        assert (bloodbrick.natural_ground(s.ws.house.plot.terrain, 10.0, 8.0) - 0.55).abs() < 0.01
+        send(mut s, .Undo)
+        assert s.ws.house.plot.survey is .None
     }
-    send(mut s, .Soil("firm_clay"))
-    assert s.ws.report.earth is .Some(_) && s.dirty && !s.bad
-    // The plot is 22 × 18.5 m: a survey over it, one meter higher to the east.
-    let text = ""
-    for i in 0..12u64 { for j in 0..10u64 { text.push("${i * 2} ${j * 2} ${i.to_f64() * 0.1 + 0.05}\n") } }
-    s.lay("a.txt", text)
-    assert !s.bad && s.ws.house.plot.survey is .Some(_) && s.ws.house.plot.outline.len() == 4
-    assert (bloodbrick.natural_ground(s.ws.house.plot.terrain, 10.0, 8.0) - 0.55).abs() < 0.01
-    send(mut s, .Undo)
-    assert s.ws.house.plot.survey is .None
 }
 
 test "a plot without a house can be opened" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        let h = s.ws.house.clone()
+        h.levels = []
+        s.enter(bloodbrick.Workspace.open(h)?, "")
+        assert s.mode == .Ground
+        send(mut s, .Show(.Plan))
+        assert s.mode == .Ground && !s.note.is_empty()
+        send(mut s, .Show(.Plot))
+        assert s.mode == .Plot
+    }
+}
+
+test "prices: add, edit fields, invalid drafts and undo/redo" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .Show(.Prices))
+        assert s.mode == .Prices
+        send(mut s, .AddPrice)
+        assert s.ws.house.budget.price_table.len() == 1
+        let id = s.ws.house.budget.price_table[0].id.clone()
+        let e = price_of(s, id)?
+        assert e.material == "porcelain_tile" && e.unit == "m²" && e.covers == "material" && e.source == "ours" && e.active
+        assert e.price == 0.0 && (e.vat_rate - 0.21).abs() < 0.000001
+
+        // Undo removes the new row; redo brings it back.
+        send(mut s, .Undo)
+        assert s.ws.house.budget.price_table.len() == 0
+        send(mut s, .Redo)
+        assert s.ws.house.budget.price_table.len() == 1 && s.ws.house.budget.price_table[0].id == id
+
+        send(mut s, .EditPriceField { id: id.clone(), field: "material", value: "facade".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "price", value: "120.5".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "covers", value: "installed".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "vat", value: "10".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "includes_vat", value: "true".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "supplier", value: "Acme".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "date", value: "2026-01-15".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "source", value: "reference".clone() })
+        let e = price_of(s, id)?
+        assert e.material == "facade" && (e.price - 120.5).abs() < 0.000001 && e.covers == "installed"
+        assert (e.vat_rate - 0.10).abs() < 0.000001 && e.includes_vat && e.supplier == "Acme"
+        assert e.date == "2026-01-15" && e.source == "reference"
+        assert !has_finding(s, "stale_price")
+
+        // An incomplete number stays as a draft without clobbering the committed price.
+        send(mut s, .EditPriceField { id: id.clone(), field: "price", value: "12.".clone() })
+        assert ((price_of(s, id)?).price - 120.5).abs() < 0.000001
+        assert s.draft_of(id, "price") is .Some("12.")
+        send(mut s, .EditPriceField { id: id.clone(), field: "price", value: "12.50".clone() })
+        assert ((price_of(s, id)?).price - 12.5).abs() < 0.000001 && s.draft_of(id, "price") is .None
+
+        // An incomplete date is kept as a draft too.
+        send(mut s, .EditPriceField { id: id.clone(), field: "date", value: "2026-1".clone() })
+        assert (price_of(s, id)?).date == "2026-01-15" && s.draft_of(id, "date") is .Some("2026-1")
+        send(mut s, .EditPriceField { id: id.clone(), field: "date", value: "2026-02-01".clone() })
+        assert (price_of(s, id)?).date == "2026-02-01" && s.draft_of(id, "date") is .None
+
+        send(mut s, .Undo)
+        assert (price_of(s, id)?).date == "2026-01-15"
+        send(mut s, .Redo)
+        assert (price_of(s, id)?).date == "2026-02-01"
+
+        send(mut s, .EditPriceField { id: id.clone(), field: "active", value: "false".clone() })
+        assert !(price_of(s, id)?).active
+        send(mut s, .RemovePrice(id.clone()))
+        assert s.ws.house.budget.price_table.len() == 0
+        send(mut s, .Undo)
+        assert s.ws.house.budget.price_table.len() == 1 && (price_of(s, id)?).active == false
+    }
+}
+
+test "prices: export writes CSV, refreshes csv list and parses back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let s = open()?
+        s.folder = "/h"
+        s.path = "/h/Example-house.json"
+        send(mut s, .AddPrice)
+        let id = s.ws.house.budget.price_table[0].id.clone()
+        send(mut s, .EditPriceField { id: id.clone(), field: "material", value: "porcelain_tile".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "price", value: "18.75".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "supplier", value: "Tile Shop".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "date", value: "2026-02-01".clone() })
+        send(mut s, .ExportCsv)
+        assert s.csv_files.len() == 1 && s.csv_files[0] == "Example-house-prices.csv"
+        assert csvs_in("/h").len() == 1 && csvs_in("/h")[0] == "Example-house-prices.csv"
+        assert s.note.contains("Example-house-prices.csv") && !s.bad
+        let text = std.sys.Fs.read_text("/h/Example-house-prices.csv")?
+        let parsed = bloodbrick.parse_prices_csv(text)
+        assert parsed.errors.len() == 0 && parsed.entries.len() == 1
+        let e = parsed.entries[0]
+        assert e.material == "porcelain_tile" && (e.price - 18.75).abs() < 0.000001
+        assert e.supplier == "Tile Shop" && e.date == "2026-02-01"
+    }
+}
+
+test "prices: CSV preview is non-mutating, cancel keeps the house, confirm imports and undoes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let s = open()?
+        s.folder = "/h"
+        let csv = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nfacade,Facade quote,m²,100,installed,0.10,false,Acme,2026-01-01,ours,,\n"
+        std.sys.write_text("/h/quotes.csv", csv)?
+        assert csvs_in("/h").len() == 1
+        let old_all_in = s.ws.report.estimate.all_in
+        let old_count = s.ws.house.budget.price_table.len()
+
+        send(mut s, .PreviewCsvFile("quotes.csv".clone()))
+        assert s.csv_preview is .Some(_)
+        assert s.ws.house.budget.price_table.len() == old_count
+        if s.csv_preview is .Some(m) {
+            assert m.file == "quotes.csv" && !m.replace
+            assert m.preview.errors.len() == 0 && m.preview.entries.len() == 1
+            assert m.preview.added == 1 && m.preview.updated == 0 && m.preview.removed == 0
+            assert m.preview.new_all_in < old_all_in && m.preview.delta_all_in < 0.0
+            assert (m.preview.new_all_in - m.preview.old_all_in).abs() > 0.0
+        }
+        send(mut s, .CancelCsvImport)
+        assert s.csv_preview is .None && s.ws.house.budget.price_table.len() == old_count
+
+        send(mut s, .PreviewCsvFile("quotes.csv".clone()))
+        send(mut s, .ToggleCsvReplace(true))
+        if s.csv_preview is .Some(m) { assert m.replace && m.preview.entries.len() == 1 }
+        let rev_before = s.rev
+        send(mut s, .ConfirmCsvImport)
+        assert s.csv_preview is .None
+        assert s.ws.house.budget.price_table.len() == 1 && s.ws.house.budget.price_table[0].material == "facade"
+        assert s.rev > rev_before && s.dirty && s.note.contains("Imported")
+        send(mut s, .Undo)
+        assert s.ws.house.budget.price_table.len() == old_count
+        send(mut s, .Redo)
+        assert s.ws.house.budget.price_table.len() == 1 && s.ws.house.budget.price_table[0].material == "facade"
+    }
+}
+
+test "prices: CSV preview errors disable confirm and leave the house alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let s = open()?
+        s.folder = "/h"
+        let csv = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nfacade,Bad price,m²,abc,installed,0.21,false,Acme,,ours,,\n"
+        std.sys.write_text("/h/bad.csv", csv)?
+        send(mut s, .PreviewCsvFile("bad.csv".clone()))
+        if s.csv_preview is .Some(m) { assert m.preview.errors.len() == 1 && m.preview.entries.len() == 0 }
+        assert s.csv_preview is .Some(_)
+        send(mut s, .ConfirmCsvImport)
+        assert s.csv_preview is .Some(_) && s.ws.house.budget.price_table.len() == 0 && s.bad
+    }
+}
+
+test "prices: material pickers update takeoffs and cost live" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .AddPrice)
+        let id = s.ws.house.budget.price_table[0].id.clone()
+        send(mut s, .EditPriceField { id: id.clone(), field: "price", value: "20".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "covers", value: "installed".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "source", value: "ours".clone() })
+        let before = s.ws.report.estimate.all_in
+        drag(mut s, 5.5, 3.5, 5.5, 3.5)
+        assert s.pick == .Some(Pick { kind: .Room, id: "living" })
+        send(mut s, .SetRoomMaterial { id: "living".clone(), field: "floor".clone(), value: "porcelain_tile".clone() })
+        assert !s.bad && s.ws.house.levels[0].rooms[0].floor == "porcelain_tile"
+        let tile = false
+        let qty = 0.0
+        for t in s.ws.measures.takeoffs { if t.material == "porcelain_tile" { tile = true; qty = t.net_qty } }
+        assert tile && qty > 30.0
+        let costed = false
+        for r in s.ws.report.estimate.rows { if r.material == "porcelain_tile" { costed = true } }
+        assert costed
+        assert s.ws.report.estimate.all_in != before
+
+        send(mut s, .SetRoomMaterial { id: "living".clone(), field: "walls".clone(), value: "matte_paint".clone() })
+        assert s.ws.house.levels[0].rooms[0].walls == "matte_paint"
+        let paint = false
+        for t in s.ws.measures.takeoffs { if t.material == "matte_paint" { paint = true } }
+        assert paint
+
+        send(mut s, .SetRoomMaterial { id: "living".clone(), field: "ceiling".clone(), value: "gypsum_ceiling".clone() })
+        assert s.ws.house.levels[0].rooms[0].ceiling == "gypsum_ceiling"
+        send(mut s, .SetRoomMaterial { id: "living".clone(), field: "floor".clone(), value: "".clone() })
+        assert s.ws.house.levels[0].rooms[0].floor == ""
+
+        send(mut s, .SetOpeningMaterial { id: "w-bed1".clone(), value: "window_alu".clone() })
+        let alu = false
+        for o in s.ws.house.levels[0].openings { if o.id == "w-bed1" { alu = o.material == "window_alu" } }
+        assert alu
+        let win = false
+        for t in s.ws.measures.takeoffs { if t.material == "window_alu" { win = true } }
+        assert win
+
+        send(mut s, .Undo)
+        for o in s.ws.house.levels[0].openings { if o.id == "w-bed1" { assert o.material == "" } }
+    }
+}
+
+test "prices: stale quotes warn when s.today is over 90 days later" {
+    provide { std.sys.MemFs } {
+        let today = std.time.parse_date("2026-12-27")?
+        let old = std.time.format_date(std.time.add_days(today, -91))
+        let s = open()?
+        send(mut s, .AddPrice)
+        let id = s.ws.house.budget.price_table[0].id.clone()
+        send(mut s, .EditPriceField { id: id.clone(), field: "price", value: "100".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "covers", value: "installed".clone() })
+        send(mut s, .EditPriceField { id: id.clone(), field: "date", value: old.clone() })
+        assert !has_finding(s, "stale_price")
+
+        s.today = .Some(today)
+        send(mut s, .Show(.Prices))
+        assert has_finding(s, "stale_price")
+        let stale = true
+        for f in s.ws.report.findings { if f.code == "stale_price" { assert f.severity == "warning" } }
+        assert stale
+
+        // The workspace's date moves too, so later edits keep the warning until the date is fresh.
+        assert s.ws.today is .Some(_)
+        let fresh = std.time.format_date(std.time.add_days(today, -30))
+        send(mut s, .EditPriceField { id: id.clone(), field: "date", value: fresh.clone() })
+        assert !has_finding(s, "stale_price")
+    }
+}
+
+priv fn walk_of(s: State) -> bloodbrick.Walker {
+    match s.walker {
+        .Some(w) => w.clone(),
+        .None => bloodbrick.Walker { x: 0.0, y: 0.0, z: 0.0 },
+    }
+}
+
+priv fn place_walker(mut s: State, x: f64, y: f64, z: f64, yaw: f64, pitch: f64) {
+    let cur = walk_of(s)
+    s.walker = .Some(bloodbrick.Walker {
+        x, y, z, vz: 0.0, yaw, pitch,
+        eye_height: cur.eye_height,
+        grounded: true,
+        doors: cur.doors.clone(),
+    })
+    s.walk_hovered = .None
+}
+
+test "walk mode spawns at the entrance or inside the selected room" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Exterior
+        s.pick = .None
+        send(mut s, .Show(.Walk))
+        assert s.mode == .Walk && s.walker is .Some(_)
+        let w = walk_of(s)
+        assert (w.eye_height - bloodbrick.DEFAULT_EYE_HEIGHT).abs() < 0.0001 && (w.eye_height - 1.6).abs() < 0.0001
+        // Selecting a room in Plan and switching to Walk spawns inside that room.
+        let s2 = open()?
+        drag(mut s2, 5.5, 3.5, 5.5, 3.5)
+        assert s2.pick == .Some(Pick { kind: .Room, id: "living" })
+        send(mut s2, .Show(.Walk))
+        let q = walk_of(s2)
+        assert q.x >= 0.3 && q.x <= 6.0 && q.y >= 0.3 && q.y <= 8.2
+        assert (q.z - 0.1).abs() < 0.05
+    }
+}
+
+test "walk keys move without crossing walls, eye height clamps and Escape releases the mouse" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        place_walker(mut s, 4.8, 2.0, 0.1, 0.0, 0.0)
+        let x0 = walk_of(s).x
+        send(mut s, .WalkKey { key: .Forward, down: true })
+        assert s.walk_keys.forward
+        for i in 0..180 { s.walk_tick(1.0 / 60.0, 0u64) }
+        let w = walk_of(s)
+        assert w.x > x0 && w.x <= 6.0 - bloodbrick.RADIUS + 0.001
+        send(mut s, .WalkKey { key: .Forward, down: false })
+        assert !s.walk_keys.forward
+        let x1 = walk_of(s).x
+        s.walk_tick(1.0 / 60.0, 0u64)
+        assert (walk_of(s).x - x1).abs() < 0.0001
+        // Eye height adjusts and clamps.
+        send(mut s, .EyeHeight(9.0))
+        assert (walk_of(s).eye_height - 2.2).abs() < 0.0001
+        send(mut s, .EyeHeight(-1.0))
+        assert (walk_of(s).eye_height - 0.8).abs() < 0.0001
+        send(mut s, .EyeHeight(1.6))
+        assert (walk_of(s).eye_height - 1.6).abs() < 0.0001
+        send(mut s, .EyeUp)
+        assert (walk_of(s).eye_height - 1.7).abs() < 0.0001
+        send(mut s, .EyeDown)
+        assert (walk_of(s).eye_height - 1.6).abs() < 0.0001
+        // Drag-to-look captures the mouse on viewport click and Escape releases it.
+        send(mut s, .WalkDown { x: 100.0, y: 100.0 })
+        assert s.walk_keys.mouse_captured && s.walk_keys.dragging_look
+        let yaw0 = walk_of(s).yaw
+        send(mut s, .WalkMove { x: 130.0, y: 100.0 })
+        assert (walk_of(s).yaw - yaw0).abs() > 0.001
+        send(mut s, .WalkRelease)
+        assert !s.walk_keys.dragging_look && s.walk_keys.mouse_captured
+        send(mut s, .Clear)
+        assert !s.walk_keys.mouse_captured && !s.walk_keys.dragging_look
+        send(mut s, .WalkMods { shift: true })
+        assert s.walk_keys.shift
+        send(mut s, .WalkMods { shift: false })
+        assert !s.walk_keys.shift
+    }
+}
+
+test "walk hovering picks surfaces and hold-to-talk locks the original target" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let p = Picture {}
+        // Wall face.
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) {
+            assert h.tag.kind == .Wall && h.tag.room == "living" && h.tag.side == "N" && h.tag.level == "house"
+        } else { assert false }
+        // Opening (kitchen window).
+        place_walker(mut s, 2.2, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) {
+            assert h.tag.kind == .Opening && h.tag.id == "w-kitchen" && h.tag.room == "living"
+        } else { assert false }
+        // Furniture (sofa).
+        place_walker(mut s, 3.0, 2.0, -1.1, std.f64.PI, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) {
+            assert h.tag.kind == .Furniture && h.tag.id == "sofa" && h.tag.room == "living"
+        } else { assert false }
+        // Hold-to-talk locks the wall target at press; turning/moving before release keeps it.
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        let want_id = if s.walk_hovered is .Some(h) { h.tag.id.clone() } else { "".clone() }
+        let want_x = if s.walk_hovered is .Some(h) { h.point.x } else { 0.0 }
+        send(mut s, .HoldTalk(true))
+        assert s.walk_keys.talk && s.walk_talk_locked is .Some(_)
+        place_walker(mut s, 2.2, 4.0, 0.1, std.f64.PI, -0.4)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .HoldTalk(false))
+        assert s.walk_talk_locked is .Some(_)
+        if s.walk_talk_locked is .Some(q) {
+            assert q.hit.tag.id == want_id && (q.hit.point.x - want_x).abs() < 0.0001
+        } else { assert false }
+    }
+}
+
+test "multiple pinned references and the walk prompt describe each target" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let p = Picture {}
+        // Pin #1: north wall face of the living room.
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .Pin)
+        // Pin #2: sofa.
+        place_walker(mut s, 3.0, 2.0, -1.1, std.f64.PI, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .Pin)
+        assert s.walk_pins.len() == 2
+        let prompt = format_walk_prompt("move this over here", s.walk_pins, true)
+        assert prompt.contains("#1") && prompt.contains("#2")
+        assert prompt.contains("id: living:N") && prompt.contains("kind: wall") && prompt.contains("wall_side: N")
+        assert prompt.contains("level: house") && prompt.contains("room: living")
+        assert prompt.contains("kind: furniture") && prompt.contains("id: sofa")
+        assert prompt.contains("point: [") && prompt.contains("height_above_floor:")
+        assert prompt.contains("wall_face") && prompt.contains("walk_shot")
+        let no_image = format_walk_prompt("move this over here", s.walk_pins, false)
+        assert !no_image.contains("walk_shot")
+    }
+}
+
+test "agent edits can be reviewed and undone in walk mode" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let rev0 = s.rev
+        let other = s.ws.house.clone()
+        other.name = "Walk name"
+        s.answer("Done walking", .Some(std.json.encode(other)), false)
+        assert s.mode == .Walk && s.review && s.rev == rev0 + 1 && s.ws.house.name == "Walk name"
+        assert s.walker is .Some(_)
+        send(mut s, .Undo)
+        assert s.mode == .Walk && !s.review && s.ws.house.name != "Walk name"
+        s.asked = s.rev
+        let other2 = s.ws.house.clone()
+        other2.name = "Walk keep"
+        s.answer("Changed", .Some(std.json.encode(other2)), false)
+        assert s.mode == .Walk && s.review && s.ws.house.name == "Walk keep"
+        send(mut s, .Keep)
+        assert s.mode == .Walk && !s.review && s.reply == ""
+    }
+}
+
+test "the agent can read the annotated walk screenshot through the MCP view" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/agent")?
+        std.sys.Fs.write("/agent/walk.png", b"\x89PNG\r\n\x1a\nfake")?
+        let t = open()?
+        let state: Option<bloodbrick.Workspace> = .Some(t.ws)
+        let r = bloodbrick.handle(mut state, "/agent", "view", "{\"view\":\"walk_shot\"}")?
+        assert r.content.len() == 1
+        if r.content[0] is .Image { data_base64, mime_type } {
+            assert mime_type == "image/png" && !data_base64.is_empty()
+        } else { assert false }
+        let _ = try std.sys.Fs.remove("/agent/walk.png")
+        let missing = try bloodbrick.handle(mut state, "/agent", "view", "{\"view\":\"walk_shot\"}")
+        assert missing.is_err()
+    }
+}
+
+
+priv fn with_mep() -> State fails { bloodbrick.Invalid } {
     let s = open()?
-    let h = s.ws.house.clone()
-    h.levels = []
-    s.enter(bloodbrick.Workspace.open(h)?, "")
-    assert s.mode == .Ground
-    send(mut s, .Show(.Plan))
-    assert s.mode == .Ground && !s.note.is_empty()
-    send(mut s, .Show(.Plot))
-    assert s.mode == .Plot
+    let changes = std.json.decode<Vec<bloodbrick.Change>>(r#"[
+      {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","circuit_type":"C1","breaker_a":10.0,"section_mm2":1.5,"conduit_mm":16.0}},
+      {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water"}},
+      {"op":"set","type":"system_group","id":"dr","data":{"kind":"drainage"}},
+      {"op":"set","type":"system_node","id":"stack_bad","data":{"system":"dr","kind":"stack","level":"house","at":[7.7,6.4],"dn_mm":50}},
+      {"op":"set","type":"system_node","id":"wc_bad","data":{"system":"dr","kind":"fixture_in","level":"house","at":[7.4,6.9],"fixture":"wc","dn_mm":100}}
+    ]"#) catch { e => fail bloodbrick.Invalid { message: "test changes are invalid" } }
+    s.apply(changes, "Add MEP")
+    s
+}
+
+priv fn finding_index(s: State, prefix: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.ws.report.findings.len() {
+        if found is .None && s.ws.report.findings[i].code.starts_with(prefix) { found = .Some(i) }
+    }
+    found
+}
+
+test "discipline state switches cleanly" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        assert s.discipline == .House
+        send(mut s, .Discipline(.Plumbing))
+        assert s.discipline == .Plumbing
+        send(mut s, .Discipline(.Electricity))
+        assert s.discipline == .Electricity
+        send(mut s, .Discipline(.Coordination))
+        assert s.discipline == .Coordination
+        send(mut s, .Discipline(.House))
+        assert s.discipline == .House
+    }
+}
+
+test "clicking an MEP finding switches to its discipline" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        let ei = finding_index(s, "elec_")
+        let pi = finding_index(s, "plumb_")
+        let di = finding_index(s, "drain_")
+        assert ei is .Some(_) && pi is .Some(_) && di is .Some(_)
+        if ei is .Some(i) {
+            send(mut s, .Finding(i))
+            assert s.discipline == .Electricity && s.mode == .Plan
+        }
+        if pi is .Some(i) {
+            send(mut s, .Discipline(.House))
+            send(mut s, .Finding(i))
+            assert s.discipline == .Plumbing && s.mode == .Plan
+        }
+        if di is .Some(i) {
+            send(mut s, .Discipline(.House))
+            send(mut s, .Finding(i))
+            assert s.discipline == .Plumbing && s.mode == .Plan
+        }
+    }
+}
+
+test "picture redraws when the discipline changes" {
+    provide { ui.WindowHost } {
+        let s = open()?
+        s.area = Spot { x: 300.0, y: 220.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 2.0)
+        assert !p.update(mut s, mut sh, 2.0)
+        s.discipline = .Plumbing
+        assert p.update(mut s, mut sh, 2.0)
+        assert !p.update(mut s, mut sh, 2.0)
+        s.discipline = .Electricity
+        assert p.update(mut s, mut sh, 2.0)
+    }
+}
+
+test "disciplines, prices, wall finishes and walk mode work in the same house" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        assert s.ws.house.systems is .Some(_) && s.ws.report.mep is .Some(_)
+        // The discipline bar only belongs to the plan and the 3D views, and the choice survives the other modes.
+        send(mut s, .Discipline(.Plumbing))
+        let modes: [Mode; 8] = [.Exterior, .Cutaway, .Plan, .Plot, .Frame, .Ground, .Prices, .Walk]
+        for m in modes {
+            send(mut s, .Show(m))
+            assert s.mode == m && s.discipline == .Plumbing
+            assert s.show_discipline() == (m == .Exterior || m == .Cutaway || m == .Plan)
+        }
+        // Walking shows the finished house, whatever the discipline.
+        let p = Picture {}
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        assert pick_walk(mut p, mut s) is .Some(_)
+        if s.walk_hovered is .Some(h) { assert h.tag.kind == .Wall && h.tag.side == "N" } else { assert false }
+        send(mut s, .Pin)
+        assert s.walk_pins.len() == 1
+        // Leaving for the prices lets go of the walk; edits there keep the installations and their findings.
+        send(mut s, .Show(.Prices))
+        assert s.walk_pins.len() == 0
+        send(mut s, .AddPrice)
+        send(mut s, .SetRoomMaterial { id: "living", field: "wall_N", value: "ceramic_wall_tile" })
+        assert !s.bad && s.ws.house.budget.price_table.len() == 1
+        assert finding_index(s, "elec_") is .Some(_) && finding_index(s, "drain_") is .Some(_)
+        // A finding opened from the prices goes to its discipline.
+        if finding_index(s, "elec_") is .Some(i) { send(mut s, .Finding(i)) }
+        assert s.mode == .Plan && s.discipline == .Electricity
+        send(mut s, .Undo)
+        send(mut s, .Undo)
+        assert s.ws.house.budget.price_table.len() == 0 && s.ws.house.systems is .Some(_)
+    }
 }

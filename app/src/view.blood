@@ -4,6 +4,7 @@ namespace bloodbrick_app
 pub const SIDE: f32 = 340.0
 pub const TOP: f32 = 56.0
 pub const BOTTOM: f32 = 108.0
+pub const SUBBAR: f32 = 40.0
 
 priv fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 priv const T: ui.tokens.Theme = .Light
@@ -38,21 +39,36 @@ priv fn button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.ButtonKind
     ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind, disabled: off }, T, move msg)
 }
 
+pub fn State.show_discipline(s: State) -> bool { s.mode == .Plan || s.mode == .Cutaway || s.mode == .Exterior }
+
 pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
     let k = look(mut v)
     let line = c(0xdfe1e5)
     let page = v.style(ui.Style { bg: .Some(c(0xf4f5f7)) })
     let bar = v.style(ui.Style { bg: .Some(c(0xffffff)), pad: ui.Insets.xy(16.0, 10.0), border_w: 1.0, border: .Some(line) })
+    let sub = v.style(ui.Style { bg: .Some(c(0xffffff)), pad: ui.Insets.xy(16.0, 5.0), border_w: 1.0, border: .Some(line) })
     keys(mut v, s)
-    v.col("root", ui.Box { h: .Fill, style: page }) { mut v =>
-        v.row("top", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, style: bar }) { mut v => top(mut v, s, k) }
-        v.row("body", ui.Box { h: .Fill }) { mut v =>
-            v.col("left", ui.Box { h: .Fill }) { mut v =>
-                stage(mut v, s, p)
-                v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: bar }) { mut v => ask(mut v, s, k) }
+    v.stack("page_stack", ui.Box.fill()) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: page }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, style: bar }) { mut v => top(mut v, s, k) }
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                v.col("left", ui.Box { h: .Fill }) { mut v =>
+                    if s.show_discipline() { v.row("discbar", ui.Box { h: .Fixed { pt: SUBBAR }, gap: 12.0, align: .Center, style: sub }) { mut v => discipline_bar(mut v, s, k) } }
+                    if s.mode == .Prices { prices_page(mut v, s, k) } else { stage(mut v, s, p) }
+                    v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: bar }) { mut v => ask(mut v, s, k) }
+                }
+                v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v =>
+                    if s.choosing { houses(mut v, s, k) }
+                    else if s.mode == .Walk { walk_panel(mut v, s, k) }
+                    else if s.mode == .Frame { structure(mut v, s, k) }
+                    else if s.mode == .Ground { ground(mut v, s, k) }
+                    else if s.mode == .Prices { prices_side(mut v, s, k) }
+                    else if s.show_discipline() && s.discipline != .House { mep_panel(mut v, s, k) }
+                    else { panel(mut v, s, k) }
+                }
             }
-            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 14.0, style: bar }) { mut v => if s.choosing { houses(mut v, s, k) } else if s.mode == .Frame { structure(mut v, s, k) } else if s.mode == .Ground { ground(mut v, s, k) } else { panel(mut v, s, k) } }
         }
+        if s.csv_preview is .Some(_) { csv_dialog(mut v, s, k) }
     }
 }
 
@@ -81,17 +97,165 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
     button(mut v, "undo", "Undo", .Ghost, !s.ws.can_undo(), .Undo)
     button(mut v, "redo", "Redo", .Ghost, !s.ws.can_redo(), .Redo)
     v.space()
-    if s.mode == .Plan || s.mode == .Cutaway || (s.mode == .Frame && s.flat) {
-        let names: Vec<str> = []
-        for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
-        if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, 92.0 * names.len().to_f32(), T) { i => .Level(i) } }
+    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4, .Ground => 5, .Prices => 6, .Walk => 7 }
+    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure", "Ground", "Prices", "Walk"], at, 620.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, 4 => .Frame, 5 => .Ground, 6 => .Prices, _ => .Walk }) }
+}
+
+/// Chooses the level, no wider than `most`. Nothing to choose with one level.
+priv fn level_picker(mut v: ui.View<Msg>, s: State, most: f32) {
+    let names: Vec<str> = []
+    for n in s.ws.house.levels { names.push(if n.name.is_empty() { n.id.clone() } else { n.name.clone() }) }
+    if names.len() > 1 { ui.kit.segments(mut v, "levels", names, s.level, (92.0 * names.len().to_f32()).min(most), T) { i => .Level(i) } }
+}
+
+priv fn discipline_bar(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.text("dlabel", "Discipline", k.small)
+    let at: u64 = match s.discipline { .House => 0, .Plumbing => 1, .Electricity => 2, .Coordination => 3 }
+    ui.kit.segments(mut v, "discipline", ["House", "Plumbing", "Electricity", "Coordination"], at, 472.0, T) { i =>
+        .Discipline(match i { 0 => .House, 1 => .Plumbing, 2 => .Electricity, _ => .Coordination })
     }
-    let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4, .Ground => 5 }
-    ui.kit.segments(mut v, "modes", ["Exterior", "Cutaway", "Plan", "Plot", "Structure", "Ground"], at, 500.0, T) { i => .Show(match i { 0 => .Exterior, 1 => .Cutaway, 2 => .Plan, 3 => .Plot, 4 => .Frame, _ => .Ground }) }
+    // The level goes here and not in the top bar, which the modes fill.
+    if s.mode != .Exterior && s.ws.house.levels.len() > 1 {
+        v.space()
+        level_picker(mut v, s, 330.0)
+    } else if s.discipline != .House {
+        v.text_box("dnote", if s.ws.house.systems is .None { "No systems in this house yet" } else { "MEP overlay · click a finding to switch discipline" }, .Fill, .Hug, k.small)
+    }
+}
+
+priv fn group_name(g: bloodbrick.SystemGroup) -> str {
+    match g.kind {
+        "cold_water" => "Cold water".clone(),
+        "hot_water" => "Hot water".clone(),
+        "drainage" => "Drainage".clone(),
+        "vent" => "Ventilation".clone(),
+        "electricity" => if g.circuit_type.is_empty() { "Electricity".clone() } else { g.circuit_type.clone() },
+        "heating" => "Heating".clone(),
+        _ => g.kind.replace("_", " "),
+    }
+}
+
+priv fn material_label(house: bloodbrick.House, id: str) -> str {
+    if id.is_empty() { return "".clone() }
+    if bloodbrick.find_material(house, id) is .Some(m) {
+        if !m.name.is_empty() && m.name != id { return "$id (${m.name})" }
+        return id.clone()
+    }
+    if bloodbrick.find_assembly(house, id) is .Some(a) {
+        if !a.name.is_empty() && a.name != id { return "$id (${a.name})" }
+        return id.clone()
+    }
+    id.clone()
+}
+
+priv fn system_dn(sys: bloodbrick.Systems, id: str) -> Option<f64> {
+    let found = false
+    let best: f64 = 0.0
+    for r in sys.runs {
+        if r.system != id { continue }
+        if r.dn_mm is .Some(x) {
+            if !found || x > best { found = true; best = x }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn legend_row(mut v: ui.View<Msg>, key: str, text: str, col: bloodbrick.V3, k: Look) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let sw = v.style(ui.Style { radius: 3.0, bg: .Some(ui.Color.from_rgb(bloodbrick.color_u32(col), 1.0)) })
+        v.rect("sw", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: sw })
+        v.text_box("t", text, .Fill, .Hug, k.ink)
+    }
+}
+
+priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    let title = match s.discipline { .House => "House", .Plumbing => "Plumbing", .Electricity => "Electricity", .Coordination => "Coordination" }
+    v.text("title", title, k.title)
+    let .Some(sys) = s.ws.house.systems else {
+        v.text_box("none", "This house has no MEP systems yet. Ask the agent to add cold and hot water, drainage and electrical circuits (`systems`) to see discipline views and checks.", .Fill, .Hug, k.soft)
+        return
+    }
+    v.scroll("page", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.text("legend", "Color legend", k.strong)
+        if s.discipline == .Electricity {
+            let shown: u64 = 0
+            for i in 0..sys.groups.len() {
+                let g = sys.groups[i]
+                if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+                shown += 1
+                legend_row(mut v, "l$i", "${g.circuit_type} · ${g.id}", bloodbrick.system_color(g), k)
+            }
+            legend_row(mut v, "lpanel", "Panel / board", bloodbrick.circuit_color(""), k)
+            if shown == 0 { v.label_styled("No electrical circuits defined.", k.small) }
+        } else {
+            let shown: u64 = 0
+            for i in 0..sys.groups.len() {
+                let g = sys.groups[i]
+                if !bloodbrick.group_visible(s.discipline, g) { continue }
+                let name = if g.kind == "electricity" && g.circuit_type.is_empty() { "Main electrical board".clone() } else if g.kind == "electricity" { "${g.circuit_type} · ${g.id}" } else { "${group_name(g)} · ${g.id}" }
+                shown += 1
+                legend_row(mut v, "l$i", name, bloodbrick.system_color(g), k)
+            }
+            if shown == 0 { v.label_styled("No groups for this discipline.", k.small) }
+        }
+        if s.discipline == .Electricity || s.discipline == .Coordination {
+            v.text("circuits", "Circuits", k.strong)
+            let .Some(mep) = s.ws.report.mep else { return }
+            if mep.circuits.len() == 0 { v.label_styled("No circuits defined.", k.small) }
+            for i in 0..mep.circuits.len() {
+                let q = mep.circuits[i]
+                let ct = if q.circuit_type.is_empty() { q.id.clone() } else { q.circuit_type.clone() }
+                let amp = match q.breaker_a { .Some(a) => "${bloodbrick.dec(a)} A", .None => "no breaker" }
+                let card = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, bg: .Some(c(0xf7f8fa)) })
+                v.col_ix(i, ui.Box { gap: 2.0, style: card }) { mut v =>
+                    v.text_box("a", "$ct · $amp · ${q.points} points", .Fill, .Hug, k.ink)
+                    v.text_box("b", "max ${bloodbrick.dec(q.max_length)} m · drop ${bloodbrick.dec(q.voltage_drop_pct)}%", .Fill, .Hug, k.small)
+                }
+            }
+        }
+        if s.discipline == .Plumbing || s.discipline == .Coordination {
+            let .Some(mep) = s.ws.report.mep else { return }
+            v.text("water", "Cold and hot water", k.strong)
+            if mep.plumbing.len() == 0 { v.label_styled("No water pipes defined.", k.small) }
+            for i in 0..mep.plumbing.len() {
+                let q = mep.plumbing[i]
+                let dn = match system_dn(sys, q.system) { .Some(x) => " · DN ${bloodbrick.dec(x)}", .None => "" }
+                v.text_box("p$i", "${q.system} · ${q.material} · ${bloodbrick.dec(q.length)} m · ${q.runs} runs$dn", .Fill, .Hug, k.ink)
+            }
+            v.text("drainage", "Drainage", k.strong)
+            if mep.drainage.len() == 0 { v.label_styled("No drainage pipes defined.", k.small) }
+            for i in 0..mep.drainage.len() {
+                let q = mep.drainage[i]
+                let dn = match system_dn(sys, q.system) { .Some(x) => " · DN ${bloodbrick.dec(x)}", .None => "" }
+                v.text_box("d$i", "${q.system} · ${q.material} · ${bloodbrick.dec(q.length)} m · ${q.runs} runs · ${bloodbrick.dec(q.ud)} UD$dn", .Fill, .Hug, k.ink)
+            }
+        }
+        v.text("findings", "MEP findings", k.strong)
+        let count: u64 = 0
+        let card = v.style(ui.Style { pad: ui.Insets.all(9.0), radius: 8.0, bg: .Some(c(0xf7f8fa)), hover_bg: .Some(c(0xeef1f5)), border_w: 1.0, border: .Some(c(0xe3e5e9)) })
+        for i in 0..s.ws.report.findings.len() {
+            let h = s.ws.report.findings[i]
+            let show = match s.discipline {
+                .Plumbing => bloodbrick.finding_visible(.Plumbing, h.code),
+                .Electricity => bloodbrick.finding_visible(.Electricity, h.code),
+                .Coordination => bloodbrick.finding_is_mep(h.code),
+                .House => false,
+            }
+            if !show { continue }
+            count += 1
+            v.col_ix(i, ui.Box { gap: 4.0, style: card }) { mut v =>
+                v.on_click(.Finding(i))
+                v.text_box("m", "${i + 1}. ${h.message}", .Fill, .Hug, if h.is_error() { k.red } else { k.ink })
+                v.text_box("f", h.fix, .Fill, .Hug, k.small)
+            }
+        }
+        if count == 0 { v.text_box("no_findings", "No MEP findings for this discipline.", .Fill, .Hug, k.soft) }
+    }
 }
 
 priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
     let flat = s.is_flat()
+    let walking = s.mode == .Walk
     let f = s.fit()
     let (w, h) = (s.area.x.to_f32(), s.area.y.to_f32())
     let back = v.style(ui.Style { bg: .Some(if flat { c(0xffffff) } else { c(0xe9edf1) }), clip_children: true })
@@ -101,18 +265,123 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId) {
             if !p.is_none() { v.image("house", if flat { ui.Size { w: f.w.to_f32(), h: f.h.to_f32() } } else { ui.Size { w, h } }, p) }
         }
         if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
+        if walking {
+            v.canvas_static("reticle", ui.Size { w, h }) { mut c => reticle(mut c, w, h) }
+            let badge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x16181d, 0.78)), radius: 8.0, pad: ui.Insets.all(10.0) })
+            v.col("hud", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: badge }) { mut v =>
+                let light = v.style(ui.Style { color: .Some(c(0xffffff)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+                let dim = v.style(ui.Style { color: .Some(c(0xcfd5de)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+                match s.walk_hovered {
+                    .Some(hit) => {
+                        let room = if hit.tag.room.is_empty() { "outside".clone() } else { hit.tag.room.clone() }
+                        v.text("what", surface_label(hit.tag), light)
+                        v.text("where", "Level ${hit.tag.level} · room $room", dim)
+                        v.text("height", "h = ${bloodbrick.dec(hit.height_above_floor)} m · [${bloodbrick.dec(hit.point.x)}, ${bloodbrick.dec(hit.point.y)}, ${bloodbrick.dec(hit.point.z)}]", dim)
+                    },
+                    .None => v.text("what", "Aim the dot at something", dim),
+                }
+                if s.walk_pins.len() > 0 { v.text("pins", "Pinned: ${s.walk_pins.len()}", dim) }
+            }
+        }
     }
     let held = s.grab != .None
     v.on_input() { move e =>
-        match e.kind {
-            .Down { button, .. } => if button == .Left { .Send(.Press { x: e.x, y: e.y }) } else { .Pass },
-            .Move => if held { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
-            .Up { .. } => .Send(.Release),
-            .Cancel => .Send(.Cancel),
-            .Wheel { dy, .. } => .Send(.Zoom(dy)),
-            _ => .Pass,
+        if walking {
+            match e.kind {
+                .Down { button, .. } => match button {
+                    .Left => .Send(.WalkDown { x: e.x.to_f64(), y: e.y.to_f64() }),
+                    .Right => .Send(.Pin),
+                    _ => .Send(.HoldTalk(true)),
+                },
+                .Move => .Send(.WalkMove { x: e.x.to_f64(), y: e.y.to_f64() }),
+                .Up { button } => match button {
+                    .Left => .Send(.WalkRelease),
+                    .Right => .Take,
+                    _ => .Send(.HoldTalk(false)),
+                },
+                .Cancel => .Send(.WalkBlur),
+                .Wheel { dy, .. } => if dy > 0.0 { .Send(.EyeDown) } else if dy < 0.0 { .Send(.EyeUp) } else { .Pass },
+                .Key { key, repeat } => walk_key_event(key, true, repeat, e.mods),
+                .KeyUp { key } => walk_key_event(key, false, false, e.mods),
+                .Text { text } => walk_text_event(text, e.mods),
+                .Mods => .Send(.WalkMods { shift: e.mods.shift }),
+                .Blur => .Send(.WalkBlur),
+                _ => .Pass,
+            }
+        } else {
+            match e.kind {
+                .Down { button, .. } => if button == .Left { .Send(.Press { x: e.x, y: e.y }) } else { .Pass },
+                .Move => if held { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
+                .Up { .. } => .Send(.Release),
+                .Cancel => .Send(.Cancel),
+                .Wheel { dy, .. } => .Send(.Zoom(dy)),
+                _ => .Pass,
+            }
         }
     }
+}
+
+priv fn walk_key_for(key: ui.KeyIn) -> Option<WalkKey> {
+    match key {
+        .Up => .Some(.Forward),
+        .Down => .Some(.Back),
+        .Left => .Some(.Left),
+        .Right => .Some(.Right),
+        .Char { ch } => {
+            if ch == 'w' || ch == 'W' { .Some(.Forward) }
+            else if ch == 's' || ch == 'S' { .Some(.Back) }
+            else if ch == 'a' || ch == 'A' { .Some(.Left) }
+            else if ch == 'd' || ch == 'D' { .Some(.Right) }
+            else if ch == 'e' || ch == 'E' { .Some(.Interact) }
+            else if ch == 'p' || ch == 'P' { .Some(.Pin) }
+            else if ch == 'v' || ch == 'V' { .Some(.Talk) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn walk_key_event(key: ui.KeyIn, down: bool, repeat: bool, mods: ui.Mods) -> ui.Reply<Msg> {
+    if key is .Escape {
+        if down && !repeat { return .Send(.Clear) }
+        return .Take
+    }
+    if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    match walk_key_for(key) {
+        .Some(k) => .Send(.WalkKey { key: k, down }),
+        .None => .Pass,
+    }
+}
+
+priv fn walk_text_event(text: str, mods: ui.Mods) -> ui.Reply<Msg> {
+    if mods.cmd || mods.ctrl || mods.opt { return .Pass }
+    let k: Option<WalkKey> = if text == "w" || text == "W" { .Some(.Forward) }
+        else if text == "s" || text == "S" { .Some(.Back) }
+        else if text == "a" || text == "A" { .Some(.Left) }
+        else if text == "d" || text == "D" { .Some(.Right) }
+        else if text == "e" || text == "E" { .Some(.Interact) }
+        else if text == "p" || text == "P" { .Some(.Pin) }
+        else if text == "v" || text == "V" { .Some(.Talk) }
+        else { .None }
+    match k {
+        .Some(wk) => .Send(.WalkKey { key: wk, down: true }),
+        .None => .Pass,
+    }
+}
+
+priv fn reticle(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let cx = w / 2.0
+    let cy = h / 2.0
+    let shadow = ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.from_rgb(0x101216, 0.72) }
+    let ink = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0xffffff, 0.95) }
+    for st in [shadow, ink] {
+        c.line(ui.canvas.Pt.new(cx - 9.0, cy), ui.canvas.Pt.new(cx - 3.0, cy), st)
+        c.line(ui.canvas.Pt.new(cx + 3.0, cy), ui.canvas.Pt.new(cx + 9.0, cy), st)
+        c.line(ui.canvas.Pt.new(cx, cy - 9.0), ui.canvas.Pt.new(cx, cy - 3.0), st)
+        c.line(ui.canvas.Pt.new(cx, cy + 3.0), ui.canvas.Pt.new(cx, cy + 9.0), st)
+    }
+    c.line(ui.canvas.Pt.new(cx - 1.0, cy), ui.canvas.Pt.new(cx + 1.0, cy), ink)
+    c.line(ui.canvas.Pt.new(cx, cy - 1.0), ui.canvas.Pt.new(cx, cy + 1.0), ink)
 }
 
 priv fn marks(s: State, f: Fit, mut c: ui.canvas.Ctx) {
@@ -145,9 +414,21 @@ priv fn box(mut c: ui.canvas.Ctx, f: Fit, r: bloodbrick.Rect, st: ui.canvas.Stro
 
 priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
     v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        ui.kit.field(mut v, "command", "Tell the agent what to change, for example: make the living room 1 m longer", s.command, T) { move change => .Type(move change) }
+        ui.kit.field(mut v, "command", if s.mode == .Walk { "Ask the agent about what you see, for example: put wallpaper on this wall" } else { "Tell the agent what to change, for example: make the living room 1 m longer" }, s.command, T) { move change => .Type(move change) }
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Ask)
-        button(mut v, "talk", match s.ear { .Off => "Speak", .Listen => "Done speaking", _ => "Cancel" }, .Secondary, s.busy, .Talk)
+        if s.mode == .Walk {
+            let hold_label = if s.ear == .Listen { "Release to send" } else if s.ear == .Write { "Writing…" } else if s.ear == .Download { "Downloading…" } else { "Hold to talk (V)" }
+            let off = s.busy || s.ear == .Write || s.ear == .Download
+            ui.kit.button(mut v, "holdtalk", hold_label, ui.kit.ButtonStyle { kind: .Secondary, disabled: off }, T, .Nop)
+            v.on_input() { move e => match e.kind {
+                .Down { button: .Left, .. } => if off { .Pass } else { .Send(.HoldTalk(true)) },
+                .Up { button: .Left } => if off { .Pass } else { .Send(.HoldTalk(false)) },
+                .Cancel => .Send(.HoldTalk(false)),
+                _ => .Pass,
+            } }
+        } else {
+            button(mut v, "talk", match s.ear { .Off => "Speak", .Listen => "Done speaking", _ => "Cancel" }, .Secondary, s.busy, .Talk)
+        }
         if s.busy { button(mut v, "stop", "Stop", .Secondary, false, .Stop) } else { button(mut v, "go", "Ask", .Primary, s.command.value.is_empty(), .Ask) }
     }
     v.row("note", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -159,6 +440,60 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
             button(mut v, "keep", "Keep it", .Secondary, false, .Keep)
         }
     }
+}
+
+priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.text("title", "Walk mode", k.title)
+    let card = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 8.0, bg: .Some(c(0xf7f8fa)), border_w: 1.0, border: .Some(c(0xe3e5e9)) })
+    v.col("target", ui.Box { gap: 3.0, style: card }) { mut v =>
+        match s.walk_hovered {
+            .Some(h) => {
+                let room = if h.tag.room.is_empty() { "outside".clone() } else { h.tag.room.clone() }
+                v.text("what", surface_label(h.tag), k.strong)
+                v.text_box("where", "Level ${h.tag.level} · room $room · h = ${bloodbrick.dec(h.height_above_floor)} m", .Fill, .Hug, k.soft)
+                v.text_box("point", "Point [${bloodbrick.dec(h.point.x)}, ${bloodbrick.dec(h.point.y)}, ${bloodbrick.dec(h.point.z)}]", .Fill, .Hug, k.small)
+            },
+            .None => v.text_box("none", "Aim the center dot at a wall, opening, floor or piece of furniture.", .Fill, .Hug, k.soft),
+        }
+    }
+    if s.review {
+        let note = v.style(ui.Style { pad: ui.Insets.all(10.0), radius: 8.0, bg: .Some(c(0xeaf1fd)), border_w: 1.0, border: .Some(c(0xbcd4f5)) })
+        v.col("review", ui.Box { gap: 6.0, style: note }) { mut v =>
+            v.text_box("said", if s.reply.is_empty() { "The agent changed the house." } else { s.reply.clone() }, .Fill, .Hug, k.ink)
+            if !s.note.is_empty() { v.text_box("warn", s.note.clone(), .Fill, .Hug, if s.bad { k.red } else { k.soft }) }
+            v.row("do", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, "walk-undo", "Undo", .Ghost, s.busy, .Undo)
+                button(mut v, "walk-keep", "Keep", .Secondary, s.busy, .Keep)
+            }
+        }
+    } else if !s.note.is_empty() {
+        v.text_box("note", s.note.clone(), .Fill, .Hug, if s.bad { k.red } else { k.soft })
+    }
+    v.text("pins", "Pinned references", k.strong)
+    v.scroll("pinlist", ui.Box { h: .Hug, max_h: 120.0, gap: 3.0 }) { mut v =>
+        if s.walk_pins.len() == 0 { v.text_box("nopins", "Point at something and press P (or right-click) to pin it for \"this\" / \"here\" commands.", .Fill, .Hug, k.small) }
+        for i in 0..s.walk_pins.len() {
+            v.text_box("pin$i", "#${i + 1} ${surface_label(s.walk_pins[i].hit.tag)} · h = ${bloodbrick.dec(s.walk_pins[i].hit.height_above_floor)} m", .Fill, .Hug, k.ink)
+        }
+        if s.walk_talk_locked is .Some(q) {
+            v.text_box("locked", "Spoken target: ${surface_label(q.hit.tag)}", .Fill, .Hug, k.soft)
+        }
+    }
+    v.row("pinbtns", ui.Box { gap: 6.0 }) { mut v =>
+        button(mut v, "pin", "Pin (P)", .Secondary, s.walk_hovered is .None, .WalkKey { key: .Pin, down: true })
+        button(mut v, "clearpins", "Clear", .Ghost, s.walk_pins.len() == 0 && s.walk_talk_locked is .None, .Clear)
+    }
+    v.text("eye", "Eye height", k.strong)
+    v.row("eyebtns", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        button(mut v, "eyedown", "−", .Secondary, false, .EyeDown)
+        let eye = match s.walker { .Some(w) => w.eye_height, .None => bloodbrick.DEFAULT_EYE_HEIGHT }
+        v.text("eyeval", "${bloodbrick.dec(eye)} m", k.ink)
+        button(mut v, "eyeup", "+", .Secondary, false, .EyeUp)
+    }
+    v.row("interact", ui.Box { gap: 6.0 }) { mut v =>
+        button(mut v, "interact", "Interact (E)", .Secondary, false, .WalkKey { key: .Interact, down: true })
+    }
+    v.text_box("hints", "Click the view to capture the mouse, drag to look, Esc releases it. W/A/S/D move, Shift runs, E opens doors, P pins the target, V (or the button below) holds to talk.", .Fill, .Hug, k.small)
 }
 
 priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
@@ -223,6 +558,20 @@ priv fn details(mut v: ui.View<Msg>, s: State, k: Look) {
             let glass = bloodbrick.glazing(s.ws.c.levels[s.level], r.id)
             if glass > 0.0 { pair(mut v, "glass", "Glazing", "${bloodbrick.dec(glass)} m² · ${bloodbrick.dec(glass / s.ws.c.levels[s.level].m2[i] * 100.0)}%", k) }
             for q in s.ws.report.reach { if q.id == r.id && q.level == n.id && q.meters is .Some(x) { pair(mut v, "walk", "From the street", "${bloodbrick.dec(x)} m", k) } }
+            v.text("finishes", "Finishes", k.strong)
+            material_picker(mut v, s, k, "floor_${r.id}", "Floor material", r.floor, material_ids(s.ws.house, "floor"), r.id, "floor", false)
+            material_picker(mut v, s, k, "walls_${r.id}", "Wall material", r.walls, material_ids(s.ws.house, "wall_finish"), r.id, "walls", false)
+            material_picker(mut v, s, k, "ceil_${r.id}", "Ceiling material", r.ceiling, material_ids(s.ws.house, "ceiling"), r.id, "ceiling", false)
+            // What applies when the room leaves the choice to the level or the house, and the walls with their own finish.
+            let lvl = s.ws.house.levels[s.level]
+            let fl = bloodbrick.resolve_floor_material(s.ws.house, lvl, r)
+            if r.floor.is_empty() && !fl.is_empty() { pair(mut v, "floor", "Default floor", material_label(s.ws.house, fl), k) }
+            let ce = bloodbrick.resolve_ceiling_material(s.ws.house, lvl, r)
+            if r.ceiling.is_empty() && !ce.is_empty() { pair(mut v, "ceiling", "Default ceiling", material_label(s.ws.house, ce), k) }
+            for j in 0..r.wall_faces.len() {
+                let f = r.wall_faces[j]
+                pair(mut v, "wf$j", "${f.side} wall", material_label(s.ws.house, f.material), k)
+            }
             v.text("walls", "Move a wall by 10 cm", k.strong)
             step(mut v, "n", "North", k, .Wall { side: .N, by: -0.1 }, .Wall { side: .N, by: 0.1 })
             step(mut v, "s", "South", k, .Wall { side: .S, by: -0.1 }, .Wall { side: .S, by: 0.1 })
@@ -235,6 +584,17 @@ priv fn details(mut v: ui.View<Msg>, s: State, k: Look) {
             pair(mut v, "type", "Type", h.type, k)
             pair(mut v, "size", "Width × height", "${bloodbrick.dec(h.width)} × ${bloodbrick.dec(h.height)} m", k)
             pair(mut v, "join", "Between", "${h.side0} and ${h.side1}", k)
+            let cur_mat = ""
+            for o in s.ws.house.levels[s.level].openings { if o.id == h.id { cur_mat = o.material.clone() } }
+            let glazed = h.type == "window" || h.type == "sliding" || h.type == "patio_door"
+            material_picker(mut v, s, k, "omat_${h.id}", "Material", cur_mat, material_ids(s.ws.house, if glazed { "window" } else { "door" }), h.id, "material", true)
+            let lvl = s.ws.house.levels[s.level]
+            for o in lvl.openings {
+                if o.id == h.id && o.material.is_empty() {
+                    let mat = bloodbrick.resolve_opening_material(s.ws.house, lvl, o)
+                    if !mat.is_empty() { pair(mut v, "mat", "Default material", material_label(s.ws.house, mat), k) }
+                }
+            }
             step(mut v, "w", "Width", k, .Wider(-0.1), .Wider(0.1))
             button(mut v, "del", "Remove", .Danger, false, .Delete)
         },
@@ -259,6 +619,7 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
     v.text("title", "Structure", k.title)
     let .Some(f) = s.ws.report.frame else {
         v.text_box("none", "This house has no structure yet. Bloodbrick can lay out beams, columns and footings, hide them in the walls when possible, and choose the smallest sections that meet the rules.", .Fill, .Hug, k.soft)
+        if s.flat { level_picker(mut v, s, SIDE - 32.0) }
         materials(mut v)
         return
     }
@@ -271,6 +632,7 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
         v.text_box("balance", if r.balance.ok { "Balance: ${thousands(r.balance.applied)} kN of house, ${thousands(r.balance.arrived)} kN reach the ground." } else { "The loads do not add up. Do not trust these results." }, .Fill, .Hug, if r.balance.ok { k.small } else { k.red })
     }
     ui.kit.segments(mut v, "how", ["3D", "Plan"], if s.flat { 1 } else { 0 }, SIDE - 32.0, T) { i => .Flat(i == 1) }
+    if s.flat { level_picker(mut v, s, SIDE - 32.0) }
     v.scroll("page", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
         v.text("test", "Stress test", k.strong)
         v.row("live", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -399,6 +761,8 @@ priv fn problems(mut v: ui.View<Msg>, s: State, k: Look) {
 
 priv fn price(mut v: ui.View<Msg>, s: State, k: Look) {
     let e = s.ws.report.estimate
+    button(mut v, "edit_prices", "Edit prices", .Primary, false, .Show(.Prices))
+    price_insights(mut v, s, k)
     let group = ""
     let i: u64 = 0
     for r in e.rows {
@@ -423,4 +787,404 @@ priv fn price(mut v: ui.View<Msg>, s: State, k: Look) {
         i += 1
     }
     for t in e.notes { v.label_styled(t, k.small) }
+    provenance(mut v, s, k)
+}
+
+priv fn has_str(xs: [str], x: str) -> bool {
+    for q in xs { if q == x { return true } }
+    false
+}
+
+priv fn num_text(x: f64, digits: u64) -> str {
+    let raw = std.text.fmt_f64_fixed(x, digits)
+    let b: [u8] = raw
+    let end = b.len()
+    while end > 1 && b[end - 1] == '0' { end -= 1 }
+    if end > 1 && b[end - 1] == '.' { end -= 1 }
+    std.text.from_utf8_slice(b[0..end]) catch { _ => raw }
+}
+
+priv fn pct_text(rate: f64) -> str { num_text(rate * 100.0, 2) }
+
+priv fn finding_rank(s: State, material: str) -> u64 {
+    let rank: u64 = 0
+    for f in s.ws.report.findings {
+        let hit = false
+        for q in f.ids { if q == material { hit = true } }
+        if !hit { continue }
+        if f.code == "price_double_count" || f.code == "price_unit_mismatch" { rank = 2 }
+        else if f.code == "stale_price" || f.code == "incomplete_price" { if rank == 0 { rank = 1 } }
+    }
+    rank
+}
+
+priv fn stale_days(s: State, e: bloodbrick.PriceEntry) -> i64 {
+    if e.source != "ours" || e.date.is_empty() || !bloodbrick.valid_date_text(e.date) { return 0 }
+    let .Some(t) = s.today else { return 0 }
+    let d: Option<std.time.Date> = try { .Some(std.time.parse_date(e.date)?) } catch { _ => .None }
+    let .Some(dt) = d else { return 0 }
+    let age = std.time.days_from_civil(t) - std.time.days_from_civil(dt)
+    if age > 90 { age } else { 0 }
+}
+
+priv fn material_ids(house: bloodbrick.House, category: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in bloodbrick.builtin_materials() {
+        if (category.is_empty() || m.category == category) && !has_str(out, m.id) { out.push(m.id.clone()) }
+    }
+    for m in house.materials_catalog {
+        if (category.is_empty() || m.category == category) && !has_str(out, m.id) { out.push(m.id.clone()) }
+    }
+    out
+}
+
+priv fn price_material_options(s: State, current: str) -> Vec<str> {
+    let out = material_ids(s.ws.house, "")
+    let rows: [str; 21] = ["excavate", "haul_away", "backfill", "bring_soil", "earth_wall", "structure", "top_slab", "basement", "facade", "roof", "flat_roof", "window", "interior", "garage", "unfinished", "kitchen", "stair", "services", "heating", "bathroom", "office_wiring"]
+    for r in rows { if !has_str(out, r) { out.push(r.clone()) } }
+    if !current.is_empty() && !has_str(out, current) { out.push(current.clone()) }
+    out
+}
+
+priv fn price_row_text(s: State, e: bloodbrick.PriceEntry, field: str, fallback: str) -> str {
+    if s.draft_of(e.id, field) is .Some(d) { return d }
+    fallback.clone()
+}
+
+priv fn prices_page(mut v: ui.View<Msg>, s: State, k: Look) {
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0) })
+    let input = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(6.0, 5.0)
+        radius: 6.0
+        bg: .Some(c(0xffffff))
+        border_w: 1.0
+        border: .Some(c(0xd5d8de))
+        color: .Some(c(0x22252b))
+    })
+    let entries = s.ws.house.budget.price_table
+    let stale_n: u64 = 0
+    let insufficient: u64 = 0
+    let conflicts: u64 = 0
+    for e in entries {
+        if stale_days(s, e) > 0 { stale_n += 1 }
+        if finding_rank(s, e.material) == 2 { conflicts += 1 }
+        if e.covers == "material" && bloodbrick.price_reference_labor(s.ws.house, e.material) is .None { insufficient += 1 }
+    }
+    let page_bar = v.style(ui.Style { bg: .Some(c(0xffffff)), pad: ui.Insets.xy(16.0, 10.0), border_w: 1.0, border: .Some(c(0xdfe1e5)) })
+    v.col("prices_page", ui.Box { h: .Fill, style: page_bar }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 42.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "Price table", k.title)
+            v.text_box("count", "${entries.len()} rows", .Fill, .Hug, k.soft)
+            if stale_n > 0 { ui.kit.badge(mut v, "stale", "$stale_n stale", .Warn, T) }
+            if insufficient > 0 { ui.kit.badge(mut v, "inc", "$insufficient incomplete", .Warn, T) }
+            if conflicts > 0 { ui.kit.badge(mut v, "conf", "$conflicts conflicting", .Danger, T) }
+            button(mut v, "add", "+ Add price", .Primary, false, .AddPrice)
+            button(mut v, "export", "Export CSV", .Secondary, false, .ExportCsv)
+        }
+        let e = s.ws.report.estimate
+        v.row("meta", ui.Box { h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("budget", "All in €${thousands(e.all_in)} · construction €${thousands(e.construction)}", .Fill, .Hug, k.soft)
+            let share = match e.ours_share { .Some(x) => "${(x * 100.0).round().to_i64()}% ours", .None => "no quotes yet" }
+            v.text("share", share, k.small)
+        }
+        v.scroll("prices_scroll", ui.Box { h: .Fill, gap: 4.0, style: pad }) { mut v =>
+            v.grid("price_grid", ui.Box { h: .Hug, gap: 6.0 }, [
+                ui.GridTrack.Fr { n: 1.5 },
+                ui.GridTrack.Fixed { pt: 50.0 },
+                ui.GridTrack.Fixed { pt: 72.0 },
+                ui.GridTrack.Fixed { pt: 132.0 },
+                ui.GridTrack.Fixed { pt: 48.0 },
+                ui.GridTrack.Fixed { pt: 34.0 },
+                ui.GridTrack.Fr { n: 0.85 },
+                ui.GridTrack.Fixed { pt: 88.0 },
+                ui.GridTrack.Fixed { pt: 96.0 },
+                ui.GridTrack.Fixed { pt: 40.0 },
+                ui.GridTrack.Fixed { pt: 46.0 },
+            ]) { mut v =>
+                let cell: u64 = 0
+                let heads: [str; 11] = ["Material", "Unit", "Price €", "Covers", "VAT %", "Incl.", "Supplier", "Date", "Source", "On", ""]
+                for h in heads {
+                    let ci = cell
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }, |mut v| { v.text("h", h, k.strong) })
+                    cell += 1
+                }
+                if entries.len() == 0 {
+                    let ci = cell
+                    v.col_ix(ci, ui.Box { h: .Fixed { pt: 40.0 } }, |mut v| { v.text_box("empty", "No prices yet. Add a price row or import a CSV file.", .Fill, .Hug, k.soft) })
+                    cell += 1
+                }
+                for i in 0..entries.len() {
+                    let e = entries[i]
+                    let id = e.id.clone()
+                    let fr = finding_rank(s, e.material)
+                    let rank = if stale_days(s, e) > 0 && fr < 1 { 1 } else { fr }
+                    let row_bg = if rank == 2 { c(0xfdecea) } else if rank == 1 { c(0xfff6e0) } else { c(0xffffff) }
+                    let cell_st = v.style(ui.Style { bg: .Some(row_bg), radius: 6.0, border_w: 1.0, border: .Some(if rank == 2 { c(0xf0b4ae) } else if rank == 1 { c(0xeed9a8) } else { c(0xe6e8ec) }) })
+                    let spec = ui.FieldSpec { h: .Fixed { pt: 32.0 }, font: .Some(ui.Font.sized(12.0, ui.FACE_REGULAR)), style: input }
+                    // Material picker
+                    let ci = cell
+                    let opts = price_material_options(s, e.material)
+                    let vals = opts.clone()
+                    let mut_sel: Option<u64> = .None
+                    for j in 0..opts.len() { if opts[j] == e.material { mut_sel = .Some(j) } }
+                    let pid = id.clone()
+                    let menu_key = "pm_$id"
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        ui.kit.select(mut v, "msel", "Material", opts, mut_sel, s.menu == menu_key, T, .Menu(menu_key.clone())) { j => .EditPriceField { id: pid.clone(), field: "material", value: vals[j].clone() } }
+                    })
+                    cell += 1
+                    // Unit
+                    let ci = cell
+                    let pid = id.clone()
+                    let val = price_row_text(s, e, "unit", e.unit.clone())
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        v.field("unit", "Unit", val, spec, |move next| .EditPriceField { id: pid.clone(), field: "unit", value: move next })
+                    })
+                    cell += 1
+                    // Price
+                    let ci = cell
+                    let pid = id.clone()
+                    let val = price_row_text(s, e, "price", num_text(e.price, 2))
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        v.field("price", "Price", val, spec, |move next| .EditPriceField { id: pid.clone(), field: "price", value: move next })
+                    })
+                    cell += 1
+                    // Covers
+                    let ci = cell
+                    let pid = id.clone()
+                    let sel: u64 = if e.covers == "installed" { 0 } else { 1 }
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        ui.kit.segments(mut v, "covers", ["Installed", "Material"], sel, 126.0, T) { j => .EditPriceField { id: pid.clone(), field: "covers", value: if j == 0 { "installed".clone() } else { "material".clone() } } }
+                    })
+                    cell += 1
+                    // VAT %
+                    let ci = cell
+                    let pid = id.clone()
+                    let val = price_row_text(s, e, "vat_pct", pct_text(e.vat_rate))
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        v.field("vat", "VAT", val, spec, |move next| .EditPriceField { id: pid.clone(), field: "vat_pct", value: move next })
+                    })
+                    cell += 1
+                    // Includes VAT
+                    let ci = cell
+                    let pid = id.clone()
+                    let on = e.includes_vat
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        ui.kit.checkbox(mut v, "inc", "", if on { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }, .EditPriceField { id: pid.clone(), field: "includes_vat", value: if on { "false".clone() } else { "true".clone() } }, T)
+                    })
+                    cell += 1
+                    // Supplier
+                    let ci = cell
+                    let pid = id.clone()
+                    let val = price_row_text(s, e, "supplier", e.supplier.clone())
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        v.field("sup", "Supplier", val, spec, |move next| .EditPriceField { id: pid.clone(), field: "supplier", value: move next })
+                    })
+                    cell += 1
+                    // Date
+                    let ci = cell
+                    let pid = id.clone()
+                    let val = price_row_text(s, e, "date", e.date.clone())
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        v.field("date", "Date", val, spec, |move next| .EditPriceField { id: pid.clone(), field: "date", value: move next })
+                    })
+                    cell += 1
+                    // Source
+                    let ci = cell
+                    let pid = id.clone()
+                    let sel: u64 = if e.source == "reference" { 1 } else { 0 }
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        ui.kit.segments(mut v, "source", ["Ours", "Ref"], sel, 92.0, T) { j => .EditPriceField { id: pid.clone(), field: "source", value: if j == 0 { "ours".clone() } else { "reference".clone() } } }
+                    })
+                    cell += 1
+                    // Active
+                    let ci = cell
+                    let pid = id.clone()
+                    let on = e.active
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        ui.kit.checkbox(mut v, "act", "", if on { ui.kit.CheckState.Checked } else { ui.kit.CheckState.Unchecked }, .EditPriceField { id: pid.clone(), field: "active", value: if on { "false".clone() } else { "true".clone() } }, T)
+                    })
+                    cell += 1
+                    // Delete
+                    let ci = cell
+                    let pid = id.clone()
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: cell_st }, |mut v| {
+                        ui.kit.button(mut v, "del", "×", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, T, .RemovePrice(pid.clone()))
+                    })
+                    cell += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn price_insights(mut v: ui.View<Msg>, s: State, k: Look) {
+    let e = s.ws.report.estimate
+    v.col("ins", ui.Box { gap: 3.0 }) { mut v =>
+        v.text("allin", "€${thousands(e.all_in)}", k.big)
+        v.text_box("constr", "Construction €${thousands(e.construction)} · net €${thousands(e.subtotal)} · contingency €${thousands(e.contingency)} · VAT €${thousands(e.vat)}", .Fill, .Hug, k.small)
+        if e.ours_share is .Some(x) {
+            v.text_box("ours", "Our prices: ${(x * 100.0).round().to_i64()}% of total", .Fill, .Hug, k.strong)
+        } else {
+            v.text_box("ours", "Our prices: no quoted rows yet", .Fill, .Hug, k.soft)
+        }
+        if e.vat_breakdown.len() > 0 {
+            v.text("vath", "VAT by rate", k.strong)
+            for i in 0..e.vat_breakdown.len() {
+                let q = e.vat_breakdown[i]
+                pair(mut v, "v$i", "${pct_text(q.rate)}% · net €${thousands(q.base)}", "€${thousands(q.vat)}", k)
+            }
+        }
+        let stale: u64 = 0
+        let conflicts: u64 = 0
+        for f in s.ws.report.findings {
+            if f.code == "stale_price" { stale += 1 }
+            if f.code == "price_double_count" || f.code == "price_unit_mismatch" { conflicts += 1 }
+        }
+        let incomplete = e.incomplete_rows
+        v.text_box("checks", "$incomplete incomplete · $stale stale · $conflicts conflicting", .Fill, .Hug, if conflicts > 0 { k.red } else if stale + incomplete > 0 { k.ink } else { k.soft })
+    }
+}
+
+priv fn provenance_meta(e: bloodbrick.PriceEntry, covers: str, supplier: str, stale: i64, incomplete: bool, active: bool) -> str {
+    let m = "${e.material}"
+    if !covers.is_empty() { m.push(" · $covers") }
+    if !supplier.is_empty() { m.push(" · $supplier") }
+    if !e.date.is_empty() { m.push(" · ${e.date}") }
+    if stale > 0 { m.push(" · stale ${stale}d") }
+    if incomplete { m.push(" · incomplete") }
+    if !active { m.push(" · inactive") }
+    m
+}
+
+priv fn provenance(mut v: ui.View<Msg>, s: State, k: Look) {
+    let e = s.ws.report.estimate
+    v.text("prov_head", "Budget provenance", k.strong)
+    if s.ws.house.budget.price_table.len() == 0 {
+        v.text_box("prov_none", "No price rows yet.", .Fill, .Hug, k.soft)
+        return
+    }
+    for i in 0..s.ws.house.budget.price_table.len() {
+        let entry = s.ws.house.budget.price_table[i]
+        let label = if !entry.label.is_empty() { entry.label.clone() } else { entry.material.clone() }
+        let amount = 0.0
+        let src = entry.source.clone()
+        let covers = entry.covers.clone()
+        let supplier = entry.supplier.clone()
+        let found = false
+        let incomplete = false
+        for r in e.rows {
+            if r.material == entry.material && !r.source.is_empty() {
+                amount = r.amount
+                src = r.source.clone()
+                covers = r.covers.clone()
+                supplier = if r.supplier.is_empty() { entry.supplier.clone() } else { r.supplier.clone() }
+                found = true
+                incomplete = r.incomplete
+            }
+        }
+        let stale = stale_days(s, entry)
+        let active = entry.active
+        let tone: ui.kit.BadgeTone = if !active { ui.kit.BadgeTone.Neutral } else if src == "ours" { ui.kit.BadgeTone.Ok } else if src == "mixed" { ui.kit.BadgeTone.Accent } else { ui.kit.BadgeTone.Neutral }
+        let shown = if !active { "inactive".clone() } else if src.is_empty() { entry.source.clone() } else { src.clone() }
+        let meta = provenance_meta(entry, covers, supplier, stale, incomplete, active)
+        let card = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 6.0), radius: 6.0,
+            bg: .Some(if !active { c(0xf1f2f4) } else if stale > 0 || incomplete { c(0xfff6e0) } else { c(0xf7f8fa) }),
+            border_w: 1.0, border: .Some(c(0xe3e5e9)),
+        })
+        v.col_ix(i, ui.Box { gap: 2.0, style: card }) { mut v =>
+            v.row("r", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("name", label, .Fill, .Hug, k.ink)
+                ui.kit.badge(mut v, "src", shown, tone, T)
+                if found { v.text("amt", "€${thousands(amount)}", k.strong) }
+            }
+            v.text_box("meta", meta, .Fill, .Hug, if stale > 0 || incomplete { k.red } else { k.small })
+        }
+    }
+}
+
+priv fn prices_side(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.scroll("prices_side_scroll", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.text("ptitle", "Prices", k.title)
+        price_insights(mut v, s, k)
+        provenance(mut v, s, k)
+        v.text("imp_head", "Import CSV", k.strong)
+        v.text_box("imp_where", "CSV files in ${s.folder}", .Fill, .Hug, k.small)
+        for i in 0..s.csv_files.len() {
+            let file = s.csv_files[i].clone()
+            ui.kit.button(mut v, "csv$i", file.clone(), ui.kit.ButtonStyle { kind: .Secondary, fill: true }, T, .PreviewCsvFile(file))
+        }
+        if s.csv_files.len() == 0 { v.text_box("no_csv", "No CSV files here yet.", .Fill, .Hug, k.soft) }
+        button(mut v, "export_side", "Export CSV", .Secondary, false, .ExportCsv)
+    }
+}
+
+priv fn csv_dialog(mut v: ui.View<Msg>, s: State, k: Look) {
+    let modal = s.csv_preview.clone()
+    let .Some(m) = modal else { return }
+    let p = m.preview.clone()
+    let can_apply = p.errors.len() == 0 && p.entries.len() > 0
+    let delta = if p.delta_all_in >= 0.0 { "+€${thousands(p.delta_all_in)}" } else { "-€${thousands(-p.delta_all_in)}" }
+    ui.kit.dialog(mut v, "csv_modal", true, "Import prices from ${m.file}", T, .CancelCsvImport) { mut v =>
+        v.text_box("file", m.file, .Fill, .Hug, k.small)
+        ui.kit.segments(mut v, "mode", ["Merge", "Replace"], if m.replace { 1 } else { 0 }, 280.0, T) { i => .ToggleCsvReplace(i == 1) }
+        v.text_box("diff", "+${p.added} added · ~${p.updated} updated · −${p.removed} removed · =${p.unchanged} unchanged", .Fill, .Hug, k.ink)
+        v.text_box("budget", "Budget: €${thousands(p.old_all_in)} → €${thousands(p.new_all_in)} ($delta)", .Fill, .Hug, k.strong)
+        let shown: u64 = 0
+        for i in 0..p.errors.len() {
+            if shown >= 8 { break }
+            v.text_box("err$i", p.errors[i], .Fill, .Hug, k.red)
+            shown += 1
+        }
+        if p.errors.len() > 8 { v.text_box("more_err", "…and ${p.errors.len() - 8} more errors", .Fill, .Hug, k.red) }
+        let flagged: u64 = 0
+        for i in 0..p.conflicts.len() {
+            if flagged >= 6 { break }
+            v.text_box("con$i", p.conflicts[i].message, .Fill, .Hug, k.red)
+            flagged += 1
+        }
+        for i in 0..p.stale.len() {
+            if flagged >= 10 { break }
+            v.text_box("stl$i", p.stale[i].message, .Fill, .Hug, k.ink)
+            flagged += 1
+        }
+        if p.conflicts.len() == 0 && p.stale.len() == 0 && p.errors.len() == 0 && p.entries.len() > 0 {
+            v.text_box("ok", "No parse errors, conflicts or stale quotes.", .Fill, .Hug, k.soft)
+        }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "cancel", "Cancel", .Secondary, false, .CancelCsvImport)
+            button(mut v, "apply", "Apply import", .Primary, !can_apply, .ConfirmCsvImport)
+        }
+    }
+}
+
+priv fn material_picker(mut v: ui.View<Msg>, s: State, k: Look, key: str, label: str, current: str, materials: Vec<str>, id: str, field: str, opening: bool) {
+    let labels: Vec<str> = ["Default"]
+    let values: Vec<str> = [""]
+    for m in materials { labels.push(m.clone()); values.push(m.clone()) }
+    let selected: Option<u64> = if current.is_empty() { Option.Some(0) } else {
+        let found: Option<u64> = Option.None
+        for i in 0..values.len() { if values[i] == current { found = Option.Some(i) } }
+        found
+    }
+    if selected is .None && !current.is_empty() {
+        labels.push(current.clone())
+        values.push(current.clone())
+        selected = Option.Some(labels.len() - 1)
+    }
+    let open = s.menu == key
+    let picker_key = "sel_$key"
+    let menu_key = key.clone()
+    let pid = id.clone()
+    let fld = field.clone()
+    let vals = values.clone()
+    v.col("pick_$key", ui.Box { gap: 3.0 }) { mut v =>
+        v.text_box("lbl", label, .Fill, .Hug, k.soft)
+        ui.kit.select(mut v, picker_key, "Default", labels, selected, open, T, .Menu(menu_key.clone())) { i =>
+            if opening { .SetOpeningMaterial { id: pid.clone(), value: vals[i].clone() } }
+            else { .SetRoomMaterial { id: pid.clone(), field: fld.clone(), value: vals[i].clone() } }
+        }
+    }
 }

@@ -1,0 +1,441 @@
+/// MEP systems (water, drainage, ventilation and electricity), optional in the house.
+/// These are the data model and quantity helpers; the checks are in `mep_check.blood`.
+namespace bloodbrick
+
+/// Kinds of system group. The first five are checked; heating, ventilation and structure are reserved.
+pub const SYSTEM_GROUP_KINDS: [str; 8] = [
+    "cold_water", "hot_water", "drainage", "vent", "electricity", "heating", "ventilation", "structure",
+]
+
+/// Kinds of MEP node.
+pub const SYSTEM_NODE_KINDS: [str; 20] = [
+    "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
+    "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
+    "ev_charger", "heater", "ac",
+]
+
+/// REBT ITC-BT-25 basic and additional circuits.
+pub const CIRCUIT_TYPES: [str; 13] = [
+    "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13",
+]
+
+/// A group of MEP points and runs: a system, or an electrical circuit under its main system.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SystemGroup {
+    pub id: str = ""
+    pub kind: str
+    @std.Json(omit_empty)
+    pub parent: str = ""
+    @std.Json(omit_empty)
+    pub circuit_type: str = ""
+    @std.Json(omit_empty)
+    pub iga_a: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub rcds: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub rcd_id: str = ""
+    pub dedicated_rcd: bool = false
+    @std.Json(omit_empty)
+    pub breaker_a: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub section_mm2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub conduit_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub default_dn_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub min_slope: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub material: str = ""
+    pub has_return_loop: bool = false
+}
+
+/// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SystemNode {
+    pub id: str = ""
+    pub system: str
+    pub kind: str
+    pub level: str
+    @std.Json(omit_empty)
+    pub room: str = ""
+    /// `[x, y]` or `[x, y, z]`, with `z` the height above the floor of `level`.
+    pub at: Vec<f64>
+    @std.Json(omit_empty)
+    pub fixture: str = ""
+    @std.Json(omit_empty)
+    pub circuit: str = ""
+    @std.Json(omit_empty)
+    pub dn_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub controls: Vec<str> = []
+    @std.Json(omit_empty)
+    pub ud: Option<f64> = .None
+}
+
+/// A run of pipe or cable between two nodes, optionally routed as a 3D polyline.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SystemRun {
+    pub id: str = ""
+    pub system: str
+    pub from: str
+    pub to: str
+    @std.Json(omit_empty)
+    pub path: Vec<Vec<f64>> = []
+    @std.Json(omit_empty)
+    pub dn_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub section_mm2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub slope: Option<f64> = .None
+    pub buried: bool = false
+    @std.Json(omit_empty)
+    pub material: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Systems {
+    @std.Json(omit_empty)
+    pub groups: Vec<SystemGroup> = []
+    @std.Json(omit_empty)
+    pub nodes: Vec<SystemNode> = []
+    @std.Json(omit_empty)
+    pub runs: Vec<SystemRun> = []
+}
+
+@derive(std.Json)
+pub struct CircuitSummary {
+    pub id: str
+    pub circuit_type: str = ""
+    @std.Json(omit_empty)
+    pub breaker_a: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub section_mm2: Option<f64> = .None
+    pub points: u64
+    pub max_length: f64
+    pub voltage_drop_pct: f64
+    @std.Json(omit_empty)
+    pub rcd_id: str = ""
+    pub dedicated_rcd: bool = false
+}
+
+@derive(std.Json)
+pub struct PipeSummary {
+    pub system: str
+    pub material: str = ""
+    pub runs: u64
+    pub length: f64
+    pub bends: u64
+    pub tees: u64
+}
+
+@derive(std.Json)
+pub struct DrainSummary {
+    pub system: str
+    pub material: str = ""
+    pub runs: u64
+    pub length: f64
+    pub bends: u64
+    pub tees: u64
+    pub ud: f64
+}
+
+@derive(std.Json)
+pub struct MepSummary {
+    pub groups: u64 = 0
+    pub nodes: u64 = 0
+    pub runs: u64 = 0
+    @std.Json(omit_empty)
+    pub circuits: Vec<CircuitSummary> = []
+    @std.Json(omit_empty)
+    pub plumbing: Vec<PipeSummary> = []
+    @std.Json(omit_empty)
+    pub drainage: Vec<DrainSummary> = []
+}
+
+pub fn find_group(sys: Systems, id: str) -> Option<SystemGroup> {
+    for g in sys.groups { if g.id == id { return .Some(g.clone()) } }
+    .None
+}
+
+pub fn find_node(sys: Systems, id: str) -> Option<SystemNode> {
+    for n in sys.nodes { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+pub fn find_run(sys: Systems, id: str) -> Option<SystemRun> {
+    for r in sys.runs { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+pub fn is_wet_use(use: str) -> bool { use == "bathroom" || use == "toilet" || use == "kitchen" }
+
+/// Height of a node above the floor of its level. Two-coordinate points get the usual height for their kind.
+pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
+    if n.at.len() >= 3 { return n.at[2] }
+    match n.kind {
+        "socket_16a" | "socket_25a" | "socket_20a" => 0.30,
+        "switch" => 1.10,
+        "panel" => 1.60,
+        "light" => level_height,
+        _ => 0.0,
+    }
+}
+
+pub fn level_of(c: Compiled, id: str) -> Option<BuiltLevel> {
+    let .Some(i) = c.level(id) else { return .None }
+    .Some(c.levels[i].clone())
+}
+
+/// A node's position in house axes; the z is absolute (level floor plus height above it).
+pub fn node_pos(c: Compiled, n: SystemNode) -> [f64; 3] {
+    let lz: f64 = 0.0
+    let lh: f64 = 2.6
+    for k in c.levels {
+        if k.n.id == n.level {
+            lz = k.n.z
+            lh = k.n.height
+        }
+    }
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    [x, y, lz + node_height(n, lh)]
+}
+
+fn seg3(a: [f64], b: [f64]) -> f64 {
+    let dx = if a.len() > 0 && b.len() > 0 { b[0] - a[0] } else { 0.0 }
+    let dy = if a.len() > 1 && b.len() > 1 { b[1] - a[1] } else { 0.0 }
+    let dz = if a.len() > 2 && b.len() > 2 { b[2] - a[2] } else { 0.0 }
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Length of a run: the 3D Euclidean polyline if `path` has two or more points, otherwise Manhattan between its nodes.
+pub fn run_length(c: Compiled, sys: Systems, run: SystemRun) -> f64 {
+    if run.path.len() >= 2 {
+        let s = 0.0
+        for i in 1..run.path.len() { s += seg3(run.path[i - 1], run.path[i]) }
+        return s
+    }
+    let .Some(a) = find_node(sys, run.from) else { return 0.0 }
+    let .Some(b) = find_node(sys, run.to) else { return 0.0 }
+    let p = node_pos(c, a)
+    let q = node_pos(c, b)
+    (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] - q[2]).abs()
+}
+
+/// Horizontal (plan) length of a drainage run, without vertical drops.
+pub fn run_horizontal(c: Compiled, sys: Systems, run: SystemRun) -> f64 {
+    if run.path.len() >= 2 {
+        let s = 0.0
+        for i in 1..run.path.len() {
+            let a = run.path[i - 1]
+            let b = run.path[i]
+            let dx = if a.len() > 0 && b.len() > 0 { b[0] - a[0] } else { 0.0 }
+            let dy = if a.len() > 1 && b.len() > 1 { b[1] - a[1] } else { 0.0 }
+            s += (dx * dx + dy * dy).sqrt()
+        }
+        return s
+    }
+    let .Some(a) = find_node(sys, run.from) else { return 0.0 }
+    let .Some(b) = find_node(sys, run.to) else { return 0.0 }
+    let p = node_pos(c, a)
+    let q = node_pos(c, b)
+    (p[0] - q[0]).abs() + (p[1] - q[1]).abs()
+}
+
+/// Type of the furniture behind a fixture node, or the node's own kind for direct fixture kinds such as `sink`.
+pub fn node_fixture_type(c: Compiled, n: SystemNode) -> str {
+    if n.kind == "fixture_in" || n.kind == "fixture_out" {
+        if n.fixture.is_empty() { return "".clone() }
+        let .Some(k) = c.level(n.level) else { return "".clone() }
+        for m in c.levels[k].n.furniture {
+            if m.id == n.fixture { return m.t.clone() }
+        }
+        return "".clone()
+    }
+    match n.kind {
+        "wc" | "washbasin" | "shower" | "bathtub" | "sink" | "washer" | "dishwasher" | "bidet" => n.kind.clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn furniture_type(c: Compiled, level_id: str, furniture_id: str) -> str {
+    let .Some(k) = c.level(level_id) else { return "".clone() }
+    for m in c.levels[k].n.furniture { if m.id == furniture_id { return m.t.clone() } }
+    "".clone()
+}
+
+pub fn fixture_label(c: Compiled, n: SystemNode) -> str {
+    let t = node_fixture_type(c, n)
+    if !t.is_empty() { return t }
+    if !n.fixture.is_empty() { return n.fixture.clone() }
+    n.kind.clone()
+}
+
+/// Discharge units of a drainage node (HS 5 Table 1.1), with `ud` as an override.
+pub fn node_ud(c: Compiled, n: SystemNode) -> f64 {
+    if n.ud is .Some(u) { return u }
+    let t = node_fixture_type(c, n)
+    match t {
+        "washbasin" | "bidet" | "wc" | "urinal" => 1.0,
+        "shower" => 2.0,
+        "bathtub" | "sink" | "washer" | "dishwasher" => 3.0,
+        _ => 0.0,
+    }
+}
+
+pub fn is_fixture_node(c: Compiled, n: SystemNode) -> bool {
+    if n.kind == "fixture_in" || n.kind == "fixture_out" || n.kind == "sink" { return true }
+    if !n.fixture.is_empty() { return true }
+    !node_fixture_type(c, n).is_empty()
+}
+
+/// Type of the electrical circuit a node belongs to, resolved through circuit groups or its kind.
+pub fn node_circuit_type(sys: Systems, n: SystemNode) -> str {
+    if !n.circuit.is_empty() {
+        for g in sys.groups {
+            if g.kind == "electricity" && (g.id == n.circuit || (!g.circuit_type.is_empty() && g.circuit_type == n.circuit)) {
+                return g.circuit_type.clone()
+            }
+        }
+        for ct in CIRCUIT_TYPES { if ct == n.circuit { return n.circuit.clone() } }
+    }
+    for g in sys.groups {
+        if g.kind == "electricity" && g.id == n.system && !g.circuit_type.is_empty() { return g.circuit_type.clone() }
+    }
+    match n.kind {
+        "light" | "switch" | "bell_push" => "C1".clone(),
+        "socket_16a" => "C2".clone(),
+        "socket_25a" => "C3".clone(),
+        "socket_20a" => "C4".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn node_in_circuit(sys: Systems, n: SystemNode, g: SystemGroup) -> bool {
+    if !n.circuit.is_empty() {
+        if n.circuit == g.id || (!g.circuit_type.is_empty() && n.circuit == g.circuit_type) { return true }
+    }
+    if n.system == g.id { return true }
+    n.circuit.is_empty() && node_circuit_type(sys, n) == g.circuit_type && !g.circuit_type.is_empty()
+}
+
+pub fn circuit_points(sys: Systems, g: SystemGroup) -> u64 {
+    let k: u64 = 0
+    for n in sys.nodes { if node_in_circuit(sys, n, g) { k += 1 } }
+    k
+}
+
+/// Copper conductivity at 70 °C (PVC-insulated cable, REBT conservative value 48 m/(Ω·mm²);
+/// at 20 °C it would be 56). Drop is computed at 230 V single phase: 2·L·I / (γ·S) / 230 × 100.
+pub const GAMMA_COPPER_70C: f64 = 48.0
+pub const VOLTAGE_DROP_LIMIT_PCT: f64 = 3.0
+
+pub fn voltage_drop_pct(c: Compiled, sys: Systems, run: SystemRun, breaker_a: f64, section_mm2: f64) -> f64 {
+    if breaker_a <= 0.0 || section_mm2 <= 0.0 { return 0.0 }
+    let l = run_length(c, sys, run.clone())
+    (2.0 * l * breaker_a) / (GAMMA_COPPER_70C * section_mm2) / 230.0 * 100.0
+}
+
+fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+/// Circuit and pipe quantities, rounded for display.
+pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
+    let .Some(sys) = c.house.systems else { return .None }
+    let circuits: Vec<CircuitSummary> = []
+    for g in sys.groups {
+        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        let points = circuit_points(sys, g)
+        let breaker = g.breaker_a ?? 0.0
+        let section = g.section_mm2 ?? 0.0
+        let max_len = 0.0
+        let max_vd = 0.0
+        for r in sys.runs {
+            let from_mine = node_is_in_circuit(sys, r.from, g)
+            let to_mine = node_is_in_circuit(sys, r.to, g)
+            let mine = r.system == g.id || (from_mine && to_mine) || (r.system == g.parent && g.parent != "" && from_mine)
+            if !mine { continue }
+            let l = run_length(c, sys, r.clone())
+            if l > max_len { max_len = l }
+            let s = r.section_mm2 ?? section
+            let vd = voltage_drop_pct(c, sys, r, breaker, s)
+            if vd > max_vd { max_vd = vd }
+        }
+        circuits.push(CircuitSummary {
+            id: g.id.clone(), circuit_type: g.circuit_type.clone(), breaker_a: g.breaker_a, section_mm2: g.section_mm2,
+            points, max_length: round2(max_len), voltage_drop_pct: round2(max_vd), rcd_id: g.rcd_id.clone(), dedicated_rcd: g.dedicated_rcd,
+        })
+    }
+    let plumbing: Vec<PipeSummary> = []
+    let drainage: Vec<DrainSummary> = []
+    for g in sys.groups {
+        if g.kind != "cold_water" && g.kind != "hot_water" && g.kind != "drainage" { continue }
+        let mats: Vec<str> = []
+        for r in sys.runs {
+            if r.system != g.id { continue }
+            let m = effective_material(g, r)
+            if !includes(mats, m) { mats.push(m) }
+        }
+        for mat in mats {
+            let n_runs: u64 = 0
+            let len: f64 = 0.0
+            let bends: u64 = 0
+            let tees: u64 = 0
+            let ud: f64 = 0.0
+            let involved: Vec<str> = []
+            for r in sys.runs {
+                if r.system != g.id || effective_material(g, r) != mat { continue }
+                n_runs += 1
+                len += run_length(c, sys, r.clone())
+                bends += run_bends(c, sys, r.clone())
+                if !includes(involved, r.from) { involved.push(r.from.clone()) }
+                if !includes(involved, r.to) { involved.push(r.to.clone()) }
+            }
+            for id in involved {
+                let deg: u64 = 0
+                for r in sys.runs {
+                    if r.system == g.id && effective_material(g, r) == mat && (r.from == id || r.to == id) { deg += 1 }
+                }
+                if deg >= 3 { tees += 1 }
+                if g.kind == "drainage" {
+                    if find_node(sys, id) is .Some(node) { ud += node_ud(c, node) }
+                }
+            }
+            if g.kind == "drainage" {
+                drainage.push(DrainSummary { system: g.id.clone(), material: mat.clone(), runs: n_runs, length: round2(len), bends, tees, ud: round2(ud) })
+            } else {
+                plumbing.push(PipeSummary { system: g.id.clone(), material: mat.clone(), runs: n_runs, length: round2(len), bends, tees })
+            }
+        }
+    }
+    .Some(MepSummary { groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage })
+}
+
+priv fn node_is_in_circuit(sys: Systems, id: str, g: SystemGroup) -> bool {
+    let .Some(n) = find_node(sys, id) else { return false }
+    node_in_circuit(sys, n, g)
+}
+
+pub fn effective_material(g: SystemGroup, r: SystemRun) -> str {
+    if !r.material.is_empty() { return r.material.clone() }
+    g.material.clone()
+}
+
+/// Estimated bends of a run: internal polyline vertices, or one for a schematic Manhattan path that turns.
+pub fn run_bends(c: Compiled, sys: Systems, r: SystemRun) -> u64 {
+    if r.path.len() >= 3 { return r.path.len() - 2 }
+    if r.path.len() >= 2 { return 0 }
+    let .Some(a) = find_node(sys, r.from) else { return 0 }
+    let .Some(b) = find_node(sys, r.to) else { return 0 }
+    let p = node_pos(c, a)
+    let q = node_pos(c, b)
+    let dx = (p[0] - q[0]).abs() > 0.001
+    let dy = (p[1] - q[1]).abs() > 0.001
+    let dz = (p[2] - q[2]).abs() > 0.001
+    let turns: u64 = (if dx { 1u64 } else { 0u64 }) + (if dy { 1u64 } else { 0u64 }) + (if dz { 1u64 } else { 0u64 })
+    if turns > 1 { turns - 1 } else { 0 }
+}

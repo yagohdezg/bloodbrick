@@ -1,0 +1,321 @@
+namespace bloodbrick
+
+/// A 4.2 x 4.6 m outline with a 3.6 x 4.0 m room: exactly 14.4 m² of floor.
+priv const B_TILE: str = r##"{
+  "name": "tile box",
+  "plot": { "outline": [[-5,-5],[15,-5],[15,15],[-5,15]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.5, "outline": [[0, 0, 4.2, 4.6]],
+    "rooms": [{ "id": "r", "use": "utility", "r": [0.3, 0.3, 3.9, 4.3], "floor": "porcelain_tile" }]
+  }]
+}"##
+
+priv fn b_example() -> Workspace fails { Invalid, std.json.Bad } { Workspace.open(std.json.decode<House>(EXAMPLE)?)? }
+
+priv fn b_open(text: str) -> Workspace fails { Invalid, std.json.Bad } { Workspace.open(std.json.decode<House>(text)?)? }
+
+priv fn b_open_on(text: str, today: std.time.Date) -> Workspace fails { Invalid, std.json.Bad } {
+    Workspace.open_on(std.json.decode<House>(text)?, .Some(today))?
+}
+
+priv fn b_batch(mut t: Workspace, changes: str) -> Summary fails { Invalid, std.json.Bad } {
+    t.edit(std.json.decode<Vec<Change>>(changes)?)?
+}
+
+priv fn b_has(fs: [Finding], code: str) -> bool {
+    for f in fs { if f.code == code { return true } }
+    false
+}
+
+priv fn b_finding(fs: [Finding], code: str) -> Finding fails { Invalid } {
+    for f in fs { if f.code == code { return f.clone() } }
+    fail Invalid { message: "no finding $code" }
+}
+
+priv fn b_row(est: Estimate, material: str) -> Row fails { Invalid } {
+    for r in est.rows { if r.material == material { return r.clone() } }
+    fail Invalid { message: "no estimate row for $material" }
+}
+
+priv fn b_sum_rows(est: Estimate) -> f64 {
+    let s: f64 = 0.0
+    for r in est.rows { s += r.amount }
+    s
+}
+
+priv fn b_vat_line(lines: [VatLine], rate: f64) -> Option<VatLine> {
+    for l in lines { if (l.rate - rate).abs() < 0.000001 { return .Some(l.clone()) } }
+    .None
+}
+
+priv const FACADE_PRICE: str = r##"[{"op":"set","type":"price","id":"q_facade","data":{"material":"facade","label":"Insulated facade quote","unit":"m²","price":100.0,"covers":"installed","vat_rate":0.10,"supplier":"Obra","date":"2026-01-01","source":"ours"}}]"##
+
+test "budget prices: legacy example stays bit-for-bit compatible" {
+    let t = b_example()?
+    let q = t.report.estimate
+    assert t.house.budget.price_table.len() == 0
+    assert q.vat_breakdown.len() == 0 && q.ours_amount is .None && q.ours_share is .None && q.incomplete_rows == 0
+    for r in q.rows {
+        assert r.material.is_empty() && r.source.is_empty() && r.covers.is_empty()
+        assert r.vat_rate is .None && r.waste is .None && r.packs is .None && r.labor_amount is .None && !r.incomplete
+    }
+    assert b_sum_rows(q) == q.subtotal
+    assert q.contingency == (q.subtotal * 0.1).round()
+    assert q.vat == ((q.subtotal + q.contingency) * 0.1).round()
+    assert q.construction == q.subtotal + q.contingency + q.vat
+    let fees: f64 = 0.0
+    for f in q.fees { fees += f.amount }
+    let extras: f64 = 0.0
+    for f in q.extras { extras += f.amount }
+    assert q.all_in == q.construction + fees + extras
+    let text = std.json.encode(q)
+    assert !text.contains("vat_breakdown") && !text.contains("ours_amount") && !text.contains("price_table")
+}
+
+test "budget prices: installed replaces the row, strips VAT and uses its own rate" {
+    let t = b_example()?
+    let legacy = t.report.estimate.clone()
+    let _ = b_batch(mut t, FACADE_PRICE)?
+    let q = t.report.estimate
+    let r = b_row(q, "facade")?
+    assert r.covers == "installed" && r.source == "ours" && r.material == "facade"
+    assert r.vat_rate is .Some(x) && (x - 0.10).abs() < 0.000001
+    assert r.waste is .None && r.packs is .None && r.labor_amount is .None && !r.incomplete
+    let qty = r.quantity ?? 0.0
+    assert qty > 0.0
+    assert (r.amount - (qty * 100.0).round()).abs() < 0.00001
+    assert q.subtotal != legacy.subtotal && q.vat_breakdown.len() == 1
+    let line = b_vat_line(q.vat_breakdown, 0.10)
+    assert line is .Some(_)
+
+    let u = b_example()?
+    let inc = r##"[{"op":"set","type":"price","data":{"material":"roof","unit":"m²","price":242.0,"covers":"installed","vat_rate":0.21,"includes_vat":true}}]"##
+    let _ = b_batch(mut u, inc)?
+    let q2 = u.report.estimate
+    let rr = b_row(q2, "roof")?
+    let qty2 = rr.quantity ?? 0.0
+    let unit_net = 242.0 / 1.21
+    assert (rr.amount - (qty2 * unit_net).round()).abs() < 0.00001
+    assert rr.vat_rate is .Some(x) && (x - 0.21).abs() < 0.000001
+    assert q2.vat_breakdown.len() == 2
+    assert b_vat_line(q2.vat_breakdown, 0.21) is .Some(_) && b_vat_line(q2.vat_breakdown, 0.10) is .Some(_)
+}
+
+test "budget prices: material adds exact packs, reference labor at contractor VAT and excludes labor from ours share" {
+    let t = b_open(B_TILE)?
+    let take = t.measures.takeoffs
+    let has_take = false
+    for x in take { if x.material == "porcelain_tile" && (x.net_qty - 14.4).abs() < 0.001 { has_take = true } }
+    assert has_take
+    let price = r##"[{"op":"set","type":"price","data":{"material":"porcelain_tile","label":"Porcelain shop tile","unit":"m²","price":12.0,"covers":"material","vat_rate":0.21,"waste":0.0,"source":"ours"}}]"##
+    let r = b_batch(mut t, price)?
+    assert !b_has(r.introduced, "incomplete_price")
+    let q = t.report.estimate
+    let row = b_row(q, "porcelain_tile")?
+    assert row.covers == "material" && row.source == "mixed" && row.incomplete == false
+    assert row.quantity is .Some(x) && (x - 14.4).abs() < 0.001
+    assert row.waste is .Some(w) && w.abs() < 0.000001
+    assert row.packs is .Some(k) && k == 10
+    assert row.labor_amount is .Some(l) && (l - 360.0).abs() < 0.001
+    assert (row.amount - 533.0).abs() < 0.00001
+    assert q.incomplete_rows == 0
+    // The macro interior row is replaced by the priced takeoff material.
+    let has_default_interior = false
+    for x in q.rows { if x.material.is_empty() && x.text.starts_with("Partitions, flooring") { has_default_interior = true } }
+    assert !has_default_interior
+    // Two VAT rates: material at 21% and labor at the contractor 10%.
+    assert q.vat_breakdown.len() == 2
+    let shop = b_vat_line(q.vat_breakdown, 0.21)
+    let labor = b_vat_line(q.vat_breakdown, 0.10)
+    assert shop is .Some(sl) && (sl.base - 172.8 * 1.1).abs() < 0.001
+    assert labor is .Some(_)
+    let vat_sum: f64 = 0.0
+    for l in q.vat_breakdown { vat_sum += l.vat }
+    assert (vat_sum - q.vat).abs() < 0.001
+    assert b_sum_rows(q) == q.subtotal
+    // ours_amount counts only the material, never the reference labor added on top.
+    assert q.ours_amount is .Some(o) && (o - 172.8).abs() < 0.001
+    assert q.ours_share is .Some(sh) && (sh - 172.8 / q.subtotal).abs() < 0.000001
+    let share = q.ours_share ?? 1.0
+    assert (share < row.amount / q.subtotal)
+}
+
+test "budget prices: material without reference labor is incomplete and kept below 50 euros" {
+    let t = b_open(B_TILE)?
+    let _ = b_batch(mut t, r##"[
+      {"op":"set","type":"material","id":"mystery_tile","data":{"name":"Mystery tile","category":"floor","unit":"m²","waste":0.0}},
+      {"op":"set","type":"room","level":"g","id":"r","data":{"floor":"mystery_tile"}}
+    ]"##)?
+    let r = b_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"mystery_tile","unit":"m²","price":2.0,"covers":"material","vat_rate":0.21,"waste":0.0}}]"##)?
+    assert b_has(r.introduced, "incomplete_price")
+    let q = t.report.estimate
+    let row = b_row(q, "mystery_tile")?
+    assert row.incomplete && row.labor_amount is .None && row.source == "ours"
+    assert row.amount < 50.0 && row.amount > 0.0
+    assert q.incomplete_rows == 1
+    let noted = false
+    for n in q.notes { if n.contains("mystery_tile") { noted = true } }
+    assert noted
+    let warned = b_finding(t.report.findings, "incomplete_price")?
+    assert warned.severity == "warning"
+}
+
+test "budget prices: double counting and unit mismatches are errors; inactive rows are ignored" {
+    let t = b_example()?
+    let r = b_batch(mut t, r##"[
+      {"op":"set","type":"price","data":{"material":"facade","unit":"m²","price":100.0,"covers":"installed"}},
+      {"op":"set","type":"price","data":{"material":"facade","unit":"m²","price":50.0,"covers":"material"}}
+    ]"##)?
+    assert b_has(r.introduced, "price_double_count")
+    let f = b_finding(t.report.findings, "price_double_count")?
+    assert f.severity == "error"
+
+    let t2 = b_example()?
+    let r2 = b_batch(mut t2, r##"[
+      {"op":"set","type":"price","data":{"material":"facade","unit":"m²","price":100.0,"covers":"installed"}},
+      {"op":"set","type":"price","data":{"material":"lime_render","unit":"m²","price":10.0,"covers":"material"}}
+    ]"##)?
+    assert b_has(r2.introduced, "price_double_count")
+
+    let t3 = b_example()?
+    let _ = b_batch(mut t3, r##"[
+      {"op":"set","type":"price","data":{"material":"facade","unit":"m²","price":100.0,"covers":"installed","active":false}},
+      {"op":"set","type":"price","data":{"material":"lime_render","unit":"m²","price":10.0,"covers":"material","active":false}}
+    ]"##)?
+    assert !b_has(t3.report.findings, "price_double_count")
+
+    let t4 = b_open(B_TILE)?
+    let r4 = b_batch(mut t4, r##"[{"op":"set","type":"price","data":{"material":"porcelain_tile","unit":"m","price":10.0,"covers":"material"}}]"##)?
+    assert b_has(r4.introduced, "price_unit_mismatch")
+    let u = b_finding(t4.report.findings, "price_unit_mismatch")?
+    assert u.severity == "error"
+
+    let t5 = b_open(B_TILE)?
+    let _ = b_batch(mut t5, r##"[{"op":"set","type":"price","data":{"material":"porcelain_tile","unit":"m2","price":10.0,"covers":"material","waste":0.0}}]"##)?
+    assert !b_has(t5.report.findings, "price_unit_mismatch")
+}
+
+test "budget prices: stale quotes warn after 90 days only for our prices" {
+    let today = std.time.parse_date("2026-12-27")?
+    let d91 = std.time.format_date(std.time.add_days(today, -91))
+    let d90 = std.time.format_date(std.time.add_days(today, -90))
+    let changes = r##"[{"op":"set","type":"price","data":{"material":"facade","unit":"m²","price":100.0,"covers":"installed","date":"@DATE@","source":"ours"}}]"##
+    let a = changes.replace("@DATE@", d91)
+    let t = b_open_on(EXAMPLE, today)?
+    let r = b_batch(mut t, a)?
+    assert b_has(r.introduced, "stale_price")
+    let f = b_finding(t.report.findings, "stale_price")?
+    assert f.severity == "warning"
+
+    let t2 = b_open_on(EXAMPLE, today)?
+    let _ = b_batch(mut t2, changes.replace("@DATE@", d90))?
+    assert !b_has(t2.report.findings, "stale_price")
+
+    let ref_changes = r##"[{"op":"set","type":"price","data":{"material":"facade","unit":"m²","price":100.0,"covers":"installed","date":"@DATE@","source":"reference"}}]"##
+    let t3 = b_open_on(EXAMPLE, today)?
+    let _ = b_batch(mut t3, ref_changes.replace("@DATE@", d91))?
+    assert !b_has(t3.report.findings, "stale_price")
+}
+
+test "budget prices: validation catches bad entries" {
+    let h = std.json.decode<House>(B_TILE)?
+    h.budget.price_table.push(PriceEntry {
+        material: "", unit: "", price: -1.0, covers: "wrong", vat_rate: 1.5, source: "other",
+        waste: .Some(-1.0), pack_size: .Some(0.0), date: "2026-02-30",
+    })
+    let bad = validate(h)
+    let needles: [str; 9] = ["material", "unit", "negative", "covers", "vat_rate", "source", "waste", "pack_size", "date"]
+    for n in needles {
+        let found = false
+        for e in bad { if e.contains(n) { found = true } }
+        assert found
+    }
+    let h2 = std.json.decode<House>(B_TILE)?
+    h2.budget.price_table.push(PriceEntry { id: "p1", material: "facade", unit: "m²", price: 1.0, covers: "installed" })
+    h2.budget.price_table.push(PriceEntry { id: "p1", material: "roof", unit: "m²", price: 1.0, covers: "installed" })
+    let bad2 = validate(h2)
+    let repeated = false
+    for e in bad2 { if e.contains("repeated id") { repeated = true } }
+    assert repeated
+}
+
+test "budget prices: CSV round trip, European format, BOM, percent VAT and malformed lines" {
+    let t = b_example()?
+    let _ = b_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"porcelain_tile","label":"Tile, \"A\" special","unit":"m²","price":12.5,"covers":"material","vat_rate":0.21,"includes_vat":false,"supplier":"Shop, \"North\"","date":"2026-01-15","source":"reference","waste":0.1,"pack_size":1.44,"active":true}}]"##)?
+    let csv = export_prices_csv(t.house.budget.price_table)
+    assert csv.starts_with(PRICES_CSV_HEADER)
+    let parsed = parse_prices_csv(csv)
+    assert parsed.errors.len() == 0 && parsed.entries.len() == 1
+    let e = parsed.entries[0]
+    assert e.material == "porcelain_tile" && e.label == "Tile, \"A\" special" && e.supplier == "Shop, \"North\""
+    assert e.unit == "m²" && (e.price - 12.5).abs() < 0.000001 && e.covers == "material"
+    assert (e.vat_rate - 0.21).abs() < 0.000001 && !e.includes_vat && e.source == "reference"
+    assert e.waste is .Some(w) && (w - 0.1).abs() < 0.000001
+    assert e.pack_size is .Some(p) && (p - 1.44).abs() < 0.000001 && e.active
+
+    let bom_bytes: [u8; 3] = [239, 187, 191]
+    let bom = std.text.from_utf8_slice(bom_bytes)?
+    let euro = bom.clone()
+    euro.push("Material;Label;Unidad;Precio;Covers;IVA;Inc_VAT;Proveedor;Fecha;Source;Merma;Pack;Activo\r\n")
+    euro.push("porcelain_tile;Baldosa \"A, B\";m2;12,50;material;21%;no;Tienda;2026-01-15;ours;10%;1,44;true\r\n")
+    let eu = parse_prices_csv(euro)
+    assert eu.errors.len() == 0 && eu.entries.len() == 1
+    let u = eu.entries[0]
+    assert u.material == "porcelain_tile" && u.label == "Baldosa \"A, B\"" && u.unit == "m2"
+    assert (u.price - 12.5).abs() < 0.000001 && (u.vat_rate - 0.21).abs() < 0.000001
+    assert !u.includes_vat && u.waste is .Some(w) && (w - 0.10).abs() < 0.000001
+    assert u.pack_size is .Some(p) && (p - 1.44).abs() < 0.000001
+
+    let malformed = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\n"
+    let text = malformed.clone()
+    text.push("facade,Bad price,m²,abc,installed,0.21,false,Acme,,ours,,\n")
+    text.push("roof,Bad active,m²,100,installed,0.21,false,Acme,,ours,,maybe\n")
+    text.push("window,Good,m²,200,installed,0.10,false,Acme,2026-01-01,ours,,\n")
+    let back = parse_prices_csv(text)
+    assert back.entries.len() == 1 && back.entries[0].material == "window"
+    assert back.errors.len() == 2
+    assert back.errors[0].contains("Line 2") && back.errors[1].contains("Line 3")
+}
+
+test "budget prices: preview is non-mutating, apply merges or replaces" {
+    let house = std.json.decode<House>(EXAMPLE)?
+    let csv = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nfacade,Facade quote,m²,100,installed,0.10,false,Acme,2026-01-01,ours,,\n"
+    let p = preview_prices_csv(house, csv, true, .None)
+    assert house.budget.price_table.len() == 0
+    assert p.added == 1 && p.updated == 0 && p.removed == 0 && p.unchanged == 0
+    assert p.errors.len() == 0 && p.entries.len() == 1
+    assert p.conflicts.len() == 0 && p.stale.len() == 0
+    assert p.old_all_in > p.new_all_in && p.delta_all_in < 0.0
+    assert (p.delta_all_in - (p.new_all_in - p.old_all_in)).abs() < 0.001
+
+    let replaced = apply_prices_csv(house, csv, true)
+    assert replaced.budget.price_table.len() == 1 && replaced.budget.price_table[0].material == "facade"
+    let csv2 = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nfacade,Facade quote 2,m²,90,installed,0.10,false,Acme,2026-01-01,ours,,\nwindow,Window quote,m²,500,installed,0.10,false,Acme,2026-01-01,ours,,\n"
+    let p2 = preview_prices_csv(replaced, csv2, false, .None)
+    assert p2.updated == 1 && p2.added == 1 && p2.removed == 0 && p2.unchanged == 0
+    let merged = apply_prices_csv(replaced, csv2, false)
+    assert merged.budget.price_table.len() == 2
+    let first_id = replaced.budget.price_table[0].id.clone()
+    assert merged.budget.price_table[0].id == first_id && merged.budget.price_table[0].label == "Facade quote 2"
+    let ids_unique = merged.budget.price_table[0].id != merged.budget.price_table[1].id
+    assert ids_unique
+}
+
+test "budget prices: edit price set and remove with undo and redo" {
+    let t = b_example()?
+    let before = std.json.encode(t.house)
+    let _ = b_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"facade","label":"Quote","unit":"m²","price":100.0,"covers":"installed"}}]"##)?
+    assert t.house.budget.price_table.len() == 1
+    let id = t.house.budget.price_table[0].id.clone()
+    assert id == "p1"
+    let after = std.json.encode(t.house)
+    let _ = t.undo()?
+    assert std.json.encode(t.house) == before && t.can_redo()
+    let _ = t.redo()?
+    assert std.json.encode(t.house) == after
+    let r = b_batch(mut t, r##"[{"op":"remove","type":"price","id":"p1"}]"##)?
+    assert t.house.budget.price_table.len() == 0 && r.all_in != 0.0
+    let _ = t.undo()?
+    assert t.house.budget.price_table.len() == 1 && t.house.budget.price_table[0].id == "p1"
+}

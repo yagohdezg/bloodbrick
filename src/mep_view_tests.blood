@@ -1,0 +1,146 @@
+namespace bloodbrick
+
+priv const MEP_VIEW_HOUSE: str = r#"{
+  "name": "MEP view test",
+  "plot": { "outline": [[-5, -5], [15, -5], [15, 15], [-5, 15]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.5, "outline": [[0, 0, 6, 4]],
+    "rooms": [{ "id": "r", "use": "living", "r": [0.3, 0.3, 5.7, 3.7] }],
+    "openings": [{ "id": "door", "type": "entrance", "at": [2, 0.15], "dir": "x", "width": 1.0 }]
+  }],
+  "systems": {
+    "groups": [
+      { "id": "elec", "kind": "electricity", "iga_a": 40.0, "rcds": 1 },
+      { "id": "c1", "kind": "electricity", "parent": "elec", "circuit_type": "C1", "breaker_a": 10.0, "section_mm2": 1.5, "conduit_mm": 16.0 },
+      { "id": "c2", "kind": "electricity", "parent": "elec", "circuit_type": "C2", "breaker_a": 16.0, "section_mm2": 2.5, "conduit_mm": 20.0 },
+      { "id": "cw", "kind": "cold_water", "material": "copper" },
+      { "id": "hw", "kind": "hot_water", "material": "copper" },
+      { "id": "dr", "kind": "drainage", "material": "pvc" },
+      { "id": "vt", "kind": "vent", "material": "pvc" }
+    ],
+    "nodes": [
+      { "id": "panel", "system": "elec", "kind": "panel", "level": "g", "room": "r", "at": [5.4, 0.5, 1.6] },
+      { "id": "l1", "system": "elec", "kind": "light", "level": "g", "room": "r", "at": [1.5, 2.0], "circuit": "c1" },
+      { "id": "l2", "system": "elec", "kind": "light", "level": "g", "room": "r", "at": [4.0, 2.0], "circuit": "c1" },
+      { "id": "sw1", "system": "elec", "kind": "switch", "level": "g", "room": "r", "at": [0.5, 0.5], "circuit": "c1" },
+      { "id": "s1", "system": "elec", "kind": "socket_16a", "level": "g", "room": "r", "at": [1.0, 0.5], "circuit": "c2" },
+      { "id": "s2", "system": "elec", "kind": "socket_25a", "level": "g", "room": "r", "at": [4.8, 0.5], "circuit": "c2" },
+      { "id": "man_cw", "system": "cw", "kind": "manifold", "level": "g", "room": "r", "at": [0.8, 3.2] },
+      { "id": "sh_cw", "system": "cw", "kind": "shutoff", "level": "g", "room": "r", "at": [2.0, 3.2] },
+      { "id": "man_hw", "system": "hw", "kind": "manifold", "level": "g", "room": "r", "at": [0.8, 2.6] },
+      { "id": "sh_hw", "system": "hw", "kind": "shutoff", "level": "g", "room": "r", "at": [2.0, 2.6] },
+      { "id": "stack", "system": "dr", "kind": "stack", "level": "g", "room": "r", "at": [5.0, 3.2], "dn_mm": 110.0 },
+      { "id": "siphon", "system": "dr", "kind": "siphon_box", "level": "g", "room": "r", "at": [4.2, 3.2], "dn_mm": 50.0 },
+      { "id": "fixt", "system": "dr", "kind": "fixture_out", "level": "g", "room": "r", "at": [3.4, 3.2], "dn_mm": 40.0 },
+      { "id": "vent", "system": "vt", "kind": "fixture_in", "level": "g", "room": "r", "at": [3.0, 3.2], "dn_mm": 40.0 }
+    ],
+    "runs": [
+      { "id": "r_c1", "system": "c1", "from": "panel", "to": "l1", "path": [[5.4, 0.5, 1.6], [1.5, 0.5, 1.6], [1.5, 2.0, 2.5]] },
+      { "id": "r_c2", "system": "c2", "from": "panel", "to": "s2" },
+      { "id": "r_cw", "system": "cw", "from": "man_cw", "to": "sh_cw", "dn_mm": 20.0 },
+      { "id": "r_hw", "system": "hw", "from": "man_hw", "to": "sh_hw", "dn_mm": 20.0 },
+      { "id": "r_dr", "system": "dr", "from": "fixt", "to": "siphon", "dn_mm": 40.0, "slope": 0.03 },
+      { "id": "r_dr2", "system": "dr", "from": "siphon", "to": "stack", "dn_mm": 50.0, "slope": 0.02 },
+      { "id": "r_vt", "system": "vt", "from": "vent", "to": "stack", "dn_mm": 40.0 }
+    ]
+  }
+}"#
+
+priv fn mv_open() -> Workspace fails { Invalid, std.json.Bad } {
+    Workspace.open(std.json.decode<House>(MEP_VIEW_HOUSE)?)?
+}
+
+priv fn mv_diff(a: image.Image, b: image.Image) -> bool {
+    if a.w != b.w || a.h != b.h || a.pixels.len() != b.pixels.len() { return true }
+    for i in 0..a.pixels.len() { if a.pixels[i] != b.pixels[i] { return true } }
+    false
+}
+
+priv fn mv_mep_tris(tm: TaggedMesh) -> (u64, u64, bool) {
+    let ghost: u64 = 0
+    let mep: u64 = 0
+    let hidden: bool = false
+    for tri in tm.tris {
+        if tri.mat == Material.Ghost.index() { ghost += 1 }
+        if tri.mat >= 22u16 { mep += 1 }
+        let idx = tri.tag.to_u64()
+        if idx < tm.tags.len() {
+            let kind = tm.tags[idx].kind
+            if kind == .Roof || kind == .Furniture || kind == .Terrain { hidden = true }
+        }
+    }
+    (ghost, mep, hidden)
+}
+
+test "mep views: parse disciplines, filter groups and color code systems" {
+    assert parse_discipline("house") is .Some(.House)
+    assert parse_discipline("plumbing") is .Some(.Plumbing)
+    assert parse_discipline("electricity") is .Some(.Electricity)
+    assert parse_discipline("coordination") is .Some(.Coordination)
+    assert parse_discipline("gas") is .None && parse_discipline("") is .None
+    assert Discipline.as_str(.House) == "house" && Discipline.as_str(.Plumbing) == "plumbing"
+    assert Discipline.as_str(.Electricity) == "electricity" && Discipline.as_str(.Coordination) == "coordination"
+
+    let cold = SystemGroup { id: "cw".clone(), kind: "cold_water".clone() }
+    let hot = SystemGroup { id: "hw".clone(), kind: "hot_water".clone() }
+    let drain = SystemGroup { id: "dr".clone(), kind: "drainage".clone() }
+    let vent = SystemGroup { id: "vt".clone(), kind: "vent".clone() }
+    let elec = SystemGroup { id: "c1".clone(), kind: "electricity".clone(), circuit_type: "C1".clone() }
+    assert !group_visible(.House, cold) && !group_visible(.House, elec)
+    assert group_visible(.Plumbing, cold) && group_visible(.Plumbing, hot) && group_visible(.Plumbing, drain) && group_visible(.Plumbing, vent)
+    assert !group_visible(.Plumbing, elec)
+    assert group_visible(.Electricity, elec) && !group_visible(.Electricity, cold)
+    assert group_visible(.Coordination, cold) && group_visible(.Coordination, elec) && group_visible(.Coordination, drain)
+
+    assert color_u32(system_color(cold)) == 0x2563eb
+    assert color_u32(system_color(hot)) == 0xdc2626
+    assert color_u32(system_color(drain)) == 0x78533b
+    assert color_u32(system_color(vent)) == 0x16a34a
+    assert color_u32(circuit_color("C1")) == 0xd97706
+    assert color_u32(circuit_color("C2")) == 0xea580c
+    assert color_u32(circuit_color("C3")) == 0xc026d3
+    assert color_u32(circuit_color("C4")) == 0x7c3aed
+    assert color_u32(circuit_color("C5")) == 0x0891b2
+    assert color_u32(circuit_color("C1")) != color_u32(circuit_color("C2"))
+
+    assert finding_visible(.Plumbing, "plumb_pipe_diameter") && finding_visible(.Plumbing, "drain_slope_diameter")
+    assert !finding_visible(.Plumbing, "elec_voltage_drop")
+    assert finding_visible(.Electricity, "elec_voltage_drop") && !finding_visible(.Electricity, "plumb_pipe_diameter")
+    assert finding_visible(.Coordination, "door_too_narrow") && finding_visible(.House, "door_too_narrow")
+    assert finding_is_mep("elec_wet_zone") && finding_is_mep("drain_distance") && !finding_is_mep("door_too_narrow")
+}
+
+test "mep views: 2D discipline plans are non-empty and visibly different" {
+    let t = mv_open()?
+    let f = t.report.findings
+    let house = plan_discipline(t.c, 0, f, .House, 800, 0)
+    let plumb = plan_discipline(t.c, 0, f, .Plumbing, 800, 0)
+    let elec = plan_discipline(t.c, 0, f, .Electricity, 800, 0)
+    let coord = plan_discipline(t.c, 0, f, .Coordination, 800, 0)
+    assert house.w == 800 && house.h > 0 && house.pixels.len() == house.w.to_u64() * house.h.to_u64() * 4
+    assert mv_diff(house, plumb) && mv_diff(house, elec) && mv_diff(house, coord)
+    assert mv_diff(plumb, elec) && mv_diff(plumb, coord) && mv_diff(elec, coord)
+    let plain = plan(t.c, 0, f, true, 800)
+    assert !mv_diff(house, plain)
+    let no_ids = plan_discipline_ids(t.c, 0, f, false, .Plumbing, 800)
+    assert no_ids.w == 800 && no_ids.pixels.len() > 0
+}
+
+test "mep views: 3D discipline meshes ghost the shell, add MEP geometry and export GLB" {
+    let t = mv_open()?
+    let plain = tagged_mesh(t.c, Scene {})
+    for tri in plain.tris { assert tri.mat < 22u16 }
+
+    let (pg, pm, ph) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Plumbing }))
+    let (eg, em, eh) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Electricity }))
+    let (cg, cm, ch) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Coordination }))
+    assert pg > 0 && eg > 0 && cg > 0 && !ph && !eh && !ch
+    assert pm > 0 && em > 0 && cm > 0
+    assert cm > pm && cm > em
+
+    let g = glb(tagged_mesh(t.c, Scene { discipline: .Coordination }))
+    assert g.len() > 20 && g[0] == 103 && g[1] == 108 && g[2] == 84 && g[3] == 70
+    let gd = glb_discipline(t.c, Scene { discipline: .Plumbing })
+    assert gd.len() > 20 && gd[0] == 103 && gd[1] == 108 && gd[2] == 84 && gd[3] == 70
+}

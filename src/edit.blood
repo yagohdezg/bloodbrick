@@ -7,7 +7,8 @@ namespace bloodbrick
 @std.Json(deny_unknown_fields)
 pub struct Change {
     pub op: str
-    /// house, level, room, opening, furniture, roof_plane, stair, platform, terrace, obstacle, beam, column or bearing_wall.
+    /// house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle,
+    /// material, assembly, price, beam, column, bearing_wall, system_group, system_node or system_run.
     pub type: str
     pub level: str = ""
     pub id: str = ""
@@ -16,9 +17,32 @@ pub struct Change {
     pub dx: f64 = 0.0
     pub dy: f64 = 0.0
     /// For `stretch`: which wall, N, S, E or W, and how many meters it moves outwards.
+    /// For `wall_face`: the side of the room, N, S, E or W.
     @std.Json(omit_empty)
     pub side: str = ""
     pub by: f64 = 0.0
+    /// For `wall_face`: the room id, if it is not in `id`.
+    @std.Json(omit_empty)
+    pub room: str = ""
+    /// For `wall_face`: the finish material or assembly id.
+    @std.Json(omit_empty)
+    pub material: str = ""
+    @std.Json(omit_empty)
+    pub z0: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub z1: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub r: Option<Rect> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WallFaceData {
+    side: str = ""
+    material: str = ""
+    z0: Option<f64> = .None
+    z1: Option<f64> = .None
+    r: Option<Rect> = .None
 }
 
 pub struct Invalid { pub message: str }
@@ -87,6 +111,50 @@ priv fn change_in<T: std.Json>(mut v: Vec<T>, c: Change, ident: T -> str) fails 
 
 priv fn shifted(r: Rect, dx: f64, dy: f64) -> Rect { rect(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy) }
 
+priv fn parse_wall_face(data: str) -> WallFaceData fails { Invalid } {
+    if data.is_empty() { return WallFaceData {} }
+    std.json.decode<WallFaceData>(data) catch { e => fail Invalid { message: explain(e, data) } }
+}
+
+/// Set or clear one wall face finish without rewriting the room's whole list.
+priv fn wall_face(mut n: Level, c: Change) fails { Invalid } {
+    let rid = if !c.room.is_empty() { c.room.clone() } else { c.id.clone() }
+    if rid.is_empty() { fail Invalid { message: "wall_face needs `room` or `id` for the room" } }
+    let ri: Option<u64> = .None
+    for i in 0..n.rooms.len() { if n.rooms[i].id == rid { ri = .Some(i) } }
+    let .Some(ri) = ri else { fail Invalid { message: "there is no room \"$rid\" in ${n.id}" } }
+    let d = parse_wall_face(c.data)?
+    let side = if !c.side.is_empty() { c.side.clone() } else { d.side.clone() }
+    if !includes(WALL_SIDES, side) { fail Invalid { message: "wall_face side must be N, S, E or W" } }
+    if c.op == "remove" {
+        let kept: Vec<WallFaceFinish> = []
+        let removed = false
+        for f in n.rooms[ri].wall_faces {
+            if f.side == side { removed = true } else { kept.push(f.clone()) }
+        }
+        if !removed { fail Invalid { message: "room $rid has no wall face on side $side" } }
+        n.rooms[ri].wall_faces = kept
+        return
+    }
+    if c.op != "set" { fail Invalid { message: "op \"${c.op}\" is not valid for wall_face: use set or remove" } }
+    let material = if !c.material.is_empty() { c.material.clone() } else { d.material.clone() }
+    if material.is_empty() { fail Invalid { message: "wall_face set needs a material" } }
+    let at: Option<u64> = .None
+    for i in 0..n.rooms[ri].wall_faces.len() { if n.rooms[ri].wall_faces[i].side == side { at = .Some(i) } }
+    if at is .Some(i) {
+        let old = n.rooms[ri].wall_faces[i].clone()
+        let z0 = if c.z0 is .Some(_) { c.z0 } else if d.z0 is .Some(_) { d.z0 } else { old.z0 }
+        let z1 = if c.z1 is .Some(_) { c.z1 } else if d.z1 is .Some(_) { d.z1 } else { old.z1 }
+        let r = if c.r is .Some(_) { c.r } else if d.r is .Some(_) { d.r } else { old.r }
+        n.rooms[ri].wall_faces[i] = WallFaceFinish { side, material, z0, z1, r }
+    } else {
+        let z0 = if c.z0 is .Some(_) { c.z0 } else { d.z0 }
+        let z1 = if c.z1 is .Some(_) { c.z1 } else { d.z1 }
+        let r = if c.r is .Some(_) { c.r } else { d.r }
+        n.rooms[ri].wall_faces.push(WallFaceFinish { side, material, z0, z1, r })
+    }
+}
+
 priv fn shift(mut n: Level, c: Change) -> bool {
     match c.type {
         "room" => for e in mut n.rooms {
@@ -122,8 +190,26 @@ priv fn in_level(mut n: Level, c: Change) fails { Invalid } {
         "room" => change_in(mut n.rooms, c, { e => e.id.clone() })?,
         "opening" => change_in(mut n.openings, c, { e => e.id.clone() })?,
         "furniture" => change_in(mut n.furniture, c, { e => e.id.clone() })?,
+        "wall_face" => wall_face(mut n, c)?,
         _ => change_in(mut n.roof_planes, c, { e => e.id.clone() })?,
     }
+}
+
+priv fn change_system_node(mut v: Vec<SystemNode>, c: Change) fails { Invalid } {
+    if c.op == "move" {
+        let found = false
+        for n in mut v {
+            if n.id == c.id {
+                if n.at.len() < 2 { fail Invalid { message: "system node \"${c.id}\" needs `at` with at least [x, y] to move" } }
+                n.at[0] = n.at[0] + c.dx
+                n.at[1] = n.at[1] + c.dy
+                found = true
+            }
+        }
+        if !found { fail Invalid { message: "there is no system_node with id \"${c.id}\"" } }
+        return
+    }
+    change_in(mut v, c, { e => e.id.clone() })?
 }
 
 priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
@@ -146,7 +232,23 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
             house.structure = .Some(s)
         }
         "obstacle" => change_in(mut house.obstacles, c, { e => e.id.clone() })?,
-        "room" | "opening" | "furniture" | "roof_plane" => {
+        "material" => change_in(mut house.materials_catalog, c, { e => e.id.clone() })?,
+        "assembly" => change_in(mut house.assemblies, c, { e => e.id.clone() })?,
+        "price" => {
+            let table = house.budget.price_table.clone()
+            change_in(mut table, c, { e => e.id.clone() })?
+            house.budget.price_table = table
+        },
+        "system_group" | "system_node" | "system_run" => {
+            let s = match house.systems { .Some(x) => x.clone(), .None => Systems {} }
+            match c.type {
+                "system_group" => change_in(mut s.groups, c, { e => e.id.clone() })?,
+                "system_run" => change_in(mut s.runs, c, { e => e.id.clone() })?,
+                _ => change_system_node(mut s.nodes, c)?,
+            }
+            house.systems = .Some(s)
+        }
+        "room" | "opening" | "furniture" | "roof_plane" | "wall_face" => {
             let k: Option<u64> = .None
             for i in 0..house.levels.len() {
                 if house.levels[i].id == c.level || (c.level.is_empty() && house.levels.len() == 1) { k = .Some(i) }
@@ -158,7 +260,7 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
             }
             in_level(mut house.levels[i], c)?
         }
-        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, stair, platform, terrace, obstacle, beam, column or bearing_wall" },
+        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle, material, assembly, price, beam, column, bearing_wall, system_group, system_node or system_run" },
     }
 }
 
@@ -180,24 +282,31 @@ pub struct Workspace {
     pub c: Compiled
     pub measures: Measures
     pub report: Report
+    /// Date used by stale quote warnings. `.None` keeps checks deterministic.
+    pub today: Option<std.time.Date>
     history: Vec<House>
     future: Vec<House>
 }
 
-priv fn prepare(move house: House) -> Workspace fails { Invalid } {
+priv fn prepare(move house: House, today: Option<std.time.Date>) -> Workspace fails { Invalid } {
     number(mut house)
     let bad = validate(house)
     if bad.len() > 0 { fail Invalid { message: "The house cannot be built like this:\n- ${std.text.join(bad, "\n- ")}" } }
     let c = compile(house)
     let measures = measure(c)
-    let report = check(c, measures)
-    Workspace { house, c, measures, report, history: [], future: [] }
+    let report = check_on(c, measures, today)
+    Workspace { house, c, measures, report, today, history: [], future: [] }
 }
 
 /// The digging plan, also when the ground has not been described.
 pub fn Workspace.earth(t: Workspace) -> EarthPlan { match t.report.earth { .Some(e) => e.clone(), .None => earth_plan(t.c, t.report.frame) } }
 
-pub fn Workspace.open(move house: House) -> Workspace fails { Invalid } { prepare(move house)? }
+pub fn Workspace.open(move house: House) -> Workspace fails { Invalid } { prepare(move house, .None)? }
+
+/// Opens a house with a date for stale quote warnings.
+pub fn Workspace.open_on(move house: House, today: Option<std.time.Date>) -> Workspace fails { Invalid } {
+    prepare(move house, today)?
+}
 
 /// What changed: errors that appear and errors that go away.
 @derive(std.Json)
@@ -235,7 +344,7 @@ priv fn Workspace.replace_with(mut t: Workspace, move other: Workspace) -> Summa
 }
 
 pub fn Workspace.edit(mut t: Workspace, changes: [Change]) -> Summary fails { Invalid } {
-    let other = prepare(apply(t.house, changes)?)?
+    let other = prepare(apply(t.house, changes)?, t.today)?
     other.history = t.history.clone()
     other.history.push(t.house.clone())
     if other.history.len() > MAX_HISTORY { let _ = try other.history.remove(0) }
@@ -244,7 +353,7 @@ pub fn Workspace.edit(mut t: Workspace, changes: [Change]) -> Summary fails { In
 
 /// Replaces the whole house as one edit, for example with what an agent has designed.
 pub fn Workspace.adopt(mut t: Workspace, move house: House) -> Summary fails { Invalid } {
-    let other = prepare(move house)?
+    let other = prepare(move house, t.today)?
     other.history = t.history.clone()
     other.history.push(t.house.clone())
     if other.history.len() > MAX_HISTORY { let _ = try other.history.remove(0) }
@@ -254,7 +363,7 @@ pub fn Workspace.adopt(mut t: Workspace, move house: House) -> Summary fails { I
 pub fn Workspace.undo(mut t: Workspace) -> Summary fails { Invalid } {
     let history = t.history.clone()
     let before = history.pop() catch { NotFound { .. } => fail Invalid { message: "There is nothing to undo." } }
-    let other = prepare(move before)?
+    let other = prepare(move before, t.today)?
     other.history = history
     other.future = t.future.clone()
     other.future.push(t.house.clone())
@@ -265,7 +374,7 @@ pub fn Workspace.undo(mut t: Workspace) -> Summary fails { Invalid } {
 pub fn Workspace.redo(mut t: Workspace) -> Summary fails { Invalid } {
     let future = t.future.clone()
     let next = future.pop() catch { NotFound { .. } => fail Invalid { message: "There is nothing to redo." } }
-    let other = prepare(move next)?
+    let other = prepare(move next, t.today)?
     other.history = t.history.clone()
     other.history.push(t.house.clone())
     other.future = future

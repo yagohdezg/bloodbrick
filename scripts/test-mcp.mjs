@@ -16,7 +16,7 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'structure', 'survey', 'ground', 'view', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'export'])
   const none = await use('check'); assert.ok(none.isError); assert.match(none.content[0].text, /create/)
   // A survey opens the bare plot; a house can be put on it and dug.
   const field = []; for (let x = 0; x <= 30; x += 3) for (let y = 0; y <= 24; y += 3) field.push([440000 + x, 4470000 + y, 650 + x * 0.1].join(';'))
@@ -66,6 +66,33 @@ try {
   r = await use('edit', { changes: [{ op: 'set', type: 'house', data: { budget: { cap: 1000, extras: [{ text: 'Solar panels', amount: 6500 }] } } }] })
   assert.equal(r.structuredContent.difference, 6500); assert.ok(r.structuredContent.introduced.some(h => h.code === 'budget'))
   await use('undo')
+  // Prices: catalog, non-mutating CSV preview, apply with undo, list and export.
+  r = await use('prices', { action: 'catalog' }); assert.ok(r.structuredContent.materials.some(m => m.id === 'porcelain_tile'))
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
+  const priceCsv = 'material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nfacade,Facade quote,m²,100,installed,0.10,false,Acme,2026-01-01,ours,,\n'
+  r = await use('prices', { action: 'import_csv', csv: priceCsv }); assert.ok(!r.isError); assert.equal(r.structuredContent.added, 1); assert.ok(r.structuredContent.delta_all_in < 0); assert.equal(r.structuredContent.errors.length, 0)
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
+  r = await use('prices', { action: 'import_csv', csv: priceCsv, apply: true }); assert.ok(!r.isError); assert.ok(r.structuredContent.difference < 0)
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 1)
+  r = await use('prices', { action: 'export_csv' }); assert.match(r.content[0].text, /^material,label,unit,price,covers/)
+  await use('undo')
+  r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
+  // Materials, prices and systems go in the same batch, and each discipline can be seen.
+  r = await use('edit', { changes: [
+    { op: 'set', type: 'material', id: 'our_tile', data: { name: 'Our tile', category: 'wall_finish', unit: 'm²' } },
+    { op: 'set', type: 'wall_face', level: 'house', room: 'living', side: 'N', material: 'our_tile' },
+    { op: 'set', type: 'price', data: { material: 'facade', unit: 'm²', price: 100, covers: 'installed' } },
+    { op: 'set', type: 'system_group', id: 'c1', data: { kind: 'electricity', circuit_type: 'C1', breaker_a: 10, section_mm2: 1.5, conduit_mm: 16 } },
+    { op: 'set', type: 'system_node', id: 'light', data: { system: 'c1', kind: 'light', level: 'house', at: [3, 3] } }] })
+  assert.ok(!r.isError, r.content[0].text)
+  r = await use('edit', { changes: [{ op: 'move', type: 'system_node', id: 'light', dx: 0.5, dy: 0 }] }); assert.ok(!r.isError, r.content[0].text)
+  r = JSON.parse((await use('read')).content[0].text); assert.equal(r.systems.nodes[0].at[0], 3.5); assert.equal(r.budget.price_table.length, 1)
+  for (const discipline of ['house', 'plumbing', 'electricity', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
+  assert.ok((await use('view', { discipline: 'gas' })).isError)
+  const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.discipline.enum.length === 4)
+  assert.ok((await use('view', { view: 'walk_shot' })).isError)
+  writeFileSync(join(dir, 'walk.png'), Buffer.from('iVBORw0KGgo=', 'base64')); assert.equal((await use('view', { view: 'walk_shot' })).content[0].mimeType, 'image/png')
+  await use('undo'); r = await use('undo'); assert.equal(r.structuredContent.errors, 0)
   r = await use('create', { house: { name: 'x' } }); assert.ok(r.isError); assert.match(r.content[0].text, /plot/)
   r = await use('check'); assert.equal(r.structuredContent.errors, 0)
   console.log('MCP OK')

@@ -49,7 +49,28 @@ pub fn number(mut c: House) {
         number_structure(mut q)
         c.structure = .Some(q)
     }
+    number_systems(mut c)
     for o in mut c.obstacles { if o.id.is_empty() { o.id = clear(mut used, "obstacle") } }
+    let price_used: Vec<str> = []
+    for e in c.budget.price_table { price_used.push(e.id.clone()) }
+    for e in mut c.budget.price_table {
+        if e.id.is_empty() { e.id = clear(mut price_used, "p") }
+    }
+}
+
+/// Gives an id to every MEP group, node and run without one: g1..., n1..., r1....
+pub fn number_systems(mut c: House) {
+    if c.systems is .Some(s) {
+        let q = s.clone()
+        let used: Vec<str> = []
+        for g in q.groups { used.push(g.id.clone()) }
+        for n in q.nodes { used.push(n.id.clone()) }
+        for r in q.runs { used.push(r.id.clone()) }
+        for g in mut q.groups { if g.id.is_empty() { g.id = clear(mut used, "g") } }
+        for n in mut q.nodes { if n.id.is_empty() { n.id = clear(mut used, "n") } }
+        for r in mut q.runs { if r.id.is_empty() { r.id = clear(mut used, "r") } }
+        c.systems = .Some(q)
+    }
 }
 
 pub fn clear(mut used: Vec<str>, root: str) -> str {
@@ -88,6 +109,7 @@ pub fn validate(c: House) -> Vec<str> {
         for n in c.levels { if n.id == id { found = true } }
         if !found { bad.push("budget.unfinished: there is no level \"$id\"") }
     }
+    validate_prices(c, mut bad)
     if c.ground is .Some(g) { validate_ground(g, mut bad) }
     let ids: Vec<str> = []
     for n in c.levels {
@@ -114,8 +136,189 @@ pub fn validate(c: House) -> Vec<str> {
         check_rect(p.r, "obstacle ${p.id}", mut bad)
     }
     if c.structure is .Some(s) { validate_structure(s, ids, mut bad) }
+    if c.systems is .Some(_) { for e in validate_systems(c.clone()) { bad.push(e.clone()) } }
     check_ids(site_ids, "stairs, platforms, terraces and obstacles", mut bad)
+    for e in validate_materials(c) { bad.push(e.clone()) }
     bad
+}
+
+priv fn material_exists(c: House, id: str) -> bool {
+    if find_material(c, id) is .Some(_) { return true }
+    find_assembly(c, id) is .Some(_)
+}
+
+/// True when `s` is empty or parses as a real ISO date YYYY-MM-DD.
+pub fn valid_date_text(s: str) -> bool {
+    if s.is_empty() { return true }
+    try { let _ = std.time.parse_date(s)?; true } catch { std.Malformed { .. } => false }
+}
+
+priv fn validate_prices(c: House, mut bad: Vec<str>) {
+    let ids: Vec<str> = []
+    for e in c.budget.price_table {
+        let d = if e.id.is_empty() { "price".clone() } else { "price ${e.id}" }
+        if e.id.is_empty() { bad.push("$d: `id` is missing") }
+        ids.push(e.id.clone())
+        if e.material.is_empty() { bad.push("$d: material is missing") }
+        if e.unit.is_empty() { bad.push("$d: unit is missing") }
+        if e.price < 0.0 { bad.push("$d: price cannot be negative") }
+        if e.covers != "installed" && e.covers != "material" { bad.push("$d: covers must be installed or material") }
+        if e.source != "ours" && e.source != "reference" { bad.push("$d: source must be ours or reference") }
+        if e.vat_rate < 0.0 || e.vat_rate > 1.0 { bad.push("$d: vat_rate goes from 0 to 1") }
+        if e.waste is .Some(w) && w < 0.0 { bad.push("$d: waste cannot be negative") }
+        if e.pack_size is .Some(ps) && ps <= 0.0 { bad.push("$d: pack_size must be greater than zero") }
+        if !valid_date_text(e.date) { bad.push("$d: date must be YYYY-MM-DD and a real date") }
+    }
+    check_ids(ids, "budget.price_table", mut bad)
+}
+
+priv fn validate_house_materials(c: House, place: str, m: HouseMaterials, mut bad: Vec<str>) {
+    let ids: [str; 10] = [m.facade.clone(), m.partition.clone(), m.wall_finish.clone(), m.floor.clone(), m.ceiling.clone(), m.roof.clone(), m.flat_roof.clone(), m.window.clone(), m.door.clone(), m.terrace.clone()]
+    let names: [str; 10] = ["facade", "partition", "wall_finish", "floor", "ceiling", "roof", "flat_roof", "window", "door", "terrace"]
+    for i in 0..10 {
+        if !ids[i].is_empty() && !material_exists(c, ids[i]) {
+            bad.push("$place.${names[i]}: unknown material or assembly \"${ids[i]}\"")
+        }
+    }
+}
+
+/// Validation of materials, assemblies, default assignments and per-face wall finishes.
+pub fn validate_materials(c: House) -> Vec<str> {
+    let bad: Vec<str> = []
+    let ids: Vec<str> = []
+    for m in c.materials_catalog {
+        ids.push(m.id.clone())
+        let d = "material ${m.id}"
+        if m.id.is_empty() { bad.push("material: `id` is missing") }
+        if !m.category.is_empty() && !includes(MATERIAL_CATEGORIES, m.category) { bad.push("$d: unknown category \"${m.category}\"" ) }
+        if m.kind != "material" && m.kind != "assembly" { bad.push("$d: `kind` must be material or assembly") }
+        if !m.color.is_empty() && !is_valid_hex_color(m.color) { bad.push("$d: color must be #rrggbb") }
+        if m.roughness < 0.0 || m.roughness > 1.0 { bad.push("$d: roughness goes from 0 to 1") }
+        if !includes(MATERIAL_PATTERNS, m.pattern) { bad.push("$d: unknown pattern \"${m.pattern}\"") }
+        if !includes(MATERIAL_UNITS, m.unit) { bad.push("$d: unknown unit \"${m.unit}\"" ) }
+        if m.waste < 0.0 { bad.push("$d: waste cannot be negative") }
+        if m.pack_size is .Some(p) && p <= 0.0 { bad.push("$d: pack_size must be greater than zero") }
+        if m.consumption_per_m2 is .Some(x) && x < 0.0 { bad.push("$d: consumption_per_m2 cannot be negative") }
+        if m.default_vat < 0.0 || m.default_vat > 1.0 { bad.push("$d: default_vat goes from 0 to 1") }
+    }
+    for a in c.assemblies {
+        ids.push(a.id.clone())
+        let d = "assembly ${a.id}"
+        if a.id.is_empty() { bad.push("assembly: `id` is missing") }
+        if !includes(ASSEMBLY_APPLIES_TO, a.applies_to) { bad.push("$d: unknown applies_to \"${a.applies_to}\"" ) }
+        if a.deduct_openings_over_m2 < 0.0 { bad.push("$d: deduct_openings_over_m2 cannot be negative") }
+        for j in 0..a.layers.len() {
+            let l = a.layers[j]
+            let q = "$d, layer ${j + 1}"
+            if l.material.is_empty() {
+                bad.push("$q: material is missing")
+            } else if find_material(c, l.material) is .None {
+                bad.push("$q: unknown material \"${l.material}\"")
+            }
+            if l.thickness < 0.0 { bad.push("$q: thickness cannot be negative") }
+            if !includes(LAYER_ROLES, l.role) { bad.push("$q: unknown role \"${l.role}\"" ) }
+            if !l.side.is_empty() && l.side != "ext" && l.side != "int" { bad.push("$q: side must be ext, int or empty") }
+        }
+    }
+    check_ids(ids, "materials and assemblies", mut bad)
+    // Custom material components are parent to child links in the same catalog.
+    for m in c.materials_catalog {
+        for child in m.components {
+            if !material_exists(c, child) { bad.push("material ${m.id}: unknown component \"${child}\"") }
+        }
+    }
+    if c.materials is .Some(m) { validate_house_materials(c, "house.materials", m, mut bad) }
+    for n in c.levels {
+        let p = "level ${n.id}"
+        if n.materials is .Some(m) { validate_house_materials(c, "$p.materials", m, mut bad) }
+        for e in n.rooms {
+            let q = "$p, room ${e.id}"
+            if !e.floor.is_empty() && !material_exists(c, e.floor) { bad.push("$q: unknown floor material \"${e.floor}\"" ) }
+            if !e.ceiling.is_empty() && !material_exists(c, e.ceiling) { bad.push("$q: unknown ceiling material \"${e.ceiling}\"" ) }
+            if !e.walls.is_empty() && !material_exists(c, e.walls) { bad.push("$q: unknown walls material \"${e.walls}\"" ) }
+            for f in e.wall_faces {
+                if !includes(WALL_SIDES, f.side) { bad.push("$q: wall face side must be N, S, E or W") }
+                if !f.material.is_empty() && !material_exists(c, f.material) { bad.push("$q: unknown wall face material \"${f.material}\"" ) }
+                if f.z0 is .Some(z0) && f.z1 is .Some(z1) && z1 <= z0 { bad.push("$q: wall face z1 must be greater than z0") }
+                if f.r is .Some(r) { check_rect(r, "$q, wall face", mut bad) }
+            }
+        }
+        for h in n.openings {
+            if !h.material.is_empty() && !material_exists(c, h.material) { bad.push("$p, opening ${h.id}: unknown material \"${h.material}\"" ) }
+        }
+        for f in n.roof_planes {
+            if !f.material.is_empty() && !material_exists(c, f.material) { bad.push("$p, roof plane ${f.id}: unknown material \"${f.material}\"" ) }
+        }
+    }
+    for t in c.terraces {
+        if !t.material.is_empty() && !material_exists(c, t.material) { bad.push("terrace ${t.id}: unknown material \"${t.material}\"" ) }
+    }
+    bad
+}
+
+pub fn validate_systems(c: House) -> Vec<str> {
+    let bad: Vec<str> = []
+    let .Some(s) = c.systems else { return bad }
+    let levels: Vec<str> = []
+    for n in c.levels { levels.push(n.id.clone()) }
+    let groups: Vec<str> = []
+    for g in s.groups { groups.push(g.id.clone()) }
+    let nodes: Vec<str> = []
+    for n in s.nodes { nodes.push(n.id.clone()) }
+    let all: Vec<str> = []
+    for id in groups { all.push(id.clone()) }
+    for id in nodes { all.push(id.clone()) }
+    for r in s.runs { all.push(r.id.clone()) }
+    check_ids(all, "systems", mut bad)
+    for g in s.groups {
+        let d = "system group ${g.id}"
+        if !includes(SYSTEM_GROUP_KINDS, g.kind) { bad.push("$d: unknown kind \"${g.kind}\"; use one of ${std.text.join(list(SYSTEM_GROUP_KINDS), ", ")}") }
+        if !g.circuit_type.is_empty() && !includes(CIRCUIT_TYPES, g.circuit_type) { bad.push("$d: unknown circuit_type \"${g.circuit_type}\"; use C1 to C13") }
+        if !g.parent.is_empty() && !includes(groups, g.parent) { bad.push("$d: there is no parent group \"${g.parent}\"") }
+        check_positive(g.iga_a, "$d: iga_a", mut bad)
+        check_positive(g.breaker_a, "$d: breaker_a", mut bad)
+        check_positive(g.section_mm2, "$d: section_mm2", mut bad)
+        check_positive(g.default_dn_mm, "$d: default_dn_mm", mut bad)
+    }
+    for n in s.nodes {
+        let d = "system node ${n.id}"
+        if !includes(groups, n.system) { bad.push("$d: there is no system group \"${n.system}\"") }
+        if !includes(SYSTEM_NODE_KINDS, n.kind) { bad.push("$d: unknown kind \"${n.kind}\"; use one of ${std.text.join(list(SYSTEM_NODE_KINDS), ", ")}") }
+        if !includes(levels, n.level) { bad.push("$d: there is no level \"${n.level}\"") }
+        else {
+            for k in c.levels {
+                if k.id != n.level { continue }
+                if !n.room.is_empty() {
+                    let found = false
+                    for e in k.rooms { if e.id == n.room { found = true } }
+                    if !found { bad.push("$d: there is no room \"${n.room}\" on level \"${n.level}\"") }
+                }
+                if !n.fixture.is_empty() {
+                    let found = false
+                    for m in k.furniture { if m.id == n.fixture { found = true } }
+                    if !found { bad.push("$d: there is no furniture \"${n.fixture}\" on level \"${n.level}\"") }
+                }
+            }
+        }
+        if n.at.len() != 2 && n.at.len() != 3 { bad.push("$d: `at` is [x, y] or [x, y, z]") }
+        check_positive(n.dn_mm, "$d: dn_mm", mut bad)
+    }
+    for r in s.runs {
+        let d = "system run ${r.id}"
+        if !includes(groups, r.system) { bad.push("$d: there is no system group \"${r.system}\"") }
+        if !includes(nodes, r.from) { bad.push("$d: there is no node \"${r.from}\"") }
+        if !includes(nodes, r.to) { bad.push("$d: there is no node \"${r.to}\"") }
+        for p in r.path {
+            if p.len() != 3 { bad.push("$d: each point of `path` is [x, y, z]"); break }
+        }
+        check_positive(r.dn_mm, "$d: dn_mm", mut bad)
+        check_positive(r.section_mm2, "$d: section_mm2", mut bad)
+    }
+    bad
+}
+
+priv fn check_positive(v: Option<f64>, what: str, mut bad: Vec<str>) {
+    if v is .Some(x) && x <= 0.0 { bad.push("$what must be greater than zero") }
 }
 
 priv fn validate_structure(s: Structure, levels: [str], mut bad: Vec<str>) {

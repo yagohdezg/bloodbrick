@@ -102,12 +102,23 @@ pub fn plan_scale(g: Rect, width: u64) -> (Scale, u64) {
 }
 
 /// The plan of level `k` with its structure on top.
-pub fn frame_plan(c: Compiled, k: u64, findings: [Finding], members: [Member], width: u64) -> image.Image { paint_plan(c, k, findings, false, width, members, true) }
+pub fn frame_plan(c: Compiled, k: u64, findings: [Finding], members: [Member], width: u64) -> image.Image { paint_plan(c, k, findings, false, width, members, true, .House) }
 
 /// Draws level `k`. `findings` are marked with their number in the list, starting at 1.
-pub fn plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64) -> image.Image { paint_plan(c, k, findings, ids, width, [], false) }
+pub fn plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64) -> image.Image { paint_plan(c, k, findings, ids, width, [], false, .House) }
 
-priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, members: [Member], frame: bool) -> image.Image {
+/// Plan in a discipline view: an MEP overlay over a washed-out architectural shell.
+pub fn plan_discipline(c: Compiled, k: u64, findings: [Finding], d: Discipline, width: u64, height: u64) -> image.Image {
+    let _ = height
+    paint_plan(c, k, findings, true, width, [], false, d)
+}
+
+/// Plan in a discipline view, with labels optional.
+pub fn plan_discipline_ids(c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, width: u64) -> image.Image {
+    paint_plan(c, k, findings, ids, width, [], false, d)
+}
+
+priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, members: [Member], frame: bool, d: Discipline) -> image.Image {
     let n = c.levels[k]
     let g = plan_bounds(c, k, findings)
     let ss: u64 = 2
@@ -117,6 +128,7 @@ priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u
     let scale = e.k
     let l = Canvas.new(w, h2, v3(255.0, 255.0, 255.0))
     let u = w.to_f64() / 1200.0
+    let mep = d != .House
 
     rulers(mut l, e, g, w.to_f64(), h2.to_f64(), u)
     for t in c.house.terraces {
@@ -135,7 +147,7 @@ priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u
         }
     }
     for s in c.house.stairs { if s.from == n.n.id || s.to == n.n.id { draw_stair(mut l, e, s, s.to == n.n.id, u) } }
-    for m in n.n.furniture { draw_furniture(mut l, e, m, u) }
+    if !mep { for m in n.n.furniture { draw_furniture(mut l, e, m, u) } }
     for q in n.cells {
         if q.kind is .Wall && q.solids.len() > 0 {
             let r = q.r
@@ -166,7 +178,7 @@ priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u
         dashes(mut l, e.px(f.r.x0), e.py(f.r.y0), e.px(f.r.x0), e.py(f.r.y1), u)
         dashes(mut l, e.px(f.r.x1), e.py(f.r.y0), e.px(f.r.x1), e.py(f.r.y1), u)
     }
-    if ids {
+    if ids && !mep {
         for q in n.openings { label(mut l, e.px(q.r.cx()), e.py(q.r.cy()), u * 1.0, q.id, v3(20.0, 92.0, 140.0)) }
         for m in n.n.furniture {
             let r = m.r()
@@ -175,31 +187,38 @@ priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u
         }
     }
     if frame { draw_frame(mut l, e, c, k, members, u) }
-    for i in 0..n.n.rooms.len() {
-        let q = n.n.rooms[i]
-        if q.void || frame { continue }
-        let a = name(q)
-        let b = if ids { "${q.id} - ${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" } else { "${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" }
-        let r = q.r.rs[0]
-        for z in q.r.rs { if z.area() > r.area() { r = z } }
-        let room_w = r.width() * scale * 0.94
-        let p1 = (room_w / text_width(a, 1.0)).min(u * 1.9).max(u * 1.1)
-        let p2 = (room_w / text_width(b, 1.0)).min(u * 1.3).max(u * 1.0)
-        let spot = free_spot(n, q, text_width(a, p1).max(text_width(b, p2)) / scale, (p1 * 10.0 + p2 * 11.0) / scale)
-        let x = e.px(spot.0)
-        let y = e.py(spot.1)
-        label(mut l, x, y - p1 * 5.0, p1, a, INK)
-        label(mut l, x, y + p2 * 6.0, p2, b, v3(90.0, 94.0, 102.0))
+    if !mep {
+        for i in 0..n.n.rooms.len() {
+            let q = n.n.rooms[i]
+            if q.void || frame { continue }
+            let a = name(q)
+            let b = if ids { "${q.id} - ${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" } else { "${std.text.fmt_f64_fixed(n.m2[i], 1)} M2" }
+            let r = q.r.rs[0]
+            for z in q.r.rs { if z.area() > r.area() { r = z } }
+            let room_w = r.width() * scale * 0.94
+            let p1 = (room_w / text_width(a, 1.0)).min(u * 1.9).max(u * 1.1)
+            let p2 = (room_w / text_width(b, 1.0)).min(u * 1.3).max(u * 1.0)
+            let spot = free_spot(n, q, text_width(a, p1).max(text_width(b, p2)) / scale, (p1 * 10.0 + p2 * 11.0) / scale)
+            let x = e.px(spot.0)
+            let y = e.py(spot.1)
+            label(mut l, x, y - p1 * 5.0, p1, a, INK)
+            label(mut l, x, y + p2 * 6.0, p2, b, v3(90.0, 94.0, 102.0))
+        }
     }
-    for i in 0..findings.len() {
-        let q = findings[i]
-        if q.level != n.n.id || q.at.len() != 2 { continue }
-        let x = e.px(q.at[0])
-        let y = e.py(q.at[1])
-        let t = "${i + 1}"
-        l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
-        l.disc(x, y, u * 13.0, RED)
-        l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
+    if mep {
+        l.fill_rect(0.0, 0.0, w.to_f64(), h2.to_f64(), v3(255.0, 255.0, 255.0), 0.62)
+        mep_plan_overlay(mut l, e, c, k, findings, ids, d, u)
+    } else {
+        for i in 0..findings.len() {
+            let q = findings[i]
+            if q.level != n.n.id || q.at.len() != 2 { continue }
+            let x = e.px(q.at[0])
+            let y = e.py(q.at[1])
+            let t = "${i + 1}"
+            l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
+            l.disc(x, y, u * 13.0, RED)
+            l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
+        }
     }
     shrink(l, ss)
 }

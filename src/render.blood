@@ -1,4 +1,4 @@
-/// Software 3D renderer: depth, sun shadow, outlines and smoothing. It needs no graphics card.
+/// Software 3D renderer: depth, sun shadow, outlines and material patterns. It needs no graphics card.
 namespace bloodbrick
 
 @derive(Copy)
@@ -8,7 +8,7 @@ pub struct Camera {
     /// Vertical field of view, in degrees.
     pub field: f64
     /// Indoors: even lighting, so that everything can be made out.
-    pub interior: bool = false
+    pub interior: bool = false,
 }
 
 /// Camera that goes around the house. `rotation` 0 looks from the south, 90 from the east; `height` is degrees above the horizon.
@@ -49,42 +49,99 @@ pub fn Camera.closer(c: Camera, k: f64) -> Camera {
     Camera { eye: c.target.plus(c.eye.minus(c.target).times(k)), target: c.target, field: c.field, interior: c.interior }
 }
 
+/// First-person camera for walk mode. `yaw` 0 looks north (+y), 90 east (+x); `pitch` in degrees.
 @derive(Copy)
-struct Vertex { p: V3, x: f64, y: f64, z: f64 }
+pub struct WalkCamera {
+    pub eye: V3,
+    pub yaw: f64 = 0.0,
+    pub pitch: f64 = 0.0,
+    pub fov_deg: f64 = 70.0,
+    pub near: f64 = 0.08,
+    pub far: f64 = 120.0,
+}
 
-struct Shadow { n: u64, z: Vec<f32>, u: V3, v: V3, s: V3, center: V3, scale: f64 }
+pub fn WalkCamera.forward(c: WalkCamera) -> V3 {
+    let y = c.yaw * std.f64.PI / 180.0
+    let p = c.pitch * std.f64.PI / 180.0
+    v3(y.sin() * p.cos(), y.cos() * p.cos(), p.sin())
+}
+
+pub fn WalkCamera.right(c: WalkCamera) -> V3 {
+    let f = c.forward()
+    let r = f.cross(v3(0.0, 0.0, 1.0))
+    if r.dot(r) < 0.000000001 { v3(1.0, 0.0, 0.0) } else { r.unit() }
+}
+
+pub fn WalkCamera.up(c: WalkCamera) -> V3 {
+    let r = c.right()
+    r.cross(c.forward())
+}
 
 priv const SUN: V3 = V3 { x: 0.46, y: -0.58, z: 0.67 }
 
-priv fn shadow(ts: [Tri], center: V3, radius: f64) -> Shadow {
+priv struct Shadow {
+    n: u64,
+    z: Vec<f32>,
+    usx: f32, usy: f32, usz: f32,
+    vsx: f32, vsy: f32, vsz: f32,
+    wsx: f32, wsy: f32, wsz: f32,
+    ou: f32, ov: f32,
+    lim: f32,
+}
+
+@derive(Copy)
+priv struct SP { x: f32, y: f32, z: f32 }
+
+priv fn shadow(ts: [RTri], center: V3, radius: f64) -> Shadow {
     let s = SUN.unit()
     let u = v3(0.0, 0.0, 1.0).cross(s).unit()
     let v = s.cross(u)
-    let n: u64 = 1600
-    let k = Shadow { n, z: Vec.filled(n * n, -1000000.0f32), u, v, s, center, scale: n.to_f64() / (radius * 2.0) }
+    let n: u64 = 384
+    let sc = (n.to_f64() / (radius * 2.0)).to_f32()
+    let usx = (u.x * sc.to_f64()).to_f32()
+    let usy = (u.y * sc.to_f64()).to_f32()
+    let usz = (u.z * sc.to_f64()).to_f32()
+    let vsx = (v.x * sc.to_f64()).to_f32()
+    let vsy = (v.y * sc.to_f64()).to_f32()
+    let vsz = (v.z * sc.to_f64()).to_f32()
+    let wsx = (s.x * sc.to_f64()).to_f32()
+    let wsy = (s.y * sc.to_f64()).to_f32()
+    let wsz = (s.z * sc.to_f64()).to_f32()
+    let cx = center.x.to_f32()
+    let cy = center.y.to_f32()
+    let cz = center.z.to_f32()
+    let half = (n.to_f64() / 2.0).to_f32()
+    let ou = half - (cx * usx + cy * usy + cz * usz)
+    let ov = half - (cx * vsx + cy * vsy + cz * vsz)
+    let k = Shadow {
+        n, z: Vec.filled(n * n, -1000000.0f32),
+        usx, usy, usz, vsx, vsy, vsz, wsx, wsy, wsz, ou, ov,
+        lim: n.to_f32() - 2.0,
+    }
+    let blim = n.to_f32() - 1.0
     for t in ts {
-        if t.m.opacity() < 1.0 { continue }
-        let a = k.project(t.a)
-        let b = k.project(t.b)
-        let c = k.project(t.c)
+        if t.opacity < 0.999 { continue }
+        let a = k.project(t.ax, t.ay, t.az)
+        let b = k.project(t.bx, t.by, t.bz)
+        let c = k.project(t.cx, t.cy, t.cz)
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
         if area.abs() < 0.000001 { continue }
-        let lim = n.to_f64() - 1.0
         let x0 = a.x.min(b.x).min(c.x).floor().max(0.0)
-        let x1 = a.x.max(b.x).max(c.x).ceil().min(lim)
+        let x1 = a.x.max(b.x).max(c.x).ceil().min(blim)
         let y0 = a.y.min(b.y).min(c.y).floor().max(0.0)
-        let y1 = a.y.max(b.y).max(c.y).ceil().min(lim)
+        let y1 = a.y.max(b.y).max(c.y).ceil().min(blim)
+        let inv = 1.0 / area
         let y = y0
         while y <= y1 {
             let x = x0
             while x <= x1 {
                 let px = x + 0.5
                 let py = y + 0.5
-                let w0 = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) / area
-                let w1 = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) / area
+                let w0 = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) * inv
+                let w1 = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) * inv
                 let w2 = 1.0 - w0 - w1
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                    let z = (w0 * a.z + w1 * b.z + w2 * c.z).to_f32()
+                    let z = w0 * a.z + w1 * b.z + w2 * c.z
                     let i = y.to_u64() * n + x.to_u64()
                     if z > k.z[i] { k.z[i] = z }
                 }
@@ -96,19 +153,32 @@ priv fn shadow(ts: [Tri], center: V3, radius: f64) -> Shadow {
     k
 }
 
-priv fn Shadow.project(k: Shadow, p: V3) -> V3 {
-    let q = p.minus(k.center)
-    v3(q.dot(k.u) * k.scale + k.n.to_f64() / 2.0, q.dot(k.v) * k.scale + k.n.to_f64() / 2.0, q.dot(k.s))
+@inline(always)
+priv fn Shadow.project(k: Shadow, x: f32, y: f32, z: f32) -> SP {
+    SP {
+        x: x * k.usx + y * k.usy + z * k.usz + k.ou,
+        y: x * k.vsx + y * k.vsy + z * k.vsz + k.ov,
+        z: x * k.wsx + y * k.wsy + z * k.wsz,
+    }
+}
+
+/// From 0 (shadow) to 1 (sun), one sample: fast mode.
+@inline(always)
+priv fn Shadow.light_fast(k: Shadow, px: f32, py: f32, pz: f32) -> f32 {
+    let q = k.project(px, py, pz)
+    if q.x < 1.0 || q.y < 1.0 || q.x > k.lim || q.y > k.lim { return 1.0 }
+    let z = q.z + 0.04
+    let i = q.y.to_u64() * k.n + q.x.to_u64()
+    if z >= k.z[i] { 1.0 } else { 0.0 }
 }
 
 /// From 0 (shadow) to 1 (sun), averaging four samples.
-priv fn Shadow.light(k: Shadow, p: V3) -> f64 {
-    let q = k.project(p)
-    let lim = k.n.to_f64() - 2.0
-    if q.x < 1.0 || q.y < 1.0 || q.x > lim || q.y > lim { return 1.0 }
-    let z = (q.z + 0.04).to_f32()
-    let s: f64 = 0.0
-    let ps: [(f64, f64); 4] = [(-0.7, -0.3), (0.3, -0.7), (0.7, 0.3), (-0.3, 0.7)]
+priv fn Shadow.light(k: Shadow, px: f32, py: f32, pz: f32) -> f32 {
+    let q = k.project(px, py, pz)
+    if q.x < 1.5 || q.y < 1.5 || q.x > k.lim || q.y > k.lim { return 1.0 }
+    let z = q.z + 0.04
+    let s: f32 = 0.0
+    let ps: [(f32, f32); 4] = [(-0.7, -0.3), (0.3, -0.7), (0.7, 0.3), (-0.3, 0.7)]
     for d in ps {
         let i = (q.y + d.1).to_u64() * k.n + (q.x + d.0).to_u64()
         if z >= k.z[i] { s += 0.25 }
@@ -116,18 +186,101 @@ priv fn Shadow.light(k: Shadow, p: V3) -> f64 {
     s
 }
 
-priv struct Canvas3 { w: u64, h: u64, z: Vec<f32>, rgb: Vec<f32>, face: Vec<u32> }
+@derive(Copy)
+priv struct RTri {
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    cx: f32, cy: f32, cz: f32,
+    nx: f32, ny: f32, nz: f32,
+    minx: f32, miny: f32, minz: f32,
+    maxx: f32, maxy: f32, maxz: f32,
+    ua: f32, va: f32, ub: f32, vb: f32, uc: f32, vc: f32,
+    mx: f32, my: f32, mz: f32, rad: f32,
+    cr: f32, cg: f32, cb: f32,
+    pat: u8,
+    amb_out: f32,
+    amb_in: f32,
+    ndl: f32,
+    mat: u16,
+    tag: u32,
+    opacity: f32,
+    is_terrain: bool,
+    is_ceiling: bool,
+    face_key: u32,
+}
 
-priv const NEAR: f64 = 0.06
+priv fn rt_a(t: RTri) -> V3 { v3(t.ax.to_f64(), t.ay.to_f64(), t.az.to_f64()) }
+priv fn rt_b(t: RTri) -> V3 { v3(t.bx.to_f64(), t.by.to_f64(), t.bz.to_f64()) }
+priv fn rt_c(t: RTri) -> V3 { v3(t.cx.to_f64(), t.cy.to_f64(), t.cz.to_f64()) }
+
+priv fn pattern_code(p: str) -> u8 {
+    if p == "tile" { 4 } else if p == "wallpaper" { 3 } else if p == "wood" { 5 } else if p == "brick" { 6 } else if p == "stone" { 7 } else if p == "paint" { 1 } else if p == "plaster" { 2 } else { 0 }
+}
+
+priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool) -> RTri {
+    let n = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
+    let qx = (n.x * 7.0 + 8.0).round().max(0.0).to_u32()
+    let qy = (n.y * 7.0 + 8.0).round().max(0.0).to_u32()
+    let qz = (n.z * 7.0 + 8.0).round().max(0.0).to_u32()
+    let base = (qx * 16 + qy) * 16 + qz
+    let face_key = base * 70000 + t.mat.to_u32() + 1
+    let mnx = t.a.x.min(t.b.x).min(t.c.x).to_f32()
+    let mny = t.a.y.min(t.b.y).min(t.c.y).to_f32()
+    let mnz = t.a.z.min(t.b.z).min(t.c.z).to_f32()
+    let mxx = t.a.x.max(t.b.x).max(t.c.x).to_f32()
+    let mxy = t.a.y.max(t.b.y).max(t.c.y).to_f32()
+    let mxz = t.a.z.max(t.b.z).max(t.c.z).to_f32()
+    let sun = SUN.unit()
+    let ndl = (n.x * sun.x + n.y * sun.y + n.z * sun.z).max(0.0)
+    let amb = 0.57 + 0.09 * n.z + 0.05 * n.x - 0.04 * n.y
+    let dart = ((mxx - mnx) * (mxx - mnx) + (mxy - mny) * (mxy - mny) + (mxz - mnz) * (mxz - mnz)).sqrt() * 0.5
+    RTri {
+        ax: t.a.x.to_f32(), ay: t.a.y.to_f32(), az: t.a.z.to_f32(),
+        bx: t.b.x.to_f32(), by: t.b.y.to_f32(), bz: t.b.z.to_f32(),
+        cx: t.c.x.to_f32(), cy: t.c.y.to_f32(), cz: t.c.z.to_f32(),
+        nx: n.x.to_f32(), ny: n.y.to_f32(), nz: n.z.to_f32(),
+        minx: mnx, miny: mny, minz: mnz, maxx: mxx, maxy: mxy, maxz: mxz,
+        mx: ((mxx + mnx) * 0.5), my: ((mxy + mny) * 0.5), mz: ((mxz + mnz) * 0.5), rad: dart,
+        cr: sh.color.x.to_f32(), cg: sh.color.y.to_f32(), cb: sh.color.z.to_f32(),
+        pat: pattern_code(sh.pattern),
+        amb_out: (amb + if is_ceiling { 0.26 } else { 0.0 }).to_f32(),
+        amb_in: (amb + 0.3).to_f32(),
+        ndl: ndl.to_f32(),
+        ua: t.ua, va: t.va, ub: t.ub, vb: t.vb, uc: t.uc, vc: t.vc,
+        mat: t.mat, tag: t.tag, opacity: sh.opacity.to_f32(), is_terrain: sh.is_terrain, is_ceiling, face_key,
+    }
+}
+
+
+/// Reusable G-buffer and frame buffers. Repeated frames reuse the same allocations.
+pub struct RenderBuffers {
+    pub w: u64,
+    pub h: u64,
+    pub z: Vec<f32>,
+    pub tri_id: Vec<u32>,
+    pub bu: Vec<f32>,
+    pub bv: Vec<f32>,
+    pub rgba: Vec<u8>,
+}
+
+pub fn RenderBuffers.new() -> RenderBuffers {
+    RenderBuffers { w: 0, h: 0, z: [], tri_id: [], bu: [], bv: [], rgba: [] }
+}
 
 /// A mesh with its sun shadow already computed, to draw it many times from different places.
-pub struct Stage { ts: Vec<Tri>, sun: Shadow }
+pub struct Stage {
+    tris: Vec<RTri>,
+    extra: Vec<RTri>,
+    palette: Palette,
+    sun: Shadow,
+    buf: RenderBuffers,
+}
 
-pub fn Stage.new(move ts: Vec<Tri>) -> Stage {
+priv fn shadow_for(ts: [RTri], palette: Palette) -> Shadow {
     let lo = v3(UNBOUNDED, UNBOUNDED, UNBOUNDED)
     let hi = v3(-UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
     for t in ts {
-        let ps: [V3; 3] = [t.a, t.b, t.c]
+        let ps: [V3; 3] = [rt_a(t), rt_b(t), rt_c(t)]
         for p in ps {
             lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
             hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
@@ -135,167 +288,722 @@ pub fn Stage.new(move ts: Vec<Tri>) -> Stage {
     }
     let center = lo.plus(hi).times(0.5)
     let diag = hi.minus(lo)
-    let sun = shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0))
-    Stage { ts, sun }
+    shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0))
 }
 
-/// Renders the mesh once. `w` and `h` in pixels.
-pub fn render(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image { Stage.new(move ts).paint(cam, w, h, 2) }
+pub fn Stage.new(move ts: Vec<Tri>) -> Stage {
+    let palette = Palette.default()
+    let rt: Vec<RTri> = []
+    for t in ts {
+        let mi = t.mat.to_u64()
+        if mi >= palette.shades.len() { continue }
+        let sh = palette.shades[mi]
+        let ceiling = t.m == .Ceiling
+        rt.push(make_rtri(t, sh, ceiling))
+    }
+    let sun = shadow_for(rt, palette)
+    Stage { tris: rt, extra: [], palette, sun, buf: RenderBuffers.new() }
+}
 
-/// Renders the scene. `w` and `h` in pixels; `ss` samples per side of each pixel, 1 for speed and 2 for quality.
-pub fn Stage.paint(st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image {
-    let l = Canvas3 { w: w * ss, h: h * ss, z: Vec.filled(w * h * ss * ss, 0.0f32), rgb: Vec.filled(w * h * ss * ss * 3, 0.0f32), face: Vec.filled(w * h * ss * ss, 0) }
-    // Sky.
-    for y in 0..l.h {
-        let t = y.to_f64() / l.h.to_f64()
-        for x in 0..l.w {
-            let i = (y * l.w + x) * 3
-            l.rgb[i] = (206.0 + 34.0 * t).to_f32()
-            l.rgb[i + 1] = (221.0 + 20.0 * t).to_f32()
-            l.rgb[i + 2] = (234.0 + 6.0 * t).to_f32()
+/// Builds a stage from a tagged mesh with its dynamic material palette.
+pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
+    let palette = m.palette.clone()
+    let rt: Vec<RTri> = []
+    for t in m.tris {
+        let mi = t.mat.to_u64()
+        if mi >= palette.shades.len() { continue }
+        let sh = palette.shades[mi]
+        let ceiling = t.m == .Ceiling
+        if t.tag.to_u64() < m.tags.len() && m.tags[t.tag].kind == .Ceiling { ceiling = true }
+        rt.push(make_rtri(t, sh, ceiling))
+    }
+    let sun = shadow_for(rt, palette)
+    Stage { tris: rt, extra: [], palette, sun, buf: RenderBuffers.new() }
+}
+
+priv fn ensure_buf(mut st: Stage, w: u64, h: u64) {
+    let n = w * h
+    if st.buf.w != w || st.buf.h != h {
+        st.buf.w = w
+        st.buf.h = h
+        st.buf.z = Vec.filled(n, 0.0f32)
+        st.buf.tri_id = Vec.filled(n, 0u32)
+        st.buf.bu = Vec.filled(n, 0.0f32)
+        st.buf.bv = Vec.filled(n, 0.0f32)
+        st.buf.rgba = Vec.filled(n * 4, 255u8)
+    } else {
+        for i in 0..n {
+            st.buf.z[i] = 0.0
+            st.buf.tri_id[i] = 0
         }
     }
-    let f = cam.target.minus(cam.eye).unit()
-    let right = f.cross(v3(0.0, 0.0, 1.0)).unit()
-    let up_dir = right.cross(f)
-    let focal = l.h.to_f64() / 2.0 / (cam.field * std.f64.PI / 360.0).tan()
-    // Glass goes last, blended with what is behind it.
-    for pass in 0..2 {
-        for t in st.ts {
-            if (t.m.opacity() < 1.0) != (pass == 1) { continue }
-            let ps: [V3; 3] = [t.a, t.b, t.c]
-            let vs: Vec<Vertex> = []
-            for i in 0..3 {
-                let a = ps[i]
-                let b = ps[(i + 1) % 3]
-                let da = a.minus(cam.eye).dot(f)
-                let db = b.minus(cam.eye).dot(f)
-                if da >= NEAR { vs.push(project(a, cam.eye, right, up_dir, f, focal, l.w, l.h)) }
-                if (da >= NEAR) != (db >= NEAR) {
-                    let q = a.plus(b.minus(a).times((NEAR - da) / (db - da)))
-                    vs.push(project(q, cam.eye, right, up_dir, f, focal, l.w, l.h))
+}
+
+@derive(Copy)
+priv struct View {
+    ex: f32, ey: f32, ez: f32,
+    rx: f32, ry: f32, rz: f32,
+    ux: f32, uy: f32, uz: f32,
+    fx: f32, fy: f32, fz: f32,
+    focal: f32,
+    near: f32,
+    halfw: f32,
+    halfh: f32,
+    interior: bool,
+}
+
+@derive(Copy)
+priv struct ProjVert {
+    px: f32, py: f32, pz: f32,
+    x: f32, y: f32, z: f32, iz: f32,
+    b0: f32, b1: f32, b2: f32,
+}
+
+priv fn pv_zero() -> ProjVert {
+    ProjVert { px: 0.0, py: 0.0, pz: 0.0, x: 0.0, y: 0.0, z: 0.0, iz: 0.0, b0: 0.0, b1: 0.0, b2: 0.0 }
+}
+
+@inline(always)
+priv fn project_xyz(v: View, px: f32, py: f32, pz: f32, b0: f32, b1: f32, b2: f32) -> ProjVert {
+    let qx = px - v.ex
+    let qy = py - v.ey
+    let qz = pz - v.ez
+    let z = qx * v.fx + qy * v.fy + qz * v.fz
+    let zz = z.max(0.00001)
+    let iz = 1.0 / zz
+    ProjVert {
+        px, py, pz,
+        x: v.halfw + (qx * v.rx + qy * v.ry + qz * v.rz) * v.focal * iz,
+        y: v.halfh - (qx * v.ux + qy * v.uy + qz * v.uz) * v.focal * iz,
+        z, iz, b0, b1, b2,
+    }
+}
+
+priv fn project_clip(v: View, t: RTri) -> ([ProjVert; 4], u64) {
+    let inp: [ProjVert; 4] = [pv_zero(); 4]
+    let out: [ProjVert; 4] = [pv_zero(); 4]
+    inp[0] = project_xyz(v, t.ax, t.ay, t.az, 1.0, 0.0, 0.0)
+    inp[1] = project_xyz(v, t.bx, t.by, t.bz, 0.0, 1.0, 0.0)
+    inp[2] = project_xyz(v, t.cx, t.cy, t.cz, 0.0, 0.0, 1.0)
+    let n_out: u64 = 0
+    for i in 0..3 {
+        let cur = inp[i]
+        let nxt = inp[(i + 1) % 3]
+        let cin = cur.z >= v.near
+        let nin = nxt.z >= v.near
+        if cin {
+            out[n_out] = cur
+            n_out += 1
+        }
+        if cin != nin {
+            let k = (v.near - cur.z) / (nxt.z - cur.z)
+            let px = cur.px + (nxt.px - cur.px) * k
+            let py = cur.py + (nxt.py - cur.py) * k
+            let pz = cur.pz + (nxt.pz - cur.pz) * k
+            let b0 = cur.b0 + (nxt.b0 - cur.b0) * k
+            let b1 = cur.b1 + (nxt.b1 - cur.b1) * k
+            let b2 = cur.b2 + (nxt.b2 - cur.b2) * k
+            out[n_out] = project_xyz(v, px, py, pz, b0, b1, b2)
+            n_out += 1
+        }
+    }
+    (out, n_out)
+}
+
+@inline(always)
+priv fn raster_opaque(mut buf: RenderBuffers, p0: ProjVert, p1: ProjVert, p2: ProjVert, id: u32) {
+    let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+    if area.abs() < 0.000001 { return }
+    let x0 = p0.x.min(p1.x).min(p2.x).floor().max(0.0)
+    let x1 = p0.x.max(p1.x).max(p2.x).ceil().min(buf.w.to_f32() - 1.0)
+    let y0 = p0.y.min(p1.y).min(p2.y).floor().max(0.0)
+    let y1 = p0.y.max(p1.y).max(p2.y).ceil().min(buf.h.to_f32() - 1.0)
+    if x0 > x1 || y0 > y1 { return }
+    let inv = 1.0 / area
+    let d0 = -(p2.y - p1.y) * inv
+    let d1 = -(p0.y - p2.y) * inv
+    let ds = d0 + d1
+    let iz0 = p0.iz
+    let iz1 = p1.iz
+    let iz2 = p2.iz
+    let diz0 = iz0 - iz2
+    let diz1 = iz1 - iz2
+    let dzdx = d0 * diz0 + d1 * diz1
+    let y = y0
+    while y <= y1 {
+        let py = y + 0.5
+        let sx = x0 + 0.5
+        let fw0 = ((p1.x - sx) * (p2.y - py) - (p1.y - py) * (p2.x - sx)) * inv
+        let fw1 = ((p2.x - sx) * (p0.y - py) - (p2.y - py) * (p0.x - sx)) * inv
+        let lo = x0
+        let hi = x1
+        if d0.abs() > 0.0000001 {
+            let q = sx - fw0 / d0
+            if d0 > 0.0 { if q > lo { lo = q } } else { if q < hi { hi = q } }
+        } else if fw0 < 0.0 { y += 1.0; continue }
+        if d1.abs() > 0.0000001 {
+            let q = sx - fw1 / d1
+            if d1 > 0.0 { if q > lo { lo = q } } else { if q < hi { hi = q } }
+        } else if fw1 < 0.0 { y += 1.0; continue }
+        // w0 + w1 <= 1
+        let fsum = fw0 + fw1 - 1.0
+        if ds.abs() > 0.0000001 {
+            let q = sx - fsum / ds
+            if ds > 0.0 { if q < hi { hi = q } } else { if q > lo { lo = q } }
+        } else if fsum > 0.0 { y += 1.0; continue }
+        if lo <= hi {
+            let start = (lo - 0.5001).ceil().max(x0)
+            let stop = (hi - 0.4999).floor().min(x1)
+            if start <= stop {
+                let dx = start + 0.5 - sx
+                let mut_w0 = fw0 + dx * d0
+                let mut_w1 = fw1 + dx * d1
+                let mut_pz = iz2 + mut_w0 * diz0 + mut_w1 * diz1
+                let x = start
+                let row = y.to_u64() * buf.w
+                while x <= stop {
+                    let i = row + x.to_u64()
+                    if mut_pz > buf.z[i] {
+                        let w0 = mut_w0
+                        let w1 = mut_w1
+                        let w2 = 1.0 - w0 - w1
+                        let invz = 1.0 / mut_pz
+                        let ob = (w0 * iz0 * p0.b1 + w1 * iz1 * p1.b1 + w2 * iz2 * p2.b1) * invz
+                        let oc = (w0 * iz0 * p0.b2 + w1 * iz1 * p1.b2 + w2 * iz2 * p2.b2) * invz
+                        buf.z[i] = mut_pz
+                        buf.tri_id[i] = id
+                        buf.bu[i] = ob
+                        buf.bv[i] = oc
+                    }
+                    mut_w0 += d0
+                    mut_w1 += d1
+                    mut_pz += dzdx
+                    x += 1.0
                 }
             }
-            if vs.len() < 3 { continue }
-            let n = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
-            for i in 2..vs.len() { triangle(mut l, vs[0], vs[i - 1], vs[i], n, t.m, st.sun, cam.eye, cam.interior) }
+        }
+        y += 1.0
+    }
+}
+
+priv fn draw_opaque(mut buf: RenderBuffers, view: View, t: RTri, id: u32) {
+    // Bounding sphere against the view frustum.
+    let dcx = t.mx - view.ex
+    let dcy = t.my - view.ey
+    let dcz = t.mz - view.ez
+    let zc = dcx * view.fx + dcy * view.fy + dcz * view.fz
+    if zc + t.rad < view.near { return }
+    let hx = view.halfw / view.focal
+    let hy = view.halfh / view.focal
+    let dr = dcx * view.rx + dcy * view.ry + dcz * view.rz
+    if (if dr < 0.0 { -dr } else { dr }) - zc * hx > t.rad * (1.0 + hx * hx).sqrt() { return }
+    let du = dcx * view.ux + dcy * view.uy + dcz * view.uz
+    if (if du < 0.0 { -du } else { du }) - zc * hy > t.rad * (1.0 + hy * hy).sqrt() { return }
+    if t.opacity >= 0.999 {
+        if t.nx * (view.ex - t.ax) + t.ny * (view.ey - t.ay) + t.nz * (view.ez - t.az) <= 0.0 { return }
+    }
+    let z0 = (t.ax - view.ex) * view.fx + (t.ay - view.ey) * view.fy + (t.az - view.ez) * view.fz
+    let z1 = (t.bx - view.ex) * view.fx + (t.by - view.ey) * view.fy + (t.bz - view.ez) * view.fz
+    let z2 = (t.cx - view.ex) * view.fx + (t.cy - view.ey) * view.fy + (t.cz - view.ez) * view.fz
+    if z0 < view.near && z1 < view.near && z2 < view.near { return }
+    if z0 >= view.near && z1 >= view.near && z2 >= view.near {
+        let p0 = project_xyz(view, t.ax, t.ay, t.az, 1.0, 0.0, 0.0)
+        let p1 = project_xyz(view, t.bx, t.by, t.bz, 0.0, 1.0, 0.0)
+        let p2 = project_xyz(view, t.cx, t.cy, t.cz, 0.0, 0.0, 1.0)
+        raster_opaque(mut buf, p0, p1, p2, id)
+        return
+    }
+    let (poly, cnt) = project_clip(view, t)
+    if cnt < 3 { return }
+    for i in 1..cnt - 1 {
+        raster_opaque(mut buf, poly[0], poly[i], poly[i + 1], id)
+    }
+}
+
+priv fn tri_at(st: Stage, id: u32) -> RTri {
+    let k = (id - 1).to_u64()
+    if k < st.tris.len() { st.tris[k] } else {
+        let j = k - st.tris.len()
+        if j < st.extra.len() { st.extra[j] } else { st.tris[0] }
+    }
+}
+
+@inline(always)
+priv fn hash_cell(i: f32, j: f32) -> f32 {
+    let t = i * 12.9898 + j * 78.233
+    let u = t * 43758.5453
+    u - u.floor()
+}
+
+@inline(always)
+priv fn pattern_factor(pat: u8, u: f32, v: f32) -> f32 {
+    if pat == 0u8 { return 1.0 }
+    if pat == 4u8 {
+        let gu = u * 3.3333333
+        let gv = v * 3.3333333
+        let gi = gu.floor()
+        let gj = gv.floor()
+        if gu - gi < 0.045 || gv - gj < 0.045 { return 0.74 }
+        return 0.94 + hash_cell(gi, gj) * 0.08
+    }
+    if pat == 3u8 {
+        let fu = u * 6.25
+        let fr = fu - fu.floor()
+        let stripe = if fr < 0.5 { 0.97 } else { 1.0 }
+        return stripe + (hash_cell(u * 30.0, v * 30.0) - 0.5) * 0.05
+    }
+    if pat == 5u8 {
+        let row = v * 5.5555553
+        let ri = row.floor()
+        if row - ri < 0.05 { return 0.72 }
+        let seg = (u + ri * 0.37) * 0.8333333
+        if seg - seg.floor() < 0.015 { return 0.8 }
+        return 0.93 + hash_cell((u * 8.333333).floor() + ri * 3.0, ri) * 0.08
+    }
+    if pat == 6u8 {
+        let row = v * 11.764706
+        let rfloor = row.floor()
+        if row - rfloor < 0.11 { return 0.74 }
+        let off = if (rfloor.to_i64() & 1) == 0 { 0.0 } else { 0.125 }
+        let bu = (u + off) * 4.0
+        let bi = bu.floor()
+        if bu - bi < 0.035 { return 0.76 }
+        return 0.9 + hash_cell(bi, rfloor) * 0.12
+    }
+    if pat == 7u8 {
+        let gu = u * 2.857143
+        let gv = v * 2.857143
+        let gi = gu.floor()
+        let gj = gv.floor()
+        return 0.9 + hash_cell(gi, gj) * 0.16
+    }
+    if pat == 1u8 || pat == 2u8 {
+        return 0.97 + hash_cell(u * 7.7, v * 7.7) * 0.05
+    }
+    1.0
+}
+
+priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
+    let w = st.buf.w
+    let h = st.buf.h
+    let strength = if view.interior { 0.24f32 } else { 0.47f32 }
+    let n_static = st.tris.len()
+    for i in 0..w * h {
+        let base = i * 4
+        let id = st.buf.tri_id[i]
+        if id == 0 {
+            let y = (i / w).to_f64()
+            let t = if h > 1 { y / (h - 1).to_f64() } else { 0.0 }
+            st.buf.rgba[base] = (206.0 + 34.0 * t).round().to_u8()
+            st.buf.rgba[base + 1] = (221.0 + 20.0 * t).round().to_u8()
+            st.buf.rgba[base + 2] = (234.0 + 6.0 * t).round().to_u8()
+            continue
+        }
+        let k = (id - 1).to_u64()
+        let bu = st.buf.bu[i]
+        let bv = st.buf.bv[i]
+        let wa = 1.0 - bu - bv
+        if k < n_static {
+            let .Some(t) = st.tris.get_view(k) else { continue }
+            let u = wa * t.ua + bu * t.ub + bv * t.uc
+            let v = wa * t.va + bu * t.vb + bv * t.vc
+            let light = if view.interior { t.amb_in } else { t.amb_out }
+            let l2 = light
+            if t.ndl > 0.0 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
+                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
+                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
+                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+                l2 = light + strength * t.ndl * shadowed
+            }
+            let pf = pattern_factor(t.pat, u, v)
+            let kk = l2 * pf
+            st.buf.rgba[base] = (t.cr * kk).max(0.0).min(255.0).to_u8()
+            st.buf.rgba[base + 1] = (t.cg * kk).max(0.0).min(255.0).to_u8()
+            st.buf.rgba[base + 2] = (t.cb * kk).max(0.0).min(255.0).to_u8()
+        } else {
+            let j = k - n_static
+            if j >= st.extra.len() { continue }
+            let t = st.extra[j]
+            let u = wa * t.ua + bu * t.ub + bv * t.uc
+            let v = wa * t.va + bu * t.vb + bv * t.vc
+            let light = if view.interior { t.amb_in } else { t.amb_out }
+            let l2 = light
+            if t.ndl > 0.0 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
+                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
+                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
+                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+                l2 = light + strength * t.ndl * shadowed
+            }
+            let pf = pattern_factor(t.pat, u, v)
+            let kk = l2 * pf
+            st.buf.rgba[base] = (t.cr * kk).max(0.0).min(255.0).to_u8()
+            st.buf.rgba[base + 1] = (t.cg * kk).max(0.0).min(255.0).to_u8()
+            st.buf.rgba[base + 2] = (t.cb * kk).max(0.0).min(255.0).to_u8()
         }
     }
-    downsample(l, w, h, ss)
 }
 
-priv fn project(p: V3, eye: V3, right: V3, up_dir: V3, f: V3, focal: f64, w: u64, h: u64) -> Vertex {
-    let q = p.minus(eye)
-    let z = 1.0 / q.dot(f).max(NEAR * 0.5)
-    Vertex { p, x: w.to_f64() / 2.0 + q.dot(right) * focal * z, y: h.to_f64() / 2.0 - q.dot(up_dir) * focal * z, z }
+priv fn shade_band(st: Stage, view: View, fast_shadow: bool, start_pixel: u64, mut band: [u8]) {
+    let w = st.buf.w
+    let h = st.buf.h
+    let strength = if view.interior { 0.24f32 } else { 0.47f32 }
+    let n_static = st.tris.len()
+    let count = band.len() / 4
+    for j in 0..count {
+        let i = start_pixel + j
+        let base = j * 4
+        let id = st.buf.tri_id[i]
+        if id == 0 {
+            let y = (i / w).to_f64()
+            let t = if h > 1 { y / (h - 1).to_f64() } else { 0.0 }
+            band[base] = (206.0 + 34.0 * t).round().to_u8()
+            band[base + 1] = (221.0 + 20.0 * t).round().to_u8()
+            band[base + 2] = (234.0 + 6.0 * t).round().to_u8()
+            continue
+        }
+        let k = (id - 1).to_u64()
+        let bu = st.buf.bu[i]
+        let bv = st.buf.bv[i]
+        let wa = 1.0 - bu - bv
+        let cr = 0.0f32
+        let cg = 0.0f32
+        let cb = 0.0f32
+        let pat = 0u8
+        let pf = 1.0f32
+        let l2 = 0.0f32
+        if k < n_static {
+            let .Some(t) = st.tris.get_view(k) else { continue }
+            let u = wa * t.ua + bu * t.ub + bv * t.uc
+            let v = wa * t.va + bu * t.vb + bv * t.vc
+            let light = if view.interior { t.amb_in } else { t.amb_out }
+            l2 = light
+            if t.ndl > 0.0 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
+                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
+                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
+                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+                l2 = light + strength * t.ndl * shadowed
+            }
+            pf = pattern_factor(t.pat, u, v)
+            cr = t.cr
+            cg = t.cg
+            cb = t.cb
+        } else {
+            let jj = k - n_static
+            if jj >= st.extra.len() { continue }
+            let t = st.extra[jj]
+            let u = wa * t.ua + bu * t.ub + bv * t.uc
+            let v = wa * t.va + bu * t.vb + bv * t.vc
+            let light = if view.interior { t.amb_in } else { t.amb_out }
+            l2 = light
+            if t.ndl > 0.0 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
+                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
+                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
+                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+                l2 = light + strength * t.ndl * shadowed
+            }
+            pf = pattern_factor(t.pat, u, v)
+            cr = t.cr
+            cg = t.cg
+            cb = t.cb
+        }
+        let kk = l2 * pf
+        band[base] = (cr * kk).max(0.0).min(255.0).to_u8()
+        band[base + 1] = (cg * kk).max(0.0).min(255.0).to_u8()
+        band[base + 2] = (cb * kk).max(0.0).min(255.0).to_u8()
+    }
 }
 
-priv fn triangle(mut l: Canvas3, a: Vertex, b: Vertex, c: Vertex, n0: V3, m: Material, sun: Shadow, eye: V3, interior: bool) {
-    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+priv fn shade_pass_par(mut st: Stage, view: View, fast_shadow: bool) needs { std.tasks.Tasks } {
+    let w = st.buf.w
+    let total = w * st.buf.h * 4
+    let band_rows: u64 = 8
+    let chunk_len = w * band_rows * 4
+    let rgba = std.mem.replace(mut st.buf.rgba, Vec.new<u8>())
+    std.tasks.par_for_chunks_mut(mut rgba.items.slice_mut(0, total), chunk_len, { (ci, mut band) -> () => shade_band(st, view, fast_shadow, ci * w * band_rows, mut band) })
+    st.buf.rgba = rgba
+}
+
+priv fn render_view_par(mut st: Stage, view: View, fast: bool, highlight_tag: u32) needs { std.tasks.Tasks } {
+    raster_view(mut st, view)
+    shade_pass_par(mut st, view, fast)
+    blend_transparent(mut st, view, fast)
+    apply_highlight(mut st, highlight_tag)
+}
+
+priv fn blend_px(mut st: Stage, idx: u64, r: f64, g: f64, b: f64, alpha: f64) {
+    let q = idx * 4
+    let inv = 1.0 - alpha
+    let dr = st.buf.rgba[q].to_f64() * inv + r * alpha
+    let dg = st.buf.rgba[q + 1].to_f64() * inv + g * alpha
+    let db = st.buf.rgba[q + 2].to_f64() * inv + b * alpha
+    st.buf.rgba[q] = dr.max(0.0).min(255.0).round().to_u8()
+    st.buf.rgba[q + 1] = dg.max(0.0).min(255.0).round().to_u8()
+    st.buf.rgba[q + 2] = db.max(0.0).min(255.0).round().to_u8()
+}
+
+priv fn blend_subtri(mut st: Stage, view: View, t: RTri, p0: ProjVert, p1: ProjVert, p2: ProjVert, fast_shadow: bool) {
+    let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
     if area.abs() < 0.000001 { return }
-    let n = if n0.dot(eye.minus(a.p)) < 0.0 { n0.times(-1.0) } else { n0 }
-    let s = SUN.unit()
-    let ndl = n.dot(s).max(0.0)
-    let ambient = 0.57 + 0.09 * n.z + 0.05 * n.x - 0.04 * n.y + (if interior { 0.3 } else if m == .Ceiling { 0.26 } else { 0.0 })
-    let strength = if interior { 0.24 } else { 0.47 }
-    let color = m.color()
-    let see = m.opacity()
-    let id = ((n.x * 7.0 + 8.0).round().to_u32() * 400 + (n.y * 7.0 + 8.0).round().to_u32() * 20 + (n.z * 7.0 + 8.0).round().to_u32()) * 64 + index_of(m) + 1
-    let x0 = a.x.min(b.x).min(c.x).floor().max(0.0)
-    let x1 = a.x.max(b.x).max(c.x).ceil().min(l.w.to_f64() - 1.0)
-    let y0 = a.y.min(b.y).min(c.y).floor().max(0.0)
-    let y1 = a.y.max(b.y).max(c.y).ceil().min(l.h.to_f64() - 1.0)
+    let x0 = p0.x.min(p1.x).min(p2.x).floor().max(0.0)
+    let x1 = p0.x.max(p1.x).max(p2.x).ceil().min((st.buf.w - 1).to_f64().to_f32())
+    let y0 = p0.y.min(p1.y).min(p2.y).floor().max(0.0)
+    let y1 = p0.y.max(p1.y).max(p2.y).ceil().min((st.buf.h - 1).to_f64().to_f32())
+    if x0 > x1 || y0 > y1 { return }
     let inv = 1.0 / area
-    // The weights change by the same amount at each pixel of the row.
-    let d0 = -(c.y - b.y) * inv
-    let d1 = -(a.y - c.y) * inv
+    let d0 = -(p2.y - p1.y) * inv
+    let d1 = -(p0.y - p2.y) * inv
+    let mi = t.mat.to_u64()
+    if mi >= st.palette.shades.len() { return }
+    let sh = st.palette.shades[mi]
+    let alpha = sh.opacity
+    let sr = t.cr.to_f64()
+    let sg = t.cg.to_f64()
+    let sb = t.cb.to_f64()
+    let pat = t.pat
     let y = y0
     while y <= y1 {
         let px = x0 + 0.5
         let py = y + 0.5
-        let w0 = ((b.x - px) * (c.y - py) - (b.y - py) * (c.x - px)) * inv
-        let w1 = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) * inv
+        let mut_w0 = ((p1.x - px) * (p2.y - py) - (p1.y - py) * (p2.x - px)) * inv
+        let mut_w1 = ((p2.x - px) * (p0.y - py) - (p2.y - py) * (p0.x - px)) * inv
         let x = x0
-        let row = y.to_u64() * l.w
+        let row = y.to_u64() * st.buf.w
         while x <= x1 {
+            let w0 = mut_w0
+            let w1 = mut_w1
             let w2 = 1.0 - w0 - w1
             if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                let z = w0 * a.z + w1 * b.z + w2 * c.z
+                let pz = w0 * p0.iz + w1 * p1.iz + w2 * p2.iz
                 let i = row + x.to_u64()
-                if z.to_f32() > l.z[i] {
-                    let k = 1.0 / z
-                    let p = a.p.times(w0 * a.z * k).plus(b.p.times(w1 * b.z * k)).plus(c.p.times(w2 * c.z * k))
-                    let light = ambient + (if ndl > 0.0 { strength * ndl * sun.light(p.plus(n.times(0.02))) } else { 0.0 })
-                    let q = i * 3
-                    if see < 1.0 {
-                        l.rgb[q] = (l.rgb[q].to_f64() * (1.0 - see) + color.x * see).to_f32()
-                        l.rgb[q + 1] = (l.rgb[q + 1].to_f64() * (1.0 - see) + color.y * see).to_f32()
-                        l.rgb[q + 2] = (l.rgb[q + 2].to_f64() * (1.0 - see) + color.z * see).to_f32()
-                    } else {
-                        l.z[i] = z.to_f32()
-                        l.face[i] = id
-                        l.rgb[q] = (color.x * light).to_f32()
-                        l.rgb[q + 1] = (color.y * light).to_f32()
-                        l.rgb[q + 2] = (color.z * light).to_f32()
-                    }
+                if pz > st.buf.z[i] {
+                    let invz = 1.0 / pz
+                    let ob = (w0 * p0.iz * p0.b1 + w1 * p1.iz * p1.b1 + w2 * p2.iz * p2.b1) * invz
+                    let oc = (w0 * p0.iz * p0.b2 + w1 * p1.iz * p1.b2 + w2 * p2.iz * p2.b2) * invz
+                    let wa = 1.0 - ob - oc
+                    let u = wa * t.ua + ob * t.ub + oc * t.uc
+                    let v = wa * t.va + ob * t.vb + oc * t.vc
+                    let light = 0.72 + 0.22 * t.ndl.to_f64()
+                    let pf = pattern_factor(pat, u, v).to_f64()
+                    blend_px(mut st, i, sr * light * pf, sg * light * pf, sb * light * pf, alpha)
                 }
             }
-            w0 += d0
-            w1 += d1
+            mut_w0 += d0
+            mut_w1 += d1
             x += 1.0
         }
         y += 1.0
     }
 }
 
-priv fn index_of(m: Material) -> u32 {
-    match m {
-        .Facade => 0, .Partition => 1, .Wood => 2, .Tile => 3, .Roof => 4, .Soil => 5, .Street => 6, .Glass => 7, .Door => 8,
-        .Furniture => 9, .Fabric => 10, .White => 11, .Terrace => 12, .Cut => 13, .Stone => 14, .Black => 15, .Accent => 16, .Ceiling => 17, .Good => 18, .Tight => 19, .Over => 20, .Ghost => 21,
+priv fn blend_transparent(mut st: Stage, view: View, fast_shadow: bool) {
+    for k in 0..st.tris.len() {
+        let t = st.tris[k]
+        if t.opacity >= 0.999 { continue }
+        let (poly, cnt) = project_clip(view, t)
+        if cnt < 3 { continue }
+        for i in 1..cnt - 1 { blend_subtri(mut st, view, t, poly[0], poly[i], poly[i + 1], fast_shadow) }
+    }
+    for k in 0..st.extra.len() {
+        let t = st.extra[k]
+        if t.opacity >= 0.999 { continue }
+        let (poly, cnt) = project_clip(view, t)
+        if cnt < 3 { continue }
+        for i in 1..cnt - 1 { blend_subtri(mut st, view, t, poly[0], poly[i], poly[i + 1], fast_shadow) }
     }
 }
 
-/// A pixel is on an outline if the face changes or the depth jumps to its right or below it.
-priv fn outline(l: Canvas3, x: u64, y: u64) -> bool {
-    if x + 1 >= l.w || y + 1 >= l.h { return false }
-    let i = y * l.w + x
-    let ps: [u64; 2] = [i + 1, i + l.w]
-    for j in ps {
-        if l.face[i] == 0 && l.face[j] == 0 { continue }
-        let a0 = l.face[i] % 64
-        let floor_z = (a0 == 6 || a0 == 7) && a0 == l.face[j] % 64
-        if l.face[i] != l.face[j] && !floor_z { return true }
-        let a = l.z[i].to_f64()
-        let b = l.z[j].to_f64()
-        if (a - b).abs() > a.max(b) * 0.03 { return true }
+priv fn tag_at(st: Stage, id: u32) -> u32 {
+    if id == 0 { 0 } else { tri_at(st, id).tag }
+}
+
+priv fn apply_highlight(mut st: Stage, highlight_tag: u32) {
+    if highlight_tag == 0 { return }
+    let w = st.buf.w
+    let h = st.buf.h
+    if w == 0 || h == 0 { return }
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let tg = tag_at(st, st.buf.tri_id[i])
+            if tg != highlight_tag { continue }
+            let edge = false
+            if x > 0 && tag_at(st, st.buf.tri_id[i - 1]) != highlight_tag { edge = true }
+            if x + 1 < w && tag_at(st, st.buf.tri_id[i + 1]) != highlight_tag { edge = true }
+            if y > 0 && tag_at(st, st.buf.tri_id[i - w]) != highlight_tag { edge = true }
+            if y + 1 < h && tag_at(st, st.buf.tri_id[i + w]) != highlight_tag { edge = true }
+            if edge {
+                let q = i * 4
+                st.buf.rgba[q] = 255
+                st.buf.rgba[q + 1] = 205
+                st.buf.rgba[q + 2] = 32
+                st.buf.rgba[q + 3] = 255
+            }
+        }
+    }
+}
+
+priv fn outline_sample(st: Stage, x: u64, y: u64) -> bool {
+    let w = st.buf.w
+    let h = st.buf.h
+    if x + 1 >= w || y + 1 >= h { return false }
+    let i = y * w + x
+    let js: [u64; 2] = [i + 1, i + w]
+    for j in js {
+        let a = st.buf.tri_id[i]
+        let b = st.buf.tri_id[j]
+        if a == 0 && b == 0 { continue }
+        if a == 0 || b == 0 { return true }
+        let ta = tri_at(st, a)
+        let tb = tri_at(st, b)
+        if !(ta.is_terrain && tb.is_terrain) && ta.face_key != tb.face_key { return true }
+        let za = st.buf.z[i]
+        let zb = st.buf.z[j]
+        if (za - zb).abs() > za.max(zb) * 0.03 { return true }
     }
     false
 }
 
-priv fn downsample(l: Canvas3, w: u64, h: u64, ss: u64) -> image.Image {
-    let px: Vec<u8> = Vec.filled(w * h * 4, 255)
+priv fn finish_image(st: Stage, w: u64, h: u64, ss: u64) -> image.Image {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    if ss == 1 {
+        for i in 0..w * h * 4 { out[i] = st.buf.rgba[i] }
+        return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+    }
     let k = (ss * ss).to_f64()
     for y in 0..h {
         for x in 0..w {
-            let r = 0.0
-            let g = 0.0
-            let b = 0.0
+            let mut_r = 0.0
+            let mut_g = 0.0
+            let mut_b = 0.0
             for j in 0..ss {
                 for i in 0..ss {
                     let sx = x * ss + i
                     let sy = y * ss + j
-                    let q = (sy * l.w + sx) * 3
-                    let o = if outline(l, sx, sy) { 0.55 } else { 1.0 }
-                    r += l.rgb[q].to_f64().min(255.0) * o
-                    g += l.rgb[q + 1].to_f64().min(255.0) * o
-                    b += l.rgb[q + 2].to_f64().min(255.0) * o
+                    let q = (sy * st.buf.w + sx) * 4
+                    let o = if outline_sample(st, sx, sy) { 0.55 } else { 1.0 }
+                    mut_r += st.buf.rgba[q].to_f64() * o
+                    mut_g += st.buf.rgba[q + 1].to_f64() * o
+                    mut_b += st.buf.rgba[q + 2].to_f64() * o
                 }
             }
             let p = (y * w + x) * 4
-            px[p] = (r / k).round().to_u8()
-            px[p + 1] = (g / k).round().to_u8()
-            px[p + 2] = (b / k).round().to_u8()
+            out[p] = (mut_r / k).round().to_u8()
+            out[p + 1] = (mut_g / k).round().to_u8()
+            out[p + 2] = (mut_b / k).round().to_u8()
         }
     }
-    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
+
+priv fn raster_view(mut st: Stage, view: View) {
+    let w = (view.halfw * 2.0).round().to_u64()
+    let h = (view.halfh * 2.0).round().to_u64()
+    ensure_buf(mut st, w, h)
+    let n = st.tris.len()
+    for k in 0..n {
+        let t = st.tris[k]
+        if t.opacity >= 0.999 { draw_opaque(mut st.buf, view, t, (k + 1).to_u32()) }
+    }
+    for k in 0..st.extra.len() {
+        let t = st.extra[k]
+        if t.opacity >= 0.999 { draw_opaque(mut st.buf, view, t, (n + k + 1).to_u32()) }
+    }
+}
+
+priv fn render_view(mut st: Stage, view: View, fast: bool, highlight_tag: u32) {
+    raster_view(mut st, view)
+    shade_pass(mut st, view, fast)
+    blend_transparent(mut st, view, fast)
+    apply_highlight(mut st, highlight_tag)
+}
+
+/// Renders the mesh once. `w` and `h` in pixels.
+pub fn render(move ts: Vec<Tri>, cam: Camera, w: u64, h: u64) -> image.Image {
+    let s = Stage.new(move ts)
+    s.paint(cam, w, h, 2)
+}
+
+/// Renders a tagged mesh with its dynamic palette.
+pub fn render_tagged(m: TaggedMesh, cam: Camera, w: u64, h: u64) -> image.Image {
+    let s = Stage.from_tagged(m)
+    s.paint(cam, w, h, 2)
+}
+
+/// Renders the scene. `w` and `h` in pixels; `ss` samples per side of each pixel, 1 for speed and 2 for quality.
+pub fn Stage.paint(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image {
+    let W = w * ss
+    let H = h * ss
+    let f = cam.target.minus(cam.eye).unit()
+    let rr = f.cross(v3(0.0, 0.0, 1.0)).unit()
+    let upv = rr.cross(f)
+    let focal = H.to_f64() / 2.0 / (cam.field * std.f64.PI / 360.0).tan()
+    let view = View {
+        ex: cam.eye.x.to_f32(), ey: cam.eye.y.to_f32(), ez: cam.eye.z.to_f32(),
+        rx: rr.x.to_f32(), ry: rr.y.to_f32(), rz: rr.z.to_f32(),
+        ux: upv.x.to_f32(), uy: upv.y.to_f32(), uz: upv.z.to_f32(),
+        fx: f.x.to_f32(), fy: f.y.to_f32(), fz: f.z.to_f32(),
+        focal: focal.to_f32(), near: 0.06, halfw: (W.to_f64() * 0.5).to_f32(), halfh: (H.to_f64() * 0.5).to_f32(), interior: cam.interior,
+    }
+    render_view(mut st, view, false, 0)
+    finish_image(st, w, h, ss)
+}
+
+priv fn walk_view(cam: WalkCamera, w: u64, h: u64) -> View {
+    let f = cam.forward()
+    let rr = cam.right()
+    let upv = rr.cross(f)
+    let focal = h.to_f64() / 2.0 / (cam.fov_deg * std.f64.PI / 360.0).tan()
+    View {
+        ex: cam.eye.x.to_f32(), ey: cam.eye.y.to_f32(), ez: cam.eye.z.to_f32(),
+        rx: rr.x.to_f32(), ry: rr.y.to_f32(), rz: rr.z.to_f32(),
+        ux: upv.x.to_f32(), uy: upv.y.to_f32(), uz: upv.z.to_f32(),
+        fx: f.x.to_f32(), fy: f.y.to_f32(), fz: f.z.to_f32(),
+        focal: focal.to_f32(), near: cam.near.to_f32(), halfw: (w.to_f64() * 0.5).to_f32(), halfh: (h.to_f64() * 0.5).to_f32(), interior: false,
+    }
+}
+
+priv fn load_extra(mut st: Stage, extra: [Tri]) {
+    st.extra.clear()
+    for t in extra {
+        let mi = t.mat.to_u64()
+        if mi >= st.palette.shades.len() { continue }
+        let sh = st.palette.shades[mi]
+        st.extra.push(make_rtri(t, sh, t.m == .Ceiling))
+    }
+}
+
+/// Fast first-person frame, with 1-tap shadows and a screen-space outline on `highlight_tag`.
+pub fn Stage.paint_walk(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32) -> image.Image {
+    st.extra.clear()
+    let view = walk_view(cam, w, h)
+    render_view(mut st, view, true, highlight_tag)
+    finish_image(st, w, h, 1)
+}
+
+/// Fast first-person frame with extra dynamic geometry (such as moving doors) without rebuilding the stage.
+pub fn Stage.paint_walk_with(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri]) -> image.Image {
+    load_extra(mut st, extra)
+    let view = walk_view(cam, w, h)
+    render_view(mut st, view, true, highlight_tag)
+    finish_image(st, w, h, 1)
+}
+
+/// Parallel fast first-person frame: shading is split across horizontal bands with PoolTasks.
+pub fn Stage.paint_walk_par(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32) -> image.Image needs { std.tasks.Tasks } {
+    st.extra.clear()
+    let view = walk_view(cam, w, h)
+    render_view_par(mut st, view, true, highlight_tag)
+    finish_image(st, w, h, 1)
+}
+
+/// Parallel fast first-person frame with extra dynamic geometry.
+pub fn Stage.paint_walk_with_par(mut st: Stage, cam: WalkCamera, w: u64, h: u64, highlight_tag: u32, extra: [Tri]) -> image.Image needs { std.tasks.Tasks } {
+    load_extra(mut st, extra)
+    let view = walk_view(cam, w, h)
+    render_view_par(mut st, view, true, highlight_tag)
+    finish_image(st, w, h, 1)
 }

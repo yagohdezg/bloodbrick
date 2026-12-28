@@ -1,0 +1,243 @@
+namespace bloodbrick
+
+/// A simple 6 x 5 m house with one room and one 1.2 x 1.0 m window on the south wall.
+priv const MAT_BOX: str = r##"{
+  "name": "material box",
+  "plot": { "outline": [[-5,-5],[15,-5],[15,15],[-5,15]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.5, "outline": [[0, 0, 6, 5]],
+    "rooms": [{ "id": "r", "use": "utility", "r": [0.3, 0.3, 5.7, 4.7] }],
+    "openings": [{ "id": "w", "type": "window", "at": [3, 0.15], "dir": "x", "width": 1.2, "height": 1.0, "base": 1.0 }]
+  }]
+}"##
+
+/// A 4.6 x 3.6 m outline with a 4 x 3 m room: wall faces add up to exactly 35 m².
+priv const MAT_EXACT: str = r##"{
+  "name": "exact multiples",
+  "plot": { "outline": [[-5,-5],[15,-5],[15,15],[-5,15]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.5, "outline": [[0, 0, 4.6, 3.6]],
+    "rooms": [{ "id": "r", "use": "utility", "r": [0.3, 0.3, 4.3, 3.3] }]
+  }]
+}"##
+
+priv fn m_example() -> Workspace fails { Invalid, std.json.Bad } { Workspace.open(std.json.decode<House>(EXAMPLE)?)? }
+
+priv fn m_open(text: str) -> Workspace fails { Invalid, std.json.Bad } { Workspace.open(std.json.decode<House>(text)?)? }
+
+priv fn m_batch(mut t: Workspace, changes: str) -> Summary fails { Invalid, std.json.Bad } {
+    t.edit(std.json.decode<Vec<Change>>(changes)?)?
+}
+
+priv fn m_face(t: Workspace, room: str, side: str) -> WallFaceMeasure fails { Invalid } {
+    for f in t.measures.wall_faces { if f.room == room && f.side == side { return f.clone() } }
+    fail Invalid { message: "no wall face $room $side" }
+}
+
+priv fn m_room(t: Workspace, level: str, id: str) -> Room fails { Invalid } {
+    for n in t.house.levels {
+        if n.id == level {
+            for e in n.rooms { if e.id == id { return e.clone() } }
+        }
+    }
+    fail Invalid { message: "no room $level/$id" }
+}
+
+priv fn m_takeoff(t: Workspace, material: str) -> MaterialTakeoff fails { Invalid } {
+    for x in t.measures.takeoffs { if x.material == material { return x.clone() } }
+    fail Invalid { message: "no takeoff for $material" }
+}
+
+priv fn m_has_bad(bad: [str], needle: str) -> bool {
+    for e in bad { if e.contains(needle) { return true } }
+    false
+}
+
+priv fn m_has_finding(fs: [Finding], code: str) -> bool {
+    for f in fs { if f.code == code { return true } }
+    false
+}
+
+priv fn m_has_out(r: Summary, code: str) -> bool {
+    for f in r.introduced { if f.code == code { return true } }
+    false
+}
+
+test "materials: example stays compatible when no materials are set" {
+    let t = m_example()?
+    assert t.report.findings.len() == 0
+    let house_text = std.json.encode(t.house)
+    assert !house_text.contains("materials_catalog") && !house_text.contains("assemblies") && !house_text.contains("\"materials\"")
+    assert !house_text.contains("wall_faces") && !house_text.contains("\"floor\"")
+    let measure_text = std.json.encode(t.measures.rounded())
+    assert !measure_text.contains("wall_faces") && !measure_text.contains("takeoffs") && !measure_text.contains("partition_area")
+    assert (t.measures.built - 102.0).abs() < 0.0001
+    assert t.report.estimate.all_in > 100000.0
+}
+
+test "materials: custom catalog round-trips and validation catches bad data" {
+    let t = m_open(MAT_BOX)?
+    let r = m_batch(mut t, r##"[
+      {"op":"set","type":"material","id":"base_x","data":{"name":"Base","category":"floor","unit":"m²"}},
+      {"op":"set","type":"material","id":"tile_x","data":{"name":"Test tile","category":"floor","color":"#aabbcc","pattern":"tile","unit":"m²","waste":0.1,"pack_size":1.44,"components":["base_x"]}},
+      {"op":"set","type":"assembly","id":"asm_x","data":{"name":"Test wall","applies_to":"partition","deduct_openings_over_m2":0.5,"layers":[{"material":"tile_x","thickness":0.02,"role":"finish","side":"int"},{"material":"base_x","thickness":0.03}]}}
+    ]"##)?
+    assert t.house.materials_catalog.len() == 2 && t.house.assemblies.len() == 1
+    assert find_material(t.house, "tile_x") is .Some(_) && find_assembly(t.house, "asm_x") is .Some(_)
+    let a = std.json.encode(t.house)
+    let back = std.json.decode<House>(a)?
+    assert std.json.encode(back) == a
+    assert back.materials_catalog.len() == 2 && back.assemblies.len() == 1
+    assert back.assemblies[0].layers.len() == 2
+    let pack_ok = false
+    if back.materials_catalog[1].pack_size is .Some(p) { pack_ok = (p - 1.44).abs() < 0.0001 }
+    assert pack_ok
+    let _ = r
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "bad_hex", color: "#zzzzzz" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "color")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "bad_values", roughness: 1.5, waste: -0.5, pack_size: .Some(0.0), default_vat: 2.0 })
+    let bad = validate(h)
+    assert m_has_bad(bad, "roughness") && m_has_bad(bad, "waste") && m_has_bad(bad, "pack_size") && m_has_bad(bad, "default_vat")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.assemblies.push(Assembly { id: "bad_layers", applies_to: "partition", layers: [AssemblyLayer { material: "missing_mat", thickness: 0.05 }] })
+    let bad = validate(h)
+    assert m_has_bad(bad, "unknown material")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.levels[0].rooms[0].wall_faces.push(WallFaceFinish { side: "Q", material: "matte_paint" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "side")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.levels[0].rooms[0].wall_faces.push(WallFaceFinish { side: "N", material: "matte_paint", z0: .Some(1.2), z1: .Some(0.5) })
+    let bad = validate(h)
+    assert m_has_bad(bad, "z1")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.levels[0].rooms[0].floor = "nope"
+    let bad = validate(h)
+    assert m_has_bad(bad, "unknown floor")
+}
+
+test "materials: edit material, assembly and one wall face, with undo and redo" {
+    let t = m_example()?
+    let before = std.json.encode(t.house)
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"material","id":"custom_paint","data":{"name":"Custom paint","category":"wall_finish","color":"#123456","unit":"l","consumption_per_m2":0.2,"waste":0.1,"pack_size":10}},
+      {"op":"set","type":"assembly","id":"custom_wall","data":{"applies_to":"partition","layers":[{"material":"custom_paint","thickness":0.0,"role":"finish","side":"int"}]}},
+      {"op":"set","type":"wall_face","level":"house","room":"bath","side":"N","material":"ceramic_wall_tile"},
+      {"op":"set","type":"wall_face","level":"house","id":"bath","side":"E","material":"custom_paint","z0":0,"z1":1.2}
+    ]"##)?
+    let after = std.json.encode(t.house)
+    assert t.house.materials_catalog.len() == 1 && t.house.assemblies.len() == 1
+    let bath = m_room(t, "house", "bath")?
+    assert bath.wall_faces.len() == 2
+    for f in bath.wall_faces {
+        if f.side == "E" {
+            assert f.material == "custom_paint" && f.z0 is .Some(a) && (a - 0.0).abs() < 0.0001
+            assert f.z1 is .Some(b) && (b - 1.2).abs() < 0.0001
+        }
+    }
+    let lv = t.house.levels[0].clone()
+    assert resolve_wall_face_material(t.house, lv, bath, "N") == "ceramic_wall_tile"
+    assert resolve_wall_face_material(t.house, lv, bath, "S") == ""
+
+    let _ = t.undo()?
+    assert std.json.encode(t.house) == before && t.can_redo()
+    let _ = t.redo()?
+    assert std.json.encode(t.house) == after
+
+    let _ = m_batch(mut t, r##"[{"op":"set","type":"wall_face","level":"house","id":"bath","side":"N","material":"matte_paint"}]"##)?
+    let bath = m_room(t, "house", "bath")?
+    let n_count: u64 = 0
+    for f in bath.wall_faces { if f.side == "N" { n_count += 1; assert f.material == "matte_paint" } }
+    assert n_count == 1 && bath.wall_faces.len() == 2
+    let _ = m_batch(mut t, r##"[{"op":"remove","type":"wall_face","level":"house","room":"bath","side":"E"}]"##)?
+    let bath = m_room(t, "house", "bath")?
+    assert bath.wall_faces.len() == 1 && bath.wall_faces[0].side == "N"
+    let _ = m_batch(mut t, r##"[{"op":"remove","type":"material","id":"custom_paint"},{"op":"remove","type":"assembly","id":"custom_wall"}]"##)?
+    assert t.house.materials_catalog.len() == 0 && t.house.assemblies.len() == 0
+}
+
+test "materials: wall faces measure gross and net per room and side" {
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[{"op":"set","type":"house","data":{"materials":{"wall_finish":"matte_paint"}}}]"##)?
+    let s = m_face(t, "r", "S")?
+    assert (s.gross_m2 - 13.5).abs() < 0.0001
+    assert (s.net_m2 - 12.3).abs() < 0.0001
+    assert s.material == "matte_paint" && s.level == "g"
+    let n = m_face(t, "r", "N")?
+    assert (n.gross_m2 - 13.5).abs() < 0.0001 && (n.net_m2 - 13.5).abs() < 0.0001
+    let e = m_face(t, "r", "E")?
+    assert (e.gross_m2 - 11.0).abs() < 0.0001 && (e.net_m2 - 11.0).abs() < 0.0001
+    let w = m_face(t, "r", "W")?
+    assert (w.gross_m2 - 11.0).abs() < 0.0001 && (w.net_m2 - 11.0).abs() < 0.0001
+    assert t.measures.partition_area is .Some(x) && x < 0.0001
+    let t2 = m_open(MAT_BOX)?
+    assert t2.measures.wall_faces.len() == 0 && t2.measures.takeoffs.len() == 0
+}
+
+test "materials: assembly expands to takeoffs with waste, packs and deductions" {
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"material","id":"tile_a","data":{"name":"Tile A","category":"floor","unit":"m²","waste":0.1,"pack_size":1.44}},
+      {"op":"set","type":"material","id":"paint_b","data":{"name":"Paint B","category":"wall_finish","unit":"l","waste":0.2,"pack_size":5.0,"consumption_per_m2":0.5}},
+      {"op":"set","type":"material","id":"tile_parent","data":{"name":"Parent","category":"floor","unit":"m²","components":["tile_a"]}},
+      {"op":"set","type":"assembly","id":"wall_x","data":{"applies_to":"partition","deduct_openings_over_m2":2.0,"layers":[{"material":"tile_a","thickness":0.01,"role":"finish"},{"material":"paint_b","thickness":0.0,"role":"finish"}]}},
+      {"op":"set","type":"room","level":"g","id":"r","data":{"walls":"wall_x"}}
+    ]"##)?
+    let tile = m_takeoff(t, "tile_a")?
+    assert (tile.net_qty - 49.0).abs() < 0.001
+    assert (tile.waste - 0.1).abs() < 0.0001
+    assert (tile.with_waste - 53.9).abs() < 0.001
+    assert tile.pack_size is .Some(p) && (p - 1.44).abs() < 0.0001
+    assert tile.packs is .Some(38) && (tile.order_qty - 54.72).abs() < 0.001
+    let paint = m_takeoff(t, "paint_b")?
+    assert (paint.net_qty - 24.5).abs() < 0.001
+    assert (paint.with_waste - 29.4).abs() < 0.001
+    assert paint.packs is .Some(6) && (paint.order_qty - 30.0).abs() < 0.001
+    assert is_descendant_of(t.house, "tile_parent", "tile_a")
+    assert is_descendant_of(t.house, "wall_x", "tile_a") && is_descendant_of(t.house, "wall_x", "paint_b")
+    assert !is_descendant_of(t.house, "wall_x", "window_pvc") && !is_descendant_of(t.house, "tile_a", "tile_a")
+    assert is_descendant_of(t.house, "facade", "brick_14") && !is_descendant_of(t.house, "facade", "matte_paint")
+}
+
+test "materials: exact pack multiple does not round up" {
+    let t = m_open(MAT_EXACT)?
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"material","id":"panel","data":{"name":"Panel","category":"wall_finish","unit":"m²","waste":0.0,"pack_size":5.0}},
+      {"op":"set","type":"room","level":"g","id":"r","data":{"walls":"panel"}}
+    ]"##)?
+    let p = m_takeoff(t, "panel")?
+    assert (p.net_qty - 35.0).abs() < 0.0001 && (p.with_waste - 35.0).abs() < 0.0001
+    assert p.packs is .Some(7) && (p.order_qty - 35.0).abs() < 0.0001
+}
+
+test "materials: wall assembly thicker than the wall gives a warning" {
+    let t = m_open(MAT_BOX)?
+    let r = m_batch(mut t, r##"[
+      {"op":"set","type":"assembly","id":"too_thick","data":{"applies_to":"exterior_wall","layers":[{"material":"brick_14","thickness":0.2},{"material":"xps_100","thickness":0.2}]}}
+    ]"##)?
+    assert m_has_out(r, "assembly_thickness_mismatch")
+    let found = false
+    let warning = false
+    for f in t.report.findings {
+        if f.code == "assembly_thickness_mismatch" {
+            found = true
+            if f.severity == "warning" { warning = true }
+        }
+    }
+    assert found && warning
+    // A built-in facade assembly fits the 0.30 m exterior wall and does not warn.
+    let t2 = m_example()?
+    let _ = m_batch(mut t2, r##"[{"op":"set","type":"house","data":{"materials":{"facade":"facade"}}}]"##)?
+    assert !m_has_finding(t2.report.findings, "assembly_thickness_mismatch")
+}

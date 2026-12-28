@@ -1,20 +1,23 @@
 /// Exports the mesh to binary glTF, to open it in Blender or a web viewer.
 namespace bloodbrick
 
-pub fn glb(ts: [Tri]) -> Vec<u8> {
-    let mats: [Material; 18] = [.Facade, .Partition, .Wood, .Tile, .Roof, .Soil, .Street, .Glass, .Door, .Furniture, .Fabric, .White, .Terrace, .Cut, .Stone, .Black, .Accent, .Ceiling]
+/// Exports a scene in its discipline (house, plumbing, electricity or coordination) to .glb.
+pub fn glb_discipline(c: Compiled, s: Scene) -> Vec<u8> { glb(tagged_mesh(c, s)) }
+
+pub fn glb(m: TaggedMesh) -> Vec<u8> {
     let bin = std.bytes.Bytes.new()
     let prims: Vec<str> = []
     let views: Vec<str> = []
     let accessors: Vec<str> = []
     let materials: Vec<str> = []
-    for m in mats {
+    for mi in 0..m.palette.shades.len() {
+        let shade = m.palette.shades[mi]
         let begin = bin.len()
         let lo = v3(UNBOUNDED, UNBOUNDED, UNBOUNDED)
         let hi = v3(-UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
         let n: u64 = 0
-        for t in ts {
-            if t.m != m { continue }
+        for t in m.tris {
+            if t.mat.to_u64() != mi { continue }
             let ps: [V3; 3] = [t.a, t.b, t.c]
             for p in ps {
                 // glTF has y as the vertical axis.
@@ -27,8 +30,8 @@ pub fn glb(ts: [Tri]) -> Vec<u8> {
         }
         if n == 0 { continue }
         let middle = bin.len()
-        for t in ts {
-            if t.m != m { continue }
+        for t in m.tris {
+            if t.mat.to_u64() != mi { continue }
             let k = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
             for i in 0..3 { vertex(mut bin, v3(k.x, k.z, -(k.y))) }
         }
@@ -37,10 +40,16 @@ pub fn glb(ts: [Tri]) -> Vec<u8> {
         views.push("{\"buffer\":0,\"byteOffset\":$middle,\"byteLength\":${bin.len() - middle},\"target\":34962}")
         accessors.push("{\"bufferView\":$a,\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\",\"min\":[${lo.x},${lo.y},${lo.z}],\"max\":[${hi.x},${hi.y},${hi.z}]}")
         accessors.push("{\"bufferView\":${a + 1},\"componentType\":5126,\"count\":$n,\"type\":\"VEC3\"}")
-        prims.push("{\"attributes\":{\"POSITION\":$a,\"NORMAL\":${a + 1}},\"material\":${materials.len()}}")
-        let c = m.color().times(1.0 / 255.0)
-        let glass = m == .Glass
-        materials.push("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[${c.x * c.x},${c.y * c.y},${c.z * c.z},${if glass { "0.4" } else { "1" }}],\"metallicFactor\":0,\"roughnessFactor\":0.9},\"doubleSided\":true${if glass { ",\"alphaMode\":\"BLEND\"" } else { "" }}}")
+        let mat_index = materials.len()
+        prims.push("{\"attributes\":{\"POSITION\":$a,\"NORMAL\":${a + 1}},\"material\":$mat_index}")
+        let c = shade.color.times(1.0 / 255.0)
+        let r = c.x * c.x
+        let g = c.y * c.y
+        let b = c.z * c.z
+        let glass = shade.opacity < 1.0
+        let alpha = shade.opacity
+        let rough = shade.roughness
+        materials.push("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[$r,$g,$b,$alpha],\"metallicFactor\":0,\"roughnessFactor\":$rough},\"doubleSided\":true${if glass { ",\"alphaMode\":\"BLEND\"" } else { "" }}}")
     }
     let j = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Bloodbrick\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[${std.text.join(prims, ",")}]}],\"materials\":[${std.text.join(materials, ",")}],\"accessors\":[${std.text.join(accessors, ",")}],\"bufferViews\":[${std.text.join(views, ",")}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
     while j.len() % 4 != 0 { j.push(" ") }

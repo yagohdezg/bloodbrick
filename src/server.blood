@@ -28,6 +28,7 @@ pub struct ViewArgs {
     pub to: Vec<f64> = []
     pub width: u64 = 1200
     pub ids: bool = true
+    pub discipline: str = "house"
 }
 
 @derive(std.Json)
@@ -59,6 +60,16 @@ priv fn short(t: Workspace, f: Skeleton) -> ShortReport {
 @std.Json(deny_unknown_fields)
 struct SurveyArgs { file: str, boundary_layer: str = "", keep_boundary: bool = false, origin: Vec<f64> = [], rotation: f64 = 0.0 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PricesArgs { action: str = "catalog", file: str = "", csv: str = "", replace: bool = true, apply: bool = false }
+
+@derive(std.Json)
+struct PriceCatalogResult { materials: Vec<MaterialSpec>, assemblies: Vec<Assembly> }
+
+@derive(std.Json)
+struct PriceListResult { entries: Vec<PriceEntry> }
+
 /// A footing, short. A strip is given once, with its highest and lowest underside.
 @derive(std.Json)
 struct ShortFooting { kind: str, at: Vec<f64>, size: Vec<f64>, thick: f64, z: Vec<f64>, load: f64, soil: str, percent: i64, sinks_mm: f64, ok: bool }
@@ -89,7 +100,7 @@ priv fn short_footings(t: FootingPlan) -> Vec<ShortFooting> {
 struct NoArgs {}
 
 @derive(std.Json)
-struct CheckResult { errors: u64, warnings: u64, findings: Vec<Finding>, reach: Vec<Reach> }
+struct CheckResult { errors: u64, warnings: u64, findings: Vec<Finding>, reach: Vec<Reach>, @std.Json(omit_empty) mep: Option<MepSummary> }
 
 priv fn tool(name: str, title: str, text: str, schema: str, read_only: bool) -> mcp.Tool fails { mcp.Error } {
     let t = mcp.Tool.new(name.clone(), text.clone(), mcp.Schema.parse(schema)?)
@@ -107,15 +118,16 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("open", "Open a file", "Opens a house saved in the working folder (.json).", FILE_SCHEMA, false)?,
         tool("save", "Save", "Saves the open house in the working folder (.json).", FILE_SCHEMA, false)?,
         tool("read", "Read the house", "Returns the JSON of the open house, or of just one level.", r#"{"type":"object","properties":{"level":{"type":"string"}},"additionalProperties":false}"#, true)?,
-        tool("edit", "Edit", "Applies a batch of changes: all or none. Returns the findings that appear and the ones that are resolved.", r#"{"type":"object","properties":{"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["set","remove","move","stretch"],"description":"set creates, or modifies only the fields present in data; stretch moves one wall of a room"},"type":{"enum":["house","level","room","opening","furniture","roof_plane","stair","platform","terrace","obstacle","beam","column","bearing_wall"]},"level":{"type":"string","description":"Level of the room, opening, furniture or roof plane"},"id":{"type":"string"},"data":{"type":"object","description":"Fields to set; null deletes one"},"dx":{"type":"number"},"dy":{"type":"number"},"side":{"enum":["N","S","E","W"],"description":"For stretch: which wall of the room"},"by":{"type":"number","description":"For stretch: meters outwards, negative inwards"}},"required":["op","type"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"#, false)?,
+        tool("edit", "Edit", "Applies a batch of changes: all or none. Returns the findings that appear and the ones that are resolved.", r#"{"type":"object","properties":{"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"enum":["set","remove","move","stretch"],"description":"set creates, or modifies only the fields present in data; stretch moves one wall of a room"},"type":{"enum":["house","level","room","opening","furniture","roof_plane","wall_face","stair","platform","terrace","obstacle","material","assembly","price","beam","column","bearing_wall","system_group","system_node","system_run"]},"level":{"type":"string","description":"Level of the room, opening, furniture or roof plane"},"id":{"type":"string"},"data":{"type":"object","description":"Fields to set; null deletes one"},"dx":{"type":"number"},"dy":{"type":"number"},"side":{"enum":["N","S","E","W"],"description":"For stretch: which wall of the room; for wall_face: which face"},"by":{"type":"number","description":"For stretch: meters outwards, negative inwards"},"room":{"type":"string","description":"For wall_face: the room id if it is not in id"},"material":{"type":"string","description":"For wall_face: the material or assembly id"},"z0":{"type":"number","description":"For wall_face: bottom height"},"z1":{"type":"number","description":"For wall_face: top height"},"r":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"For wall_face: limit to a rectangle [x0,y0,x1,y1]"}},"required":["op","type"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"#, false)?,
         tool("undo", "Undo", "Goes back to the house before the last edit.", NO_ARGS, false)?,
         tool("check", "Check", "Every error and warning, with the measured value, the limit and how to fix it, and the meters walked from the street to each room.", NO_ARGS, true)?,
         tool("measure", "Measure", "Areas per room and level, facade, windows, roof and earthworks.", NO_ARGS, true)?,
         tool("budget", "Budget", "Itemized price, with VAT, fees and taxes. Estimate with Spanish prices for 2026, which can be changed.", NO_ARGS, true)?,
+        tool("prices", "Prices", "Price table by material, assembly or budget row key: `catalog` lists built-in materials and assemblies, `list` returns the current table, `import_csv` previews or applies a CSV (apply: true commits with undo), `export_csv` writes or returns the canonical CSV.", r#"{"type":"object","properties":{"action":{"enum":["catalog","list","import_csv","export_csv"],"description":"catalog lists materials; list shows the price table; import_csv reads inline csv or file; export_csv writes file or returns text"},"file":{"type":"string","description":"CSV name inside the working folder, without paths"},"csv":{"type":"string","description":"Inline CSV text for import_csv"},"replace":{"type":"boolean","description":"Replace the whole table instead of merging by material+covers (default true)"},"apply":{"type":"boolean","description":"For import_csv: false previews without changing the house; true applies with undo (default false)"}},"required":["action"],"additionalProperties":false}"#, false)?,
         tool("structure", "Structure", "Beams, columns, bearing walls and footings, checked against the Spanish rules (DB SE, Código Estructural). `report` says how hard each piece works. `propose` designs a frame from nothing in steel, timber or concrete and replaces the current beams and columns. `resize` picks the smallest sections that work without moving anything. `test` multiplies use and snow by `load`, or takes away the piece `without`, and says what fails; it changes nothing.", r#"{"type":"object","properties":{"action":{"enum":["report","propose","resize","test"]},"material":{"enum":["steel","timber","concrete"]},"load":{"type":"number","minimum":0,"maximum":20},"without":{"type":"string","description":"Id of a beam or column"},"id":{"type":"string","description":"For report: every check of one piece"}},"additionalProperties":false}"#, false)?,
         tool("survey", "Read a land survey", "Turns the surveyor's file, already in the working folder, into the ground of the plot: points (.csv, .txt, .xyz with x y z), height grids (.asc, as the Spanish IGN gives them), drawings (.dxf with heights) or .json {points, contours: [{z, points}], boundary}. With a house open it replaces its ground and boundary; without one, it opens the bare plot, to look at it and design on it. Look at the `contours` view afterwards.", r#"{"type":"object","properties":{"file":{"type":"string","description":"Name inside the working folder, without paths"},"boundary_layer":{"type":"string","description":"DXF layer with the boundary, if it is not found by its name"},"keep_boundary":{"type":"boolean","description":"Keep the outline the plot has now"},"origin":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Point of the survey that is 0, 0, 0 in the house file; worked out if missing"},"rotation":{"type":"number","description":"Degrees to turn the survey, counterclockwise"}},"required":["file"],"additionalProperties":false}"#, false)?,
         tool("ground", "Ground and digging", "How to dig, step by step: volumes out and back in by kind of soil, trucks, how to slope or shore each side, and every footing with its size, depth, soil, pressure and how much it sinks. The layers come from `ground` in the house; without it, an ordinary ground is assumed.", NO_ARGS, true)?,
-        tool("view", "View", "PNG image. plan: with coordinates, ids and numbered findings. plot: the house on its plot, with boundaries, setback and ground heights, in plot axes. exterior: the whole house. cutaway: one level opened from above. interior: at eye level, looking from `from` to `to` in house axes. structure: beams and columns in 3D by how hard they work, green, amber or red. structure_plan: the same over the plan of a level, with ids and sections. contours: topographic map of the natural ground; finished_contours: after the works. dig: what is dug and filled, and where it needs shoring. footings: plan of the foundations. section: a cut through ground, dig, footings and floors, from `from` to `to` in house axes or down the steepest way.", r#"{"type":"object","properties":{"view":{"enum":["plan","plot","exterior","cutaway","interior","structure","structure_plan","contours","finished_contours","dig","footings","section"]},"level":{"type":"string","description":"The first one by default"},"rotation":{"type":"number","description":"Where exterior and cutaway are seen from: 0 south, 90 east, 180 north, 270 west"},"elevation":{"type":"number","description":"Degrees above the horizon"},"from":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"to":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"width":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"}},"additionalProperties":false}"#, true)?,
+        tool("view", "View", "PNG image. plan: with coordinates, ids and numbered findings. plot: the house on its plot, with boundaries, setback and ground heights, in plot axes. exterior: the whole house. cutaway: one level opened from above. interior: at eye level, looking from `from` to `to` in house axes. structure: beams and columns in 3D by how hard they work, green, amber or red. structure_plan: the same over the plan of a level, with ids and sections. contours: topographic map of the natural ground; finished_contours: after the works. dig: what is dug and filled, and where it needs shoring. footings: plan of the foundations. section: a cut through ground, dig, footings and floors, from `from` to `to` in house axes or down the steepest way. walk_shot: the annotated first-person view saved with the request (walk.png in the working folder). discipline: house (default), plumbing, electricity or coordination, for plan, exterior, cutaway and interior views.", r#"{"type":"object","properties":{"view":{"enum":["plan","plot","exterior","cutaway","interior","structure","structure_plan","contours","finished_contours","dig","footings","section","walk_shot"]},"level":{"type":"string","description":"The first one by default"},"rotation":{"type":"number","description":"Where exterior and cutaway are seen from: 0 south, 90 east, 180 north, 270 west"},"elevation":{"type":"number","description":"Degrees above the horizon"},"from":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"to":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"width":{"type":"integer","minimum":400,"maximum":2000},"ids":{"type":"boolean"},"discipline":{"enum":["house","plumbing","electricity","coordination"],"description":"Show the architectural shell or an MEP discipline overlay"}},"additionalProperties":false}"#, true)?,
         tool("export", "Export 3D", "Writes the 3D model (.glb) to the working folder, for Blender or a web viewer.", FILE_SCHEMA, false)?,
     ])?
 }
@@ -130,6 +142,9 @@ pub fn safe_path(folder: str, file: str, extension: str) -> str fails { Invalid 
 
 pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
     if p.width < 400 || p.width > 2000 { fail Invalid { message: "`width` goes from 400 to 2000 pixels" } }
+    let .Some(discipline) = parse_discipline(p.discipline) else {
+        fail Invalid { message: "unknown discipline \"${p.discipline}\": use house, plumbing, electricity or coordination" }
+    }
     let k: u64 = 0
     if !p.level.is_empty() {
         let .Some(i) = t.c.level(p.level) else { fail Invalid { message: "there is no level \"${p.level}\"" } }
@@ -154,13 +169,14 @@ pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
             ground_section(t.c, match t.report.frame { .Some(f) => .Some(f.report.footings.clone()), .None => .None }, a, b, p.width)
         }
         "plot" => site_plan(t.c, p.width),
-        "plan" => plan(t.c, k, t.report.findings, p.ids, p.width),
-        "exterior" => render(mesh(t.c, Scene {}), orbit_camera(t.c, .None, p.rotation, p.elevation, aspect), p.width, height),
-        "cutaway" => render(mesh(t.c, Scene { level: .Some(k), terrain: false }), orbit_camera(t.c, .Some(k), p.rotation, p.elevation.max(20.0), aspect), p.width, height),
+        "plan" => plan_discipline_ids(t.c, k, t.report.findings, p.ids, discipline, p.width),
+        "exterior" => render_tagged(tagged_mesh(t.c, Scene { discipline }), orbit_camera(t.c, .None, p.rotation, p.elevation, aspect), p.width, height),
+        "cutaway" => render_tagged(tagged_mesh(t.c, Scene { level: .Some(k), terrain: false, discipline }), orbit_camera(t.c, .Some(k), p.rotation, p.elevation.max(20.0), aspect), p.width, height),
         "structure" | "structure_plan" => {
             let .Some(f) = t.report.frame else { fail Invalid { message: "the house has no structure yet: use `structure` with `propose`" } }
             if p.view == "structure_plan" { frame_plan(t.c, k, t.report.findings, f.report.members, p.width) } else { render(frame_mesh(t.c, f, f.report.members, ""), orbit_camera(t.c, .None, p.rotation, p.elevation, aspect), p.width, height) }
         }
+        "walk_shot" => fail Invalid { message: "walk_shot is read from walk.png in the working folder" },
         "interior" => {
             if p.from.len() != 2 || p.to.len() != 2 { fail Invalid { message: "the interior view needs `from` and `to`, two points [x, y] in house axes" } }
             let dx = p.to[0] - p.from[0]
@@ -168,10 +184,16 @@ pub fn view(t: Workspace, p: ViewArgs) -> image.Image fails { Invalid } {
             if dx * dx + dy * dy < 0.0001 { fail Invalid { message: "`from` and `to` cannot be the same point" } }
             let z = t.c.levels[k].n.z + 1.55
             let eye = v3(p.from[0], p.from[1], z)
-            render(mesh(t.c, Scene {}), Camera { eye, target: v3(p.to[0], p.to[1], z - 0.2), field: 62.0, interior: true }, p.width, height)
+            render_tagged(tagged_mesh(t.c, Scene { discipline }), Camera { eye, target: v3(p.to[0], p.to[1], z - 0.2), field: 62.0, interior: true }, p.width, height)
         }
-        _ => fail Invalid { message: "unknown view \"${p.view}\": use plan, plot, exterior, cutaway, interior, structure, structure_plan, contours, finished_contours, dig, footings or section" },
+        _ => fail Invalid { message: "unknown view \"${p.view}\": use plan, plot, exterior, cutaway, interior, structure, structure_plan, contours, finished_contours, dig, footings, section or walk_shot" },
     }
+}
+
+/// Reads the annotated walk screenshot the desktop app left in its agent folder.
+pub fn walk_shot(folder: str) -> Vec<u8> needs { std.sys.Fs } fails { Invalid } {
+    let path = safe_path(folder, "walk.png", ".png")?
+    std.sys.Fs.read(path) catch { _ => fail Invalid { message: "there is no walk screenshot for this request" } }
 }
 
 pub fn png(i: image.Image) -> Vec<u8> fails { Invalid } {
@@ -188,7 +210,7 @@ priv fn structured<T: std.Json>(x: T) -> mcp.Tool.Result fails { Invalid } {
 
 priv fn check_result(t: Workspace) -> CheckResult {
     let f = t.report.errors()
-    CheckResult { errors: f, warnings: t.report.findings.len() - f, findings: t.report.findings.clone(), reach: t.report.reach.clone() }
+    CheckResult { errors: f, warnings: t.report.findings.len() - f, findings: t.report.findings.clone(), reach: t.report.reach.clone(), mep: t.report.mep.clone() }
 }
 
 priv fn require_open(t: Option<Workspace>) fails { Invalid } {
@@ -197,6 +219,10 @@ priv fn require_open(t: Option<Workspace>) fails { Invalid } {
 
 /// Handles a call. Every error goes back to the agent as text it can act on.
 pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -> mcp.Tool.Result needs { std.sys.Fs } fails { Invalid } {
+    handle_on(mut state, folder, name, data, .None)?
+}
+
+priv fn handle_on(mut state: Option<Workspace>, folder: str, name: str, data: str, today: Option<std.time.Date>) -> mcp.Tool.Result needs { std.sys.Fs } fails { Invalid } {
     match name {
         "guide" => {
             let _: NoArgs = parse(data)?
@@ -205,7 +231,7 @@ pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -
         "create" => {
             let p: CreateArgs = parse(data)?
             if p.example == !p.house.is_empty() { fail Invalid { message: "pass either `house` or `example: true`, not both" } }
-            let t = Workspace.open(parse<House>(if p.example { EXAMPLE } else { p.house })?)?
+            let t = Workspace.open_on(parse<House>(if p.example { EXAMPLE } else { p.house })?, today)?
             let r = structured(check_result(t))?
             state = .Some(t)
             return r
@@ -214,7 +240,7 @@ pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -
             let p: FileArgs = parse(data)?
             let path = safe_path(folder, p.file, ".json")?
             let text = std.sys.Fs.read_text(path) catch { _ => fail Invalid { message: "cannot read ${p.file}" } }
-            let t = Workspace.open(parse<House>(text)?)?
+            let t = Workspace.open_on(parse<House>(text)?, today)?
             let r = structured(check_result(t))?
             state = .Some(t)
             return r
@@ -232,7 +258,7 @@ pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -
                 said = match move r { .Ok(x) => x, .Err(e) => fail e }
             } else {
                 let q = place_survey(raw, p.file, .None, p.origin, p.rotation, true)?
-                state = .Some(Workspace.open(bare_plot("", q.plot)?)?)
+                state = .Some(Workspace.open_on(bare_plot("", q.plot)?, today)?)
                 said = q.said
                 said.push("The plot is open without a house. Add its first level with `edit`, or `save` it.")
             }
@@ -294,6 +320,41 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
             let _: NoArgs = parse(data)?
             structured(t.report.estimate.rounded())?
         }
+        "prices" => {
+            let p: PricesArgs = parse(data)?
+            match p.action {
+                "catalog" => structured(PriceCatalogResult { materials: builtin_materials(), assemblies: builtin_assemblies() })?,
+                "list" => structured(PriceListResult { entries: t.house.budget.price_table.clone() })?,
+                "import_csv" => {
+                    let text = if !p.csv.is_empty() { p.csv.clone() } else if !p.file.is_empty() {
+                        let path = safe_path(folder, p.file, ".csv")?
+                        std.sys.Fs.read_text(path) catch { _ => fail Invalid { message: "cannot read ${p.file}" } }
+                    } else {
+                        fail Invalid { message: "pass `csv` or `file` with the price table" }
+                    }
+                    if p.apply {
+                        let parsed = parse_prices_csv(text)
+                        if parsed.errors.len() > 0 { fail Invalid { message: "CSV has errors:\n- ${std.text.join(parsed.errors, "\n- ")}" } }
+                        let house = apply_prices_csv(t.house.clone(), text, p.replace)
+                        let s = t.adopt(house)?
+                        structured(s)?
+                    } else {
+                        structured(preview_prices_csv(t.house.clone(), text, p.replace, t.today))?
+                    }
+                }
+                "export_csv" => {
+                    let csv = export_prices_csv(t.house.budget.price_table)
+                    if !p.file.is_empty() {
+                        let path = safe_path(folder, p.file, ".csv")?
+                        std.sys.write_text(path, csv) catch { _ => fail Invalid { message: "cannot write ${p.file}" } }
+                        mcp.Tool.Result.text("Exported ${t.house.budget.price_table.len()} prices to ${p.file}.")
+                    } else {
+                        mcp.Tool.Result.text(csv)
+                    }
+                }
+                _ => fail Invalid { message: "unknown action \"${p.action}\": use catalog, list, import_csv or export_csv" },
+            }
+        }
         "ground" => {
             let _: NoArgs = parse(data)?
             let plan = t.earth().rounded()
@@ -330,13 +391,17 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
         }
         "view" => {
             let p: ViewArgs = parse(data)?
+            if p.view == "walk_shot" {
+                let b = walk_shot(folder)?
+                return mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(b, .Standard), mime_type: "image/png" }] }
+            }
             let b = png(view(t, p)?)?
             mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(b, .Standard), mime_type: "image/png" }] }
         }
         "export" => {
             let p: FileArgs = parse(data)?
             let path = safe_path(folder, p.file, ".glb")?
-            let b = glb(mesh(t.c, Scene {}))
+            let b = glb(tagged_mesh(t.c, Scene {}))
             let n = b.len()
             std.sys.Fs.write(path, b) catch { _ => fail Invalid { message: "cannot write ${p.file}" } }
             mcp.Tool.Result.text("3D model in ${p.file}, ${n / 1024} KB.")
@@ -346,6 +411,11 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
 }
 
 pub fn serve(folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
+    serve_today(folder, .None)?
+}
+
+/// MCP server with a date for stale quote warnings.
+pub fn serve_today(folder: str, today: Option<std.time.Date>) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
     let conf = mcp.Session.Config.new("bloodbrick", "0.7.0")
     conf.instructions = .Some("Design houses with checked geometry. Start with `guide`. Edit in batches with `edit`, look at the result with `view` and do not finish until `check` gives 0 errors.")
     let s = mcp.Session.new(move conf, mcp_catalog()?)?
@@ -354,7 +424,7 @@ pub fn serve(folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error,
     while r.next(mut s)? is .Some(ev) {
         match move ev {
             .CallTool(q) => {
-                let res = handle(mut state, folder, q.name, q.arguments_raw) catch { Invalid { message } => mcp.Tool.Result.error(message) }
+                let res = handle_on(mut state, folder, q.name, q.arguments_raw, today) catch { Invalid { message } => mcp.Tool.Result.error(message) }
                 let _ = s.reply_tool(q.id, move res)
             }
             _ => (),
