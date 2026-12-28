@@ -65,6 +65,11 @@ priv fn m_has_out(r: Summary, code: str) -> bool {
     false
 }
 
+priv fn m_has_text(xs: [str], needle: str) -> bool {
+    for x in xs { if x == needle { return true } }
+    false
+}
+
 test "materials: example stays compatible when no materials are set" {
     let t = m_example()?
     assert t.report.findings.len() == 0
@@ -240,4 +245,135 @@ test "materials: wall assembly thicker than the wall gives a warning" {
     let t2 = m_example()?
     let _ = m_batch(mut t2, r##"[{"op":"set","type":"house","data":{"materials":{"facade":"facade"}}}]"##)?
     assert !m_has_finding(t2.report.findings, "assembly_thickness_mismatch")
+}
+
+test "materials: every built-in leaf has a sourced density or weight" {
+    for m in builtin_materials() {
+        if m.kind == "assembly" { continue }
+        let has_value = m.density is .Some(_) || m.weight is .Some(_)
+        assert has_value
+        assert !m.weight_source.is_empty()
+        assert !(m.density is .Some(_) && m.weight is .Some(_))
+    }
+}
+
+test "materials: built-in assembly weights match hand calculations" {
+    let t = m_open(MAT_BOX)?
+
+    // Facade: lime render 0.15 + XPS 0.318 × 0.10 + brick 15.0 × 0.14 + plasterboard 0.130
+    // = 0.15 + 0.0318 + 2.1 + 0.130 = 2.4118 kN/m².
+    // Thickness: 0.02 + 0.10 + 0.14 + 0.015 = 0.275 m.
+    let facade = assembly_weight(t.house, "facade")
+    assert (facade.weight - 2.4118).abs() < 0.0001
+    assert (facade.thickness - 0.275).abs() < 0.0001
+    assert facade.unknown.len() == 0
+
+    // Pitched roof: clay tile 0.50 + XPS 0.318 × 0.08 + plasterboard 0.130
+    // = 0.50 + 0.02544 + 0.130 = 0.65544 kN/m².
+    // Thickness: 0.03 + 0.08 + 0.015 = 0.125 m.
+    let roof = assembly_weight(t.house, "roof")
+    assert (roof.weight - 0.65544).abs() < 0.0001
+    assert (roof.thickness - 0.125).abs() < 0.0001
+    assert roof.unknown.len() == 0
+
+    // Flat roof: EPDM 12.06 × 0.002 + XPS 0.318 × 0.08
+    // = 0.02412 + 0.02544 = 0.04956 kN/m².
+    // Thickness: 0.002 + 0.08 = 0.082 m.
+    let flat = assembly_weight(t.house, "flat_roof")
+    assert (flat.weight - 0.04956).abs() < 0.0001
+    assert (flat.thickness - 0.082).abs() < 0.0001
+    assert flat.unknown.len() == 0
+
+    // Partition is incomplete: one plasterboard 0.130 + paint 0.004 = 0.134 kN/m² known,
+    // thickness 0.015 m, and the missing second face, studs and mineral wool are reported as unknown.
+    let part = assembly_weight(t.house, "partition")
+    assert (part.weight - 0.134).abs() < 0.0001
+    assert (part.thickness - 0.015).abs() < 0.0001
+    assert part.unknown.len() == 1 && m_has_text(part.unknown, "partition")
+
+    // A single material with an area weight works on its own; window unit uses window_pvc 0.25 kN/m².
+    let pvc = assembly_weight(t.house, "window_pvc")
+    assert (pvc.weight - 0.25).abs() < 0.0001 && pvc.thickness.abs() < 0.0001 && pvc.unknown.len() == 0
+    let win = assembly_weight(t.house, "window")
+    assert (win.weight - 0.25).abs() < 0.0001 && (win.thickness - 0.07).abs() < 0.0001 && win.unknown.len() == 0
+
+    // A single material with only density has no thickness: it is reported, not taken as zero.
+    let brick = assembly_weight(t.house, "brick_14")
+    assert brick.weight.abs() < 0.0001 && brick.unknown.len() == 1 && m_has_text(brick.unknown, "brick_14")
+}
+
+test "materials: nested assemblies report unknown layers and stop at the depth limit" {
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"material","id":"bare_x","data":{"name":"No weight","category":"floor","unit":"m²"}},
+      {"op":"set","type":"material","id":"package_x","data":{"name":"Package","category":"floor","kind":"assembly","unit":"m²","components":["plasterboard","bare_x","matte_paint"]}},
+      {"op":"set","type":"material","id":"loop_a","data":{"name":"Loop A","category":"floor","kind":"assembly","unit":"m²","components":["loop_b"]}},
+      {"op":"set","type":"material","id":"loop_b","data":{"name":"Loop B","category":"floor","kind":"assembly","unit":"m²","components":["loop_a"]}}
+    ]"##)?
+    // Nested components: plasterboard 0.130 + matte paint 0.004 = 0.134 kN/m²; bare_x is unknown.
+    let w = assembly_weight(t.house, "package_x")
+    assert (w.weight - 0.134).abs() < 0.0001
+    assert w.unknown.len() == 1 && m_has_text(w.unknown, "bare_x")
+    // A cycle stops at depth 16 and reports the repeated id instead of recursing forever.
+    let cyclic = assembly_weight(t.house, "loop_a")
+    assert cyclic.unknown.len() > 0
+}
+
+test "materials: validation refuses bad density and weight" {
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "density_neg", density: .Some(-1.0), weight_source: "test" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "density")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "density_huge", density: .Some(999.0), weight_source: "test" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "density")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "weight_neg", weight: .Some(-0.1), weight_source: "test" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "weight")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "weight_huge", weight: .Some(500.0), weight_source: "test" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "weight")
+
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.materials_catalog.push(MaterialSpec { id: "both_values", density: .Some(15.0), weight: .Some(0.5), weight_source: "test" })
+    let bad = validate(h)
+    assert m_has_bad(bad, "either density or weight")
+}
+
+test "materials: weight fields round-trip and old files stay unchanged" {
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"material","id":"sheet_x","data":{"name":"Sheet","category":"floor","unit":"m²","weight":0.35,"weight_source":"Test table"}},
+      {"op":"set","type":"material","id":"bulk_x","data":{"name":"Bulk","category":"floor","unit":"m²","density":20.0,"weight_source":"Test table"}},
+      {"op":"set","type":"material","id":"plain_x","data":{"name":"Plain","category":"floor","unit":"m²"}}
+    ]"##)?
+    let text = std.json.encode(t.house)
+    let back = std.json.decode<House>(text)?
+    assert std.json.encode(back) == text
+    for m in back.materials_catalog {
+        if m.id == "sheet_x" {
+            assert m.weight is .Some(w) && (w - 0.35).abs() < 0.0001
+            assert m.density is .None && m.weight_source == "Test table"
+        }
+        if m.id == "bulk_x" {
+            assert m.density is .Some(d) && (d - 20.0).abs() < 0.0001
+            assert m.weight is .None && m.weight_source == "Test table"
+        }
+        if m.id == "plain_x" {
+            assert m.density is .None && m.weight is .None && m.weight_source.is_empty()
+        }
+    }
+    let plain = m_open(MAT_BOX)?
+    let _ = m_batch(mut plain, r##"[
+      {"op":"set","type":"material","id":"plain_x","data":{"name":"Plain","category":"floor","unit":"m²"}},
+      {"op":"set","type":"assembly","id":"plain_asm","data":{"applies_to":"partition","layers":[{"material":"plasterboard","thickness":0.015}]}}
+    ]"##)?
+    let old_text = std.json.encode(plain.house)
+    assert !old_text.contains("\"density\"") && !old_text.contains("\"weight\"") && !old_text.contains("\"weight_source\"") && !old_text.contains("\"weight_incomplete\"")
 }
