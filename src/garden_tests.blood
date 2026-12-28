@@ -330,3 +330,51 @@ test "garden: paths are visible above the grass and the grass stays inside the p
     let om = tagged_mesh(old.c, Scene {})
     assert om.palette.ids.len() == 0
 }
+
+test "garden: slats go from the base wall to the top of the fence" {
+    let h = garden_lot()?
+    h.boundary = .Some(Boundary { style: "slats".clone(), height: 1.8 })
+    let w = garden_open(h)?
+    let m = tagged_mesh(w.c, Scene { terrain: true, furniture: true })
+    let lo: f64 = 100.0
+    let hi: f64 = -100.0
+    for t in m.tris {
+        if t.m != .Wood || m.tags[t.tag.to_u64()].kind != .Fence { continue }
+        for p in [t.a, t.b, t.c] { lo = lo.min(p.z); hi = hi.max(p.z) }
+    }
+    assert lo > 0.62 && lo < 0.9 && hi > 1.55 && hi <= 1.81
+}
+
+test "garden: a patch of any shape follows a slope and is not under the grass" {
+    let h = garden_lot()?
+    h.plot.terrain = std.json.decode<Terrain>("{\"step\": 40, \"nx\": 3, \"ny\": 3, \"heights\": [0, 0, 0, 0, 6, 0, 0, 0, 0]}")?
+    h.ground_patches = [
+        GroundPatch { kind: "gravel".clone(), points: [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [15.0, 13.0], [10.0, 20.0]] },
+        GroundPatch { kind: "sand".clone(), center: [60.0, 20.0], radius: .Some(6.0) },
+    ]
+    let w = garden_open(h)?
+    let m = tagged_mesh(w.c, Scene { terrain: true, furniture: true })
+    let area: f64 = 0.0
+    for t in m.tris {
+        let q = m.palette.shades[t.mat.to_u64()]
+        if q.texture != "gravel" { continue }
+        let cx = (t.a.x + t.b.x + t.c.x) / 3.0
+        let cy = (t.a.y + t.b.y + t.c.y) / 3.0
+        let over = (t.a.z + t.b.z + t.c.z) / 3.0 - w.c.ground_at_house(cx, cy)
+        assert over > -0.03 && over < 0.05
+        area += ((t.b.x - t.a.x) * (t.c.y - t.a.y) - (t.b.y - t.a.y) * (t.c.x - t.a.x)) / 2.0
+    }
+    // 65 of the notched square and 112 of the circle.
+    assert (area - 177.0).abs() < 2.5
+}
+
+test "garden: a view opened at a level is not covered by the garden above its cut" {
+    let h = garden_lot()?
+    h.plot.terrain = std.json.decode<Terrain>("{\"z\": 3}")?
+    h.boundary = .Some(Boundary { style: "hedge".clone(), height: 1.5 })
+    h.plants = [Plant { x: 10.0, y: 10.0 }]
+    h.ground_patches = [GroundPatch { kind: "gravel".clone(), center: [20.0, 20.0], radius: .Some(3.0) }]
+    let w = garden_open(h)?
+    let m = tagged_mesh(w.c, Scene { level: .Some(0), terrain: true, furniture: true })
+    for t in m.tris { assert t.a.z < 1.4 && t.b.z < 1.4 && t.c.z < 1.4 }
+}
