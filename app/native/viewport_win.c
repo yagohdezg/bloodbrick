@@ -142,28 +142,22 @@ static const char SHADERS[] =
     "  float3 base = i.c.rgb;\n"
     "  float a = i.c.a;\n"
     "  float pat = pattern(i.k.x & 255, i.uv);\n"
+    // The size of a pixel on the texture has to be known before any `if`.
+    "  float2 du = ddx(i.uv); float2 dv = ddy(i.uv); float3 dp = ddx(i.p); float3 dq = ddy(i.p);\n"
     "  if (texid > 0 && texid <= 20u) {\n"
-    "    float4 ti = tex_info[0];\n"
-    "    [unroll] for (int ti_i = 0; ti_i < 20; ti_i++) { if (ti_i == (int)(texid - 1u)) ti = tex_info[ti_i]; }\n"
-    "    float2 uv = i.uv * ti.x;\n"
-    "    float slice = (float)(texid - 1);\n"
-    "    float4 s = tex_color.Sample(aniso, float3(uv, slice));\n"
+    "    float4 ti = tex_info[texid - 1u];\n"
+    "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
+    "    float slice = (float)(texid - 1u);\n"
+    "    float4 s = tex_color.SampleGrad(aniso, float3(uv, slice), gx, gy);\n"
     "    if (s.a < 0.5) discard;\n"
-    "    float h = tex_height.Sample(aniso, float3(uv, slice));\n"
-    "    float3 dpdx = ddx(i.p); float3 dpdy = ddy(i.p);\n"
-    "    float2 duvdx = ddx(i.uv); float2 duvdy = ddy(i.uv);\n"
-    "    float det = duvdx.x * duvdy.y - duvdy.x * duvdx.y;\n"
-    "    float invdet = abs(det) > 1e-12 ? 1.0 / det : 0.0;\n"
-    "    if (relief > 0.0001) {\n"
-    "      float dhx = ddx(h); float dhy = ddy(h);\n"
-    "      float hu = (dhx * duvdy.y - duvdx.y * dhy) * invdet;\n"
-    "      float hv = (duvdx.x * dhy - dhx * duvdy.x) * invdet;\n"
-    "      float3 T = (dpdx * duvdy.y - dpdy * duvdx.y) * invdet;\n"
-    "      float3 B = (dpdy * duvdx.x - dpdx * duvdy.x) * invdet;\n"
-    "      float tl = length(T); float bl = length(B);\n"
-    "      if (tl > 1e-6 && bl > 1e-6) {\n"
-    "        n = normalize(n - (T / tl * hu + B / bl * hv) * (relief * 0.004));\n"
-    "      }\n"
+    "    float det = du.x * dv.y - dv.x * du.y;\n"
+    "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
+    "      float3 T = normalize((dp * dv.y - dq * du.y) / det); float3 B = normalize((dq * du.x - dp * dv.x) / det);\n"
+    // Half a texel, or half a pixel if it is larger, to each side.
+    "      float e = max(1.0 / 512.0, max(length(gx), length(gy))) * 0.5;\n"
+    "      float hu = tex_height.SampleGrad(aniso, float3(uv + float2(e, 0), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(e, 0), slice), gx, gy);\n"
+    "      float hv = tex_height.SampleGrad(aniso, float3(uv + float2(0, e), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(0, e), slice), gx, gy);\n"
+    "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
     "    }\n"
     "    base *= s.rgb * float3(ti.y, ti.z, ti.w);\n"
     "    a *= s.a;\n"
@@ -846,7 +840,7 @@ static void render(const float *cam, uint32_t highlight, float outline) {
 
     ID3D11SamplerState *samplers[3] = { g.shadow_cmp, g.bilinear, g.aniso };
     ID3D11DeviceContext_PSSetSamplers(c, 0u, 3u, samplers);
-    ID3D11ShaderResourceView *srvs[4] = { g.shadow_srv, g.mask_srv, g.tex_color_srv, g.tex_height_srv };
+    ID3D11ShaderResourceView *srvs[4] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_height_srv };
     ID3D11DeviceContext_PSSetShaderResources(c, 0u, 4u, srvs);
     ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
     ID3D11DeviceContext_PSSetShader(c, g.scene_ps, NULL, 0u);
