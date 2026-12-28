@@ -1,0 +1,1156 @@
+/// Photo mode: a progressive path tracer on the processor, over the same triangles as the live view.
+namespace bloodbrick
+
+@derive(Copy, Eq)
+pub enum Quality { Draft, Good, Best }
+
+pub fn Quality.samples(q: Quality) -> u64 {
+    match q { .Draft => 12u64, .Good => 24u64, .Best => 36u64 }
+}
+
+pub fn Quality.bounces(q: Quality) -> u64 {
+    match q { .Draft => 2u64, .Good => 3u64, .Best => 4u64 }
+}
+
+pub fn parse_quality(s: str) -> Option<Quality> {
+    match s {
+        "draft" => .Some(.Draft),
+        "good" => .Some(.Good),
+        "best" => .Some(.Best),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct PhotoSettings {
+    pub quality: Quality = .Good
+    pub seed: u64 = 1u64
+    pub exposure: f64 = 1.0
+    pub filter: bool = true
+}
+
+/// A camera looking down its axes, with the tangent of half the vertical field of view.
+@derive(Copy)
+pub struct PhotoCamera {
+    pub eye: V3
+    pub right: V3
+    pub up: V3
+    pub forward: V3
+    pub tan_half_y: f64
+}
+
+pub fn photo_camera(cam: Camera) -> PhotoCamera {
+    let f = cam.target.minus(cam.eye).unit()
+    let side = f.cross(v3(0.0, 0.0, 1.0))
+    let r = if side.dot(side) < 0.000000001 { v3(1.0, 0.0, 0.0) } else { side.unit() }
+    let u = r.cross(f)
+    PhotoCamera { eye: cam.eye, right: r, up: u, forward: f, tan_half_y: (cam.field * std.f64.PI / 360.0).tan() }
+}
+
+pub fn walk_photo_camera(cam: WalkCamera) -> PhotoCamera {
+    let f = cam.forward()
+    let r = cam.right()
+    let u = r.cross(f)
+    PhotoCamera { eye: cam.eye, right: r, up: u, forward: f, tan_half_y: (cam.fov_deg * std.f64.PI / 360.0).tan() }
+}
+
+@derive(Copy)
+pub struct PhotoLight {
+    pub pos: V3
+    pub color: V3
+}
+
+/// The sun, sky and lamps that light a photo.
+pub struct PhotoEnv {
+    pub sun_dir: V3
+    /// Direct sun irradiance on a surface normal to the sun, in linear W/m².
+    pub sun: V3
+    pub sky_zenith: V3
+    pub sky_horizon: V3
+    pub sky_ground: V3
+    pub lights: Vec<PhotoLight>
+}
+
+/// A uniform white environment with no lamps: for furnace tests.
+pub fn uniform_env(radiance: V3) -> PhotoEnv {
+    PhotoEnv {
+        sun_dir: v3(0.0, 0.0, 1.0), sun: v3(0.0, 0.0, 0.0),
+        sky_zenith: radiance, sky_horizon: radiance, sky_ground: radiance, lights: [],
+    }
+}
+
+/// Clear-sky sun and sky for the house location, day and hour, with the house lamps on at night.
+pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
+    let loc = house_location(c.house)
+    let pos = sun_position(loc, day, hour)
+    let irr = clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
+    let sun = if pos.above_horizon {
+        let low = (1.0 - pos.elevation_deg / 20.0).clamp(0.0, 1.0)
+        v3(1.0, 1.0 - 0.25 * low, 1.0 - 0.55 * low).times(irr.dni_wm2)
+    } else { v3(0.0, 0.0, 0.0) }
+    let base = irr.dhi_wm2 / std.f64.PI
+    let sky_zenith = v3(base * 0.72, base * 0.86, base * 1.10)
+    let sky_horizon = v3(base * 0.65, base * 0.68, base * 0.73)
+    let sky_ground = v3(base * 0.50, base * 0.52, base * 0.54)
+    let lights: Vec<PhotoLight> = []
+    if !pos.above_horizon {
+        if c.house.systems is .Some(sys) {
+            for n in sys.nodes {
+                if n.kind != "light" { continue }
+                let q = node_pos(c, n)
+                lights.push(PhotoLight { pos: v3(q[0], q[1], q[2]), color: v3(1.0, 0.82, 0.60).times(1800.0) })
+            }
+        }
+    }
+    PhotoEnv { sun_dir: pos.dir, sun, sky_zenith, sky_horizon, sky_ground, lights }
+}
+
+pub fn srgb_to_linear_value(c: f64) -> f64 {
+    let x = (c / 255.0).clamp(0.0, 1.0)
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+pub fn srgb_to_linear(c: V3) -> V3 {
+    v3(srgb_to_linear_value(c.x), srgb_to_linear_value(c.y), srgb_to_linear_value(c.z))
+}
+
+@inline(always)
+fn v_mul(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+@inline(always)
+fn v_lerp(a: V3, b: V3, t: f64) -> V3 { a.times(1.0 - t).plus(b.times(t)) }
+@inline(always)
+fn v_max0(a: V3) -> V3 { v3(a.x.max(0.0), a.y.max(0.0), a.z.max(0.0)) }
+@inline(always)
+fn v_min1(a: V3) -> V3 { v3(a.x.min(1.0), a.y.min(1.0), a.z.min(1.0)) }
+
+@derive(Copy)
+priv struct PMat {
+    albedo: V3
+    rough: f64
+    pat: u8
+    glass: bool
+    tint: V3
+}
+
+@derive(Copy)
+priv struct PTri {
+    a: V3
+    b: V3
+    c: V3
+    n: V3
+    ua: f64
+    va: f64
+    ub: f64
+    vb: f64
+    uc: f64
+    vc: f64
+    lo: V3
+    hi: V3
+    cent: V3
+    mat: u16
+    room: u32
+}
+
+@derive(Copy)
+priv struct BvhNode {
+    lo: V3
+    hi: V3
+    left: u32
+    right: u32
+    start: u32
+    count: u32
+}
+
+/// A ray hit on the photo mesh.
+@derive(Copy)
+pub struct PhotoHit {
+    pub t: f64
+    pub tri: u32
+    pub u: f64
+    pub v: f64
+}
+
+@derive(Copy)
+priv struct SampleOut {
+    rad: V3
+    normal: V3
+    pos: V3
+    albedo: V3
+}
+
+priv const PSTRIDE: u64 = 15u64
+priv const EXPOSURE_SCALE: f64 = 350.0
+priv const PHOTO_EPS: f64 = 0.0001
+
+@derive(Copy)
+priv struct Portal {
+    tri: u32
+    area: f64
+    cent: V3
+    room: u32
+}
+
+/// A scene that can be sampled progressively. Stored samples are linear radiance sums.
+pub struct Photo {
+    pub w: u64
+    pub h: u64
+    pub samples: u64
+    pub target: u64
+    pub bounces: u64
+    pub seed: u64
+    pub exposure: f64
+    pub filter: bool
+    cam: PhotoCamera
+    env: PhotoEnv
+    tris: Vec<PTri>
+    mats: Vec<PMat>
+    nodes: Vec<BvhNode>
+    order: Vec<u32>
+    portals: Vec<Portal>
+    portal_area: f64
+    buf: Vec<f64>
+    row_cursor: u64
+}
+
+priv fn intern_room(mut rooms: Vec<str>, s: str) -> u32 {
+    for i in 0..rooms.len() { if rooms[i] == s { return i.to_u32() } }
+    rooms.push(s.clone())
+    (rooms.len() - 1u64).to_u32()
+}
+
+pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: PhotoSettings) -> Photo {
+    let mats: Vec<PMat> = []
+    for sh in m.palette.shades {
+        let lin = srgb_to_linear(sh.color)
+        let glass = sh.opacity < 0.999
+        let tint = if glass { v_lerp(v3(1.0, 1.0, 1.0), lin, 0.05).times(0.98) } else { v3(1.0, 1.0, 1.0) }
+        mats.push(PMat { albedo: v_min1(v_max0(lin)), rough: sh.roughness.clamp(0.0, 1.0), pat: pattern_code(sh.pattern), glass, tint })
+    }
+    let tris: Vec<PTri> = []
+    let rooms: Vec<str> = []
+    for t in m.tris {
+        let mi = t.mat.to_u64()
+        if mi >= mats.len() { continue }
+        let room_s = if t.tag.to_u64() < m.tags.len() { m.tags[t.tag].room.clone() } else { "" }
+        let room = intern_room(mut rooms, room_s)
+        let n = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
+        let lo = v3(t.a.x.min(t.b.x).min(t.c.x), t.a.y.min(t.b.y).min(t.c.y), t.a.z.min(t.b.z).min(t.c.z))
+        let hi = v3(t.a.x.max(t.b.x).max(t.c.x), t.a.y.max(t.b.y).max(t.c.y), t.a.z.max(t.b.z).max(t.c.z))
+        let cent = lo.plus(hi).times(0.5)
+        tris.push(PTri {
+            a: t.a, b: t.b, c: t.c, n,
+            ua: t.ua.to_f64(), va: t.va.to_f64(), ub: t.ub.to_f64(), vb: t.vb.to_f64(), uc: t.uc.to_f64(), vc: t.vc.to_f64(),
+            lo, hi, cent, mat: t.mat, room,
+        })
+    }
+    let nodes: Vec<BvhNode> = []
+    let order: Vec<u32> = []
+    let ids: Vec<u32> = []
+    for i in 0..tris.len() { ids.push(i.to_u32()) }
+    if ids.len() > 0 { let _ = build_node(tris, move ids, mut nodes, mut order) }
+    let portals: Vec<Portal> = []
+    let portal_area = 0.0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        if !mats[t.mat.to_u64()].glass { continue }
+        let cross = t.b.minus(t.a).cross(t.c.minus(t.a))
+        let area = cross.dot(cross).sqrt() * 0.5
+        if area <= 0.05 { continue }
+        let nx = t.n.x.abs()
+        let ny = t.n.y.abs()
+        let nz = t.n.z.abs()
+        let keep = if nx >= ny && nx >= nz { t.n.x > 0.0 } else if ny >= nz { t.n.y > 0.0 } else { t.n.z > 0.0 }
+        if !keep { continue }
+        portal_area += area
+        portals.push(Portal { tri: i.to_u32(), area, cent: t.a.plus(t.b).plus(t.c).times(1.0 / 3.0), room: t.room })
+    }
+    Photo {
+        w: 0, h: 0, samples: 0, target: settings.quality.samples(), bounces: settings.quality.bounces(),
+        seed: settings.seed, exposure: settings.exposure, filter: settings.filter,
+        cam, env: env.clone(), tris, mats, nodes, order, portals, portal_area,
+        buf: [], row_cursor: 0,
+    }
+}
+
+/// Sets the picture size. It can only be called before any sample is taken.
+pub fn Photo.resize(mut p: Photo, w: u64, h: u64) {
+    p.w = w
+    p.h = h
+    p.samples = 0
+    p.row_cursor = 0
+    p.buf = Vec.filled(w * h * PSTRIDE, 0.0)
+}
+
+fn ptri_min(a: V3, b: V3) -> V3 { v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+fn ptri_max(a: V3, b: V3) -> V3 { v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+
+priv fn cent_axis(t: PTri, axis: u64) -> f64 {
+    if axis == 0 { t.cent.x } else if axis == 1 { t.cent.y } else { t.cent.z }
+}
+
+priv fn cent_cmp(tris: [PTri], axis: u64, a: u32, b: u32) -> Ordering {
+    let x = cent_axis(tris[a.to_u64()], axis)
+    let y = cent_axis(tris[b.to_u64()], axis)
+    if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn build_node(tris: [PTri], move ids: Vec<u32>, mut nodes: Vec<BvhNode>, mut leaf: Vec<u32>) -> u32 {
+    let lo = v3(1.0e30, 1.0e30, 1.0e30)
+    let hi = v3(-1.0e30, -1.0e30, -1.0e30)
+    let clo = v3(1.0e30, 1.0e30, 1.0e30)
+    let chi = v3(-1.0e30, -1.0e30, -1.0e30)
+    for id in ids {
+        let t = tris[id.to_u64()]
+        lo = ptri_min(lo, t.lo)
+        hi = ptri_max(hi, t.hi)
+        clo = ptri_min(clo, t.cent)
+        chi = ptri_max(chi, t.cent)
+    }
+    let idx = nodes.len().to_u32()
+    nodes.push(BvhNode { lo, hi, left: 0, right: 0, start: 0, count: 0 })
+    let n = ids.len()
+    let dx = chi.x - clo.x
+    let dy = chi.y - clo.y
+    let dz = chi.z - clo.z
+    if n <= 4u64 || dx.max(dy).max(dz) < 0.0000000001 {
+        let start = leaf.len().to_u32()
+        for id in ids { leaf.push(id) }
+        nodes[idx] = BvhNode { lo, hi, left: 0, right: 0, start, count: n.to_u32() }
+        return idx
+    }
+    let axis = if dx >= dy && dx >= dz { 0u64 } else if dy >= dz { 1u64 } else { 2u64 }
+    let sorted = move ids
+    sorted.sort_by { a, b => cent_cmp(tris, axis, a, b) }
+    let mid = n / 2u64
+    let left: Vec<u32> = Vec.with_capacity(mid)
+    let right: Vec<u32> = Vec.with_capacity(n - mid)
+    for i in 0..n {
+        if i < mid { left.push(sorted[i]) } else { right.push(sorted[i]) }
+    }
+    let l = build_node(tris, move left, mut nodes, mut leaf)
+    let r = build_node(tris, move right, mut nodes, mut leaf)
+    nodes[idx].left = l
+    nodes[idx].right = r
+    idx
+}
+
+@inline(always)
+fn tri_intersect(t: PTri, o: V3, d: V3) -> Option<(f64, f64, f64)> {
+    let e1 = t.b.minus(t.a)
+    let e2 = t.c.minus(t.a)
+    let pv = d.cross(e2)
+    let det = e1.dot(pv)
+    if det.abs() < 0.000000000001 { return .None }
+    let inv = 1.0 / det
+    let tv = o.minus(t.a)
+    let u = tv.dot(pv) * inv
+    if u < 0.0 || u > 1.0 { return .None }
+    let qv = tv.cross(e1)
+    let v = d.dot(qv) * inv
+    if v < 0.0 || u + v > 1.0 { return .None }
+    let dist = e2.dot(qv) * inv
+    if dist <= 0.0000001 { return .None }
+    .Some((dist, u, v))
+}
+
+priv fn nearest_tris(order: [u32], tris: [PTri], o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
+    let best_t = tmax
+    let best_tri = u32.MAX
+    let bu = 0.0
+    let bv = 0.0
+    let found = false
+    for i in 0..order.len() {
+        let ti = order[i]
+        let .Some((t, u, v)) = tri_intersect(tris[ti.to_u64()], o, d) else { continue }
+        if t < best_t || (t == best_t && ti < best_tri) {
+            best_t = t
+            best_tri = ti
+            bu = u
+            bv = v
+            found = true
+        }
+    }
+    if found { .Some(PhotoHit { t: best_t, tri: best_tri, u: bu, v: bv }) } else { .None }
+}
+
+/// Brute-force nearest hit, for tests against the BVH.
+pub fn Photo.brute(p: Photo, o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
+    let all: Vec<u32> = []
+    for i in 0..p.tris.len() { all.push(i.to_u32()) }
+    nearest_tris(all, p.tris, o, d, tmax)
+}
+
+/// BVH nearest hit.
+pub fn Photo.nearest(p: Photo, o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
+    if p.nodes.len() == 0 { return .None }
+    let stack: [u32; 40] = [0u32; 40]
+    let sp = 1u64
+    stack[0] = 0u32
+    let best_t = tmax
+    let best_tri = u32.MAX
+    let bu = 0.0
+    let bv = 0.0
+    let found = false
+    let ox = o.x
+    let oy = o.y
+    let oz = o.z
+    let dx = d.x
+    let dy = d.y
+    let dz = d.z
+    let ix = if dx.abs() > 1.0e-14 { 1.0 / dx } else { 0.0 }
+    let iy = if dy.abs() > 1.0e-14 { 1.0 / dy } else { 0.0 }
+    let iz = if dz.abs() > 1.0e-14 { 1.0 / dz } else { 0.0 }
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni = stack[sp].to_u64()
+        let nd = p.nodes[ni]
+        let t0 = 0.0
+        let t1 = best_t
+        let hx = if dx.abs() > 1.0e-14 {
+            let a = (nd.lo.x - ox) * ix
+            let b = (nd.hi.x - ox) * ix
+            (a.min(b), a.max(b))
+        } else if ox < nd.lo.x || ox > nd.hi.x { continue } else { (-1.0e30f64, 1.0e30f64) }
+        if hx.0 > t0 { t0 = hx.0 }
+        if hx.1 < t1 { t1 = hx.1 }
+        if t0 > t1 { continue }
+        let hy = if dy.abs() > 1.0e-14 {
+            let a = (nd.lo.y - oy) * iy
+            let b = (nd.hi.y - oy) * iy
+            (a.min(b), a.max(b))
+        } else if oy < nd.lo.y || oy > nd.hi.y { continue } else { (-1.0e30f64, 1.0e30f64) }
+        if hy.0 > t0 { t0 = hy.0 }
+        if hy.1 < t1 { t1 = hy.1 }
+        if t0 > t1 { continue }
+        let hz = if dz.abs() > 1.0e-14 {
+            let a = (nd.lo.z - oz) * iz
+            let b = (nd.hi.z - oz) * iz
+            (a.min(b), a.max(b))
+        } else if oz < nd.lo.z || oz > nd.hi.z { continue } else { (-1.0e30f64, 1.0e30f64) }
+        if hz.0 > t0 { t0 = hz.0 }
+        if hz.1 < t1 { t1 = hz.1 }
+        if t0 > t1 { continue }
+        if nd.count > 0u32 {
+            let start = nd.start.to_u64()
+            let cnt = nd.count.to_u64()
+            for k in 0..cnt {
+                let ti = p.order[start + k]
+                let tr = p.tris[ti.to_u64()]
+                let ax = tr.a.x
+                let ay = tr.a.y
+                let az = tr.a.z
+                let e1x = tr.b.x - ax
+                let e1y = tr.b.y - ay
+                let e1z = tr.b.z - az
+                let e2x = tr.c.x - ax
+                let e2y = tr.c.y - ay
+                let e2z = tr.c.z - az
+                let pvx = dy * e2z - dz * e2y
+                let pvy = dz * e2x - dx * e2z
+                let pvz = dx * e2y - dy * e2x
+                let det = e1x * pvx + e1y * pvy + e1z * pvz
+                if det.abs() < 1.0e-12 { continue }
+                let inv = 1.0 / det
+                let tx = ox - ax
+                let ty = oy - ay
+                let tz = oz - az
+                let u = (tx * pvx + ty * pvy + tz * pvz) * inv
+                if u < 0.0 || u > 1.0 { continue }
+                let qx = ty * e1z - tz * e1y
+                let qy = tz * e1x - tx * e1z
+                let qz = tx * e1y - ty * e1x
+                let v = (dx * qx + dy * qy + dz * qz) * inv
+                if v < 0.0 || u + v > 1.0 { continue }
+                let dist = (e2x * qx + e2y * qy + e2z * qz) * inv
+                if dist <= 0.0000001 { continue }
+                if dist < best_t || (dist == best_t && ti < best_tri) {
+                    best_t = dist
+                    best_tri = ti
+                    bu = u
+                    bv = v
+                    found = true
+                }
+            }
+        } else {
+            if sp + 2u64 >= 40u64 { continue }
+            stack[sp] = nd.left
+            sp += 1u64
+            stack[sp] = nd.right
+            sp += 1u64
+        }
+    }
+    if found { .Some(PhotoHit { t: best_t, tri: best_tri, u: bu, v: bv }) } else { .None }
+}
+
+@inline(always)
+fn sky_radiance(env: PhotoEnv, d: V3) -> V3 {
+    if d.z >= 0.0 {
+        let t = d.z.sqrt().clamp(0.0, 1.0)
+        v_lerp(env.sky_horizon, env.sky_zenith, t)
+    } else {
+        env.sky_ground
+    }
+}
+
+@inline(always)
+fn fresnel(cos: f64, f0: f64) -> f64 {
+    let c = cos.clamp(0.0, 1.0)
+    let m = 1.0 - c
+    let m2 = m * m
+    f0 + (1.0 - f0) * m2 * m2 * m
+}
+
+fn hashed_seed(seed: u64, x: u64, y: u64, s: u64) -> u64 {
+    let h = seed ^ (x.wrapping_mul(0x9e3779b97f4a7c15u64)) ^ (y.wrapping_mul(0xbf58476d1ce4e5b9u64)) ^ (s.wrapping_mul(0x94d049bb133111ebu64))
+    std.rand.splitmix_mix(h)
+}
+
+fn sample_cosine(n: V3, mut rng: std.rand.Rng) -> V3 {
+    let u1 = rng.unit()
+    let u2 = rng.unit()
+    let r = u1.sqrt()
+    let phi = 2.0 * std.f64.PI * u2
+    let x = r * phi.cos()
+    let y = r * phi.sin()
+    let z = (1.0 - u1).sqrt()
+    let helper = if n.z.abs() < 0.999 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+    let t = helper.cross(n).unit()
+    let b = n.cross(t)
+    t.times(x).plus(b.times(y)).plus(n.times(z)).unit()
+}
+
+fn sample_sphere(mut rng: std.rand.Rng) -> V3 {
+    let z = rng.unit() * 2.0 - 1.0
+    let a = rng.unit() * 2.0 * std.f64.PI
+    let r = (1.0 - z * z).max(0.0).sqrt()
+    v3(r * a.cos(), r * a.sin(), z)
+}
+
+fn shadow_transmit(p: Photo, o: V3, d: V3, tmax: f64) -> f64 {
+    let tr = 1.0
+    let origin = o
+    let travelled = 0.0
+    let steps = 0u64
+    while steps < 16u64 {
+        let remain = tmax - travelled
+        if remain <= 0.00001 { return tr }
+        let .Some(h) = Photo.nearest(p, origin.plus(d.times(travelled)), d, remain) else { return tr }
+        let t = p.tris[h.tri.to_u64()]
+        let mat = p.mats[t.mat.to_u64()]
+        if !mat.glass { return 0.0 }
+        tr *= (mat.tint.x + mat.tint.y + mat.tint.z) / 3.0
+        travelled += h.t + 0.0005
+        steps += 1u64
+    }
+    tr
+}
+
+fn env_direct(p: Photo, pt: V3, n: V3, albedo: V3, mut rng: std.rand.Rng, room: u32) -> V3 {
+    let sum = v3(0.0, 0.0, 0.0)
+    let sun = p.env.sun
+    if sun.x + sun.y + sun.z > 0.0 {
+        let ndl = n.dot(p.env.sun_dir)
+        if ndl > 0.0 {
+            let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), p.env.sun_dir, 100000.0)
+            if vis > 0.0 {
+                let s = v_mul(sun, albedo).times(ndl * vis / std.f64.PI)
+                sum = sum.plus(s)
+            }
+        }
+    }
+    for light in p.env.lights {
+        let v = light.pos.minus(pt)
+        let d2 = v.dot(v)
+        if d2 < 0.000001 { continue }
+        let dist = d2.sqrt()
+        let l = v.times(1.0 / dist)
+        let ndl = n.dot(l)
+        if ndl <= 0.0 { continue }
+        let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), l, dist - 0.001)
+        if vis > 0.0 {
+            let s = v_mul(light.color, albedo).times(ndl * vis / (std.f64.PI * d2))
+            sum = sum.plus(s)
+        }
+    }
+    if p.portal_area > 0.0 && p.env.sky_zenith.x + p.env.sky_zenith.y + p.env.sky_zenith.z > 0.0 {
+        let room_area = 0.0
+        for i in 0..p.portals.len() {
+            if p.portals[i].room == room { room_area += p.portals[i].area }
+        }
+        if room_area > 0.0 {
+            let r = rng.unit() * room_area
+            let acc = 0.0
+            let pi = 0u64
+            let picked = false
+            for i in 0..p.portals.len() {
+                if p.portals[i].room != room { continue }
+                pi = i
+                if r <= acc + p.portals[i].area { picked = true; break }
+                acc += p.portals[i].area
+            }
+            if picked {
+                let pp = p.portals[pi]
+                let t = p.tris[pp.tri.to_u64()]
+                let u1 = rng.unit()
+                let u2 = rng.unit()
+                let su = u1.sqrt()
+                let b0 = 1.0 - su
+                let b1 = su * u2
+                let b2 = su * (1.0 - u2)
+                let q = t.a.times(b0).plus(t.b.times(b1)).plus(t.c.times(b2))
+                let v = q.minus(pt)
+                let d2 = v.dot(v)
+                if d2 > 0.000001 {
+                    let dist = d2.sqrt()
+                    let l = v.times(1.0 / dist)
+                    let ndl = n.dot(l)
+                    let cos_l = t.n.dot(l).abs()
+                    if ndl > 0.0 && cos_l > 0.0001 {
+                        let vis = shadow_transmit(p, pt.plus(n.times(PHOTO_EPS)), l, dist - 0.002)
+                        if vis > 0.0 {
+                            let mat = p.mats[t.mat.to_u64()]
+                            let outside = sky_radiance(p.env, l)
+                            let k = ndl * vis * room_area * cos_l / (d2 * std.f64.PI)
+                            let s = v_mul(v_mul(outside, mat.tint), albedo).times(k)
+                            sum = sum.plus(s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
+@inline(always)
+fn mat_albedo(mat: PMat, u: f64, v: f64) -> V3 {
+    let pf = if mat.pat == 0u8 { 1.0 } else { pattern_factor(mat.pat, u.to_f32(), v.to_f32()).to_f64() }
+    v_min1(v_max0(mat.albedo.times(pf)))
+}
+
+@inline(always)
+fn mat_guide_albedo(mat: PMat, u: f64, v: f64) -> V3 {
+    // Paint and plaster have only a faint high-frequency grain: keep the guide smooth so noise is removed,
+    // while tile, wood, brick, stone and wallpaper keep their pattern in the guide.
+    if mat.pat == 1u8 || mat.pat == 2u8 { return mat.albedo }
+    mat_albedo(mat, u, v)
+}
+
+fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64, want_guide: bool) -> SampleOut {
+    let aspect = p.w.to_f64() / p.h.to_f64()
+    let px = ((x.to_f64() + 0.5) / p.w.to_f64() * 2.0 - 1.0) * aspect * p.cam.tan_half_y
+    let py = (1.0 - (y.to_f64() + 0.5) / p.h.to_f64() * 2.0) * p.cam.tan_half_y
+    let dir = p.cam.forward.plus(p.cam.right.times(px)).plus(p.cam.up.times(py)).unit()
+    let origin = p.cam.eye
+    let rng = std.rand.seeded(hashed_seed(p.seed, x, y, sample_idx))
+    let rad = v3(0.0, 0.0, 0.0)
+    let thr = v3(1.0, 1.0, 1.0)
+    let bounces = 0u64
+    let g_normal = v3(0.0, 0.0, 0.0)
+    let g_pos = v3(0.0, 0.0, 0.0)
+    let g_albedo = v3(0.0, 0.0, 0.0)
+    let first = true
+    let from_diffuse = false
+    let seg_p = v3(0.0, 0.0, 0.0)
+    let seg_n = v3(0.0, 0.0, 0.0)
+    let seg_t: f64 = 0.0
+    let seg_cos: f64 = 0.0
+    let steps = 0u64
+    loop {
+        steps += 1u64
+        if steps > 64u64 { break }
+        let .Some(h) = Photo.nearest(p, origin, dir, 100000.0) else {
+            if !(from_diffuse && seg_t > 0.0 && p.portal_area > 0.0) {
+                rad = rad.plus(v_mul(thr, sky_radiance(p.env, dir)))
+            }
+            break
+        }
+        let t = p.tris[h.tri.to_u64()]
+        let mat = p.mats[t.mat.to_u64()]
+        let hitp = origin.plus(dir.times(h.t))
+        let u = h.u
+        let v = h.v
+        let uu = ua_interp(t, u, v)
+        let vv = va_interp(t, u, v)
+        let ng = t.n
+        let n = if ng.dot(dir) < 0.0 { ng } else { ng.times(-1.0) }
+        if first && want_guide {
+            first = false
+            g_normal = n
+            g_pos = hitp
+            if mat.glass { g_albedo = mat.tint } else { g_albedo = mat_guide_albedo(mat, uu, vv) }
+        }
+        if mat.glass {
+            let cos = (-dir.dot(n)).clamp(0.0, 1.0)
+            let f = fresnel(cos, 0.04)
+            if rng.unit() < f {
+                if bounces >= p.bounces { break }
+                let refl = dir.minus(n.times(2.0 * dir.dot(n)))
+                let spread = mat.rough * 0.08
+                if spread > 0.0 {
+                    let g = sample_sphere(mut rng)
+                    dir = refl.plus(g.times(spread)).unit()
+                } else { dir = refl.unit() }
+                if dir.dot(n) <= 0.000001 { break }
+                origin = hitp.plus(n.times(PHOTO_EPS))
+                from_diffuse = false
+                bounces += 1u64
+            } else {
+                if from_diffuse && seg_t <= 0.0 {
+                    seg_t = hitp.minus(seg_p).dot(dir).max(0.000001)
+                    seg_cos = n.dot(dir).abs().max(0.000001)
+                }
+                origin = hitp.plus(dir.times(0.001))
+                thr = v_mul(thr, mat.tint)
+            }
+            continue
+        }
+        let albedo = mat_albedo(mat, uu, vv)
+        let direct = env_direct(p, hitp, n, albedo, mut rng, t.room)
+        rad = rad.plus(v_mul(thr, direct))
+        if bounces >= p.bounces { break }
+        let cos = (-dir.dot(n)).clamp(0.0, 1.0)
+        let f0 = 0.04 + 0.08 * (1.0 - mat.rough)
+        let f = fresnel(cos, f0)
+        if rng.unit() < f {
+            let refl = dir.minus(n.times(2.0 * dir.dot(n)))
+            let spread = mat.rough * mat.rough
+            if spread > 0.000001 {
+                let g = sample_sphere(mut rng)
+                dir = refl.plus(g.times(spread * 0.7)).unit()
+            } else { dir = refl.unit() }
+            if dir.dot(n) <= 0.000001 { break }
+            origin = hitp.plus(n.times(PHOTO_EPS))
+            from_diffuse = false
+        } else {
+            dir = sample_cosine(n, mut rng)
+            thr = v_mul(thr, albedo)
+            origin = hitp.plus(n.times(PHOTO_EPS))
+            from_diffuse = true
+            seg_p = hitp
+            seg_n = n
+            seg_t = 0.0
+            seg_cos = 0.0
+        }
+        if thr.x + thr.y + thr.z < 0.000001 { break }
+        bounces += 1u64
+        first = false
+    }
+    SampleOut { rad, normal: g_normal, pos: g_pos, albedo: g_albedo }
+}
+
+fn ua_interp(t: PTri, u: f64, v: f64) -> f64 {
+    let w = 1.0 - u - v
+    w * t.ua + u * t.ub + v * t.uc
+}
+
+fn va_interp(t: PTri, u: f64, v: f64) -> f64 {
+    let w = 1.0 - u - v
+    w * t.va + u * t.vb + v * t.vc
+}
+
+fn render_chunk(p: Photo, start_pixel: u64, sample_idx: u64, want_guide: bool, mut chunk: [f64]) {
+    let n = chunk.len() / PSTRIDE
+    for k in 0..n {
+        let pix = start_pixel + k
+        let x = pix % p.w
+        let y = pix / p.w
+        let o = trace_sample(p, x, y, sample_idx, want_guide)
+        let b = k * PSTRIDE
+        chunk[b + 3u64] = o.rad.x
+        chunk[b + 4u64] = o.rad.y
+        chunk[b + 5u64] = o.rad.z
+        if want_guide {
+            chunk[b + 6u64] = o.normal.x
+            chunk[b + 7u64] = o.normal.y
+            chunk[b + 8u64] = o.normal.z
+            chunk[b + 9u64] = o.pos.x
+            chunk[b + 10u64] = o.pos.y
+            chunk[b + 11u64] = o.pos.z
+            chunk[b + 12u64] = o.albedo.x
+            chunk[b + 13u64] = o.albedo.y
+            chunk[b + 14u64] = o.albedo.z
+        }
+    }
+}
+
+priv fn commit_sample(mut p: Photo) {
+    let n = p.w * p.h
+    for i in 0..n {
+        let b = i * PSTRIDE
+        p.buf[b] += p.buf[b + 3u64]
+        p.buf[b + 1u64] += p.buf[b + 4u64]
+        p.buf[b + 2u64] += p.buf[b + 5u64]
+        p.buf[b + 3u64] = 0.0
+        p.buf[b + 4u64] = 0.0
+        p.buf[b + 5u64] = 0.0
+    }
+    p.samples += 1u64
+    p.row_cursor = 0u64
+}
+
+priv fn render_band_seq(mut p: Photo, row0: u64, row1: u64, sample_idx: u64) {
+    let want = sample_idx == 0u64
+    for y in row0..row1 {
+        for x in 0..p.w {
+            let o = trace_sample(p, x, y, sample_idx, want)
+            let b = (y * p.w + x) * PSTRIDE
+            p.buf[b + 3u64] = o.rad.x
+            p.buf[b + 4u64] = o.rad.y
+            p.buf[b + 5u64] = o.rad.z
+            if want {
+                p.buf[b + 6u64] = o.normal.x
+                p.buf[b + 7u64] = o.normal.y
+                p.buf[b + 8u64] = o.normal.z
+                p.buf[b + 9u64] = o.pos.x
+                p.buf[b + 10u64] = o.pos.y
+                p.buf[b + 11u64] = o.pos.z
+                p.buf[b + 12u64] = o.albedo.x
+                p.buf[b + 13u64] = o.albedo.y
+                p.buf[b + 14u64] = o.albedo.z
+            }
+        }
+    }
+}
+
+/// Renders `n` complete samples sequentially: one thread, for tests and fallback callers.
+pub fn Photo.render_more(mut p: Photo, n: u64) {
+    for _ in 0..n {
+        if p.samples >= p.target && p.target > 0u64 { break }
+        if p.row_cursor > 0u64 {
+            let h = p.h
+            render_band_seq(mut p, p.row_cursor, h, p.samples)
+            p.row_cursor = h
+        } else {
+            let h = p.h
+            render_band_seq(mut p, 0u64, h, p.samples)
+            p.row_cursor = h
+        }
+        commit_sample(mut p)
+    }
+}
+
+priv fn render_band_par(mut p: Photo, row0: u64, row1: u64, sample_idx: u64) needs { std.tasks.Tasks } {
+    if row0 >= row1 { return }
+    let want = sample_idx == 0u64
+    let start_pixel = row0 * p.w
+    let n_pixels = (row1 - row0) * p.w
+    let total = n_pixels * PSTRIDE
+    let buf = std.mem.replace(mut p.buf, Vec.new<f64>())
+    let chunk_px = 2048u64
+    let chunk_len = chunk_px * PSTRIDE
+    let off = start_pixel * PSTRIDE
+    std.tasks.par_for_chunks_mut(mut buf.items.slice_mut(off, off + total), chunk_len, { (ci, mut chunk) -> () => {
+        render_chunk(p, start_pixel + ci * chunk_px, sample_idx, want, mut chunk)
+    } })
+    p.buf = buf
+}
+
+/// Renders one complete sample, spread over the processor threads.
+pub fn Photo.sample_par(mut p: Photo) needs { std.tasks.Tasks } {
+    if p.samples >= p.target && p.target > 0u64 { return }
+    let si = p.samples
+    if p.row_cursor > 0u64 {
+        let r0 = p.row_cursor
+        render_band_par(mut p, r0, p.h, si)
+        p.row_cursor = p.h
+    } else {
+        render_band_par(mut p, 0u64, p.h, si)
+        p.row_cursor = p.h
+    }
+    commit_sample(mut p)
+}
+
+/// Renders `n` complete samples in parallel.
+pub fn Photo.render_more_par(mut p: Photo, n: u64) needs { std.tasks.Tasks } {
+    for _ in 0..n { Photo.sample_par(mut p) }
+}
+
+/// Renders in small bands for up to `budget_ns`, keeping the caller responsive.
+/// Returns true when at least one sample was completed.
+pub fn Photo.slice_par(mut p: Photo, budget_ns: u64) -> bool needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let done = false
+    let band = std.num.min(std.num.max(p.h, 1u64), 16u64)
+    while p.samples < p.target || p.target == 0u64 {
+        if std.perf.now_ns() - t0 >= budget_ns { break }
+        let h = p.h
+        let r0 = p.row_cursor
+        if r0 >= h {
+            commit_sample(mut p)
+            done = true
+            continue
+        }
+        let r1 = std.num.min(r0 + band, h)
+        let si = p.samples
+        if si == 0u64 && r0 == 0u64 && p.samples == 0u64 {
+            // First band sets the guides.
+        }
+        render_band_par(mut p, r0, r1, si)
+        p.row_cursor = r1
+        if p.row_cursor >= h {
+            commit_sample(mut p)
+            done = true
+        }
+    }
+    done
+}
+
+/// Renders complete samples until `deadline_ns` or the quality target, sequentially.
+pub fn Photo.render_until(mut p: Photo, deadline_ns: u64) -> u64 {
+    let band = 8u64
+    while (p.samples < p.target || p.target == 0u64) && std.perf.now_ns() < deadline_ns {
+        let h = p.h
+        if p.row_cursor >= h {
+            commit_sample(mut p)
+            continue
+        }
+        let r1 = std.num.min(p.row_cursor + band, h)
+        render_band_seq(mut p, p.row_cursor, r1, p.samples)
+        p.row_cursor = r1
+        if p.row_cursor >= h { commit_sample(mut p) }
+    }
+    p.samples
+}
+
+/// Renders complete samples until `budget_ns` has passed, on the calling thread.
+pub fn Photo.slice(mut p: Photo, budget_ns: u64) -> bool {
+    let old = p.samples
+    let now = std.perf.now_ns()
+    let _ = Photo.render_until(mut p, now + budget_ns)
+    p.samples > old
+}
+
+/// Renders complete samples until `deadline_ns` or the quality target, in parallel bands.
+pub fn Photo.render_until_par(mut p: Photo, deadline_ns: u64) -> u64 needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let span = if deadline_ns > t0 { deadline_ns - t0 } else { 0u64 }
+    let _ = Photo.slice_par(mut p, span)
+    // slice_par checks its own budget; finish any sample that ended exactly at the deadline.
+    let _ = Photo.slice_par(mut p, 0u64)
+    p.samples
+}
+
+/// Mean linear radiance of a pixel so far.
+pub fn Photo.radiance(p: Photo, x: u64, y: u64) -> V3 {
+    if p.samples == 0u64 || x >= p.w || y >= p.h { return v3(0.0, 0.0, 0.0) }
+    radiance_at(p, x, y, 1.0 / p.samples.to_f64())
+}
+
+fn radiance_at(p: Photo, x: u64, y: u64, inv: f64) -> V3 {
+    if p.samples == 0u64 { return v3(0.0, 0.0, 0.0) }
+    let b = (y * p.w + x) * PSTRIDE
+    v3(p.buf[b] * inv, p.buf[b + 1u64] * inv, p.buf[b + 2u64] * inv)
+}
+
+fn guide_normal(p: Photo, i: u64) -> V3 {
+    let b = i * PSTRIDE
+    v3(p.buf[b + 6u64], p.buf[b + 7u64], p.buf[b + 8u64])
+}
+fn guide_pos(p: Photo, i: u64) -> V3 {
+    let b = i * PSTRIDE
+    v3(p.buf[b + 9u64], p.buf[b + 10u64], p.buf[b + 11u64])
+}
+fn guide_albedo(p: Photo, i: u64) -> V3 {
+    let b = i * PSTRIDE
+    v3(p.buf[b + 12u64], p.buf[b + 13u64], p.buf[b + 14u64])
+}
+
+fn color_distance(a: V3, b: V3) -> f64 {
+    let dr = a.x - b.x
+    let dg = a.y - b.y
+    let db = a.z - b.z
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+@inline(always)
+priv fn filter_w(p: Photo, cn: V3, cp: V3, ca: V3, sky_c: bool, depth_c: f64, nx: u64, ny: u64, d2: f64) -> f64 {
+    let ni = ny * p.w + nx
+    let nn = guide_normal(p, ni)
+    let nsky = nn.dot(nn) < 0.25
+    if sky_c != nsky { return 0.0 }
+    let w0 = (-(d2) / (2.0 * 1.9 * 1.9)).exp()
+    if sky_c { return w0 }
+    let nd = cn.dot(nn)
+    if nd < 0.86 { return 0.0 }
+    let w = w0 * nd.clamp(0.0, 1.0)
+    let np = guide_pos(p, ni)
+    let depth_n = np.minus(p.cam.eye).dot(p.cam.forward).max(0.001)
+    let dd = (depth_c - depth_n).abs() / depth_c.max(depth_n)
+    if dd > 0.08 { return 0.0 }
+    let sep = cp.minus(np)
+    let lim = (0.05 + depth_c * 0.08).max(0.08)
+    if sep.dot(sep) > lim * lim { return 0.0 }
+    let dc = color_distance(ca, guide_albedo(p, ni))
+    if dc > 0.06 { return 0.0 }
+    w * (-(dd * dd) / (2.0 * 0.05 * 0.05)).exp() * (-(dc * dc) / (2.0 * 0.03 * 0.03)).exp()
+}
+
+@inline(always)
+fn rgb_at(src: [f64], i: u64) -> V3 {
+    let b = i * 3u64
+    v3(src[b], src[b + 1u64], src[b + 2u64])
+}
+
+/// Removes isolated fireflies (a bright sample on an otherwise smooth surface) before filtering.
+fn clamp_fireflies(p: Photo, inv: f64) -> Vec<f64> {
+    let out = Vec.filled(p.w * p.h * 3u64, 0.0)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let ci = y * p.w + x
+            let c = radiance_at(p, x, y, inv)
+            let lum = c.x + c.y + c.z
+            let cn = guide_normal(p, ci)
+            let cp = guide_pos(p, ci)
+            let ca = guide_albedo(p, ci)
+            let sky_c = cn.dot(cn) < 0.25
+            let depth_c = cp.minus(p.cam.eye).dot(p.cam.forward).max(0.001)
+            let acc = v3(0.0, 0.0, 0.0)
+            let wsum = 0.0
+            for dy in -1..=1i64 {
+                for dx in -1..=1i64 {
+                    if dx == 0 && dy == 0 { continue }
+                    let nx = x.to_i64() + dx
+                    let ny = y.to_i64() + dy
+                    if nx < 0 || ny < 0 || nx >= p.w.to_i64() || ny >= p.h.to_i64() { continue }
+                    let nxi = nx.to_u64()
+                    let nyi = ny.to_u64()
+                    let w = filter_w(p, cn, cp, ca, sky_c, depth_c, nxi, nyi, (dx * dx + dy * dy).to_f64())
+                    if w > 0.02 {
+                        acc = acc.plus(radiance_at(p, nxi, nyi, inv).times(w))
+                        wsum += w
+                    }
+                }
+            }
+            let keep = c
+            if wsum > 0.0 && lum > 0.05 {
+                let avg = acc.times(1.0 / wsum)
+                let al = avg.x + avg.y + avg.z
+                if lum > al * 2.2 + 0.04 { keep = avg }
+            }
+            let b = ci * 3u64
+            out[b] = keep.x
+            out[b + 1u64] = keep.y
+            out[b + 2u64] = keep.z
+        }
+    }
+    out
+}
+
+/// Separable edge-aware filter guided by the first hit's normal, position and albedo, so patterns stay sharp.
+fn filter_horizontal(p: Photo, src: [f64], inv: f64) -> Vec<f64> {
+    let tmp = Vec.filled(p.w * p.h * 3u64, 0.0)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let ci = y * p.w + x
+            let cn = guide_normal(p, ci)
+            let cp = guide_pos(p, ci)
+            let ca = guide_albedo(p, ci)
+            let sky_c = cn.dot(cn) < 0.25
+            let depth_c = cp.minus(p.cam.eye).dot(p.cam.forward).max(0.001)
+            let sum = rgb_at(src, ci)
+            let wsum = 1.0
+            for dx in -4..=4i64 {
+                if dx == 0 { continue }
+                let nx = x.to_i64() + dx
+                if nx < 0 || nx >= p.w.to_i64() { continue }
+                let nxi = nx.to_u64()
+                let w = filter_w(p, cn, cp, ca, sky_c, depth_c, nxi, y, (dx * dx).to_f64())
+                if w <= 0.000001 { continue }
+                sum = sum.plus(rgb_at(src, y * p.w + nxi).times(w))
+                wsum += w
+            }
+            let b = ci * 3u64
+            tmp[b] = sum.x / wsum
+            tmp[b + 1u64] = sum.y / wsum
+            tmp[b + 2u64] = sum.z / wsum
+        }
+    }
+    tmp
+}
+
+fn filter_vertical_buf(p: Photo, tmp: [f64]) -> Vec<f64> {
+    let out = Vec.filled(p.w * p.h * 3u64, 0.0)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let ci = y * p.w + x
+            let cn = guide_normal(p, ci)
+            let cp = guide_pos(p, ci)
+            let ca = guide_albedo(p, ci)
+            let sky_c = cn.dot(cn) < 0.25
+            let depth_c = cp.minus(p.cam.eye).dot(p.cam.forward).max(0.001)
+            let sum = rgb_at(tmp, ci)
+            let wsum = 1.0
+            for dy in -4..=4i64 {
+                if dy == 0 { continue }
+                let ny = y.to_i64() + dy
+                if ny < 0 || ny >= p.h.to_i64() { continue }
+                let nyi = ny.to_u64()
+                let w = filter_w(p, cn, cp, ca, sky_c, depth_c, x, nyi, (dy * dy).to_f64())
+                if w <= 0.000001 { continue }
+                sum = sum.plus(rgb_at(tmp, nyi * p.w + x).times(w))
+                wsum += w
+            }
+            let c = sum.times(1.0 / wsum)
+            let b = ci * 3u64
+            out[b] = c.x
+            out[b + 1u64] = c.y
+            out[b + 2u64] = c.z
+        }
+    }
+    out
+}
+
+fn filter_pass(p: Photo, src: [f64], inv: f64) -> Vec<f64> {
+    let tmp = filter_horizontal(p, src, inv)
+    filter_vertical_buf(p, tmp)
+}
+
+fn linear_to_srgb_byte(x: f64) -> u8 {
+    if !std.f64.is_finite(x) || x <= 0.0 { return 0u8 }
+    let a = x.min(1.0)
+    let s = if a <= 0.0031308 { 12.92 * a } else { 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055 }
+    (s * 255.0).round().clamp(0.0, 255.0).to_u8()
+}
+
+fn tone_map(x: f64) -> f64 {
+    let a = x.max(0.0)
+    let y = (a * (2.51 * a + 0.03)) / (a * (2.43 * a + 0.59) + 0.14)
+    y.clamp(0.0, 1.0)
+}
+
+/// Exposure, tone mapping and sRGB encoding of the accumulated linear picture.
+pub fn Photo.image(p: Photo, filter: bool) -> image.Image {
+    let w = p.w
+    let h = p.h
+    let out = Vec.filled(w * h * 4u64, 255u8)
+    if p.samples == 0u64 { return image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out } }
+    let inv = 1.0 / p.samples.to_f64()
+    let expo = p.exposure / EXPOSURE_SCALE
+    let do_filter = filter && p.filter
+    let tmp: Vec<f64> = if do_filter {
+        let raw = clamp_fireflies(p, inv)
+        let once = filter_pass(p, raw, inv)
+        filter_pass(p, once, inv)
+    } else { [] }
+    for y in 0..h {
+        for x in 0..w {
+            let c = if do_filter { rgb_at(tmp, y * w + x) } else { radiance_at(p, x, y, inv) }
+            let r = tone_map(c.x * expo)
+            let g = tone_map(c.y * expo)
+            let b = tone_map(c.z * expo)
+            let q = (y * w + x) * 4
+            out[q] = linear_to_srgb_byte(r)
+            out[q + 1u64] = linear_to_srgb_byte(g)
+            out[q + 2u64] = linear_to_srgb_byte(b)
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
+
+/// Builds a photo of a tagged mesh with the given camera and environment, sized `w`×`h`.
+pub fn photo_new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: PhotoSettings, w: u64, h: u64) -> Photo {
+    let p = Photo.new(m, cam, env, settings)
+    Photo.resize(mut p, w, h)
+    p
+}
