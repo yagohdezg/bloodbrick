@@ -1,0 +1,134 @@
+/// One-click setup of Claude Desktop's MCP configuration for Bloodbrick.
+namespace bloodbrick_app
+
+/// Where Claude Desktop keeps its configuration on this operating system.
+pub fn claude_desktop_config_path() -> Option<str> needs { std.sys.Env } {
+    let os = std.os.target_os()
+    if os == 2u8 {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        if appdata.is_empty() { return .None }
+        let dir = std.path.join(appdata, "Claude")
+        return .Some(std.path.join(dir, "claude_desktop_config.json"))
+    }
+    if os == 1u8 {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return .None }
+        let dir = std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "Claude")
+        return .Some(std.path.join(dir, "claude_desktop_config.json"))
+    }
+    if os == 0u8 {
+        let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        let base = if !xdg.is_empty() {
+            xdg
+        } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() { return .None }
+            std.path.join(home, ".config")
+        }
+        let dir = std.path.join(base, "Claude")
+        return .Some(std.path.join(dir, "claude_desktop_config.json"))
+    }
+    .None
+}
+
+priv fn server_entry(program: str, folder: str) -> std.json.Value fails { bloodbrick.Invalid } {
+    let text = "{\"command\":${std.json.encode(program)},\"args\":[\"mcp\",${std.json.encode(folder)}]}"
+    std.json.Value.parse(text) catch { _ => fail bloodbrick.Invalid { message: "Cannot build the Claude Desktop server entry" } }
+}
+
+priv fn merged_servers(existing: std.json.Value, program: str, folder: str) -> std.json.Value fails { bloodbrick.Invalid } {
+    if !existing.is_object() { fail bloodbrick.Invalid { message: "The Claude Desktop config must have an object for mcpServers" } }
+    let out = std.json.object()
+    let placed = false
+    match existing {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if key == "bloodbrick" {
+                    if !placed {
+                        out.push(key, server_entry(program, folder)?)
+                        placed = true
+                    }
+                } else {
+                    out.push(key, values.get(i))
+                }
+            }
+        },
+        _ => (),
+    }
+    if !placed { out.push("bloodbrick", server_entry(program, folder)?) }
+    out.finish()
+}
+
+/// Merges Bloodbrick's MCP entry into an existing Claude Desktop config JSON text.
+/// All other top-level keys and all other MCP servers are kept unchanged.
+pub fn merge_claude_desktop_config(existing: str, program: str, folder: str) -> str fails { bloodbrick.Invalid } {
+    let text = if existing.trim().is_empty() { "{}" } else { existing.clone() }
+    let root = std.json.Value.parse(text) catch { e => fail bloodbrick.Invalid { message: "The Claude Desktop config is not valid JSON: ${bloodbrick.explain(e, text)}" } }
+    if !root.is_object() { fail bloodbrick.Invalid { message: "The Claude Desktop config must be a JSON object" } }
+    let out = std.json.object()
+    let placed = false
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if key == "mcpServers" {
+                    out.push(key, merged_servers(values.get(i), program, folder)?)
+                    placed = true
+                } else {
+                    out.push(key, values.get(i))
+                }
+            }
+        },
+        _ => (),
+    }
+    if !placed {
+        let empty = std.json.Value.parse("{}") catch { _ => fail bloodbrick.Invalid { message: "Cannot build the Claude Desktop configuration" } }
+        out.push("mcpServers", merged_servers(empty, program, folder)?)
+    }
+    std.json.encode_pretty(out.finish())
+}
+
+/// Whether `existing` already points Claude Desktop's `bloodbrick` server at `program` and `folder`.
+pub fn is_claude_desktop_connected(existing: str, program: str, folder: str) -> bool {
+    if existing.trim().is_empty() { return false }
+    let root = std.json.Value.parse(existing) catch { _ => return false }
+    if !root.is_object() { return false }
+    let .Some(servers) = root.get_view("mcpServers") else { return false }
+    if !servers.is_object() { return false }
+    let .Some(entry) = servers.get_view("bloodbrick") else { return false }
+    if !entry.is_object() { return false }
+    let command = match entry.get_view("command") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if command != program { return false }
+    let .Some(args) = entry.get_view("args") else { return false }
+    if !args.is_array() || args.len() != 2 { return false }
+    let .Some(first) = args.at_view(0) else { return false }
+    let .Some(second) = args.at_view(1) else { return false }
+    (first.as_str() ?? "") == "mcp" && (second.as_str() ?? "") == folder
+}
+
+/// Writes (or updates) Claude Desktop's config so it can open and edit houses through Bloodbrick's MCP server.
+pub fn connect_claude_desktop(program: str, folder: str) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodbrick.Invalid } {
+    let .Some(path) = claude_desktop_config_path() else {
+        fail bloodbrick.Invalid { message: "Cannot find the Claude Desktop config folder. Set APPDATA, XDG_CONFIG_HOME or HOME." }
+    }
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $dir" } }
+    let existing = if std.sys.Fs.exists(path) catch { _ => false } {
+        std.sys.Fs.read_text(path) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $path" } }
+    } else { "" }
+    let text = merge_claude_desktop_config(existing, program, folder)?
+    std.sys.Fs.write_atomic(path, text) catch { _ => fail bloodbrick.Invalid { message: "Cannot write $path" } }
+    path
+}
+
+/// Non-failing check for the UI: is Claude Desktop already connected to this program and folder?
+pub fn check_claude_desktop_connected(program: str, folder: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = claude_desktop_config_path() else { return false }
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return false }
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    is_claude_desktop_connected(text, program, folder)
+}

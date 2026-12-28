@@ -79,7 +79,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ReloadDisk }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -91,6 +91,8 @@ pub enum Msg {
     Redo
     Save
     ToggleLeft
+    ConnectClaudeDesktop
+    ReloadFromDisk
     Load(u64)
     Example
     Press { x: f32, y: f32 }
@@ -292,6 +294,16 @@ pub struct State {
     pub update_available: Option<ReleaseInfo> = .None
     pub updating: bool = false
     pub update_dismissed: bool = false
+    /// Claude Desktop's config points at this program and folder.
+    pub claude_connected: bool = false
+    /// The open file changed on disk while there are unsaved edits here.
+    pub disk_changed: bool = false
+    /// Last seen modification time and byte length of the open file.
+    pub disk_mtime_ns: Option<i64> = .None
+    pub disk_len: u64 = 0u64
+    /// Nanoseconds of the last checks of the open file and its folder.
+    pub last_watch_ns: u64 = 0u64
+    pub last_folder_ns: u64 = 0u64
 }
 
 /// Where the plan is drawn inside the area: its corner and size in points, and the scale from meters to points.
@@ -886,10 +898,55 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     s.say(t, r.introduced.len() > 0)
 }
 
+/// Records the current stat of the open file so Bloodbrick's own load or save is not seen as external.
+pub fn State.record_disk(mut s: State) needs { std.sys.Fs } {
+    s.disk_changed = false
+    if s.path.is_empty() {
+        s.disk_mtime_ns = .None
+        s.disk_len = 0u64
+        return
+    }
+    let st = std.sys.Fs.stat(s.path) catch { _ => { s.disk_mtime_ns = .None; s.disk_len = 0u64; return } }
+    s.disk_mtime_ns = .Some(st.modified.ns)
+    s.disk_len = st.len
+}
+
+/// Takes in a house read from the open file, preserving undo history.
+/// When there are unsaved edits and `force` is false, keeps them and marks the file changed on disk instead.
+pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool) -> bool {
+    if s.dirty && !force {
+        s.disk_changed = true
+        return false
+    }
+    s.ws.today = s.today
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(move house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    let .Some(q) = r else { return false }
+    s.rev += 1
+    s.dirty = false
+    s.review = false
+    s.reply = ""
+    s.drafts = []
+    s.menu = ""
+    s.csv_preview = .None
+    s.disk_changed = false
+    s.live = 1.0
+    s.without = ""
+    s.trial = .None
+    s.piece = .None
+    if s.level >= s.ws.house.levels.len() { s.level = 0 }
+    if s.shape().len() == 0 { s.pick = .None }
+    let t = "Reloaded changes from disk"
+    if q.introduced.len() > 0 { s.say("$t · ${q.introduced[0].message}", true) } else if q.resolved.len() > 0 { s.say("$t · ${q.resolved.len()} fixed", false) } else { s.say(t, false) }
+    true
+}
+
 /// Opens another house.
 pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.ws = ws
     s.path = path.clone()
+    s.disk_changed = false
+    s.disk_mtime_ns = .None
+    s.disk_len = 0u64
     s.level = 0
     s.plan_zoom = 1.0
     s.plan_pan_x = 0.0
@@ -1475,8 +1532,9 @@ pub fn moves_camera(m: Msg) -> bool {
     match m { .Drag { .. } | .Zoom(_) | .WalkMove { .. } | .WalkLook { .. } => true, _ => false }
 }
 
-/// Folds high-rate input bursts before dispatch: a contiguous run of `Drag` keeps only the last
-/// position, the same for the day and the hour of the sun, and a contiguous run of `WalkLook` deltas is summed into one look.
+/// Folds high-rate input bursts before dispatch: a contiguous run of `Drag` or `PlanPan` keeps
+/// only the last position, the same for the day and the hour of the sun, a contiguous run of
+/// `PlanWheel` sums its deltas at the last pointer, and a contiguous run of `WalkLook` deltas is summed into one look.
 pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
     let out: Vec<Msg> = []
     let n = q.len()
@@ -1494,6 +1552,33 @@ pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
                     }
                 }
                 out.push(.Drag { x: lx, y: ly })
+                i = j
+            }
+            .PlanPan { x, y } => {
+                let j = i + 1
+                let lx = x
+                let ly = y
+                while j < n {
+                    match q[j] {
+                        .PlanPan { x: qx, y: qy } => { lx = qx; ly = qy; j += 1 }
+                        _ => break,
+                    }
+                }
+                out.push(.PlanPan { x: lx, y: ly })
+                i = j
+            }
+            .PlanWheel { x, y, dy } => {
+                let j = i + 1
+                let lx = x
+                let ly = y
+                let sdy = dy
+                while j < n {
+                    match q[j] {
+                        .PlanWheel { x: qx, y: qy, dy: qdy } => { lx = qx; ly = qy; sdy += qdy; j += 1 }
+                        _ => break,
+                    }
+                }
+                out.push(.PlanWheel { x: lx, y: ly, dy: sdy })
                 i = j
             }
             .WalkLook { dx, dy } => {
@@ -1575,6 +1660,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.left_folded = false
             s.resize(s.window.x.to_f32(), s.window.y.to_f32())
         }
+        .ConnectClaudeDesktop => s.job = .Some(.ConnectClaude)
+        .ReloadFromDisk => if !s.busy { s.job = .Some(.ReloadDisk) }
         .Load(i) => if i < s.files.len() { s.job = .Some(.Load(s.files[i].clone())) }
         .Example => s.job = .Some(.Example)
         .Press { x, y } => {
