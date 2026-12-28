@@ -9,39 +9,49 @@ pub const TEX_LEVELS: u64 = 10
 /// Height amplitude in meters for a relief of 1.
 pub const RELIEF_M: f64 = 0.004
 
-pub const TEXTURE_NAMES: [str; 20] = [
+pub const TEXTURE_NAMES: [str; 30] = [
     "render", "stone", "brick_sand", "brick_gray", "concrete", "board_concrete",
     "roof_tile_clay", "roof_tile_dark", "zinc", "wood_light", "wood_dark",
     "wood_outdoor", "oak_floor", "tile", "paving", "fabric", "grass", "gravel",
     "hedge", "leaves",
+    "oak_quartersawn", "walnut_dark", "timber_weathered", "terrazzo_waxed", "plaster_lime",
+    "marble_carrara", "brass_brushed", "steel_brushed", "linen_natural", "tweed_herringbone",
 ]
 
-priv const TEX_SIZE_M: [f64; 20] = [
+priv const TEX_SIZE_M: [f64; 30] = [
     3.0, 2.4, 1.4, 1.25, 2.5, 1.5,
     2.4, 2.4, 1.8, 1.0, 1.2,
     1.4, 1.8, 0.6, 1.8, 0.5, 4.0, 1.5,
     1.1, 1.0,
+    1.2, 1.2, 1.6, 1.2, 1.5,
+    1.0, 0.25, 0.3, 0.2, 0.25,
 ]
 
-priv const TEX_ROUGHNESS: [f64; 20] = [
+priv const TEX_ROUGHNESS: [f64; 30] = [
     0.95, 0.95, 0.92, 0.92, 0.9, 0.92,
     0.85, 0.75, 0.45, 0.6, 0.7,
     0.8, 0.55, 0.35, 0.85, 0.95, 1.0, 1.0,
     1.0, 0.95,
+    0.48, 0.46, 0.76, 0.30, 0.82,
+    0.16, 0.24, 0.22, 0.85, 0.88,
 ]
 
-priv const TEX_RELIEF: [f64; 20] = [
+priv const TEX_RELIEF: [f64; 30] = [
     0.4, 2.2, 1.4, 1.4, 0.5, 1.0,
     2.5, 2.5, 2.0, 0.2, 0.5,
     1.0, 0.2, 0.3, 0.5, 0.4, 0.0, 1.5,
     3.0, 0.8,
+    0.125, 0.1125, 0.75, 0.0625, 0.375,
+    0.025, 0.015, 0.0125, 0.1, 0.25,
 ]
 
-priv const TEX_CUT: [bool; 20] = [
+priv const TEX_CUT: [bool; 30] = [
     false, false, false, false, false, false,
     false, false, false, false, false,
     false, false, false, false, false, false, false,
     false, true,
+    false, false, false, false, false,
+    false, false, false, false, false,
 ]
 
 // Byte sizes of the mip chain, level 0 first.
@@ -1183,6 +1193,79 @@ priv fn draw_leaves() -> TxCanvas {
     cv
 }
 
+/// Procedural surfaces from Blood's `pkg/materials`, re-expressed as seamless detail maps around
+/// white. Colours and heights come from the recipe; the material colour still tints them.
+/// The recipes are smooth shading functions, so they are evaluated on a 256 grid and bilinearly
+/// enlarged to 512: the same surface with a quarter of the work while a texture is loaded.
+priv fn draw_pkg(name: str) -> TxCanvas {
+    let cv = tx_canvas(TEX_SIZE, false)
+    let .Some(sp) = materials.find(name) else { return cv }
+    let n = TEX_SIZE
+    let m = 256u64
+    let mp = m * m
+    // The square period is the longer side of the recipe tile (all wood tiles are 1:2).
+    let side = sp.tile_x_m.to_f64().max(sp.tile_y_m.to_f64())
+    let lin: Vec<f32> = Vec.with_capacity<f32>(mp * 3)
+    let hgrid: Vec<f32> = Vec.with_capacity<f32>(mp)
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    for y in 0..m {
+        for x in 0..m {
+            let xm = ((x.to_f64() + 0.5) / m.to_f64() * side).to_f32()
+            let ym = ((y.to_f64() + 0.5) / m.to_f64() * side).to_f32()
+            let s = materials.eval_recipe(sp.recipe, xm, ym, 42u32)
+            lin.push(s.color.r)
+            lin.push(s.color.g)
+            lin.push(s.color.b)
+            sr += s.color.r.to_f64()
+            sg += s.color.g.to_f64()
+            sb += s.color.b.to_f64()
+            let hf = if sp.height_scale_m > 0.0 { s.height_m / sp.height_scale_m } else { 0.5 }
+            hgrid.push(hf.clamp(0.0, 1.0))
+        }
+    }
+    let mr = (sr / mp.to_f64()).max(0.000001)
+    let mg = (sg / mp.to_f64()).max(0.000001)
+    let mb = (sb / mp.to_f64()).max(0.000001)
+    let askip = m.to_i64()
+    for y in 0..n {
+        let fy = (y.to_f64() + 0.5) / n.to_f64() * m.to_f64() - 0.5
+        let iy = fy.floor().to_i64()
+        let ty = fy - iy.to_f64()
+        let y0 = tx_wrap_i(iy, askip).to_u64()
+        let y1 = tx_wrap_i(iy + 1, askip).to_u64()
+        for x in 0..n {
+            let fx = (x.to_f64() + 0.5) / n.to_f64() * m.to_f64() - 0.5
+            let ix = fx.floor().to_i64()
+            let tx = fx - ix.to_f64()
+            let x0 = tx_wrap_i(ix, askip).to_u64()
+            let x1 = tx_wrap_i(ix + 1, askip).to_u64()
+            let i00 = (y0 * m + x0) * 3u64
+            let i10 = (y0 * m + x1) * 3u64
+            let i01 = (y1 * m + x0) * 3u64
+            let i11 = (y1 * m + x1) * 3u64
+            let w00 = (1.0 - tx) * (1.0 - ty)
+            let w10 = tx * (1.0 - ty)
+            let w01 = (1.0 - tx) * ty
+            let w11 = tx * ty
+            let cr = (lin[i00].to_f64() * w00 + lin[i10].to_f64() * w10 + lin[i01].to_f64() * w01 + lin[i11].to_f64() * w11) / mr
+            let cg = (lin[i00 + 1].to_f64() * w00 + lin[i10 + 1].to_f64() * w10 + lin[i01 + 1].to_f64() * w01 + lin[i11 + 1].to_f64() * w11) / mg
+            let cb = (lin[i00 + 2].to_f64() * w00 + lin[i10 + 2].to_f64() * w10 + lin[i01 + 2].to_f64() * w01 + lin[i11 + 2].to_f64() * w11) / mb
+            let r = (std.f64.pow(cr.max(0.0), 1.0 / 2.2) * 128.0).clamp(0.0, 255.0)
+            let g = (std.f64.pow(cg.max(0.0), 1.0 / 2.2) * 128.0).clamp(0.0, 255.0)
+            let b = (std.f64.pow(cb.max(0.0), 1.0 / 2.2) * 128.0).clamp(0.0, 255.0)
+            let h00 = hgrid[y0 * m + x0].to_f64()
+            let h10 = hgrid[y0 * m + x1].to_f64()
+            let h01 = hgrid[y1 * m + x0].to_f64()
+            let h11 = hgrid[y1 * m + x1].to_f64()
+            let h = h00 * w00 + h10 * w10 + h01 * w01 + h11 * w11
+            tx_set_px(mut cv, x, y, r, g, b, h * 255.0, 255.0)
+        }
+    }
+    cv
+}
+
 priv fn draw_canvas(name: str) -> TxCanvas {
     match name {
         "render" => draw_render(name),
@@ -1205,6 +1288,16 @@ priv fn draw_canvas(name: str) -> TxCanvas {
         "gravel" => draw_gravel(),
         "hedge" => draw_grass(name, true),
         "leaves" => draw_leaves(),
+        "oak_quartersawn" => draw_pkg(name),
+        "walnut_dark" => draw_pkg(name),
+        "timber_weathered" => draw_pkg(name),
+        "terrazzo_waxed" => draw_pkg(name),
+        "plaster_lime" => draw_pkg(name),
+        "marble_carrara" => draw_pkg(name),
+        "brass_brushed" => draw_pkg(name),
+        "steel_brushed" => draw_pkg(name),
+        "linen_natural" => draw_pkg(name),
+        "tweed_herringbone" => draw_pkg(name),
         _ => draw_render(name),
     }
 }
