@@ -289,9 +289,106 @@ priv fn wide_button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.Butto
 priv fn small_button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.ButtonKind, off: bool, move msg: Msg) {
     mk_button(mut v, key, text, kind, off, .Hug, .Sm, move msg)
 }
+// ---------------------------------------------------------------------------------------------------------------------
+// Signs. What stands for an action without a word is drawn here, on a grid of 16 with a line of 1.5. A character
+// would take its shape from whichever font the system has, and would not be the same on two machines.
+// ---------------------------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Sign { Undo, Redo, Close, Bin, Minus, Plus, Check, Sidebar }
+
+/// Where a sign is drawn: the corner of its grid, and the points that each unit of the grid takes.
+@derive(Copy)
+priv struct Grid { x: f32, y: f32, k: f32 }
+
+priv fn Grid.at(g: Grid, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(g.x + x * g.k, g.y + y * g.k) }
+
+/// The lines that join one point of the grid with the next.
+priv fn path(mut q: ui.canvas.Ctx, g: Grid, points: [(f32, f32)], st: ui.canvas.StrokeStyle) {
+    for i in 1..points.len() { q.line(g.at(points[i - 1].0, points[i - 1].1), g.at(points[i].0, points[i].1), st) }
+}
+
+/// A place across the grid, or its mirror.
+priv fn mirror(x: f32, flip: bool) -> f32 { if flip { 16.0 - x } else { x } }
+
+/// The right half of a circle, from its top to its bottom. `flip` mirrors it, for the sign that looks the other way.
+priv fn bend(mut q: ui.canvas.Ctx, g: Grid, cx: f32, cy: f32, r: f32, flip: bool, st: ui.canvas.StrokeStyle) {
+    let steps: u64 = 10
+    for i in 0..steps {
+        let a0 = (i.to_f32() / steps.to_f32() - 0.5) * 3.1415927
+        let a1 = ((i + 1).to_f32() / steps.to_f32() - 0.5) * 3.1415927
+        q.line(g.at(mirror(cx + r * a0.cos(), flip), cy + r * a0.sin()), g.at(mirror(cx + r * a1.cos(), flip), cy + r * a1.sin()), st)
+    }
+}
+
+/// Draws `what` in `ink` on the grid `g`.
+priv fn sign(mut q: ui.canvas.Ctx, what: Sign, g: Grid, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: LINE_BOLD, ink, caps: ui.CAP_ROUND }
+    match what {
+        // An arrow that comes back: its head on the left, and the turn it took on the right.
+        .Undo | .Redo => {
+            let flip = what == .Redo
+            path(mut q, g, [(mirror(6.0, flip), 2.7), (mirror(2.7, flip), 6.0), (mirror(6.0, flip), 9.3)], st)
+            path(mut q, g, [(mirror(2.7, flip), 6.0), (mirror(9.7, flip), 6.0)], st)
+            bend(mut q, g, 9.7, 9.65, 3.65, flip, st)
+            path(mut q, g, [(mirror(9.7, flip), 13.3), (mirror(7.3, flip), 13.3)], st)
+        },
+        .Close => {
+            path(mut q, g, [(4.0, 4.0), (12.0, 12.0)], st)
+            path(mut q, g, [(12.0, 4.0), (4.0, 12.0)], st)
+        },
+        // A bin with its lid, for what is deleted. The cross is only for what is closed.
+        .Bin => {
+            path(mut q, g, [(2.8, 4.5), (13.2, 4.5)], st)
+            path(mut q, g, [(6.3, 4.5), (6.3, 2.8), (9.7, 2.8), (9.7, 4.5)], st)
+            path(mut q, g, [(4.2, 4.5), (4.9, 13.2), (11.1, 13.2), (11.8, 4.5)], st)
+            path(mut q, g, [(6.8, 7.2), (6.8, 10.6)], st)
+            path(mut q, g, [(9.2, 7.2), (9.2, 10.6)], st)
+        },
+        .Minus => path(mut q, g, [(4.0, 8.0), (12.0, 8.0)], st),
+        .Plus => {
+            path(mut q, g, [(4.0, 8.0), (12.0, 8.0)], st)
+            path(mut q, g, [(8.0, 4.0), (8.0, 12.0)], st)
+        },
+        .Check => path(mut q, g, [(3.6, 8.4), (6.6, 11.4), (12.4, 4.8)], st),
+        // A window with its left side marked: the list of houses.
+        .Sidebar => {
+            path(mut q, g, [(1.5, 3.0), (14.5, 3.0), (14.5, 13.0), (1.5, 13.0), (1.5, 3.0)], st)
+            path(mut q, g, [(6.0, 3.0), (6.0, 13.0)], st)
+        },
+    }
+}
+
+/// A sign in the middle of a square of `side`, where no word says the same.
+priv fn sign_mark(mut v: ui.View<Msg>, key: str, what: Sign, side: f32, k: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut q => sign(mut q, what, Grid { x: (side - 16.0 * k) / 2.0, y: (side - 16.0 * k) / 2.0, k }, ink) }
+}
+
 /// A button that is a sign alone, as wide as it is tall so that it is not a smaller target than its neighbors.
-priv fn sign_button(mut v: ui.View<Msg>, key: str, sign: str, kind: ui.kit.ButtonKind, off: bool, move msg: Msg) {
-    mk_button(mut v, key, sign, kind, off, .Fixed { pt: H_CONTROL_SM }, .Sm, move msg)
+/// `label` is what it says to who cannot see the sign.
+priv fn sign_button(mut v: ui.View<Msg>, key: str, what: Sign, label: str, kind: ui.kit.ButtonKind, off: bool, move msg: Msg) {
+    let bg = match kind { .Primary => c(ACCENT), .Secondary => c(BG_CARD), .Ghost => ui.Color.clear(), .Danger => c(DANGER_SOFT) }
+    let hover = match kind { .Primary => c(ACCENT_HOVER), .Secondary => c(HOVER), .Ghost => c(BG_RAIL), .Danger => c(DANGER_SOFT_HOVER) }
+    let pressed = match kind { .Primary => c(ACCENT_PRESSED), .Secondary => c(PRESSED), .Ghost => c(RAIL_PRESSED), .Danger => c(DANGER_SOFT_PRESSED) }
+    let fg: u32 = match kind { .Primary => WHITE, .Secondary => INK, .Ghost => SOFT, .Danger => DANGER }
+    let border = match kind { .Secondary => c(BORDER_STRONG), .Danger => c(DANGER_EDGE), _ => ui.Color.clear() }
+    let bw: f32 = if kind is .Secondary || kind is .Danger { LINE } else { 0.0 }
+    v.stack(key, ui.Box { w: .Fixed { pt: H_CONTROL_SM }, h: .Fixed { pt: H_CONTROL_SM } }) { mut v =>
+        if off {
+            let _ = move msg
+            let st = v.style(ui.Style { bg: .Some(bg), border_w: bw, border: .Some(border), radius: R_CONTROL, opacity: 0.5 })
+            v.rect("action", ui.Box { w: .Fill, h: .Fill, style: st })
+            v.describe(ui.DISABLED, "")
+        } else {
+            // The button under the sign has the name, with a text that is not seen.
+            let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), color: .Some(ui.Color.clear()), pad: ui.Insets.zero(), bg: .Some(bg), hover_bg: .Some(hover), pressed_bg: .Some(pressed), border_w: bw, border: .Some(border), radius: R_CONTROL })
+            v.button_box("action", label, .Fill, .Fill, st, move msg)
+        }
+        v.stack("sign", ui.Box.fill()) { mut v =>
+            v.decorative()
+            sign_mark(mut v, "s", what, H_CONTROL_SM, 1.0, ui.Color.from_rgb(fg, if off { 0.45 } else { 1.0 }))
+        }
+    }
 }
 
 priv fn chip(mut v: ui.View<Msg>, key: str, text: str, bg: u32, ink: u32) {
@@ -350,13 +447,12 @@ priv fn hairline(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32) {
 /// A checkbox in the colors of the studio. Without a label, only the box. The space around the box is part of the
 /// target, which is then 24 across.
 priv fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, k: Look, move msg: Msg) {
-    let mark = v.style(ui.Style { color: .Some(c(WHITE)), font: ui.Font.aligned(PT_TIGHT, ui.FACE_SEMIBOLD, .Center) })
     let box_st = v.style(ui.Style { bg: .Some(if on { c(ACCENT) } else { c(BG_CARD) }), border_w: if on { 0.0 } else { LINE_BOLD }, border: .Some(c(BORDER_STRONG)), radius: R_MARK })
     v.row(key, ui.Box { w: if label.is_empty() { ui.Sizing.Hug } else { ui.Sizing.Fill }, h: .Hug, gap: SP_8, align: .Center, pad: ui.Insets.all(SP_4) }) { mut v =>
         v.on_click(move msg)
         v.describe_switch(on)
         v.row("box", ui.Box { w: .Fixed { pt: SP_16 }, h: .Fixed { pt: SP_16 }, align: .Center, style: box_st }) { mut v =>
-            if on { v.text_box("x", "✓", .Fill, .Hug, mark) }
+            if on { sign_mark(mut v, "x", .Check, SP_16, 1.0, c(WHITE)) }
         }
         if !label.is_empty() { v.text_box("t", label, .Fill, .Hug, k.ink) }
     }
@@ -525,16 +621,7 @@ priv fn left_toggle(mut v: ui.View<Msg>, open: bool) {
         v.on_click(.ToggleLeft)
         v.describe_click_label("Houses")
         v.describe_switch(open)
-        v.canvas_static("icon", ui.Size { w: H_CONTROL, h: H_CONTROL }) { mut q =>
-            let ink = ui.canvas.StrokeStyle { width: LINE_BOLD, ink: c(SOFT), caps: ui.CAP_ROUND }
-            let ps: [(f32, f32); 4] = [(8.0, 10.0), (24.0, 10.0), (24.0, 22.0), (8.0, 22.0)]
-            for i in 0..4 {
-                let a = ps[i]
-                let b = ps[(i + 1) % 4]
-                q.line(ui.canvas.Pt.new(a.0, a.1), ui.canvas.Pt.new(b.0, b.1), ink)
-            }
-            q.line(ui.canvas.Pt.new(13.5, 10.0), ui.canvas.Pt.new(13.5, 22.0), ink)
-        }
+        sign_mark(mut v, "icon", .Sidebar, H_CONTROL, 1.0, c(SOFT))
     }
 }
 
@@ -554,8 +641,8 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
     let save_kind: ui.kit.ButtonKind = if s.dirty { .Primary } else { .Secondary }
     small_button(mut v, "save", "Save", save_kind, !s.dirty, .Save)
     v.row("history", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
-        sign_button(mut v, "undo", "↶", .Ghost, !s.ws.can_undo(), .Undo)
-        sign_button(mut v, "redo", "↷", .Ghost, !s.ws.can_redo(), .Redo)
+        sign_button(mut v, "undo", .Undo, "Undo", .Ghost, !s.ws.can_undo(), .Undo)
+        sign_button(mut v, "redo", .Redo, "Redo", .Ghost, !s.ws.can_redo(), .Redo)
     }
     v.space()
     let at: u64 = match s.mode { .Exterior => 0, .Cutaway => 1, .Plan => 2, .Plot => 3, .Frame => 4, .Ground => 5, .Prices => 6, .Walk => 7 }
@@ -609,9 +696,9 @@ priv fn sun_pill(mut v: ui.View<Msg>, s: State, k: Look) {
     let st = toolpill_st(mut v, SUN_SOFT, SUN_EDGE, false)
     let tx = v.style(ui.Style { color: .Some(c(INK)), font: ui.Font.aligned(PT_CAPTION, ui.FACE_SEMIBOLD, .Center) })
     v.row("sun_pill", ui.Box { w: .Fixed { pt: SUN_PILL }, h: .Fixed { pt: H_CONTROL }, gap: 0.0, align: .Center, style: st }) { mut v =>
-        sign_button(mut v, "earlier", "−", .Ghost, s.sun_hour <= FIRST_HOUR, .SunHour(s.sun_hour - 0.5))
+        sign_button(mut v, "earlier", .Minus, "Earlier", .Ghost, s.sun_hour <= FIRST_HOUR, .SunHour(s.sun_hour - 0.5))
         v.text_box("when", "${day_text(s.sun_day)} · ${hour_text(s.sun_hour)}", .Fill, .Hug, tx)
-        sign_button(mut v, "later", "+", .Ghost, s.sun_hour >= LAST_HOUR, .SunHour(s.sun_hour + 0.5))
+        sign_button(mut v, "later", .Plus, "Later", .Ghost, s.sun_hour >= LAST_HOUR, .SunHour(s.sun_hour + 0.5))
     }
 }
 
@@ -1076,7 +1163,7 @@ priv fn update_pill(mut v: ui.View<Msg>, s: State, version: str, k: Look) {
         else {
             v.text("new", "v$version is out", k.accent)
             small_button(mut v, "update", "Update", .Ghost, false, .InstallUpdate)
-            sign_button(mut v, "update-dismiss", "×", .Ghost, false, .DismissUpdate)
+            sign_button(mut v, "update-dismiss", .Close, "Not now", .Ghost, false, .DismissUpdate)
         }
     }
 }
@@ -1103,7 +1190,7 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
         if !s.update_dismissed { if s.update_available is .Some(rel) { update_pill(mut v, s, rel.version, k) } }
         if s.disk_changed { small_button(mut v, "reload_disk", "Changed on disk · Reload", .Secondary, false, .ReloadFromDisk) }
         if !s.left_open {
-            let claude_label = if s.claude_connected { "Claude Desktop ✓" } else { "Connect Claude Desktop" }
+            let claude_label = if s.claude_connected { "Claude Desktop connected" } else { "Connect Claude Desktop" }
             let claude_kind: ui.kit.ButtonKind = if s.claude_connected { .Ghost } else { .Secondary }
             small_button(mut v, "claude_desktop", claude_label, claude_kind, false, .ConnectClaudeDesktop)
         }
@@ -1175,10 +1262,10 @@ priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     v.col("move_card", ui.Box { style: est, gap: SP_8 }) { mut v =>
         v.row("eyebtns", ui.Box { gap: SP_8, align: .Center }) { mut v =>
             v.text_box("eyelab", "Eye height", .Fill, .Hug, k.soft)
-            sign_button(mut v, "eyedown", "−", .Secondary, false, .EyeDown)
+            sign_button(mut v, "eyedown", .Minus, "Lower", .Secondary, false, .EyeDown)
             let eye = match s.walker { .Some(w) => w.eye_height, .None => bloodbrick.DEFAULT_EYE_HEIGHT }
             v.text("eyeval", "${bloodbrick.dec(eye)} m", k.strong)
-            sign_button(mut v, "eyeup", "+", .Secondary, false, .EyeUp)
+            sign_button(mut v, "eyeup", .Plus, "Higher", .Secondary, false, .EyeUp)
         }
         wide_button(mut v, "interact", "Open or close the door (E)", .Secondary, s.walk_hovered is .None, .WalkKey { key: .Interact, down: true })
         let look = if s.mouse_look { "Move the mouse to look around. Esc frees it, and a click on the view takes it again." } else { "Drag on the view to look around." }
@@ -1194,7 +1281,6 @@ priv fn delete_button(mut v: ui.View<Msg>, key: str, name: str, file: str, off: 
         radius: R_CONTROL
         opacity: if off { 0.5 } else { 1.0 }
     })
-    let tx = v.style(ui.Style { color: .Some(c(SOFT)), font: ui.Font.aligned(PT_BODY, ui.FACE_SEMIBOLD, .Center) })
     v.row(key, ui.Box { w: .Fixed { pt: H_CONTROL_SM }, h: .Fixed { pt: H_CONTROL_SM }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.describe_click_label("Delete $name")
         if off {
@@ -1202,7 +1288,7 @@ priv fn delete_button(mut v: ui.View<Msg>, key: str, name: str, file: str, off: 
         } else {
             v.on_click(.RequestDeleteHouse(file.clone()))
         }
-        v.text("x", "×", tx)
+        sign_mark(mut v, "x", .Bin, H_CONTROL_SM, 1.0, c(SOFT))
     }
 }
 
@@ -1279,7 +1365,7 @@ priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
         wide_button(mut v, "example", "+ Example", .Secondary, false, .Example)
         wide_button(mut v, "save", "Save", if s.dirty { .Primary } else { .Secondary }, !s.dirty, .Save)
     }
-    let claude_label = if s.claude_connected { "Claude Desktop ✓" } else { "Connect Claude Desktop" }
+    let claude_label = if s.claude_connected { "Claude Desktop connected" } else { "Connect Claude Desktop" }
     let claude_kind: ui.kit.ButtonKind = if s.claude_connected { .Ghost } else { .Secondary }
     wide_button(mut v, "claude_desktop", claude_label, claude_kind, false, .ConnectClaudeDesktop)
 }
@@ -1300,7 +1386,7 @@ priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
             let tone_bg = if errors > 0 { DANGER_SOFT } else if warnings > 0 { WARN_SOFT } else { OK_SOFT }
             let tone_edge = if errors > 0 { DANGER_EDGE } else if warnings > 0 { WARN_EDGE } else { OK_EDGE }
             let tone_ink = if errors > 0 { DANGER } else if warnings > 0 { WARN } else { OK }
-            let status = if issues == 0 { "✓ 0 errors".clone() } else { "$issues problem${if issues == 1 { "" } else { "s" }}" }
+            let status = if issues == 0 { "0 errors".clone() } else { "$issues problem${if issues == 1 { "" } else { "s" }}" }
             let pill = v.style(ui.Style {
                 bg: .Some(c(tone_bg))
                 hover_bg: .Some(c(tone_edge))
@@ -1310,8 +1396,9 @@ priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
                 pad: ui.Insets.xy(SP_8, SP_4)
             })
             let stx = v.style(ui.Style { color: .Some(c(tone_ink)), font: ui.Font.sized(PT_CAPTION, ui.FACE_SEMIBOLD) })
-            v.row("status", ui.Box { style: pill, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+            v.row("status", ui.Box { style: pill, w: .Hug, h: .Hug, gap: SP_2, align: .Center }, |mut v| {
                 v.on_click(.Open(.Problems))
+                if issues == 0 { sign_mark(mut v, "ok", .Check, SP_12, 0.75, c(tone_ink)) }
                 v.text("s", status, stx)
             })
         }
@@ -1338,8 +1425,8 @@ priv fn pair(mut v: ui.View<Msg>, key: str, a: str, b: str, k: Look) {
 priv fn step(mut v: ui.View<Msg>, key: str, text: str, k: Look, move less: Msg, move more: Msg) {
     v.row(key, ui.Box { gap: SP_8, align: .Center }) { mut v =>
         v.text_box("t", text, .Fill, .Hug, k.soft)
-        sign_button(mut v, "less", "−", .Secondary, false, move less)
-        sign_button(mut v, "more", "+", .Secondary, false, move more)
+        sign_button(mut v, "less", .Minus, "Less", .Secondary, false, move less)
+        sign_button(mut v, "more", .Plus, "More", .Secondary, false, move more)
     }
 }
 
@@ -1504,8 +1591,8 @@ priv fn structure(mut v: ui.View<Msg>, s: State, k: Look) {
         v.col("stress", ui.Box { style: tst, gap: SP_8 }) { mut v =>
             v.row("live", ui.Box { gap: SP_8, align: .Center }) { mut v =>
                 v.text_box("t", "Use and snow × ${bloodbrick.dec(s.live)}", .Fill, .Hug, k.ink)
-                sign_button(mut v, "less", "−", .Secondary, s.live <= 0.0, .Live(-0.25))
-                sign_button(mut v, "more", "+", .Secondary, false, .Live(0.25))
+                sign_button(mut v, "less", .Minus, "Less", .Secondary, s.live <= 0.0, .Live(-0.25))
+                sign_button(mut v, "more", .Plus, "More", .Secondary, false, .Live(0.25))
             }
             if s.trial is .Some(t) {
                 if !t.without.is_empty() { v.text_box("gone", "Without ${t.without}, with the reduced loads of an accident.", .Fill, .Hug, k.soft) }
@@ -1953,7 +2040,7 @@ priv fn prices_page(mut v: ui.View<Msg>, s: State, k: Look) {
                     let ci = cell
                     let pid = id.clone()
                     v.row_ix(ci, ui.Box { h: .Fixed { pt: H_ROW }, align: .Center, pad: ui.Insets.xy(SP_2, 0.0), style: cell_st }, |mut v| {
-                        sign_button(mut v, "del", "×", .Danger, false, .RemovePrice(pid.clone()))
+                        sign_button(mut v, "del", .Bin, "Delete this price", .Danger, false, .RemovePrice(pid.clone()))
                     })
                     cell += 1
                 }
@@ -2334,7 +2421,7 @@ priv fn site_head(mut v: ui.View<Msg>, kind: str, id: str, name: str, about: str
             v.text_box("about", about, .Fill, .Hug, k.small)
         }
         small_button(mut v, "edit", if open { "Close" } else { "Edit" }, .Ghost, false, .OpenSite(site_key(kind, id)))
-        sign_button(mut v, "delete", "×", .Danger, false, .RemoveSite { kind: kind.clone(), id: id.clone() })
+        sign_button(mut v, "delete", .Bin, "Delete", .Danger, false, .RemoveSite { kind: kind.clone(), id: id.clone() })
     }
 }
 
