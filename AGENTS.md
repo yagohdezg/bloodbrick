@@ -2,3 +2,9 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Use `scripts/blood` instead of `blood`: it pins the version. Work in a git worktree, not in the main checkout.
 Run `scripts/blood check` after edits and `scripts/linux/run.sh scripts/linux/test.sh` for the tests: those of `app/` need the container.
+
+## Issue & Subagent Workflow
+
+- **Epics → sub-issues:** Track multi-part features as parent GitHub issues labeled `epic`. Before implementing, investigate codebase touchpoints (using parallel research subagents when there are multiple epics or areas) and post findings on the epic if not already researched. Split an epic into self-contained child issues when appropriate, linking the sub-issue checklist on the parent epic and referencing the parent epic from each child issue.
+- **DeepSeek implementation subagents:** Delegate individual issues in parallel via `delegate_task` with `isolation: "worktree"` using DeepSeek V4.1 Flash 1214 — prefer `opencode/deepseek-v4.1-flash-free` when available, or `opencode-go/deepseek-v4.1-flash` when OpenCode Go is active (the free slug rejects requests under OpenCode Go).
+- **Subagent briefs & PRs:** Give each subagent a self-contained brief with the issue scope, exact files/touchpoints, and verification commands (`scripts/blood check`, `scripts/linux/run.sh scripts/linux/test.sh`, plus `scripts/test-mcp.mjs` if engine/MCP changed). Each issue lands in its own branch/PR referencing its issue (note base branch / merge order for stacked PRs).
