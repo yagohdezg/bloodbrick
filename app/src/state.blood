@@ -126,6 +126,9 @@ pub enum Msg {
     Piece(u64)
     TakeAway
     EndTest
+    PreviewLoads(str)
+    AcceptLoads
+    CancelLoads
     /// Ground: what to look at, what it is made of, and a surveyor's file to read.
     Chart(Chart)
     Soil(str)
@@ -214,6 +217,17 @@ pub struct CsvPreviewModal {
     pub text: str
     pub replace: bool
     pub preview: bloodbrick.PriceCsvPreview
+}
+
+/// What changing the origin of the loads would move, before the person accepts it.
+pub struct LoadOffer {
+    pub target: str
+    pub applied_before: f64
+    pub applied_after: f64
+    pub pieces_before: u64
+    pub pieces_after: u64
+    pub footings_before: u64
+    pub footings_after: u64
 }
 
 /// A point in the area, in points of the screen.
@@ -308,6 +322,8 @@ pub struct State {
     pub live: f64 = 1.0
     pub without: str = ""
     pub trial: Option<bloodbrick.WhatIf> = .None
+    /// Proposed change between flat and material loads, shown before it is accepted.
+    pub load_offer: Option<LoadOffer> = .None
     /// Grows with every test, to draw it again.
     pub tests: u64 = 0
     /// Grows with every change to the house.
@@ -474,6 +490,42 @@ priv fn drop_drafts(mut s: State, id: str) {
 pub fn State.members(s: State) -> Vec<bloodbrick.Member> {
     if s.trial is .Some(t) { return t.members.clone() }
     if s.ws.report.frame is .Some(f) { f.report.members.clone() } else { [] }
+}
+
+priv fn load_counts(ws: bloodbrick.Workspace) -> (f64, u64, u64) {
+    let .Some(f) = ws.report.frame else { return (0.0, 0, 0) }
+    let r = f.report
+    let pieces: u64 = 0
+    for m in r.members { if m.used > 1.0 { pieces += 1 } }
+    let feet: u64 = 0
+    for q in r.footings.items { if !q.ok { feet += 1 } }
+    (r.balance.applied, pieces, feet)
+}
+
+priv fn State.preview_loads(mut s: State, target: str) {
+    let house = s.ws.house.clone()
+    let .Some(now) = house.structure else { return }
+    let next = now.clone()
+    next.loads = target.clone()
+    house.structure = .Some(next)
+    let other: Option<bloodbrick.Workspace> = try { .Some(bloodbrick.Workspace.open_on(house, s.today)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    let .Some(ws) = other else { return }
+    let before = load_counts(s.ws)
+    let after = load_counts(ws)
+    s.load_offer = .Some(LoadOffer { target: target.clone(), applied_before: before.0, applied_after: after.0, pieces_before: before.1, pieces_after: after.1, footings_before: before.2, footings_after: after.2 })
+}
+
+priv fn State.accept_loads(mut s: State) {
+    let .Some(offer) = s.load_offer else { return }
+    let target = offer.target.clone()
+    s.load_offer = .None
+    let house = s.ws.house.clone()
+    let .Some(now) = house.structure else { return }
+    let next = now.clone()
+    next.loads = target.clone()
+    house.structure = .Some(next)
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) { s.changed(q, if target == "materials" { "Loads now come from the materials" } else { "Loads now use the flat numbers" }) }
 }
 
 priv fn State.run_test(mut s: State) {
@@ -948,6 +1000,7 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     s.without = ""
     s.trial = .None
     s.piece = .None
+    s.load_offer = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.shape().len() == 0 { s.pick = .None }
     let t = what.clone()
@@ -1022,6 +1075,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.without = ""
     s.trial = .None
     s.piece = .None
+    s.load_offer = .None
     s.csv_preview = .None
     s.drafts = []
     s.menu = ""
@@ -2004,6 +2058,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.without = ""
             s.run_test()
         }
+        .PreviewLoads(t) => s.preview_loads(t)
+        .AcceptLoads => s.accept_loads()
+        .CancelLoads => s.load_offer = .None
         .Chart(x) => s.chart = x
         .Soil(name) => {
             let g = bloodbrick.Ground { boreholes: [bloodbrick.Borehole { id: "guess", layers: [bloodbrick.Layer { soil: "topsoil", thickness: 0.3 }, bloodbrick.Layer { soil: name.clone() }] }] }
