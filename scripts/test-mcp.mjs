@@ -102,5 +102,20 @@ try {
   await use('undo'); r = await use('undo'); assert.equal(r.structuredContent.errors, 0)
   r = await use('create', { house: { name: 'x' } }); assert.ok(r.isError); assert.match(r.content[0].text, /plot/)
   r = await use('check'); assert.equal(r.structuredContent.errors, 0)
+  // A garden goes in as one batch, and the guide explains it.
+  assert.match((await use('guide')).content[0].text, /plants:/)
+  r = await use('edit', { changes: [
+    { op: 'set', type: 'boundary', data: { style: 'hedge', height: 1.5, gates: [{ id: 'g1', at: [10.4, 0], width: 1.5 }] } },
+    { op: 'set', type: 'plant', id: 'tree1', data: { kind: 'tree', x: 2.5, y: 14.5, height: 5, width: 3 } },
+    { op: 'set', type: 'path', id: 'p1', data: { points: [[10.4, 0], [10.4, 4]], width: 1.2 } },
+    { op: 'set', type: 'outdoor', id: 'o1', data: { t: 'hot_tub', x: 10, y: -4.2, f: 'S' } },
+    { op: 'set', type: 'railing', id: 'r1', data: { from: [0.8, -2.2], to: [4.2, -2.2], z0: 2, z1: 2, style: 'glass' } },
+    { op: 'set', type: 'obstacle', id: 'obs1', data: { r: [15, 1, 16, 2], z0: 0, z1: 1, kind: 'wall', material: 'facade' } },
+  ] })
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  assert.equal(r.structuredContent.errors, 0)
+  r = JSON.parse((await use('read')).content[0].text)
+  assert.equal(r.plants.length, 1); assert.equal(r.boundary.style, 'hedge'); assert.equal(r.paths.length, 1); assert.equal(r.outdoor.length, 1); assert.equal(r.railings.length, 1)
+  r = await use('undo'); assert.equal(r.structuredContent.errors, 0)
   console.log('MCP OK')
 } finally { p.kill(); rmSync(dir, { recursive: true }) }

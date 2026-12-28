@@ -1,0 +1,354 @@
+/// Plot boundary: wall with mesh or slats, or a hedge, with gates.
+namespace bloodbrick
+
+/// An edge of the plot boundary after cutting out the gates, in plot axes.
+pub struct BoundSpan { pub ax: f64, pub ay: f64, pub bx: f64, pub by: f64 }
+
+/// Where one gate sits on the boundary, in plot axes.
+pub struct GatePlacement {
+    pub id: str,
+    pub edge: u64,
+    pub cx: f64,
+    pub cy: f64,
+    /// Unit direction of the outline edge, counter-clockwise.
+    pub dx: f64,
+    pub dy: f64,
+    /// Unit direction into the plot.
+    pub ix: f64,
+    pub iy: f64,
+    pub width: f64,
+    pub s: f64,
+    pub len: f64,
+}
+
+priv fn plot_ccw(p: Plot) -> Vec<(f64, f64)> {
+    let v: Vec<(f64, f64)> = []
+    for q in p.outline {
+        if q.len() >= 2 { v.push((q[0], q[1])) }
+    }
+    if v.len() < 3 { return v }
+    let area2 = 0.0
+    for i in 0..v.len() {
+        let a = v[i]
+        let b = v[(i + 1) % v.len()]
+        area2 += a.0 * b.1 - b.0 * a.1
+    }
+    if area2 >= 0.0 { return v }
+    let out: Vec<(f64, f64)> = []
+    let mut_i = v.len()
+    while mut_i > 0 {
+        mut_i -= 1
+        out.push(v[mut_i])
+    }
+    out
+}
+
+pub fn gate_placements(c: Compiled) -> Vec<GatePlacement> {
+    let out: Vec<GatePlacement> = []
+    let .Some(b) = c.house.boundary else { return out }
+    let v = plot_ccw(c.house.plot)
+    let n = v.len()
+    if n < 3 { return out }
+    for g in b.gates {
+        if g.at.len() < 2 { continue }
+        let gx = g.at[0]
+        let gy = g.at[1]
+        let best_edge: u64 = 0
+        let best_d = UNBOUNDED
+        let best_s = 0.0
+        let mut_e: u64 = 0
+        while mut_e < n {
+            let e = mut_e
+            let a = v[e]
+            let q = v[(e + 1) % n]
+            let dx = q.0 - a.0
+            let dy = q.1 - a.1
+            let l2 = dx * dx + dy * dy
+            if l2 > 0.000001 {
+                let t = (((gx - a.0) * dx + (gy - a.1) * dy) / l2).max(0.0).min(1.0)
+                let ex = gx - a.0 - dx * t
+                let ey = gy - a.1 - dy * t
+                let d = (ex * ex + ey * ey).sqrt()
+                if d < best_d { best_d = d; best_edge = e; best_s = t * l2.sqrt() }
+            }
+            mut_e += 1
+        }
+        let a = v[best_edge]
+        let q = v[(best_edge + 1) % n]
+        let dx = q.0 - a.0
+        let dy = q.1 - a.1
+        let len = (dx * dx + dy * dy).sqrt().max(0.0001)
+        let ux = dx / len
+        let uy = dy / len
+        out.push(GatePlacement {
+            id: g.id.clone(), edge: best_edge,
+            cx: a.0 + ux * best_s, cy: a.1 + uy * best_s,
+            dx: ux, dy: uy, ix: -uy, iy: ux,
+            width: g.width.max(0.4), s: best_s, len,
+        })
+    }
+    out
+}
+
+/// Boundary runs that are not a gate, already cut for the curve of the ground.
+pub fn boundary_spans(c: Compiled) -> Vec<BoundSpan> {
+    let out: Vec<BoundSpan> = []
+    let .Some(b) = c.house.boundary else { return out }
+    let v = plot_ccw(c.house.plot)
+    let n = v.len()
+    if n < 3 { return out }
+    let gs = gate_placements(c)
+    let per_edge: Vec<Vec<(f64, f64)>> = []
+    for _ in 0..n {
+        let q: Vec<(f64, f64)> = []
+        per_edge.push(q)
+    }
+    for g in gs {
+        let half = g.width * 0.5
+        let a = (g.s - half).max(0.0)
+        let e = (g.s + half).min(g.len)
+        if e > a {
+            let idx = g.edge
+            per_edge[idx].push((a, e))
+        }
+    }
+    let _ = b
+    let e: u64 = 0
+    while e < n {
+        let a = v[e]
+        let q = v[(e + 1) % n]
+        let dx = q.0 - a.0
+        let dy = q.1 - a.1
+        let len = (dx * dx + dy * dy).sqrt()
+        if len > 0.01 {
+            let cuts = per_edge[e]
+            cuts.sort_by { p, r => if p.0 < r.0 { Ordering.Less } else if p.0 > r.0 { Ordering.Greater } else { Ordering.Equal } }
+            let cursor = 0.0
+            let ux = dx / len
+            let uy = dy / len
+            for iv in cuts {
+                let start = iv.0.max(cursor)
+                if start > cursor + 0.001 { add_span(mut out, a.0, a.1, ux, uy, cursor, start) }
+                if iv.1 > cursor { cursor = iv.1 }
+            }
+            add_span(mut out, a.0, a.1, ux, uy, cursor.min(len), len)
+        }
+        e += 1
+    }
+    out
+}
+
+priv fn add_span(mut out: Vec<BoundSpan>, ax: f64, ay: f64, ux: f64, uy: f64, s0: f64, s1: f64) {
+    if s1 - s0 < 0.08 { return }
+    let len = s1 - s0
+    let chunks = (len / 1.1).ceil().max(1.0).to_u64()
+    let i: u64 = 0
+    while i < chunks {
+        let a = s0 + len * i.to_f64() / chunks.to_f64()
+        let b = s0 + len * (i + 1).to_f64() / chunks.to_f64()
+        out.push(BoundSpan { ax: ax + ux * a, ay: ay + uy * a, bx: ax + ux * b, by: ay + uy * b })
+        i += 1
+    }
+}
+
+/// Solid parts of the boundary, without the gates, in house axes: (rect, bottom, top).
+pub fn boundary_bodies(c: Compiled) -> Vec<(Rect, f64, f64)> {
+    let out: Vec<(Rect, f64, f64)> = []
+    let .Some(b) = c.house.boundary else { return out }
+    for s in boundary_spans(c) {
+        let h1 = c.frame.to_house(s.ax, s.ay)
+        let h2 = c.frame.to_house(s.bx, s.by)
+        let g1 = c.ground_at(s.ax, s.ay)
+        let g2 = c.ground_at(s.bx, s.by)
+        let dx = h2.x - h1.x
+        let dy = h2.y - h1.y
+        let len = (dx * dx + dy * dy).sqrt()
+        if len < 0.01 { continue }
+        if dx.abs() < 0.02 || dy.abs() < 0.02 {
+            let t = 0.09
+            out.push((rect(h1.x.min(h2.x) - t, h1.y.min(h2.y) - t, h1.x.max(h2.x) + t, h1.y.max(h2.y) + t), g1.min(g2) - 0.3, g1.max(g2) + b.height))
+        } else {
+            let n = (len / 0.4).ceil().max(1.0).to_u64()
+            let i: u64 = 0
+            while i < n {
+                let f = (i.to_f64() + 0.5) / n.to_f64()
+                let mx = h1.x + dx * f
+                let my = h1.y + dy * f
+                let half = len / n.to_f64() * 0.58 + 0.05
+                let gz = g1 + (g2 - g1) * f
+                out.push((rect(mx - half, my - half, mx + half, my + half), gz - 0.3, gz + b.height))
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn boundary_plot_ground(c: Compiled, x: f64, y: f64) -> f64 {
+    c.ground_at(x, y)
+}
+
+/// A prism between four plot corners (in counter-clockwise order) with offsets from the ground at each corner.
+priv fn boundary_prism(mut d: Draft, c: Compiled, ps: [(f64, f64); 4], lo: [f64; 4], hi: [f64; 4], mat: u16, m: Material) {
+    let bot: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
+    let top: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
+    for i in 0..4 {
+        let h = c.frame.to_house(ps[i].0, ps[i].1)
+        let g = boundary_plot_ground(c, ps[i].0, ps[i].1)
+        bot[i] = v3(h.x, h.y, g + lo[i])
+        top[i] = v3(h.x, h.y, g + hi[i])
+    }
+    let old = d.mat_override
+    d.mat_override = .Some(mat)
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        dface(mut d, bot[i], bot[j], top[j], top[i], m)
+    }
+    dface(mut d, top[0], top[1], top[2], top[3], m)
+    dface(mut d, bot[3], bot[2], bot[1], bot[0], m)
+    d.mat_override = old
+}
+
+priv fn boundary_corners(ax: f64, ay: f64, bx: f64, by: f64, thick: f64) -> [(f64, f64); 4] {
+    let dx = bx - ax
+    let dy = by - ay
+    let l = (dx * dx + dy * dy).sqrt().max(0.0001)
+    // Counter-clockwise outline: the outside is to the right of the edge.
+    let ox = dy / l * thick * 0.5
+    let oy = -dx / l * thick * 0.5
+    [(ax + ox, ay + oy), (bx + ox, by + oy), (bx - ox, by - oy), (ax - ox, ay - oy)]
+}
+
+/// Adds the boundary wall, wires or slats, hedge and open gates to the mesh.
+pub fn boundary_3d(mut d: Draft, c: Compiled) {
+    let .Some(b) = c.house.boundary else { return }
+    let style = if b.style == "mesh" || b.style == "slats" { b.style.clone() } else { "hedge".clone() }
+    let height = b.height.max(0.4)
+    let tid = make_tag(mut d, .Fence, "", "boundary", "garden", "", "boundary")
+    d.tag = tid
+    d.mat_override = .None
+    let wall_mat = if b.material.is_empty() {
+        d.palette.add_color("__boundary_base", v3(168.0, 163.0, 154.0), 0.9, "concrete")
+    } else {
+        let idx = d.palette.add_material(c.house, b.material)
+        if idx == 0 { d.palette.add_color("__boundary_base", v3(168.0, 163.0, 154.0), 0.9, "concrete") } else { idx }
+    }
+    let wire_mat = d.palette.add_color("__boundary_wire", v3(88.0, 93.0, 98.0), 0.5, "solid")
+    let wood_mat = d.palette.add_color("__boundary_wood", v3(150.0, 112.0, 78.0), 0.82, "wood_outdoor")
+    let hedge_col = if !b.color.is_empty() && is_valid_hex_color(b.color) { hex_color(b.color) } else { v3(86.0, 114.0, 62.0) }
+    let hedge_mat = d.palette.add_color("__boundary_hedge", hedge_col, 0.95, "hedge")
+    for s in boundary_spans(c) {
+        // A view opened at a level shows only the garden below its cut.
+        if boundary_plot_ground(c, (s.ax + s.bx) / 2.0, (s.ay + s.by) / 2.0) >= d.cut { continue }
+        if style == "hedge" {
+            let plinth = height.min(0.52)
+            let corners = boundary_corners(s.ax, s.ay, s.bx, s.by, 0.24)
+            let lo: [f64; 4] = [-0.3, -0.3, -0.3, -0.3]
+            let hi: [f64; 4] = [plinth, plinth, plinth, plinth]
+            boundary_prism(mut d, c, corners, lo, hi, wall_mat, .Stone)
+            let hc = boundary_corners(s.ax, s.ay, s.bx, s.by, 0.52)
+            let lo2: [f64; 4] = [0.42, 0.42, 0.42, 0.42]
+            let hi2: [f64; 4] = [height, height, height, height]
+            boundary_prism(mut d, c, hc, lo2, hi2, hedge_mat, .Soil)
+        } else if style == "slats" {
+            let plinth = height.min(0.62)
+            let c0 = boundary_corners(s.ax, s.ay, s.bx, s.by, 0.24)
+            let lo: [f64; 4] = [-0.3, -0.3, -0.3, -0.3]
+            let hi: [f64; 4] = [plinth, plinth, plinth, plinth]
+            boundary_prism(mut d, c, c0, lo, hi, wall_mat, .Stone)
+            let h = plinth + 0.14
+            while h < height - 0.03 {
+                let sl = boundary_corners(s.ax, s.ay, s.bx, s.by, 0.045)
+                let h1: f64 = (h + 0.105).min(height)
+                let lo2: [f64; 4] = [h, h, h, h]
+                let hi2: [f64; 4] = [h1, h1, h1, h1]
+                boundary_prism(mut d, c, sl, lo2, hi2, wood_mat, .Wood)
+                h += 0.21
+            }
+            // A post at each end of this span.
+            let old = d.mat_override
+            d.mat_override = .Some(wood_mat)
+            for p in [(s.ax, s.ay), (s.bx, s.by)] {
+                let hp = c.frame.to_house(p.0, p.1)
+                let g = boundary_plot_ground(c, p.0, p.1)
+                rail_post(mut d, hp.x, hp.y, g - 0.2, g + height + 0.02, 0.07)
+            }
+            d.mat_override = old
+        } else {
+            let plinth = height.min(0.45)
+            let c0 = boundary_corners(s.ax, s.ay, s.bx, s.by, 0.22)
+            let lo: [f64; 4] = [-0.3, -0.3, -0.3, -0.3]
+            let hi: [f64; 4] = [plinth, plinth, plinth, plinth]
+            boundary_prism(mut d, c, c0, lo, hi, wall_mat, .Stone)
+            if height > plinth + 0.1 {
+                // Wires along the run and across, with the mesh reading as a grid.
+                let h1 = c.frame.to_house(s.ax, s.ay)
+                let h2 = c.frame.to_house(s.bx, s.by)
+                let g1 = boundary_plot_ground(c, s.ax, s.ay)
+                let g2 = boundary_plot_ground(c, s.bx, s.by)
+                let a = v3(h1.x, h1.y, g1)
+                let q = v3(h2.x, h2.y, g2)
+                let old = d.mat_override
+                d.mat_override = .Some(wire_mat)
+                rail_box(mut d, a, q, 0.028, plinth, plinth + 0.035, .Black, wire_mat)
+                rail_box(mut d, a, q, 0.028, height - 0.035, height, .Black, wire_mat)
+                let len = ((s.bx - s.ax) * (s.bx - s.ax) + (s.by - s.ay) * (s.by - s.ay)).sqrt()
+                let n = (len / 0.45).ceil().max(1.0).to_u64()
+                let i: u64 = 0
+                while i <= n {
+                    let t = i.to_f64() / n.to_f64()
+                    let px = s.ax + (s.bx - s.ax) * t
+                    let py = s.ay + (s.by - s.ay) * t
+                    let hp = c.frame.to_house(px, py)
+                    let g = boundary_plot_ground(c, px, py)
+                    rail_post(mut d, hp.x, hp.y, g + plinth, g + height, 0.012)
+                    i += 1
+                }
+                d.mat_override = old
+            }
+        }
+    }
+    // Gates: posts and a leaf swung open into the plot so the way stays clear.
+    for g in gate_placements(c) {
+        if boundary_plot_ground(c, g.cx, g.cy) >= d.cut { continue }
+        let gtid = make_tag(mut d, .Fence, "", if g.id.is_empty() { "gate" } else { g.id.clone() }, "garden", "", "gate ${g.id}")
+        let old_tag = d.tag
+        d.tag = gtid
+        let gx = c.frame.to_house(g.cx - g.dx * g.width * 0.5, g.cy - g.dy * g.width * 0.5)
+        let gz = boundary_plot_ground(c, g.cx - g.dx * g.width * 0.5, g.cy - g.dy * g.width * 0.5)
+        let hx2 = c.frame.to_house(g.cx + g.dx * g.width * 0.5, g.cy + g.dy * g.width * 0.5)
+        let hz2 = boundary_plot_ground(c, g.cx + g.dx * g.width * 0.5, g.cy + g.dy * g.width * 0.5)
+        let leaf_mat = if style == "slats" { wood_mat } else { d.palette.add_color("__boundary_gate", v3(68.0, 70.0, 74.0), 0.55, "solid") }
+        let old_mat = d.mat_override
+        d.mat_override = .Some(leaf_mat)
+        rail_post(mut d, gx.x, gx.y, gz - 0.2, gz + height + 0.12, 0.11)
+        rail_post(mut d, hx2.x, hx2.y, hz2 - 0.2, hz2 + height + 0.12, 0.11)
+        let double = g.width >= 2.3
+        let leaves = if double { 2u64 } else { 1u64 }
+        let li: u64 = 0
+        while li < leaves {
+            let leaf_len = if double { g.width * 0.5 } else { g.width }
+            let (sx, sy, sz) = if li == 0 {
+                (g.cx - g.dx * g.width * 0.5, g.cy - g.dy * g.width * 0.5, gz)
+            } else {
+                (g.cx + g.dx * g.width * 0.5, g.cy + g.dy * g.width * 0.5, hz2)
+            }
+            let ex = sx + g.ix * leaf_len
+            let ey = sy + g.iy * leaf_len
+            let ez = boundary_plot_ground(c, ex, ey)
+            let hp = c.frame.to_house(sx, sy)
+            let hq = c.frame.to_house(ex, ey)
+            let a = v3(hp.x, hp.y, sz)
+            let q = v3(hq.x, hq.y, ez)
+            let h: f64 = 0.14
+            while h < height - 0.05 {
+                rail_box(mut d, a, q, 0.04, h, h.min(height) + 0.095, .Black, leaf_mat)
+                h += 0.19
+            }
+            rail_post(mut d, hq.x, hq.y, ez, ez + height, 0.04)
+            li += 1
+        }
+        d.tag = old_tag
+        d.mat_override = old_mat
+    }
+}

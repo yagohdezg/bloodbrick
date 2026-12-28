@@ -278,7 +278,7 @@ static const char SHADERS[] =
     "  }\n"
     "  float3 base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, float3(0.0, 0.0, 0.0)), 2.2) * pat;\n"
     "  float3 view = normalize(eye.xyz - i.p);\n"
-    "  float3 nf = dot(n, view) < 0.0 ? -n : n;\n"
+    "  float3 nf = dot(n, view) < 0.0 && texid != 20u ? -n : n;\n"
     "  float ndv = saturate(dot(nf, view));\n"
     "  if (a < 0.999) {\n"
     "    float f = live_fresnel(ndv, 0.04);\n"
@@ -367,7 +367,7 @@ _Static_assert(sizeof(Vertex) == 48u, "Vertex must match the input layout");
 
 // Numbers per triangle that Blood sends: three corners, three texture coordinates, color, opacity, pattern,
 // ceiling, texture catalog slot (1..20), relief strength, level slot and signed roughness.
-#define TRI_FLOATS 25u
+#define TRI_FLOATS 28u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
 #define TEX_COUNT 20u
@@ -778,6 +778,11 @@ int32_t bb_gpu_open(void) {
     return 1;
 }
 
+// A leaf carries the normal of its crown after the numbers of any other triangle.
+static bool is_leaf(const float *t) {
+    return t[25] * t[25] + t[26] * t[26] + t[27] * t[27] > 1e-7f;
+}
+
 static uint8_t to_byte(float x) { return (uint8_t)(x <= 0.0f ? 0.0f : (x >= 255.0f ? 255.0f : x + 0.5f)); }
 
 // Replaces a mesh: `slot` 0 is the house and 1 the doors that move. Triangles are counterclockwise seen from outside.
@@ -792,7 +797,10 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
         return 1;
     }
     if (!tris || !tags) return 0;
-    Vertex *v = (Vertex *)malloc((size_t)count * 3u * sizeof(Vertex));
+    // A leaf is seen from both sides, so it takes two triangles.
+    uint64_t leaves = 0u;
+    for (uint64_t i = 0; i < count; i++) if (is_leaf(tris + i * TRI_FLOATS)) leaves++;
+    Vertex *v = (Vertex *)malloc((size_t)(count + leaves) * 3u * sizeof(Vertex));
     if (!v) return 0;
     UINT n = 0u;
     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
@@ -810,6 +818,12 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
             float nx = a[1] * b[2] - a[2] * b[1], ny = a[2] * b[0] - a[0] * b[2], nz = a[0] * b[1] - a[1] * b[0];
             float len = sqrtf(nx * nx + ny * ny + nz * nz);
             if (!(len > 1e-12f)) continue;
+            bool leaf = is_leaf(t);
+            if (leaf) {
+                // Its light is that of the round crown, whichever side is seen.
+                nx = t[25]; ny = t[26]; nz = t[27];
+                len = sqrtf(nx * nx + ny * ny + nz * nz);
+            }
             float roughness = t[24];
             uint32_t level = t[23] > 0.5f ? (uint32_t)(t[23] + 0.5f) : 0u;
             if (level > 255u) level = 0u;
@@ -851,6 +865,12 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 }
                 q->kind = ((uint32_t)t[19] & 255u) | (t[20] > 0.5f ? 256u : 0u) | (texid << 9) | (rel << 16) | (level << 24);
                 q->tag = tags[i];
+            }
+            if (leaf) {
+                v[n] = v[n - 3u];
+                v[n + 1u] = v[n - 1u];
+                v[n + 2u] = v[n - 2u];
+                n += 3u;
             }
         }
         if (pass == 0) m->opaque = n;
