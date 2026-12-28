@@ -117,10 +117,112 @@ test "taking a column away is noticed" {
 test "the reserve is where the first piece reaches its limit" {
     let (c, s) = load(BOX)?
     let r = structure_report(c, s, trace(c, s, ""))
-    assert r.reserve > 1.0
+    assert r.reserve > 1.0 && r.member_reserve > 1.0 && r.ground_reserve > 0.0
+    assert near(r.reserve, r.member_reserve.min(r.ground_reserve), 0.0000001)
+    // The pieces reach their own limit at the member reserve.
     let worst: f64 = 0.0
-    for m in what_if(c, s, r.reserve, "").members { worst = worst.max(m.strength) }
+    for m in what_if(c, s, r.member_reserve, "").members { worst = worst.max(m.strength) }
     assert near(worst, 1.0, 0.01)
+    // The footing reaches its limit at the ground reserve.
+    let w = what_if(c, s, r.ground_reserve, "")
+    let feet: f64 = 0.0
+    for f in w.footings.items {
+        if f.allowed > 0.0 { feet = feet.max(f.pressure / f.allowed) }
+        feet = feet.max(f.settles / MAX_SINK)
+    }
+    feet = feet.max(w.footings.slant / MAX_SLANT)
+    assert near(feet, 1.0, 0.01)
+}
+
+test "with no extra load the checked footings match the normal design" {
+    let (c, s) = load(BOX)?
+    let t = trace(c, s, "")
+    let r = structure_report(c, s, t)
+    let w = what_if(c, s, 1.0, "")
+    assert w.failing.len() == 0 && w.footings.ok
+    assert w.footings.items.len() == r.footings.items.len()
+    for i in 0..r.footings.items.len() {
+        let a = r.footings.items[i]
+        let b = w.footings.items[i]
+        assert b.kind == a.kind && b.size == a.size && b.w == a.w && b.d == a.d && b.z == a.z && b.thick == a.thick && b.depth == a.depth
+        assert near(b.load, a.load, 0.000001) && near(b.pressure, a.pressure, 0.000001)
+        assert near(b.allowed, a.allowed, 0.000001) && near(b.settles, a.settles, 0.000001)
+    }
+    assert near(w.footings.slant, r.footings.slant, 0.000001)
+}
+
+test "a known pad with more load gives the expected pressure with its size unchanged" {
+    let (c, s) = load(BOX)?
+    let g = subsoil(c.house)
+    // A 2 m square pad, 1 m deep, with 10 kN permanent and 20 kN of use.
+    let pad = Foundation { kind: "pad", x: 5.0, y: 3.0, load: 0.0, size: 2.0, w: 2.0, d: 2.0, thick: 0.5, z: -1.0, depth: 1.0, soil: "", pressure: 0.0, allowed: 0.0, settles: 0.0, strip: 0, ok: true }
+    let plan = FootingPlan { items: [pad], slant: 0.0, cover: 0.0, raft: 0.0 }
+    let t = trace(c, s, "")
+    t.ground = [Load { x: 5.0, y: 3.0, v: four(0.0, 10.0, 20.0, 0.0), column: true }]
+    let r = check_footings(c, s, g, plan, t, 2.0)
+    let f = r.items[0]
+    // 10 + 2 × 20 = 50 kN. With 10% for the footing itself: 50 × 1.1 / (2 × 2) = 13.75 kN/m².
+    assert near(f.pressure, 13.75, 0.000001) && near(f.allowed, 150.0, 0.000001)
+    assert f.size == 2.0 && f.w == 2.0 && f.d == 2.0 && f.z == -1.0 && f.depth == 1.0 && r.ok
+    assert near(r.total, 50.0, 0.000001) && near(r.carried, 50.0, 0.000001)
+}
+
+test "removing a column moves its load to other footings and keeps the total" {
+    let ws = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let c = ws.c
+    let s = propose(c, Structure {}, "concrete")?
+    let g = subsoil(ws.house)
+    let normal = structure_report(c, s, trace(c, s, "")).footings
+    let w = what_if(c, s, 1.0, "column2")
+    let gone: u64 = 0
+    for i in 0..normal.items.len() {
+        let f = normal.items[i]
+        if (f.x - 6.25).abs() < 0.01 && (f.y - 4.9).abs() < 0.01 { gone = i }
+    }
+    assert normal.items[gone].load > 0.0
+    assert w.footings.items[gone].load < 0.000001
+    let before: f64 = 0.0
+    let after: f64 = 0.0
+    let moved = false
+    for i in 0..normal.items.len() {
+        if i == gone { continue }
+        before += normal.items[i].load
+        after += w.footings.items[i].load
+        if w.footings.items[i].load > normal.items[i].load + 0.001 { moved = true }
+    }
+    assert moved && after > before
+    assert w.footings.missing.len() == 0
+    assert near(w.footings.carried, w.footings.total, 0.02)
+}
+
+test "a ground load with no footing under it is a failure, and an assumed ground is named" {
+    let (c, s) = load(BOX)?
+    let w = what_if(c, s, 1.0, "")
+    assert w.assumed.len() > 0 && w.assumed[0].contains("150")
+    let g = subsoil(c.house)
+    let plan = plan_footings(c, s, trace(c, s, ""), g)
+    let t = trace(c, s, "")
+    t.ground = [Load { x: 100.0, y: 100.0, v: four(10.0, 0.0, 0.0, 0.0), column: true }]
+    let r = check_footings(c, s, g, plan, t, 1.0)
+    assert !r.ok && r.missing.len() > 0 && r.missing[0].contains("no footing")
+    // Up to half a kilonewton gets no pad in the normal design, so it is no failure here.
+    t.ground = [Load { x: 100.0, y: 100.0, v: four(0.4, 0.0, 0.0, 0.0), column: false }]
+    let small = check_footings(c, s, g, plan, t, 1.0)
+    assert small.ok && small.missing.len() == 0 && near(small.carried, 0.4, 0.000001)
+}
+
+test "a heavy load at the end of a wall is counted once" {
+    let (c, s) = load(BOX)?
+    let g = subsoil(c.house)
+    let t = trace(c, s, "")
+    // Each meter of strip shares its load with the ones beside it, which does not keep the sum at the ends.
+    let at: Option<u64> = .None
+    for i in 0..t.ground.len() { if !t.ground[i].column && (at is .None) { at = .Some(i) } }
+    let .Some(i) = at else { assert false; return }
+    let q = t.ground[i]
+    t.ground.push(Load { x: q.x, y: q.y, v: four(60.0, 0.0, 0.0, 0.0), column: false })
+    let r = check_footings(c, s, g, plan_footings(c, s, t, g), t, 1.0)
+    assert r.missing.len() == 0 && near(r.carried, r.total, 0.000001)
 }
 
 test "the example house, with bearing walls, loses no load on the way" {

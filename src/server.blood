@@ -50,7 +50,7 @@ struct StructureArgs { action: str = "report", material: str = "concrete", load:
 struct Piece { kind: str, id: str, level: str, section: str, percent: i64, governs: str, @std.Json(omit_empty) note: str = "" }
 
 @derive(std.Json)
-struct ShortReport { pieces: Vec<Piece>, pads: u64, largest_pad: f64, balance: Balance, live_load_reserve: f64, weakest: str, assumed: Vec<str>, not_checked: Vec<str>, errors: u64 }
+struct ShortReport { pieces: Vec<Piece>, pads: u64, largest_pad: f64, balance: Balance, live_load_reserve: f64, member_reserve: f64, ground_reserve: f64, weakest: str, assumed: Vec<str>, not_checked: Vec<str>, errors: u64 }
 
 priv fn short(t: Workspace, f: Skeleton) -> ShortReport {
     let r = f.report
@@ -63,7 +63,7 @@ priv fn short(t: Workspace, f: Skeleton) -> ShortReport {
         pads += 1
         largest = largest.max(q.size)
     }
-    ShortReport { pieces, pads, largest_pad: largest, balance: r.balance.clone(), live_load_reserve: (r.reserve * 100.0).round() / 100.0, weakest: r.weakest.clone(), assumed: r.assumed.clone(), not_checked: r.not_checked.clone(), errors: t.report.errors() }
+    ShortReport { pieces, pads, largest_pad: largest, balance: r.balance.clone(), live_load_reserve: (r.reserve * 100.0).round() / 100.0, member_reserve: (r.member_reserve * 100.0).round() / 100.0, ground_reserve: (r.ground_reserve * 100.0).round() / 100.0, weakest: r.weakest.clone(), assumed: r.assumed.clone(), not_checked: r.not_checked.clone(), errors: t.report.errors() }
 }
 
 @derive(std.Json)
@@ -75,7 +75,28 @@ struct SurveyArgs { file: str, boundary_layer: str = "", keep_boundary: bool = f
 struct PricesArgs { action: str = "catalog", file: str = "", csv: str = "", replace: bool = true, apply: bool = false }
 
 @derive(std.Json)
-struct PriceCatalogResult { materials: Vec<MaterialSpec>, assemblies: Vec<Assembly> }
+struct CatalogAssembly {
+    id: str, name: str, applies_to: str, deduct_openings_over_m2: f64, layers: Vec<AssemblyLayer>,
+    @std.Json(omit_empty)
+    weight_incomplete: Option<bool> = .None,
+    weight: f64, thickness: f64, unknown: Vec<str>,
+}
+
+@derive(std.Json)
+struct PriceCatalogResult { materials: Vec<MaterialSpec>, assemblies: Vec<CatalogAssembly> }
+
+priv fn catalog_result() -> PriceCatalogResult {
+    let house = House { plot: Plot { outline: [] }, start: [], levels: [] }
+    let assemblies: Vec<CatalogAssembly> = []
+    for a in builtin_assemblies() {
+        let w = assembly_weight(house, a.id)
+        assemblies.push(CatalogAssembly {
+            id: a.id.clone(), name: a.name.clone(), applies_to: a.applies_to.clone(), deduct_openings_over_m2: a.deduct_openings_over_m2,
+            layers: a.layers.clone(), weight_incomplete: a.weight_incomplete, weight: w.weight, thickness: w.thickness, unknown: w.unknown,
+        })
+    }
+    PriceCatalogResult { materials: builtin_materials(), assemblies }
+}
 
 @derive(std.Json)
 struct PriceListResult { entries: Vec<PriceEntry> }
@@ -515,7 +536,7 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
         "prices" => {
             let p: PricesArgs = parse(data)?
             match p.action {
-                "catalog" => structured(PriceCatalogResult { materials: builtin_materials(), assemblies: builtin_assemblies() })?,
+                "catalog" => structured(catalog_result())?,
                 "list" => structured(PriceListResult { entries: t.house.budget.price_table.clone() })?,
                 "import_csv" => {
                     let text = if !p.csv.is_empty() { p.csv.clone() } else if !p.file.is_empty() {
@@ -569,7 +590,11 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
                     if p.load < 0.0 || p.load > 20.0 { fail Invalid { message: "`load` goes from 0 to 20" } }
                     let .Some(s) = t.house.structure else { fail Invalid { message: "the house has no structure yet" } }
                     let w = what_if(t.c, s, p.load, p.without)
-                    mcp.Tool.Result.text("${w.said}${if w.failing.len() > 0 { "\n- " } else { "" }}${std.text.join(w.failing, "\n- ")}")
+                    let lines: Vec<str> = []
+                    lines.push(w.said.clone())
+                    for q in w.failing { lines.push("- ${q}".clone()) }
+                    for q in w.assumed { lines.push(q.clone()) }
+                    mcp.Tool.Result.text(std.text.join(lines, "\n"))
                 }
                 "report" | "propose" | "resize" => {
                     if !p.id.is_empty() {

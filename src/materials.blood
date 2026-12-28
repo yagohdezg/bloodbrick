@@ -30,6 +30,19 @@ pub struct MaterialSpec {
     pub default_vat: f64 = 0.21
     @std.Json(omit_empty)
     pub components: Vec<str> = []
+    /// Apparent density in kN/m³ for materials weighed through a layer thickness.
+    @std.Json(omit_empty)
+    pub density: Option<f64> = .None
+    /// Surface weight in kN/m² for materials sold by area, such as tiles, windows and doors.
+    @std.Json(omit_empty)
+    pub weight: Option<f64> = .None
+    /// Thickness in meters of the product as sold: `weight` is for this thickness and grows with it.
+    /// It is also the thickness of a material with `density` where none is given. Without it, `weight` counts as it is.
+    @std.Json(omit_empty)
+    pub nominal_thickness: Option<f64> = .None
+    /// Table and row, manufacturer data sheet or standard behind `density` or `weight`.
+    @std.Json(omit_empty)
+    pub weight_source: str = ""
 }
 
 /// One layer of an assembly, from one side to the other. Thickness in meters.
@@ -55,6 +68,20 @@ pub struct Assembly {
     pub applies_to: str
     pub deduct_openings_over_m2: f64 = 0.0
     pub layers: Vec<AssemblyLayer> = []
+    /// `.Some(true)` when the layers do not describe the whole construction, so the weight is only partial.
+    @std.Json(omit_empty)
+    pub weight_incomplete: Option<bool> = .None
+}
+
+/// Total weight and thickness of an assembly or material, with the material ids that cannot be weighed.
+@derive(std.Json)
+pub struct AssemblyWeight {
+    /// Total surface weight in kN/m².
+    pub weight: f64,
+    /// Total thickness in meters.
+    pub thickness: f64,
+    /// Ids of materials or incomplete assemblies with no known weight.
+    pub unknown: Vec<str>,
 }
 
 /// Default materials for the house or one level. Every field is a material or assembly id.
@@ -97,8 +124,9 @@ pub struct WallFaceFinish {
     pub r: Option<Rect> = .None
 }
 
-pub const MATERIAL_CATEGORIES: [str; 14] = [
+pub const MATERIAL_CATEGORIES: [str; 18] = [
     "facade", "partition", "wall_finish", "floor", "ceiling", "roof", "flat_roof", "window", "door", "terrace", "insulation", "pipe", "cable", "other",
+    "furniture", "fabric", "glass", "metal",
 ]
 pub const MATERIAL_UNITS: [str; 7] = ["m²", "m³", "m", "pcs", "kg", "l", "lump"]
 pub const MATERIAL_PATTERNS: [str; 8] = ["solid", "paint", "wallpaper", "tile", "wood", "brick", "stone", "plaster"]
@@ -106,8 +134,50 @@ pub const ASSEMBLY_APPLIES_TO: [str; 9] = ["exterior_wall", "partition", "floor"
 pub const LAYER_ROLES: [str; 4] = ["core", "insulation", "finish", "membrane"]
 pub const WALL_SIDES: [str; 4] = ["N", "S", "E", "W"]
 
+priv const SRC_C1_BRICK: str = "DB SE-AE Anejo C tabla C.1, Fábricas: ladrillo cerámico perforado, 15,0 kN/m³"
+priv const SRC_C1_TILE: str = "DB SE-AE Anejo C tabla C.1, Otros: baldosa cerámica, 18,0 kN/m³"
+priv const SRC_C1_STONE: str = "DB SE-AE Anejo C tabla C.1, Materiales de albañilería: calizas compactas, mármoles, 28,0 kN/m³"
+priv const SRC_C1_COPPER: str = "DB SE-AE Anejo C tabla C.1, Metales: cobre, 87,0 a 89,0 kN/m³ (88,0 adoptado)"
+priv const SRC_C2_CURVED_TILE: str = "DB SE-AE Anejo C tabla C.2, Tejas curvas (sin enlistonado), corrientes (2,0 kg/pieza), 0,50 kN/m²"
+priv const SRC_C2_WINDOW: str = "DB SE-AE Anejo C tabla C.2, Vidriera (incluida la carpintería), vidrio normal de 5 mm, 0,25 kN/m²"
+priv const SRC_C3_OAK: str = "DB SE-AE Anejo C tabla C.3, Parque y tarima de 20 mm de espesor sobre rastreles, 0,40 kN/m²"
+priv const SRC_C3_TILE: str = "DB SE-AE Anejo C tabla C.3, Baldosa hidráulica o cerámica con material de agarre, 0,03 m total, 0,50 kN/m²"
+priv const SRC_C4_LIME: str = "DB SE-AE Anejo C tabla C.4, Revestimientos por cara: revoco de cal, estuco, 0,15 kN/m²"
+priv const SRC_XPS: str = "Danosa Danopren XPS EPD: densidad 32,41 kg/m³ (0,318 kN/m³)"
+priv const SRC_PLASTERBOARD_15: str = "Pladur I13/I15 EPD: placa de 15 mm, 13,25 kg/m² (0,130 kN/m²)"
+priv const SRC_PLASTERBOARD_12: str = "Pladur I13/I15 EPD: placa de 12,5 mm, 11,50 kg/m² (0,113 kN/m²)"
+priv const SRC_PAINT: str = "Analgon Ficha Técnica Plástico Mate Interior: densidad 1,6 a 1,7 kg/l (1,65) × consumo 0,25 l/m², 0,004 kN/m²"
+priv const SRC_WALLPAPER: str = "Fermoie Wallpaper Technical Data Sheet: 147 g/m² (0,00144 kN/m²)"
+priv const SRC_MICROCEMENT: str = "Innova Microbase Ficha Técnica: densidad del producto amasado 1,7 g/cm³ (16,67 kN/m³)"
+priv const SRC_EPDM: str = "Hertalan Easy Cover product specification: 1,23 kg/m² por mm (12,06 kN/m³)"
+priv const SRC_DOOR: str = "Adeo ficha de puerta maciza de 35 mm: peso aproximado 30 kg para 2030×825 mm (17,9 kg/m², 0,176 kN/m²)"
+priv const SRC_PEX: str = "Everhot PEX-AL-PEX Technical Specifications (5/8 in: 0,787 in OD, 0,637 in ID, 0,149 kg/m -> 1378 kg/m³, 13,5 kN/m³)"
+priv const SRC_PVC: str = "Plastifer Ficha Técnica PVC-U (UNE-EN ISO 1183): 1.350 a 1.460 kg/m³ (1.400 adoptado, 13,73 kN/m³)"
+priv const SRC_C1_STEEL: str = "DB SE-AE Anejo C tabla C.1, Metales: acero, 77,0 a 78,5 kN/m³ (78,5 adoptado)"
+priv const SRC_C1_GLASS: str = "DB SE-AE Anejo C tabla C.1, Otros: vidrio, 25,0 kN/m³"
+priv const SRC_OAK: str = "The Wood Database, White oak (Quercus alba): average dried weight 755 kg/m³ (7,40 kN/m³)"
+priv const SRC_WALNUT: str = "The Wood Database, Black walnut (Juglans nigra): average dried weight 610 kg/m³ (5,98 kN/m³)"
+priv const SRC_LACQUER_WHITE: str = "Titan Laca Poliuretano Blanco Satinado Maderlak ficha técnica: densidad 1,10 a 1,15 kg/l (1,125 adoptado, 11,03 kN/m³)"
+priv const SRC_LACQUER_DARK: str = "Titan Laca Nitro Titan Acabado ficha técnica: densidad 0,91 a 0,92 kg/l (0,915 adoptado, 8,97 kN/m³)"
+priv const SRC_FABRIC_WOOL: str = "Camira Penta specification: 90% virgin wool, 330 g/m² (0,00324 kN/m²)"
+priv const SRC_FABRIC_VELVET: str = "Camira Regent specification: 100% FR polyester, 400 g/m² (0,00392 kN/m²)"
+
 priv fn leaf(id: str, name: str, category: str, color: str, roughness: f64, pattern: str, unit: str, waste: f64, ref_labor: f64) -> MaterialSpec {
     MaterialSpec { id: id.clone(), name: name.clone(), category: category.clone(), color: color.clone(), roughness, pattern: pattern.clone(), unit: unit.clone(), waste, ref_labor: .Some(ref_labor) }
+}
+
+priv fn dense(id: str, name: str, category: str, color: str, roughness: f64, pattern: str, unit: str, waste: f64, ref_labor: f64, density: f64, source: str) -> MaterialSpec {
+    let m = leaf(id, name, category, color, roughness, pattern, unit, waste, ref_labor)
+    m.density = .Some(density)
+    m.weight_source = source.clone()
+    m
+}
+
+priv fn weighted(id: str, name: str, category: str, color: str, roughness: f64, pattern: str, unit: str, waste: f64, ref_labor: f64, weight: f64, source: str) -> MaterialSpec {
+    let m = leaf(id, name, category, color, roughness, pattern, unit, waste, ref_labor)
+    m.weight = .Some(weight)
+    m.weight_source = source.clone()
+    m
 }
 
 /// The built-in material and assembly catalog: practical Spanish single-family house defaults.
@@ -124,14 +194,17 @@ pub fn builtin_materials() -> Vec<MaterialSpec> {
         color: "#d8d2c4", roughness: 0.9, pattern: "plaster", unit: "m²", waste: 0.05,
         ref_labor: .Some(68.0), components: ["lime_render", "xps_100", "brick_14", "plasterboard"],
     })
-    v.push(leaf("lime_render", "Exterior lime render", "wall_finish", "#edeae2", 0.92, "plaster", "m²", 0.05, 18.0))
-    v.push(leaf("xps_100", "XPS insulation 100 mm", "insulation", "#7fb3d5", 0.9, "solid", "m²", 0.05, 12.0))
-    let xps = v[v.len() - 1].clone()
+    v.push(weighted("lime_render", "Exterior lime render", "wall_finish", "#edeae2", 0.92, "plaster", "m²", 0.05, 18.0, 0.15, SRC_C4_LIME))
+    let xps = dense("xps_100", "XPS insulation 100 mm", "insulation", "#7fb3d5", 0.9, "solid", "m²", 0.05, 12.0, 0.318, SRC_XPS)
     xps.pack_size = .Some(4.5)
-    v[v.len() - 1] = xps
-    v.push(leaf("brick_14", "Perforated brick 14 cm", "facade", "#b86b52", 0.85, "brick", "m²", 0.05, 32.0))
-    let pb = leaf("plasterboard", "Laminated plasterboard 15 mm", "partition", "#f4f4f0", 0.8, "plaster", "m²", 0.08, 18.0)
+    xps.nominal_thickness = .Some(0.10)
+    v.push(xps)
+    let brick = dense("brick_14", "Perforated brick 14 cm", "facade", "#b86b52", 0.85, "brick", "m²", 0.05, 32.0, 15.0, SRC_C1_BRICK)
+    brick.nominal_thickness = .Some(0.14)
+    v.push(brick)
+    let pb = weighted("plasterboard", "Laminated plasterboard 15 mm", "partition", "#f4f4f0", 0.8, "plaster", "m²", 0.08, 18.0, 0.130, SRC_PLASTERBOARD_15)
     pb.pack_size = .Some(3.0)
+    pb.nominal_thickness = .Some(0.015)
     v.push(pb)
     // Partitions and wall finishes.
     v.push(MaterialSpec {
@@ -144,27 +217,28 @@ pub fn builtin_materials() -> Vec<MaterialSpec> {
         color: "#f4f4f0", roughness: 0.85, pattern: "paint", unit: "m²", waste: 0.05,
         ref_labor: .Some(95.0), components: ["plasterboard", "matte_paint"],
     })
-    let paint = leaf("matte_paint", "Matte interior paint", "wall_finish", "#f5f3ef", 0.85, "paint", "l", 0.05, 4.0)
+    let paint = weighted("matte_paint", "Matte interior paint", "wall_finish", "#f5f3ef", 0.85, "paint", "l", 0.05, 4.0, 0.004, SRC_PAINT)
     paint.consumption_per_m2 = .Some(0.25)
     paint.pack_size = .Some(15.0)
     v.push(paint)
-    let wallpaper = leaf("wallpaper", "Wallpaper roll", "wall_finish", "#e7e5e4", 0.8, "wallpaper", "m²", 0.10, 8.0)
+    let wallpaper = weighted("wallpaper", "Wallpaper roll", "wall_finish", "#e7e5e4", 0.8, "wallpaper", "m²", 0.10, 8.0, 0.00144, SRC_WALLPAPER)
     wallpaper.pack_size = .Some(5.0)
     v.push(wallpaper)
-    let wall_tile = leaf("ceramic_wall_tile", "Ceramic wall tile", "wall_finish", "#e5e7eb", 0.45, "tile", "m²", 0.10, 28.0)
+    let wall_tile = dense("ceramic_wall_tile", "Ceramic wall tile", "wall_finish", "#e5e7eb", 0.45, "tile", "m²", 0.10, 28.0, 18.0, SRC_C1_TILE)
     wall_tile.pack_size = .Some(1.44)
     v.push(wall_tile)
-    v.push(leaf("stone_cladding", "Natural stone cladding", "wall_finish", "#9ca3af", 0.8, "stone", "m²", 0.08, 45.0))
+    v.push(dense("stone_cladding", "Natural stone cladding", "wall_finish", "#9ca3af", 0.8, "stone", "m²", 0.08, 45.0, 28.0, SRC_C1_STONE))
     // Floors and ceilings.
-    let oak = leaf("floor_oak", "Oak wood flooring", "floor", "#b08968", 0.7, "wood", "m²", 0.07, 22.0)
+    let oak = weighted("floor_oak", "Oak wood flooring", "floor", "#b08968", 0.7, "wood", "m²", 0.07, 22.0, 0.40, SRC_C3_OAK)
     oak.pack_size = .Some(2.0)
     v.push(oak)
-    let porcelain = leaf("porcelain_tile", "Porcelain floor tile 60x60", "floor", "#c8c2b8", 0.5, "tile", "m²", 0.10, 25.0)
+    let porcelain = weighted("porcelain_tile", "Porcelain floor tile 60x60", "floor", "#c8c2b8", 0.5, "tile", "m²", 0.10, 25.0, 0.50, SRC_C3_TILE)
     porcelain.pack_size = .Some(1.44)
     v.push(porcelain)
-    v.push(leaf("microcement", "Continuous microcement floor", "floor", "#a8a29e", 0.65, "solid", "m²", 0.05, 38.0))
-    let ceiling = leaf("gypsum_ceiling", "Gypsum board ceiling", "ceiling", "#f4f4f0", 0.8, "plaster", "m²", 0.05, 20.0)
+    v.push(dense("microcement", "Continuous microcement floor", "floor", "#a8a29e", 0.65, "solid", "m²", 0.05, 38.0, 16.67, SRC_MICROCEMENT))
+    let ceiling = weighted("gypsum_ceiling", "Gypsum board ceiling", "ceiling", "#f4f4f0", 0.8, "plaster", "m²", 0.05, 20.0, 0.113, SRC_PLASTERBOARD_12)
     ceiling.pack_size = .Some(3.0)
+    ceiling.nominal_thickness = .Some(0.0125)
     v.push(ceiling)
     // Roofs and terraces.
     v.push(MaterialSpec {
@@ -172,7 +246,7 @@ pub fn builtin_materials() -> Vec<MaterialSpec> {
         color: "#b4533a", roughness: 0.8, pattern: "tile", unit: "m²", waste: 0.08,
         ref_labor: .Some(55.0), components: ["clay_roof_tile", "xps_100", "plasterboard"],
     })
-    let roof_tile = leaf("clay_roof_tile", "Clay roof tile", "roof", "#b4533a", 0.8, "tile", "m²", 0.10, 26.0)
+    let roof_tile = weighted("clay_roof_tile", "Clay roof tile", "roof", "#b4533a", 0.8, "tile", "m²", 0.10, 26.0, 0.50, SRC_C2_CURVED_TILE)
     roof_tile.pack_size = .Some(1.5)
     v.push(roof_tile)
     v.push(MaterialSpec {
@@ -180,10 +254,10 @@ pub fn builtin_materials() -> Vec<MaterialSpec> {
         color: "#374151", roughness: 0.8, pattern: "solid", unit: "m²", waste: 0.08,
         ref_labor: .Some(45.0), components: ["epdm_membrane", "xps_100"],
     })
-    let epdm = leaf("epdm_membrane", "EPDM waterproofing membrane", "flat_roof", "#374151", 0.8, "solid", "m²", 0.10, 18.0)
+    let epdm = dense("epdm_membrane", "EPDM waterproofing membrane", "flat_roof", "#374151", 0.8, "solid", "m²", 0.10, 18.0, 12.06, SRC_EPDM)
     epdm.pack_size = .Some(10.0)
     v.push(epdm)
-    let terrace = leaf("terrace_tile", "Anti-slip terrace tile", "terrace", "#c2b8a3", 0.7, "tile", "m²", 0.10, 24.0)
+    let terrace = weighted("terrace_tile", "Anti-slip terrace tile", "terrace", "#c2b8a3", 0.7, "tile", "m²", 0.10, 24.0, 0.50, SRC_C3_TILE)
     terrace.pack_size = .Some(1.44)
     v.push(terrace)
     // Openings.
@@ -192,25 +266,35 @@ pub fn builtin_materials() -> Vec<MaterialSpec> {
         color: "#dbeafe", roughness: 0.35, pattern: "solid", unit: "m²", waste: 0.0,
         ref_labor: .Some(75.0), components: ["window_pvc"],
     })
-    v.push(leaf("window_pvc", "PVC window with double glazing", "window", "#dbeafe", 0.35, "solid", "m²", 0.0, 70.0))
-    v.push(leaf("window_alu", "Aluminium window with double glazing", "window", "#9ca3af", 0.3, "solid", "m²", 0.0, 85.0))
-    v.push(leaf("door_wood", "Wooden interior door", "door", "#8b5a2b", 0.7, "wood", "pcs", 0.0, 55.0))
+    v.push(weighted("window_pvc", "PVC window with double glazing", "window", "#dbeafe", 0.35, "solid", "m²", 0.0, 70.0, 0.25, SRC_C2_WINDOW))
+    v.push(weighted("window_alu", "Aluminium window with double glazing", "window", "#9ca3af", 0.3, "solid", "m²", 0.0, 85.0, 0.25, SRC_C2_WINDOW))
+    v.push(weighted("door_wood", "Wooden interior door", "door", "#8b5a2b", 0.7, "wood", "pcs", 0.0, 55.0, 0.176, SRC_DOOR))
     // MEP leaves for the plumbing and electricity system.
-    let pex = leaf("pex_20", "Multilayer PEX-Al-PEX pipe Ø20", "pipe", "#2563eb", 0.5, "solid", "m", 0.08, 5.0)
+    let pex = dense("pex_20", "Multilayer PEX-Al-PEX pipe Ø20", "pipe", "#2563eb", 0.5, "solid", "m", 0.08, 5.0, 13.5, SRC_PEX)
     pex.pack_size = .Some(50.0)
     v.push(pex)
-    let pvc = leaf("pvc_110", "PVC drainage pipe Ø110", "pipe", "#78716c", 0.6, "solid", "m", 0.08, 8.0)
+    let pvc = dense("pvc_110", "PVC drainage pipe Ø110", "pipe", "#78716c", 0.6, "solid", "m", 0.08, 8.0, 13.73, SRC_PVC)
     pvc.pack_size = .Some(3.0)
     v.push(pvc)
-    let cu1 = leaf("cu_1_5", "Copper cable 1.5 mm²", "cable", "#eab308", 0.6, "solid", "m", 0.10, 3.0)
+    let cu1 = dense("cu_1_5", "Copper cable 1.5 mm²", "cable", "#eab308", 0.6, "solid", "m", 0.10, 3.0, 88.0, SRC_C1_COPPER)
     cu1.pack_size = .Some(100.0)
     v.push(cu1)
-    let cu2 = leaf("cu_2_5", "Copper cable 2.5 mm²", "cable", "#d97706", 0.6, "solid", "m", 0.10, 3.5)
+    let cu2 = dense("cu_2_5", "Copper cable 2.5 mm²", "cable", "#d97706", 0.6, "solid", "m", 0.10, 3.5, 88.0, SRC_C1_COPPER)
     cu2.pack_size = .Some(100.0)
     v.push(cu2)
-    let cu6 = leaf("cu_6_0", "Copper cable 6.0 mm²", "cable", "#b91c1c", 0.6, "solid", "m", 0.10, 4.0)
+    let cu6 = dense("cu_6_0", "Copper cable 6.0 mm²", "cable", "#b91c1c", 0.6, "solid", "m", 0.10, 4.0, 88.0, SRC_C1_COPPER)
     cu6.pack_size = .Some(100.0)
     v.push(cu6)
+    // Furniture finishes, upholstery, glass and metal.
+    v.push(dense("oak_wood", "Oak wood", "furniture", "#b08968", 0.65, "wood", "m²", 0.05, 0.0, 7.40, SRC_OAK))
+    v.push(dense("walnut_wood", "Walnut wood", "furniture", "#6b4f3a", 0.6, "wood", "m²", 0.05, 0.0, 5.98, SRC_WALNUT))
+    v.push(dense("white_lacquer", "White satin lacquer", "furniture", "#f2f0ea", 0.35, "paint", "l", 0.05, 0.0, 11.03, SRC_LACQUER_WHITE))
+    v.push(dense("graphite_lacquer", "Graphite satin lacquer", "furniture", "#4b4f56", 0.4, "paint", "l", 0.05, 0.0, 8.97, SRC_LACQUER_DARK))
+    v.push(weighted("wool_fabric", "Wool upholstery fabric", "fabric", "#8a9a8b", 0.95, "solid", "m²", 0.05, 0.0, 0.00324, SRC_FABRIC_WOOL))
+    v.push(weighted("velvet_fabric", "Velvet upholstery fabric", "fabric", "#5d6b7a", 0.85, "solid", "m²", 0.05, 0.0, 0.00392, SRC_FABRIC_VELVET))
+    v.push(dense("steel", "Brushed steel", "metal", "#9aa0a6", 0.35, "solid", "m²", 0.05, 0.0, 78.5, SRC_C1_STEEL))
+    v.push(dense("glass_clear", "Clear glass", "glass", "#cfe8f3", 0.08, "solid", "m²", 0.05, 0.0, 25.0, SRC_C1_GLASS))
+    v.push(dense("glass_frosted", "Frosted glass", "glass", "#e4eef0", 0.45, "solid", "m²", 0.05, 0.0, 25.0, SRC_C1_GLASS))
     v
 }
 
@@ -241,6 +325,7 @@ pub fn builtin_assemblies() -> Vec<Assembly> {
             AssemblyLayer { material: "plasterboard", thickness: 0.015, role: "finish", side: "int" },
             AssemblyLayer { material: "matte_paint", thickness: 0.0, role: "finish", side: "int" },
         ],
+        weight_incomplete: .Some(true),
     })
     v.push(Assembly {
         id: "roof", name: "Pitched roof: clay tile, XPS and plasterboard", applies_to: "pitched_roof", deduct_openings_over_m2: 0.0,
@@ -278,6 +363,51 @@ pub fn find_assembly(house: House, id: str) -> Option<Assembly> {
     for a in house.assemblies { if a.id == id { return .Some(a.clone()) } }
     for a in builtin_assemblies() { if a.id == id { return .Some(a.clone()) } }
     .None
+}
+
+priv fn note_unknown(mut w: AssemblyWeight, id: str) {
+    if !w.unknown.contains(id) { w.unknown.push(id.clone()) }
+}
+
+/// Adds one material or assembly. `thickness` is zero where none is given.
+priv fn weigh_material(house: House, id: str, thickness: f64, depth: u64, mut out: AssemblyWeight) {
+    if depth > 16 {
+        note_unknown(mut out, id)
+        return
+    }
+    if find_assembly(house, id) is .Some(a) {
+        if a.weight_incomplete is .Some(true) { note_unknown(mut out, id) }
+        for l in a.layers { weigh_material(house, l.material, l.thickness, depth + 1, mut out) }
+        return
+    }
+    if find_material(house, id) is .Some(m) {
+        if m.kind == "assembly" && m.components.len() > 0 {
+            for c in m.components { weigh_material(house, c, 0.0, depth + 1, mut out) }
+            return
+        }
+        let nominal = m.nominal_thickness ?? 0.0
+        let t = if thickness > 0.0 { thickness } else { nominal }
+        out.thickness += t
+        if m.weight is .Some(w) {
+            out.weight += if nominal > 0.0 { w * t / nominal } else { w }
+            return
+        }
+        if m.density is .Some(d) && t > 0.0 {
+            out.weight += d * t
+            return
+        }
+    }
+    note_unknown(mut out, id)
+}
+
+/// Weighs an assembly or material from its layers, in kN/m², with its total thickness in meters.
+/// A material with `density` uses the thickness of its layer, or its nominal one where the layer gives none.
+/// One with `weight` counts as it is, or in proportion to its nominal thickness if it has one.
+/// Whatever cannot be weighed is listed in `unknown`, never silently counted as zero.
+pub fn assembly_weight(house: House, id: str) -> AssemblyWeight {
+    let out = AssemblyWeight { weight: 0.0, thickness: 0.0, unknown: [] }
+    weigh_material(house, id, 0.0, 0, mut out)
+    out
 }
 
 /// True if `child_id` is a component or layer material of `parent_id`, directly or through another assembly.
@@ -367,7 +497,7 @@ pub fn resolve_flat_roof_material(house: House, level: Level) -> str {
 /// Opening material: opening.material, then window or door material by type.
 pub fn resolve_opening_material(house: House, level: Level, opening: Opening) -> str {
     if !opening.material.is_empty() { return opening.material.clone() }
-    let glazed = opening.type == "window" || opening.type == "sliding" || opening.type == "patio_door"
+    let glazed = opening_is_glazed(opening)
     if level.materials is .Some(m) {
         if glazed && !m.window.is_empty() { return m.window.clone() }
         if !glazed && !m.door.is_empty() { return m.door.clone() }
@@ -377,6 +507,38 @@ pub fn resolve_opening_material(house: House, level: Level, opening: Opening) ->
         if !glazed && !m.door.is_empty() { return m.door.clone() }
     }
     ""
+}
+
+/// True for the opening types that have glazing.
+pub fn opening_is_glazed(opening: Opening) -> bool {
+    opening.type == "window" || opening.type == "sliding" || opening.type == "patio_door"
+}
+
+/// Frame material of an opening: frame, then material, then the window default of the level or house.
+pub fn resolve_opening_frame_material(house: House, level: Level, opening: Opening) -> str {
+    if !opening.frame.is_empty() { return opening.frame.clone() }
+    if !opening.material.is_empty() { return opening.material.clone() }
+    if opening_is_glazed(opening) {
+        if level.materials is .Some(m) { if !m.window.is_empty() { return m.window.clone() } }
+        if house.materials is .Some(m) { if !m.window.is_empty() { return m.window.clone() } }
+    }
+    ""
+}
+
+/// Glass material of an opening: glass, then the window default of the level or house.
+pub fn resolve_opening_glass_material(house: House, level: Level, opening: Opening) -> str {
+    if !opening.glass.is_empty() { return opening.glass.clone() }
+    if level.materials is .Some(m) { if !m.window.is_empty() { return m.window.clone() } }
+    if house.materials is .Some(m) { if !m.window.is_empty() { return m.window.clone() } }
+    ""
+}
+
+/// Material of one named part: its own entry, then that of the whole piece, unless the part keeps its own look.
+pub fn furniture_part_material(furniture: Furniture, part: str) -> str {
+    for p in furniture.parts {
+        if p.part == part { return p.material.clone() }
+    }
+    if keeps_its_look(furniture.t, part) { "" } else { furniture.material.clone() }
 }
 
 /// True for a color written as `#rrggbb`.
