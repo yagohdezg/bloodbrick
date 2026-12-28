@@ -1,0 +1,282 @@
+/// Soft light indoors, without tracing: one map per level with the distance to walls (r),
+/// the inside of the house (g), the light that comes in through its windows (b) and the
+/// contact under furniture (a). Ported from the recipe of the live viewer: a cheap stand-in
+/// for bounced light, sampled once per pixel in the software renderer and in Direct3D.
+namespace bloodbrick
+
+/// Size of a map cell, in meters.
+pub const PENUMBRA_P: f64 = 0.06
+/// Number of levels the Direct3D texture array can hold.
+pub const PENUMBRA_MAX_LEVELS: u64 = 16
+
+pub struct PenumbraLevel {
+    pub name: str,
+    /// Floor height.
+    pub z0: f64,
+    /// Top used by the wall-distance darkening: high under a pitched roof, the ceiling otherwise.
+    pub z1: f64,
+    /// Top of the walls, for the soft shadow under the eaves outdoors.
+    pub top: f64,
+    /// RGBA8 cells, row by row: r wall distance, g inside, b window light, a furniture contact.
+    pub data: Vec<u8>,
+}
+
+pub struct PenumbraSet {
+    pub x0: f64,
+    pub y0: f64,
+    /// Grid width and height in cells.
+    pub w: u64,
+    pub h: u64,
+    pub span_x: f64,
+    pub span_y: f64,
+    /// Cells per meter along x and y.
+    pub inv_x: f64,
+    pub inv_y: f64,
+    pub levels: Vec<PenumbraLevel>,
+}
+
+pub fn PenumbraSet.empty() -> PenumbraSet {
+    PenumbraSet { x0: 0.0, y0: 0.0, w: 0, h: 0, span_x: 1.0, span_y: 1.0, inv_x: 1.0, inv_y: 1.0, levels: [] }
+}
+
+pub fn PenumbraSet.present(s: PenumbraSet) -> bool { s.w > 0 && s.h > 0 && s.levels.len() > 0 }
+
+/// 1-based slot of a level by its id, or 0 when there is no map for it.
+pub fn PenumbraSet.slot(s: PenumbraSet, name: str) -> u16 {
+    for i in 0..s.levels.len() {
+        if s.levels[i].name == name { return (i + 1).to_u16() }
+    }
+    0u16
+}
+
+/// Bilinear sample of the map of level `slot` (1-based). Returns (wall, inside, light, contact).
+@inline(always)
+pub fn PenumbraSet.sample(s: PenumbraSet, slot: u16, x: f64, y: f64) -> (f64, f64, f64, f64) {
+    if slot == 0 || s.w == 0 || s.h == 0 { return (0.0, 0.0, 0.0, 0.0) }
+    let si = slot.to_u64() - 1
+    if si >= s.levels.len() { return (0.0, 0.0, 0.0, 0.0) }
+    let fx = (x - s.x0) * s.inv_x - 0.5
+    let fy = (y - s.y0) * s.inv_y - 0.5
+    let wx = fx - fx.floor()
+    let wy = fy - fy.floor()
+    let x0 = clamp_cell(fx.floor().to_i64(), s.w)
+    let y0 = clamp_cell(fy.floor().to_i64(), s.h)
+    let x1 = clamp_cell(fx.floor().to_i64() + 1, s.w)
+    let y1 = clamp_cell(fy.floor().to_i64() + 1, s.h)
+    let d = s.levels[si].data
+    let i00 = (y0 * s.w + x0) * 4
+    let i10 = (y0 * s.w + x1) * 4
+    let i01 = (y1 * s.w + x0) * 4
+    let i11 = (y1 * s.w + x1) * 4
+    let w00 = (1.0 - wx) * (1.0 - wy)
+    let w10 = wx * (1.0 - wy)
+    let w01 = (1.0 - wx) * wy
+    let w11 = wx * wy
+    let k = 0.00392156862745098
+    let r = (d[i00].to_f64() * w00 + d[i10].to_f64() * w10 + d[i01].to_f64() * w01 + d[i11].to_f64() * w11) * k
+    let g = (d[i00 + 1].to_f64() * w00 + d[i10 + 1].to_f64() * w10 + d[i01 + 1].to_f64() * w01 + d[i11 + 1].to_f64() * w11) * k
+    let b = (d[i00 + 2].to_f64() * w00 + d[i10 + 2].to_f64() * w10 + d[i01 + 2].to_f64() * w01 + d[i11 + 2].to_f64() * w11) * k
+    let a = (d[i00 + 3].to_f64() * w00 + d[i10 + 3].to_f64() * w10 + d[i01 + 3].to_f64() * w01 + d[i11 + 3].to_f64() * w11) * k
+    (r, g, b, a)
+}
+
+/// Nearest map cell, for fast moving frames. Returns (wall, inside, light, contact).
+@inline(always)
+pub fn PenumbraSet.sample_nearest(s: PenumbraSet, slot: u16, x: f64, y: f64) -> (f64, f64, f64, f64) {
+    if slot == 0 || s.w == 0 || s.h == 0 { return (0.0, 0.0, 0.0, 0.0) }
+    let si = slot.to_u64() - 1
+    if si >= s.levels.len() { return (0.0, 0.0, 0.0, 0.0) }
+    let ix = ((x - s.x0) * s.inv_x).floor().to_i64()
+    let iy = ((y - s.y0) * s.inv_y).floor().to_i64()
+    let x0 = clamp_cell(ix, s.w)
+    let y0 = clamp_cell(iy, s.h)
+    let d = s.levels[si].data
+    let i0 = (y0 * s.w + x0) * 4
+    let k = 0.00392156862745098
+    (d[i0].to_f64() * k, d[i0 + 1].to_f64() * k, d[i0 + 2].to_f64() * k, d[i0 + 3].to_f64() * k)
+}
+
+/// Whether a point is inside the house at the height of some level.
+pub fn PenumbraSet.inside(s: PenumbraSet, p: V3) -> bool {
+    for l in s.levels {
+        if p.z < l.z0 - 0.25 || p.z > l.top + 0.35 { continue }
+        let slot = (index_of_level(s, l.name) + 1).to_u16()
+        let (_, g, _, _) = s.sample(slot, p.x, p.y)
+        if g > 0.55 { return true }
+    }
+    false
+}
+
+priv fn index_of_level(s: PenumbraSet, name: str) -> u64 {
+    for i in 0..s.levels.len() {
+        if s.levels[i].name == name { return i }
+    }
+    0
+}
+
+priv fn clamp_cell(v: i64, n: u64) -> u64 {
+    if v < 0 { 0 } else if v >= n.to_i64() { n - 1 } else { v.to_u64() }
+}
+
+priv fn blur_pass(src: [f32], w: u64, h: u64, r: u64, horizontal: bool) -> Vec<f32> {
+    let dst: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let div = (2 * r + 1).to_f32()
+    let ri = r.to_i64()
+    if horizontal {
+        for y in 0..h {
+            let row = y * w
+            let sum: f32 = 0.0
+            for k in 0..(2 * r + 1) {
+                let xi = clamp_cell(k.to_i64() - ri, w)
+                sum += src[row + xi]
+            }
+            for x in 0..w {
+                dst[row + x] = sum / div
+                let out_i = clamp_cell(x.to_i64() - ri, w)
+                let in_i = clamp_cell(x.to_i64() + 1 + ri, w)
+                sum += src[row + in_i] - src[row + out_i]
+            }
+        }
+    } else {
+        for x in 0..w {
+            let sum: f32 = 0.0
+            for k in 0..(2 * r + 1) {
+                let yi = clamp_cell(k.to_i64() - ri, h)
+                sum += src[yi * w + x]
+            }
+            for y in 0..h {
+                dst[y * w + x] = sum / div
+                let out_i = clamp_cell(y.to_i64() - ri, h)
+                let in_i = clamp_cell(y.to_i64() + 1 + ri, h)
+                sum += src[in_i * w + x] - src[out_i * w + x]
+            }
+        }
+    }
+    dst
+}
+
+/// Two passes of a box blur along each axis, clamping at the edges, as the reference map does.
+priv fn blur2(orig: [f32], w: u64, h: u64, r: u64) -> Vec<f32> {
+    let a = blur_pass(orig, w, h, r, true)
+    let b = blur_pass(a, w, h, r, false)
+    let c = blur_pass(b, w, h, r, true)
+    blur_pass(c, w, h, r, false)
+}
+
+/// Builds the maps of every level of a compiled house.
+pub fn PenumbraSet.from_compiled(c: Compiled) -> PenumbraSet {
+    if c.levels.len() == 0 { return PenumbraSet.empty() }
+    let x0 = bounds_min_x(c) - 0.5
+    let y0 = bounds_min_y(c) - 0.5
+    let x1 = bounds_max_x(c) + 0.5
+    let y1 = bounds_max_y(c) + 0.5
+    if x1 <= x0 || y1 <= y0 { return PenumbraSet.empty() }
+    let w = ((x1 - x0) / PENUMBRA_P).ceil().max(1.0).to_u64()
+    let h = ((y1 - y0) / PENUMBRA_P).ceil().max(1.0).to_u64()
+    let n = w * h
+    let levels: Vec<PenumbraLevel> = Vec.with_capacity(c.levels.len())
+    for k in c.levels {
+        let z0 = k.n.z
+        let z1 = if k.n.roof_planes.len() > 0 { z0 + 9.0 } else { z0 + k.n.height }
+        let top = z0 + k.n.height
+        let muro: Vec<f32> = Vec.filled(n, 0.0)
+        let sala: Vec<f32> = Vec.filled(n, 0.0)
+        let casa: Vec<f32> = Vec.filled(n, 0.0)
+        let luz: Vec<f32> = Vec.filled(n, 0.0)
+        let obj: Vec<f32> = Vec.filled(n, 0.0)
+        for j in 0..h {
+            let y = y0 + (j.to_f64() + 0.5) * PENUMBRA_P
+            for i in 0..w {
+                let x = x0 + (i.to_f64() + 0.5) * PENUMBRA_P
+                let cell = j * w + i
+                let in_house = in_any(k.footings, x, y)
+                if in_house { casa[cell] = 1.0 }
+                let room = room_at(k.n, x, y)
+                match room {
+                    .Some(ri) => {
+                        sala[cell] = 1.0
+                        let e = k.n.rooms[ri]
+                        let has_window = false
+                        let light = 0.0
+                        for q in k.openings {
+                            let mine = q.side0 == e.id || q.side1 == e.id
+                            if !mine { continue }
+                            let outside = opens_outside(k.n, q)
+                            let glazed = q.type == "window" || q.type == "patio_door" || q.type == "sliding"
+                            if outside && glazed {
+                                has_window = true
+                                let dx = x - q.ex
+                                let dy = y - q.ey
+                                light += (q.width * q.height) / (1.4 + (dx * dx + dy * dy) * 0.75)
+                            }
+                            if q.type == "passage" {
+                                let dx = x - q.ex
+                                let dy = y - q.ey
+                                light += 0.9 / (1.6 + dx * dx + dy * dy)
+                            }
+                        }
+                        if !has_window { light += 0.3 }
+                        luz[cell] = light.to_f32()
+                    },
+                    .None => {
+                        if in_house && !in_floor_opening(k, x, y) { muro[cell] = 1.0 }
+                    },
+                }
+                for f in k.n.furniture {
+                    if f.r().inside(x, y, 0.0) { obj[cell] = 1.0; break }
+                }
+            }
+        }
+        let m = blur2(muro, w, h, 5)
+        let s = blur2(casa, w, h, 1)
+        let t = blur2(sala, w, h, 5)
+        let l = blur2(luz, w, h, 5)
+        let o = blur2(obj, w, h, 3)
+        let data: Vec<u8> = Vec.filled(n * 4, 255u8)
+        for cell in 0..n {
+            let light = l[cell] / t[cell].max(0.05f32)
+            data[cell * 4] = byte_of(m[cell])
+            data[cell * 4 + 1] = byte_of(s[cell])
+            data[cell * 4 + 2] = byte_of(light.max(0.0f32).min(1.0f32))
+            data[cell * 4 + 3] = byte_of(o[cell])
+        }
+        levels.push(PenumbraLevel { name: k.n.id.clone(), z0, z1, top, data })
+    }
+    PenumbraSet { x0, y0, w, h, span_x: (x1 - x0), span_y: (y1 - y0), inv_x: w.to_f64() / (x1 - x0), inv_y: h.to_f64() / (y1 - y0), levels }
+}
+
+priv fn byte_of(v: f32) -> u8 {
+    if v <= 0.0 { 0u8 } else if v >= 1.0 { 255u8 } else { (v * 255.0).to_u8() }
+}
+
+priv fn in_floor_opening(k: BuiltLevel, x: f64, y: f64) -> bool {
+    for h in k.openings {
+        if (h.z0 - k.n.z).abs() > 0.001 { continue }
+        if h.r.touches(x, y) { return true }
+    }
+    false
+}
+
+priv fn bounds_min_x(c: Compiled) -> f64 {
+    let v: f64 = 1.0e30
+    for k in c.levels { for r in k.footings { v = v.min(r.x0) } }
+    if v > 1.0e20 { 0.0 } else { v }
+}
+
+priv fn bounds_max_x(c: Compiled) -> f64 {
+    let v: f64 = -1.0e30
+    for k in c.levels { for r in k.footings { v = v.max(r.x1) } }
+    if v < -1.0e20 { 1.0 } else { v }
+}
+
+priv fn bounds_min_y(c: Compiled) -> f64 {
+    let v: f64 = 1.0e30
+    for k in c.levels { for r in k.footings { v = v.min(r.y0) } }
+    if v > 1.0e20 { 0.0 } else { v }
+}
+
+priv fn bounds_max_y(c: Compiled) -> f64 {
+    let v: f64 = -1.0e30
+    for k in c.levels { for r in k.footings { v = v.max(r.y1) } }
+    if v < -1.0e20 { 1.0 } else { v }
+}

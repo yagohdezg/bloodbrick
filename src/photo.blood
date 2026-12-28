@@ -94,7 +94,7 @@ pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
     let sky_zenith = v3(0.55, 0.93, 1.80).times(base)
     let sky_horizon = v3(1.20, 1.36, 1.64).times(base)
     // The land beyond the plot gives back a fifth of all the light it gets. Without it, rooms lose half of theirs.
-    let sky_ground = v3(1.05, 1.0, 0.82).times(irr.ghi_wm2 * 0.20 / std.f64.PI)
+    let sky_ground = v3(1.04, 1.02, 0.62).times(irr.ghi_wm2 * 0.20 / std.f64.PI)
     let lights: Vec<PhotoLight> = []
     if !pos.above_horizon {
         if c.house.systems is .Some(sys) {
@@ -139,6 +139,7 @@ priv struct PMat {
     /// Slot of its texture, or 0.
     tex: u32
     relief: f64
+    ground: bool
 }
 
 @derive(Copy)
@@ -208,6 +209,10 @@ priv struct Portal {
     room: u32
 }
 
+/// Limits of the ground that is drawn, and its middle height.
+@derive(Copy)
+priv struct PlotBox { x0: f64, y0: f64, x1: f64, y1: f64, z: f64 }
+
 /// A scene that can be sampled progressively. Stored samples are linear radiance sums.
 pub struct Photo {
     pub w: u64
@@ -226,6 +231,7 @@ pub struct Photo {
     order: Vec<u32>
     portals: Vec<Portal>
     tex: TextureSet
+    plot: Option<PlotBox>
     /// Area of the windows of each room, by its number.
     room_glass: Vec<f64>
     /// Most light that one bounced ray can bring, against isolated bright dots.
@@ -253,7 +259,7 @@ pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: Photo
         if used[mats.len()] { tex.load(id) }
         // Grass and pavement give back less light than their drawing colors say.
         let own = if sh.is_terrain { lin.times(0.55) } else { lin }
-        mats.push(PMat { albedo: v_min1(v_max0(own)), rough: sh.roughness.clamp(0.0, 1.0), pat: if id != 0u32 { 0u8 } else { pattern_code(sh.pattern) }, glass, tint, tex: id, relief: texture_relief(sh.texture) * RELIEF_M })
+        mats.push(PMat { albedo: v_min1(v_max0(own)), rough: sh.roughness.clamp(0.0, 1.0), pat: if id != 0u32 { 0u8 } else { pattern_code(sh.pattern) }, glass, tint, tex: id, relief: texture_relief(sh.texture) * RELIEF_M, ground: sh.is_terrain })
     }
     let tris: Vec<PTri> = []
     let rooms: Vec<str> = []
@@ -273,6 +279,11 @@ pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: Photo
             lo, hi, cent, mat: t.mat, room, tan, bit,
         })
     }
+    let plot: Option<PlotBox> = .None
+    let g0 = v3(1.0e30, 1.0e30, 1.0e30)
+    let g1 = v3(-1.0e30, -1.0e30, -1.0e30)
+    for t in tris { if mats[t.mat.to_u64()].ground { g0 = ptri_min(g0, t.lo); g1 = ptri_max(g1, t.hi) } }
+    if g1.x > g0.x { plot = .Some(PlotBox { x0: g0.x, y0: g0.y, x1: g1.x, y1: g1.y, z: (g0.z + g1.z) / 2.0 }) }
     let nodes: Vec<BvhNode> = []
     let order: Vec<u32> = []
     let ids: Vec<u32> = []
@@ -299,7 +310,7 @@ pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: Photo
     Photo {
         w: 0, h: 0, samples: 0, target: settings.quality.samples(), bounces: settings.quality.bounces(),
         seed: settings.seed, exposure: settings.exposure, filter: settings.filter,
-        cam, env: env.clone(), tris, mats, nodes, order, portals, tex, room_glass, brightest,
+        cam, env: env.clone(), tris, mats, nodes, order, portals, tex, plot, room_glass, brightest,
         buf: [], row_cursor: 0,
     }
 }
@@ -752,11 +763,26 @@ fn look_at(p: Photo, t: PTri, mat: PMat, u: f64, v: f64, n: V3, dir: V3, wide: f
 @inline(always)
 fn lift(x: f64) -> f64 { std.f64.pow(x.max(0.0), 2.2) }
 
-/// The sky as the camera sees it: below the horizon, the land gets lost in the haze.
-fn sky_seen(env: PhotoEnv, d: V3) -> V3 {
+/// The land around the plot at (x, y), lost in the haze with the distance to the eye, as in the live view.
+fn land_seen(env: PhotoEnv, x: f64, y: f64, dist: f64) -> V3 {
+    let fog = ((dist - LIVE_FOG_START) / (LIVE_FOG_END - LIVE_FOG_START)).clamp(0.0, 1.0)
+    v_lerp(env.sky_ground.times(land_patches(x, y)), env.sky_horizon, fog)
+}
+
+/// What the camera sees where there is no house: the sky and, below the horizon, the land.
+fn sky_seen(p: Photo, d: V3) -> V3 {
+    let env = p.env
     if d.z >= 0.0 { return sky_radiance(env, d) }
+    if p.plot is .Some(q) {
+        let drop = p.cam.eye.z - q.z
+        if drop > 0.0 && d.z < -0.000001 {
+            let t = drop / -(d.z)
+            return land_seen(env, p.cam.eye.x + d.x * t, p.cam.eye.y + d.y * t, t)
+        }
+    }
+    // Without ground, as in a cutaway: a plain, light background.
     let t = (-(d.z) / 0.6).min(1.0)
-    v_lerp(env.sky_horizon, env.sky_ground, 0.45 * t * t * (3.0 - 2.0 * t)).times(1.0 + 2.4 * t)
+    env.sky_horizon.times(1.0 + 1.4 * t)
 }
 
 fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
@@ -787,7 +813,7 @@ fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
         if steps > 64u64 { break }
         let .Some(h) = Photo.nearest(p, origin, dir, 100000.0) else {
             if !crossed {
-                let seen = if bounces == 0u64 { sky_seen(p.env, dir) } else { sky_radiance(p.env, dir) }
+                let seen = if bounces == 0u64 { sky_seen(p, dir) } else { sky_radiance(p.env, dir) }
                 rad = rad.plus(tamed(p, v_mul(thr, seen), bounces))
             }
             break
@@ -802,6 +828,14 @@ fn trace_sample(p: Photo, x: u64, y: u64, sample_idx: u64) -> SampleOut {
         let ng = t.n
         let n = if ng.dot(dir) < 0.0 { ng } else { ng.times(-1.0) }
         path += h.t
+        if mat.ground && bounces == 0u64 && p.plot is .Some(q) {
+            // The edge of the plot turns into the land around it, some rays each.
+            let edge = (hitp.x - q.x0).min(q.x1 - hitp.x).min(hitp.y - q.y0).min(q.y1 - hitp.y) / LIVE_EDGE_FADE
+            if edge < 1.0 && rng.unit() >= edge.max(0.0) * edge.max(0.0) * (3.0 - 2.0 * edge.max(0.0)) {
+                rad = rad.plus(v_mul(thr, land_seen(p.env, hitp.x, hitp.y, path)))
+                break
+            }
+        }
         let wide = path * spread_of_pixel / (-dir.dot(n)).max(0.15) + bounces.to_f64() * 0.02
         let look = if mat.glass { Look { albedo: mat.tint, solid: true, normal: n } } else { look_at(p, t, mat, uu, vv, n, dir, wide) }
         if !look.solid {
@@ -1189,7 +1223,7 @@ fn filtered_par(p: Photo) -> Vec<f64> needs { std.tasks.Tasks } {
     v
 }
 
-fn linear_to_srgb_byte(x: f64) -> u8 {
+pub fn linear_to_srgb_byte(x: f64) -> u8 {
     if !std.f64.is_finite(x) || x <= 0.0 { return 0u8 }
     let a = x.min(1.0)
     let s = if a <= 0.0031308 { 12.92 * a } else { 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055 }
@@ -1197,7 +1231,8 @@ fn linear_to_srgb_byte(x: f64) -> u8 {
 }
 
 /// The shoulder of Khronos PBR Neutral, without its darker shadows: colors keep their tone, and only the brightest are pressed towards white.
-fn tone_map(c: V3) -> V3 {
+@inline(always)
+pub fn tone_map(c: V3) -> V3 {
     let q = c
     let peak = q.x.max(q.y).max(q.z)
     let start = 0.76
