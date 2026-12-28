@@ -252,3 +252,46 @@ test "gpu linux: physical sky and AgX sample within the margin across the day" {
         }
     }
 }
+
+@target(os: "linux")
+test "gpu linux: the leaves of a tree have the colour of the processor" {
+    let w: u64 = 376u64
+    let h: u64 = 316u64
+    let bare = State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Exterior, area: Spot { x: 376.0, y: 316.0 } }
+    let house = bare.ws.house.clone()
+    house.plants.push(bloodbrick.Plant { id: "t1", kind: "tree", x: 3.0, y: 3.0, height: 5.0, width: 3.2 })
+    let s = State { ws: bloodbrick.Workspace.open(move house)?, mode: .Exterior, area: Spot { x: 376.0, y: 316.0 } }
+    provide { GpuFfi, Gpu.Live } {
+        defer Gpu.close()
+        if Gpu.open() == 1 {
+            let cam = scene_camera(bare, 376.0 / 316.0)
+            let m = scene_mesh(s)
+            assert gpu_linux_upload(m.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(s.ws.c))
+            assert gpu_linux_sky(s.sun_dir(), s.sky_look)
+            let gpu = match gpu_linux_frame(cam, 376.0, 316.0, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
+            let with_stage = bloodbrick.Stage.from_tagged_with(m, s.ws.c)
+            let with = with_stage.paint_look(cam, w, h, 1u64, .Realistic)
+            let bare_stage = bloodbrick.Stage.from_tagged_with(scene_mesh(bare), bare.ws.c)
+            let without = bare_stage.paint_look(cam, w, h, 1u64, .Realistic)
+            // The pixels that the tree changes, in the mean: the edge of each leaf falls somewhere else.
+            let g: [f64; 3] = [0.0; 3]
+            let c: [f64; 3] = [0.0; 3]
+            let n: f64 = 0.0
+            for i in 0..w * h {
+                let d: f64 = 0.0
+                for k in 0..3u64 { d += (with.pixels[i * 4 + k].to_f64() - without.pixels[i * 4 + k].to_f64()).abs() }
+                if d < 40.0 { continue }
+                n += 1.0
+                for k in 0..3u64 {
+                    g[k] += gpu[i * 4 + k].to_f64()
+                    c[k] += with.pixels[i * 4 + k].to_f64()
+                }
+            }
+            assert n > 500.0
+            // 1.5 apart as it is, and 11 if the edges of the leaves are drawn as glass.
+            assert rgb_near((g[0] / n, g[1] / n, g[2] / n), (c[0] / n, c[1] / n, c[2] / n), GPU_COLOR_MARGIN)
+        } else {
+            assert Gpu.open() == 0
+        }
+    }
+}
