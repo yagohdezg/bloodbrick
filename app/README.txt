@@ -16,5 +16,8 @@ In Walk mode, press T or V to lock the target and focus the command box, then di
 
 Everything else works without internet.
 
+The letters are Inter (The Inter Project Authors) and IBM Plex Mono (IBM Corp.), both under the SIL Open Font License 1.1.
+The program carries them inside and writes them once next to its settings.
+
 The checks, the structure, the ground and the prices help to design. They do not replace an architect, a structural engineer
 or a geotechnical study: they have to calculate and sign the real project.
