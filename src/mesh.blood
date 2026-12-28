@@ -471,36 +471,49 @@ priv fn face_finish(house: House, level: Level, room: Room, side: str, z0: f64, 
     resolve_wall_face_material(house, level, room, side)
 }
 
-priv fn wall_side(mut d: Draft, c: Compiled, k: u64, n: BuiltLevel, r: Rect, s: Solid, top: [f64; 4], dir: u8, ii: i64, jj: i64, is_cut: bool) {
+/// Heights of the roof over the corners of a cell: x0y0, x1y0, x1y1, x0y1.
+priv fn corner_heights(n: Level, r: Rect) -> [f64; 4] {
+    let cx = r.cx()
+    let cy = r.cy()
+    [ceiling(n, r.x0, r.y0, cx, cy), ceiling(n, r.x1, r.y0, cx, cy), ceiling(n, r.x1, r.y1, cx, cy), ceiling(n, r.x0, r.y1, cx, cy)]
+}
+
+/// The two corners of a cell's face, by their place in `corner_heights`, from left to right seen from outside.
+priv fn face_corners(dir: u8) -> (u64, u64) {
+    match dir { 0 => (2, 3), 1 => (0, 1), 2 => (1, 2), _ => (3, 0) }
+}
+
+/// One face of a wall solid. `low` and `top` are its heights at the corners of the cell. `dir`: 0 north, 1 south, 2 east, 3 west.
+priv fn wall_side(mut d: Draft, c: Compiled, k: u64, n: BuiltLevel, r: Rect, s: Solid, low: [f64; 4], top: [f64; 4], dir: u8, ii: i64, jj: i64) {
     let di = if dir == 2 { 1i64 } else if dir == 3 { -1i64 } else { 0i64 }
     let dj = if dir == 0 { 1i64 } else if dir == 1 { -1i64 } else { 0i64 }
     let ni = ii + di
     let nj = jj + dj
     let nb = mesh_cell_kind(n, ni, nj)
+    let (i0, i1) = face_corners(dir)
     if nb is .Wall {
-        let idx = nj.to_u64() * n.nx() + ni.to_u64()
-        for z in n.cells[idx].solids {
+        let cell = n.cells[nj.to_u64() * n.nx() + ni.to_u64()]
+        // The same edge seen from the neighbor. Where the roof changes height between the two cells, the taller one keeps its face.
+        let over = corner_heights(n.n, cell.r)
+        let (j1, j0) = face_corners(match dir { 0 => 1u8, 1 => 0u8, 2 => 3u8, _ => 2u8 })
+        for z in cell.solids {
             let same_a = (z.a - s.a).abs() < 0.0001
-            let same_b = (z.b - s.b).abs() < 0.0001 || (z.b >= UNBOUNDED - 1.0 && s.b >= UNBOUNDED - 1.0)
-            if same_a && same_b { return }
+            let hides = z.b.min(over[j0]).min(d.cut) > top[i0] - 0.0001 && z.b.min(over[j1]).min(d.cut) > top[i1] - 0.0001
+            if same_a && hides { return }
         }
     }
-    let t0 = top[if dir == 0 { 3 } else if dir == 1 { 0 } else if dir == 2 { 1 } else { 3 }]
-    let t1 = top[if dir == 0 { 2 } else if dir == 1 { 1 } else if dir == 2 { 2 } else { 0 }]
-    let h0 = t0.max(s.a)
-    let h1 = t1.max(s.a)
-    if h0 <= s.a + 0.0001 && h1 <= s.a + 0.0001 { return }
-    let (a, b, cc, e) = match dir {
-        0 => (v3(r.x1, r.y1, s.a), v3(r.x0, r.y1, s.a), v3(r.x0, r.y1, h0), v3(r.x1, r.y1, h1)),
-        1 => (v3(r.x0, r.y0, s.a), v3(r.x1, r.y0, s.a), v3(r.x1, r.y0, h1), v3(r.x0, r.y0, h0)),
-        2 => (v3(r.x1, r.y0, s.a), v3(r.x1, r.y1, s.a), v3(r.x1, r.y1, h1), v3(r.x1, r.y0, h0)),
-        _ => (v3(r.x0, r.y1, s.a), v3(r.x0, r.y0, s.a), v3(r.x0, r.y0, h0), v3(r.x0, r.y1, h1)),
-    }
+    if top[i0] <= low[i0] + 0.0001 && top[i1] <= low[i1] + 0.0001 { return }
+    let xs: [f64; 4] = [r.x0, r.x1, r.x1, r.x0]
+    let ys: [f64; 4] = [r.y0, r.y0, r.y1, r.y1]
+    let a = v3(xs[i0], ys[i0], low[i0])
+    let b = v3(xs[i1], ys[i1], low[i1])
+    let cc = v3(xs[i1], ys[i1], top[i1])
+    let e = v3(xs[i0], ys[i0], top[i0])
     match nb {
         .Inside(ri) if n.n.rooms[ri].use != "porch" => {
             let room = n.n.rooms[ri]
             let side = match dir { 0 => "S", 1 => "N", 2 => "W", _ => "E" }
-            let ztop = h0.max(h1)
+            let ztop = top[i0].max(top[i1])
             let mid = face_finish(c.house, n.n, room, side, s.a, ztop, r)
             let idx = palette_mat(mut d, c.house, mid, .Partition)
             let tid = make_tag(mut d, .Wall, n.n.id.clone(), "${room.id}:${side}", room.id.clone(), side.clone(), "${room.id} ${side} wall")
@@ -585,7 +598,7 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
                     d.mat_override = .None
                 }
             }
-            let corners: [f64; 4] = [ceiling(n.n, r.x0, r.y0, cx, cy), ceiling(n.n, r.x1, r.y0, cx, cy), ceiling(n.n, r.x1, r.y1, cx, cy), ceiling(n.n, r.x0, r.y1, cx, cy)]
+            let corners = corner_heights(n.n, r)
             // Plinth: where the ground drops below the floor, the wall goes down to the soil.
             if q.kind is .Wall && !n.n.elevated && faces_outside(n, r) {
                 let soil = c.ground_at_house(r.x0, r.y0).min(c.ground_at_house(r.x1, r.y0)).min(c.ground_at_house(r.x1, r.y1)).min(c.ground_at_house(r.x0, r.y1)) - 0.25
@@ -603,26 +616,27 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
                 for s in q.solids {
                     if s.a >= d.cut { continue }
                     let is_cut = s.b > d.cut
+                    // Neither end of the solid goes above the roof, even where the roof comes down below it.
+                    let low: [f64; 4] = [0.0; 4]
                     let top: [f64; 4] = [0.0; 4]
-                    for i in 0..4 { top[i] = s.b.min(corners[i]).min(d.cut) }
+                    let any_top = false
+                    for i in 0..4 {
+                        low[i] = s.a.min(corners[i])
+                        top[i] = s.b.min(corners[i]).min(d.cut).max(low[i])
+                        if top[i] > low[i] + 0.0001 { any_top = true }
+                    }
+                    if !any_top { continue }
                     for dir in 0..4u8 {
-                        wall_side(mut d, c, k, n, r, s, top, dir, gi, gj, is_cut)
+                        wall_side(mut d, c, k, n, r, s, low, top, dir, gi, gj)
                     }
                     // Top and bottom caps of the wall solid.
-                    let any_top = false
-                    for i in 0..4 { if top[i] > s.a + 0.0001 { any_top = true } }
-                    if any_top {
-                        let capm = if is_cut { Material.Cut } else if faces_outside(n, r) { Material.Facade } else { Material.Partition }
-                        let tid = make_tag(mut d, .Wall, n.n.id.clone(), "${n.n.id}:wall_cap", "", "", "wall cap")
-                        d.tag = tid
-                        d.mat_override = .None
-                        let qq: [V3; 4] = [
-                            v3(r.x0, r.y0, top[0].max(s.a)), v3(r.x1, r.y0, top[1].max(s.a)),
-                            v3(r.x1, r.y1, top[2].max(s.a)), v3(r.x0, r.y1, top[3].max(s.a)),
-                        ]
-                        let pp: [V3; 4] = [v3(r.x0, r.y0, s.a), v3(r.x1, r.y0, s.a), v3(r.x1, r.y1, s.a), v3(r.x0, r.y1, s.a)]
-                        dface(mut d, qq[0], qq[1], qq[2], qq[3], capm)
-                        if s.a > z + 0.0001 { dface(mut d, pp[3], pp[2], pp[1], pp[0], capm) }
+                    let capm = if is_cut { Material.Cut } else if faces_outside(n, r) { Material.Facade } else { Material.Partition }
+                    let tid = make_tag(mut d, .Wall, n.n.id.clone(), "${n.n.id}:wall_cap", "", "", "wall cap")
+                    d.tag = tid
+                    d.mat_override = .None
+                    dface(mut d, v3(r.x0, r.y0, top[0]), v3(r.x1, r.y0, top[1]), v3(r.x1, r.y1, top[2]), v3(r.x0, r.y1, top[3]), capm)
+                    if s.a > z + 0.0001 {
+                        dface(mut d, v3(r.x0, r.y1, low[3]), v3(r.x1, r.y1, low[2]), v3(r.x1, r.y0, low[1]), v3(r.x0, r.y0, low[0]), capm)
                     }
                 }
             }
@@ -631,7 +645,7 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
             if d.cut < UNBOUNDED { continue }
             let g = 0.26
             let tiled: Option<u64> = .None
-            for pi in 0..n.n.roof_planes.len() { if n.n.roof_planes[pi].r.inside(cx, cy, 0.0) { tiled = .Some(pi) } }
+            for pi in 0..n.n.roof_planes.len() { if tiled is .None && n.n.roof_planes[pi].r.inside(cx, cy, 0.0) { tiled = .Some(pi) } }
             for w in subtract([r], covers(c, k, middle)) {
                 let q0: [f64; 4] = [ceiling(n.n, w.x0, w.y0, cx, cy), ceiling(n.n, w.x1, w.y0, cx, cy), ceiling(n.n, w.x1, w.y1, cx, cy), ceiling(n.n, w.x0, w.y1, cx, cy)]
                 let upper: [f64; 4] = [q0[0] + g, q0[1] + g, q0[2] + g, q0[3] + g]
