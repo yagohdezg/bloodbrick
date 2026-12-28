@@ -296,6 +296,12 @@ priv fn progress_warm(mut v: ui.View<Msg>, key: str, value: f32, width: f32) {
 pub fn State.show_discipline(s: State) -> bool { s.mode == .Plan || s.mode == .Cutaway || s.mode == .Exterior }
 
 pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
+    draw_with_plan(s, p, .None, mut v)
+}
+
+/// Draws the window, using the cached plan shot (`Picture.plan_rendered`) to move the plan
+/// texture live while panning and zooming.
+pub fn draw_with_plan(s: State, p: ui.ImageId, plan: Option<PlanShot>, mut v: ui.View<Msg>) {
     let k = look(mut v)
     // Where nothing is painted, the 3D that the graphics card draws under the window is seen.
     let page = if s.native { v.style(ui.Style {}) } else { v.style(ui.Style { bg: .Some(c(BG_CHROME)) }) }
@@ -311,7 +317,7 @@ pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
             v.row("body", ui.Box { h: .Fill }) { mut v =>
                 v.col("left", ui.Box { h: .Fill }) { mut v =>
                     if s.show_discipline() { v.row("discbar", ui.Box { h: .Fixed { pt: SUBBAR }, gap: 10.0, align: .Center, style: sub }) { mut v => hairline(mut v, 0.0, SUBBAR - 1.0, wide, 1.0); discipline_bar(mut v, s, k) } }
-                    if s.mode == .Prices { prices_page(mut v, s, k) } else { stage(mut v, s, p, k) }
+                    if s.mode == .Prices { prices_page(mut v, s, k) } else { stage(mut v, s, p, plan, k) }
                     v.col("ask", ui.Box { h: .Fixed { pt: BOTTOM }, gap: 6.0, style: askbar }) { mut v => hairline(mut v, 0.0, 0.0, wide, 1.0); ask(mut v, s, k) }
                 }
                 v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 10.0, style: side }) { mut v =>
@@ -337,6 +343,17 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Houses)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
+    if s.mode == .Plan {
+        for key in [ui.KeyIn.Char { ch: '+' }, ui.KeyIn.Char { ch: '=' }] {
+            v.key(key, ui.Mods { cmd: true }, .Zoom(160.0))
+            v.key(key, ui.Mods { cmd: true, shift: true }, .Zoom(160.0))
+        }
+        for key in [ui.KeyIn.Char { ch: '-' }, ui.KeyIn.Char { ch: '_' }] {
+            v.key(key, ui.Mods { cmd: true }, .Zoom(-160.0))
+            v.key(key, ui.Mods { cmd: true, shift: true }, .Zoom(-160.0))
+        }
+        v.key(ui.KeyIn.Char { ch: '0' }, ui.Mods { cmd: true }, .ResetPlanView)
+    }
     if s.mode == .Walk {
         let dictate: [ui.KeyIn; 4] = [ui.KeyIn.Char { ch: 't' }, ui.KeyIn.Char { ch: 'T' }, ui.KeyIn.Char { ch: 'v' }, ui.KeyIn.Char { ch: 'V' }]
         for key in dictate {
@@ -566,16 +583,31 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
-priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, k: Look) {
+priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanShot>, k: Look) {
     let flat = s.is_flat()
     let walking = s.mode == .Walk
     let f = s.fit()
     let (w, h) = (s.area.x.to_f32(), s.area.y.to_f32())
     let back = if s.native { v.style(ui.Style { clip_children: true }) } else { v.style(ui.Style { bg: .Some(if (s.mode == .Plan && s.discipline == .House) || s.mode == .Frame && flat { c(PLAN_PAPER) } else if s.mode == .Plot { c(PLOT_PAPER) } else if flat { c(BG_CARD) } else { c(STAGE_BG) }), clip_children: true }) }
     v.stack("stage", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: back }) { mut v =>
-        let pad = if flat { ui.Insets { left: f.x.to_f32(), top: f.y.to_f32() } } else { ui.Insets.zero() }
-        v.col("frame", ui.Box { h: .Fill, pad }) { mut v =>
-            if !s.native && !p.is_none() { v.image("house", if flat { ui.Size { w: f.w.to_f32(), h: f.h.to_f32() } } else { ui.Size { w, h } }, p) }
+        let preview: Option<PlanAffine> = .None
+        if s.mode == .Plan && !s.native && !p.is_none() {
+            if plan is .Some(r) { preview = .Some(plan_affine(s, f, r)) }
+        }
+        if preview is .Some(pa) {
+            if pa.w > 0.5 && pa.h > 0.5 && pa.x + pa.w > 0.0 && pa.y + pa.h > 0.0 {
+                // An overflowing row/col with End justification offsets the image exactly, even off the top-left.
+                v.row("plan_x", ui.Box { w: .Fixed { pt: (pa.x + pa.w).to_f32() }, h: .Fixed { pt: h }, justify: .End, align: .Start }) { mut v =>
+                    v.col("plan_y", ui.Box { w: .Fixed { pt: pa.w.to_f32() }, h: .Fixed { pt: (pa.y + pa.h).to_f32() }, justify: .End }) { mut v =>
+                        v.image("house", ui.Size { w: pa.w.to_f32(), h: pa.h.to_f32() }, p)
+                    }
+                }
+            }
+        } else {
+            let pad = if flat { ui.Insets { left: f.x.to_f32(), top: f.y.to_f32() } } else { ui.Insets.zero() }
+            v.col("frame", ui.Box { h: .Fill, pad }) { mut v =>
+                if !s.native && !p.is_none() { v.image("house", if flat { ui.Size { w: f.w.to_f32(), h: f.h.to_f32() } } else { ui.Size { w, h } }, p) }
+            }
         }
         if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
         if s.mode == .Plan && (s.plan_zoom > 1.01 || s.plan_pan_x.abs() > 0.001 || s.plan_pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
@@ -615,6 +647,8 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, k: Look) {
                 .Move => if held { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
                 .Up { .. } => .Send(.Release),
                 .Cancel => .Send(.Cancel),
+                // pkg/ui delivers both plain wheel and Ctrl+wheel (mods.cmd on Windows/Linux, or trackpad pinch)
+                // here; in Plan mode both zoom the drawing around the pointer.
                 .Wheel { dy, .. } => if s.mode == .Plan { .Send(.PlanWheel { x: e.x, y: e.y, dy }) } else { .Send(.Zoom(dy)) },
                 _ => .Pass,
             }

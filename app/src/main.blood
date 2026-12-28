@@ -204,11 +204,12 @@ priv fn update_tick(mut s: State, mut updater: Option<Updater>) -> bool needs { 
 struct App {
     s: State
     id: ui.ImageId = ui.ImageId.none()
+    plan: Option<PlanShot> = .None
     queue: Vec<Msg> = []
 }
 
 impl ui.App<Msg> for App {
-    fn draw(a: App, mut v: ui.View<Msg>) { draw(a.s, a.id, mut v) }
+    fn draw(a: App, mut v: ui.View<Msg>) { draw_with_plan(a.s, a.id, a.plan, mut v) }
     fn on(mut a: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         a.queue.push(msg.clone())
     }
@@ -285,9 +286,11 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         app.s.native = native
         if !native && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
         app.id = p.id
+        app.plan = p.plan_rendered
         let id = app.id
+        let plan = app.plan
         if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send { w.invalidate() }
-        let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw(q, id, mut v) }
+        let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw_with_plan(q, id, plan, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
         if !native { gpu.hide() }
         turns += 1
@@ -305,7 +308,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
             0
         } else if app.s.mode == .Walk {
             if app.s.walk_moving() || app.s.walk_animating() { if native { 2 } else { 8 } } else if active { 16 } else if native && gpu.hud_waits() { 30 } else { 250 }
-        } else if active || (!native && p.rough) { 16 } else { 250 }
+        } else if active || (!native && (p.rough || p.plan_settling)) { 16 } else { 250 }
         if updater is .Some(_) && wait > 50 { wait = 50 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
@@ -313,9 +316,11 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
             let raw = std.mem.replace(mut app.queue, Vec.new<Msg>())
             let msgs = coalesce_queue(raw)
             let same = native
+            let plan_mode = app.s.mode == .Plan
             for i in 0..msgs.len() {
                 let msg = msgs[i].clone()
-                if !moves_camera(msg) { same = false }
+                // Plan draws its image through the interface, so panning and zooming still repaint there.
+                if !moves_camera(msg) || plan_mode { same = false }
                 let _ = on(mut app.s, move msg, ui.Cmds.new<Msg>())
             }
             if !same { w.invalidate() }
