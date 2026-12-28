@@ -117,10 +117,49 @@ pub fn Agent.stop(move a: Agent) needs { std.sys.Process } {
     run.stop()
 }
 
+/// Opens the interactive Claude Code sign-in flow (`claude auth login`) in a browser/terminal.
+pub fn launch_claude_login() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exe = claude_command()
+    let cmd = if std.os.target_os() == 2u8 {
+        let c = std.sys.command("cmd")
+        std.sys.arg(mut c, "/c")
+        std.sys.arg(mut c, "start")
+        std.sys.arg(mut c, "Sign in to Claude Code")
+        std.sys.arg(mut c, exe)
+        std.sys.arg(mut c, "auth")
+        std.sys.arg(mut c, "login")
+        c
+    } else {
+        let c = std.sys.command(exe)
+        std.sys.arg(mut c, "auth")
+        std.sys.arg(mut c, "login")
+        c
+    }
+    let opts = std.sys.SpawnOptions { detached: true, ..std.sys.SpawnOptions.piped() }
+    let child: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, opts)
+    let .Some(c) = child else { return false }
+    match std.sys.IoChild.detach(move c) {
+        .Ok(_) => true,
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = e
+            std.sys.IoChild.abort(move child)
+            false
+        },
+    }
+}
+
 /// The file of this program, which the agent starts again as its MCP server.
-pub fn own_path() -> str needs { std.sys.Fs, std.sys.Env } fails { bloodbrick.Invalid } {
+pub fn own_path() -> str needs { std.sys.Fs, std.sys.Env, WinFfi } fails { bloodbrick.Invalid } {
     if std.os.target_os() == 0u8 {
         return std.sys.Fs.read_link("/proc/self/exe") catch { _ => fail bloodbrick.Invalid { message: "Cannot find the program's own file" } }
+    }
+    if std.os.target_os() == 2u8 {
+        let buf: [u8; 4096] = [0u8; 4096]
+        let n = WinFfi.own_path(mut buf)
+        if n > 0i32 && n.to_u64() <= 4096u64 {
+            let s: Option<str> = try std.text.from_utf8_slice(buf[0..n.to_u64()])
+            if s is .Some(p) && !p.is_empty() { return p }
+        }
     }
     let a = std.sys.Env.arg(0) ?? "bloodbrick-app.exe"
     std.sys.Fs.resolve(a) catch { _ => a }

@@ -79,7 +79,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ReloadDisk }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -92,6 +92,7 @@ pub enum Msg {
     Save
     ToggleLeft
     ConnectClaudeDesktop
+    ClaudeLogin
     ReloadFromDisk
     Load(u64)
     Example
@@ -241,6 +242,8 @@ pub struct State {
     pub asked: u64 = 0
     /// The agent changed the house and the person has not said whether to keep it.
     pub review: bool = false
+    /// Claude Code reported it is not signed in yet, so show a 1-click sign-in button.
+    pub claude_login_needed: bool = false
     /// A dictation target was locked and the command box should take keyboard focus.
     pub focus_command: bool = false
     /// The structure is shown over the plan instead of in 3D.
@@ -984,8 +987,23 @@ pub fn command_field_id() -> ui.Id {
 }
 
 /// What the agent said, and the house it leaves. It enters as one edit, so it can be undone.
+/// Whether Claude Code reported that it needs `/login` before answering.
+pub fn claude_needs_login(said: str) -> bool {
+    let low = std.text.lower(said)
+    low.contains("not logged in") || low.contains("please run /login") || low.contains("claude auth login")
+}
+
 pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) {
-    if failed { s.say(said, true); return }
+    if failed {
+        if claude_needs_login(said) {
+            s.claude_login_needed = true
+            s.say("Claude Code is not signed in yet. Click \"Sign in to Claude\" below (or use the Claude Desktop app).", true)
+        } else {
+            s.say(said, true)
+        }
+        return
+    }
+    s.claude_login_needed = false
     s.command = ui.TextField {}
     let .Some(text) = house else { s.say(said, false); return }
     if s.asked != s.rev { s.say("You changed the house while the agent was working, so its version was not used. Ask again.", true); return }
@@ -1661,6 +1679,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.resize(s.window.x.to_f32(), s.window.y.to_f32())
         }
         .ConnectClaudeDesktop => s.job = .Some(.ConnectClaude)
+        .ClaudeLogin => s.job = .Some(.ClaudeLogin)
         .ReloadFromDisk => if !s.busy { s.job = .Some(.ReloadDisk) }
         .Load(i) => if i < s.files.len() { s.job = .Some(.Load(s.files[i].clone())) }
         .Example => s.job = .Some(.Example)
@@ -1674,7 +1693,14 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     s.pick = find(s, hx, hy)
                     s.tab = if s.pick is .Some(_) { .Details } else { s.tab }
                     if s.pick is .Some(p) {
-                        s.grab = if p.kind != .Room { .Move } else { .None }
+                        if p.kind != .Room {
+                            s.grab = .Move
+                        } else {
+                            // Clicking a room selects it; dragging on its floor pans the plan smoothly.
+                            s.grab = .Pan
+                            s.plan_panning = true
+                            s.plan_pan_start = s.from
+                        }
                     } else {
                         s.grab = .Pan
                         s.plan_panning = true
@@ -1799,7 +1825,14 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Ask => {
             let t = s.command.value.trim()
-            if !t.is_empty() && !s.busy { s.job = .Some(.Ask(t)) }
+            if !t.is_empty() && !s.busy {
+                if std.text.lower(t) == "/login" {
+                    s.command = ui.TextField {}
+                    s.job = .Some(.ClaudeLogin)
+                } else {
+                    s.job = .Some(.Ask(t))
+                }
+            }
         }
         .Stop => s.job = .Some(.Stop)
         .Keep => {
