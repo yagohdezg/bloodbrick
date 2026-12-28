@@ -520,7 +520,9 @@ static void on_error_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type, W
 }
 
 static WGPUErrorType scope_pop(void) {
-    ErrorScopeResult r = { false, WGPUErrorType_Internal };
+    // Static: after losing the card the answer can arrive once this has returned.
+    static ErrorScopeResult r;
+    r = (ErrorScopeResult){ false, WGPUErrorType_Internal };
     WGPUPopErrorScopeCallbackInfo ci = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
     ci.mode = WGPUCallbackMode_AllowSpontaneous;
     ci.callback = on_error_scope;
@@ -1747,7 +1749,9 @@ int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t
         return atomic_load(&g.lost) ? -1 : 0;
     }
 
-    MapResult mr = { false, WGPUMapAsyncStatus_Error };
+    // Static for the same reason as in `scope_pop`.
+    static MapResult mr;
+    mr = (MapResult){ false, WGPUMapAsyncStatus_Error };
     WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mi.mode = WGPUCallbackMode_AllowSpontaneous;
     mi.callback = on_map;
