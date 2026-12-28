@@ -71,6 +71,11 @@ pub struct Assembly {
     /// `.Some(true)` when the layers do not describe the whole construction, so the weight is only partial.
     @std.Json(omit_empty)
     pub weight_incomplete: Option<bool> = .None
+    /// Weight of the whole construction in kN/m², instead of the sum of its layers: for a partition, whose layers are those of one face.
+    @std.Json(omit_empty)
+    pub weight: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub weight_source: str = ""
 }
 
 /// Total weight and thickness of an assembly or material, with the material ids that cannot be weighed.
@@ -144,7 +149,7 @@ priv const SRC_WINDOW_ALU_DG: str = "European Aluminium EPD ELVIAL W60BS SI² do
 priv const SRC_TILE_THICKNESS: str = "Cersanit ITB EPD 459: azulejo cerámico de pared 7-8 mm; Johnson Tiles 100x300x8 mm"
 priv const SRC_STONE_THICKNESS: str = "BS 8298:2000 Tabla 2 (Marmi di Carrara guía técnica): aplacado de granito/mármol/caliza dura de 20 mm, 60 kg/m²"
 priv const SRC_MICROCEMENT_THICKNESS: str = "Topcret Microcemento Data Sheet: espesor aproximado 2 mm; Techmo Microcemento Fino: máximo 2 mm"
-priv const SRC_PLADUR_CORE: str = "Pladur Tabique 100 (70-35) 2I MW: peso del sistema 31,8 kg/m² menos 2 placas de 15 mm (2 × 13,25 kg/m²) = 5,3 kg/m² (0,052 kN/m²) para montantes, canales, tornillería y lana mineral"
+priv const SRC_PARTITION: str = "Pladur Tabique 100 (70-35) 2I MW: peso del sistema 31,8 kg/m² (0,312 kN/m²), más pintura en las dos caras (0,008 kN/m²)"
 priv const SRC_C3_OAK: str = "DB SE-AE Anejo C tabla C.3, Parque y tarima de 20 mm de espesor sobre rastreles, 0,40 kN/m²"
 priv const SRC_C3_TILE: str = "DB SE-AE Anejo C tabla C.3, Baldosa hidráulica o cerámica con material de agarre, 0,03 m total, 0,50 kN/m²"
 priv const SRC_C4_LIME: str = "DB SE-AE Anejo C tabla C.4, Revestimientos por cara: revoco de cal, estuco, 0,15 kN/m²"
@@ -212,18 +217,15 @@ pub fn builtin_materials() -> Vec<MaterialSpec> {
     pb.nominal_thickness = .Some(0.015)
     v.push(pb)
     // Partitions and wall finishes.
-    let core = weighted("partition_stud_wool", "Steel studs, mineral wool and joints of a 100 mm partition", "partition", "#9ca3af", 0.6, "solid", "m²", 0.0, 20.0, 0.052, SRC_PLADUR_CORE)
-    core.nominal_thickness = .Some(0.07)
-    v.push(core)
     v.push(MaterialSpec {
         id: "partition", name: "Plasterboard partition with matte paint", category: "partition", kind: "assembly",
         color: "#f4f4f0", roughness: 0.85, pattern: "paint", unit: "m²", waste: 0.05,
-        ref_labor: .Some(28.0), components: ["plasterboard", "partition_stud_wool", "matte_paint"],
+        ref_labor: .Some(28.0), components: ["plasterboard", "matte_paint"], weight: .Some(0.320), weight_source: SRC_PARTITION.clone(),
     })
     v.push(MaterialSpec {
         id: "interior", name: "Interior finishes package", category: "partition", kind: "assembly",
         color: "#f4f4f0", roughness: 0.85, pattern: "paint", unit: "m²", waste: 0.05,
-        ref_labor: .Some(95.0), components: ["plasterboard", "partition_stud_wool", "matte_paint"],
+        ref_labor: .Some(95.0), components: ["plasterboard", "matte_paint"], weight: .Some(0.320), weight_source: SRC_PARTITION.clone(),
     })
     let paint = weighted("matte_paint", "Matte interior paint", "wall_finish", "#f5f3ef", 0.85, "paint", "l", 0.05, 4.0, 0.004, SRC_PAINT)
     paint.consumption_per_m2 = .Some(0.25)
@@ -335,22 +337,11 @@ pub fn builtin_assemblies() -> Vec<Assembly> {
     v.push(Assembly {
         id: "partition", name: "Plasterboard partition with matte paint", applies_to: "partition", deduct_openings_over_m2: 0.0,
         layers: [
-            AssemblyLayer { material: "matte_paint", thickness: 0.0, role: "finish", side: "int" },
-            AssemblyLayer { material: "plasterboard", thickness: 0.015, role: "finish", side: "int" },
-            AssemblyLayer { material: "partition_stud_wool", thickness: 0.07, role: "core", side: "" },
             AssemblyLayer { material: "plasterboard", thickness: 0.015, role: "finish", side: "int" },
             AssemblyLayer { material: "matte_paint", thickness: 0.0, role: "finish", side: "int" },
         ],
-    })
-    v.push(Assembly {
-        id: "interior", name: "Interior finishes package", applies_to: "partition", deduct_openings_over_m2: 0.0,
-        layers: [
-            AssemblyLayer { material: "matte_paint", thickness: 0.0, role: "finish", side: "int" },
-            AssemblyLayer { material: "plasterboard", thickness: 0.015, role: "finish", side: "int" },
-            AssemblyLayer { material: "partition_stud_wool", thickness: 0.07, role: "core", side: "" },
-            AssemblyLayer { material: "plasterboard", thickness: 0.015, role: "finish", side: "int" },
-            AssemblyLayer { material: "matte_paint", thickness: 0.0, role: "finish", side: "int" },
-        ],
+        // The layers are those of one face, because quantities count each face. The weight is of the whole partition.
+        weight: .Some(0.320), weight_source: SRC_PARTITION.clone(),
     })
     // Incomplete: the clay tile row has no battens or mortar, and the flat roof lacks slope mortar, protection and gravel.
     // Their weight is marked unknown so the structure falls back to the complete flat roof numbers instead of trusting a partial sum.
@@ -405,12 +396,17 @@ priv fn weigh_material(house: House, id: str, thickness: f64, depth: u64, mut ou
         return
     }
     if find_assembly(house, id) is .Some(a) {
+        if a.weight is .Some(w) {
+            out.weight += w
+            for l in a.layers { out.thickness += l.thickness }
+            return
+        }
         if a.weight_incomplete is .Some(true) { note_unknown(mut out, id) }
         for l in a.layers { weigh_material(house, l.material, l.thickness, depth + 1, mut out) }
         return
     }
     if find_material(house, id) is .Some(m) {
-        if m.kind == "assembly" && m.components.len() > 0 {
+        if m.kind == "assembly" && m.components.len() > 0 && m.weight is .None {
             for c in m.components { weigh_material(house, c, 0.0, depth + 1, mut out) }
             return
         }
