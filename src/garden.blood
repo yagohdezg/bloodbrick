@@ -1,0 +1,395 @@
+/// Garden geometry: trees, bushes and hedges made of leaf cards and trunks.
+namespace bloodbrick
+
+/// Triangles the whole garden may add to the scene. Detail is reduced to keep within it.
+pub const GARDEN_TRI_BUDGET: u64 = 36000
+
+/// Triangles reserved for the plants of the house.
+pub fn plant_triangle_budget() -> u64 { PLANT_TRI_BUDGET }
+priv const PLANT_TRI_BUDGET: u64 = 24000
+
+priv struct GardenRand { s: u64 }
+
+priv fn garden_rand(seed: u64) -> GardenRand {
+    let s = (seed.wrapping_mul(48271u64) + 12345u64) % 2147483647u64
+    GardenRand { s: if s == 0u64 { 1u64 } else { s } }
+}
+
+priv fn GardenRand.unit(mut r: GardenRand) -> f64 {
+    r.s = (r.s * 48271u64) % 2147483647u64
+    r.s.to_f64() / 2147483646.0
+}
+
+priv fn GardenRand.signed(mut r: GardenRand) -> f64 {
+    r.unit() * 2.0 - 1.0
+}
+
+/// Height of an outdoor piece: the terrace it stands on, or the ground.
+pub fn furniture_base_z(c: Compiled, level_z: f64, r: Rect) -> f64 {
+    let cx = r.cx()
+    let cy = r.cy()
+    let best: Option<f64> = .None
+    for t in c.house.terraces {
+        if !t.r.touches(cx, cy) { continue }
+        if best is .None { best = .Some(t.z) }
+        else if (t.z - level_z).abs() < ((best ?? t.z) - level_z).abs() { best = .Some(t.z) }
+    }
+    if best is .Some(z) { return z }
+    c.ground_at_house(cx, cy)
+}
+
+/// Height of an outdoor piece in the house-level list: the highest terrace under it, or the ground.
+pub fn outdoor_base_z(c: Compiled, r: Rect) -> f64 {
+    let cx = r.cx()
+    let cy = r.cy()
+    let z: Option<f64> = .None
+    for t in c.house.terraces {
+        if !t.r.touches(cx, cy) { continue }
+        if z is .None || t.z > (z ?? t.z) { z = .Some(t.z) }
+    }
+    if z is .Some(v) { return v }
+    c.ground_at_house(cx, cy)
+}
+
+/// True when the house declares at least one tree.
+/// True when the house has any new garden fields. Old files keep their old car boxes.
+pub fn house_has_garden_look(h: House) -> bool { has_garden_ground(h) }
+
+pub fn has_trees(h: House) -> bool {
+    for p in h.plants {
+        if p.kind == "tree" || p.kind == "olive" || p.kind.is_empty() { return true }
+    }
+    false
+}
+
+/// Default leaf color of each kind of plant.
+pub fn plant_color(p: Plant) -> V3 {
+    if !p.color.is_empty() && is_valid_hex_color(p.color) { return hex_color(p.color) }
+    if p.kind == "olive" { return v3(154.0, 166.0, 138.0) }
+    if p.kind == "bush" { return v3(104.0, 138.0, 74.0) }
+    if p.kind == "hedge" { return v3(82.0, 110.0, 62.0) }
+    v3(112.0, 143.0, 76.0)
+}
+
+/// Ground height under a plant, in house axes.
+pub fn plant_ground(c: Compiled, p: Plant) -> f64 {
+    let h = c.frame.to_house(p.x, p.y)
+    c.ground_at_house(h.x, h.y)
+}
+
+/// House position of a plant's center.
+pub fn plant_pos(c: Compiled, p: Plant) -> (f64, f64) {
+    let h = c.frame.to_house(p.x, p.y)
+    (h.x, h.y)
+}
+
+/// Radius of the trunk of a tree, in meters.
+pub fn plant_trunk_radius(p: Plant) -> f64 {
+    (0.05 + p.height * 0.010).max(0.08)
+}
+
+/// House rectangle of the solid part of a plant, when it has one.
+pub fn plant_trunks(c: Compiled, p: Plant, mut out: Vec<(Rect, f64, f64)>) {
+    let (hx, hy) = plant_pos(c, p)
+    let g = c.ground_at_house(hx, hy)
+    if p.kind == "tree" || p.kind == "olive" {
+        let r = plant_trunk_radius(p)
+        out.push((rect(hx - r, hy - r, hx + r, hy + r), g, g + p.height))
+    } else if p.kind == "hedge" {
+        // A hedge is a thick fence: it blocks walking along its whole length.
+        let len = p.width.max(0.2)
+        let dep = p.depth ?? 0.6
+        let n = (len / 0.5).ceil().max(1.0).to_u64()
+        let along_x = p.dir != "y"
+        for i in 0..n {
+            let a = -len / 2.0 + len * i.to_f64() / n.to_f64()
+            let b = -len / 2.0 + len * (i + 1).to_f64() / n.to_f64()
+            let m = (a + b) / 2.0
+            let half = (b - a) / 2.0 + 0.03
+            let rx = if along_x { half } else { dep / 2.0 + 0.03 }
+            let ry = if along_x { dep / 2.0 + 0.03 } else { half }
+            let cx = p.x + if along_x { m } else { 0.0 }
+            let cy = p.y + if along_x { 0.0 } else { m }
+            let hp = c.frame.to_house(cx, cy)
+            let gz = c.ground_at_house(hp.x, hp.y)
+            out.push((rect(hp.x - rx, hp.y - ry, hp.x + rx, hp.y + ry), gz, gz + p.height))
+        }
+    }
+}
+
+/// Desired cards for a plant before the garden budget is applied.
+priv fn desired_cards(c: Compiled, p: Plant, index: u64) -> u64 {
+    let _ = index
+    let r = (p.width / 2.0).max(0.25)
+    let base = if p.kind == "bush" {
+        (44.0 + r * 55.0).round().max(28.0)
+    } else if p.kind == "hedge" {
+        0.0
+    } else {
+        (130.0 + r * 95.0).round().max(80.0)
+    }
+    // Less detail far from the house, where the cards are small on screen.
+    let (hx, hy) = plant_pos(c, p)
+    let dist = (hx * hx + hy * hy).sqrt()
+    let lod = (1.0 - dist / 70.0).clamp(0.42, 1.0)
+    let c0 = (base * lod).round().max(18.0)
+    c0.to_u64()
+}
+
+/// Cards after the triangle budget, scaling every plant evenly when the garden is too heavy.
+priv fn budgeted_cards(c: Compiled) -> Vec<u64> {
+    let desired: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..c.house.plants.len() {
+        let p = c.house.plants[i]
+        let n = desired_cards(c, p, i)
+        desired.push(n)
+        total += n * 2u64
+        if p.kind == "tree" || p.kind == "olive" { total += 32u64 }
+    }
+    if total <= PLANT_TRI_BUDGET { return desired }
+    let out: Vec<u64> = []
+    for i in 0..c.house.plants.len() {
+        let p = c.house.plants[i]
+        let fixed = if p.kind == "tree" || p.kind == "olive" { 32.0 } else { 0.0 }
+        let room = (PLANT_TRI_BUDGET.to_f64() - fixed).max(36.0)
+        let scaled = (desired[i].to_f64() * room / total.to_f64()).round().max(18.0)
+        let n = scaled.to_u64()
+        if n < desired[i] && n < 18u64 { n = 18u64 }
+        let m = if n > desired[i] { desired[i] } else { n }
+        out.push(m)
+    }
+    let after: u64 = _sum_cards(out, c)
+    if after * 2u64 <= PLANT_TRI_BUDGET { return out }
+    // A second pass handles the hard floor of 18 cards.
+    let capped: Vec<u64> = []
+    for n in out { capped.push(if n > 18u64 { 18u64 } else { n }) }
+    capped
+}
+
+priv fn _sum_cards(xs: [u64], c: Compiled) -> u64 {
+    let s: u64 = 0
+    for i in 0..xs.len() {
+        s += xs[i]
+        let p = c.house.plants[i]
+        if p.kind == "tree" || p.kind == "olive" { s += 16 }
+    }
+    s
+}
+
+/// Triangles added by the plants of the house, for tests and reports.
+pub fn plant_triangles(c: Compiled) -> u64 {
+    let cards = budgeted_cards(c)
+    let tris: u64 = 0
+    for i in 0..c.house.plants.len() {
+        let p = c.house.plants[i]
+        tris += cards[i] * 2u64
+        if p.kind == "tree" || p.kind == "olive" { tris += 32u64 }
+    }
+    tris
+}
+
+priv fn plant_mat(mut d: Draft, p: Plant, bucket: u64, roughness: f64, texture: str) -> u16 {
+    let base = plant_color(p)
+    let k = 0.74 + bucket.to_f64() * 0.11
+    let key = "__plant_${p.id}_${texture}_${k.to_i64()}"
+    d.palette.add_color(key, base.times(k), roughness, texture)
+}
+
+priv fn card_tri(a: V3, b: V3, c: V3, mat: u16, tag: u32, ua: f64, va: f64, ub: f64, vb: f64, uc: f64, vc: f64, n: V3) -> Tri {
+    Tri {
+        a, b, c, m: .Soil, mat, tag,
+        ua: ua.to_f32(), va: va.to_f32(), ub: ub.to_f32(), vb: vb.to_f32(), uc: uc.to_f32(), vc: vc.to_f32(),
+        n,
+    }
+}
+
+priv fn add_card(mut d: Draft, p: V3, t: f64, n: V3, mut r: GardenRand, mat: u16) {
+    // A small square with a random turn in space, always facing outwards with the crown normal.
+    let rx = r.unit() * 2.0 - 1.0
+    let ry = r.unit() * 2.0 - 1.0
+    let rz = r.unit() * 2.0 - 1.0
+    let rv = v3(rx, ry, rz)
+    let helper = if rv.z.abs() < 0.85 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+    let mut_u = rv.cross(helper)
+    if mut_u.dot(mut_u) < 0.0001 { mut_u = v3(1.0, 0.0, 0.0) }
+    let u = mut_u.unit().times(t * 0.5)
+    let v = n.cross(u.unit()).unit().times(t * 0.5)
+    let p0 = p.minus(u).minus(v)
+    let p1 = p.plus(u).minus(v)
+    let p2 = p.plus(u).plus(v)
+    let p3 = p.minus(u).plus(v)
+    let tag = d.tag
+    d.t.push(card_tri(p0, p1, p2, mat, tag, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, n))
+    d.t.push(card_tri(p0, p2, p3, mat, tag, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, n))
+}
+
+priv fn trunk_mesh(mut d: Draft, hx: f64, hy: f64, base: f64, height: f64, radius: f64, sides: u64, mat: u16, tag: u32) {
+    if height < 0.15 { return }
+    let sides = if sides < 5u64 { 5u64 } else { sides }
+    let below = 0.22
+    let z0 = base - below
+    let z1 = base + height
+    let rb = radius * 1.15
+    let rt = (radius * 0.62).max(0.025)
+    let old_tag = d.tag
+    let old_mat = d.mat_override
+    d.tag = tag
+    d.mat_override = .Some(mat)
+    let i: u64 = 0
+    while i < sides {
+        let a0 = i.to_f64() / sides.to_f64() * 2.0 * std.f64.PI
+        let a1 = (i + 1).to_f64() / sides.to_f64() * 2.0 * std.f64.PI
+        let b0 = v3(hx + a0.cos() * rb, hy + a0.sin() * rb, z0)
+        let b1 = v3(hx + a1.cos() * rb, hy + a1.sin() * rb, z0)
+        let t0 = v3(hx + a0.cos() * rt, hy + a0.sin() * rt, z1)
+        let t1 = v3(hx + a1.cos() * rt, hy + a1.sin() * rt, z1)
+        d.t.push(raw_tri_grain(b0, b1, t1, .Wood, mat, tag, 0.0, d.grain))
+        d.t.push(raw_tri_grain(b0, t1, t0, .Wood, mat, tag, 0.0, d.grain))
+        i += 1
+    }
+    // Top cap so no hollow is seen through the leaves.
+    let c = v3(hx, hy, z1)
+    i = 0
+    while i < sides {
+        let a0 = i.to_f64() / sides.to_f64() * 2.0 * std.f64.PI
+        let a1 = (i + 1).to_f64() / sides.to_f64() * 2.0 * std.f64.PI
+        let p0 = v3(hx + a0.cos() * rt, hy + a0.sin() * rt, z1)
+        let p1 = v3(hx + a1.cos() * rt, hy + a1.sin() * rt, z1)
+        d.t.push(raw_tri_grain(p0, p1, c, .Wood, mat, tag, 0.0, d.grain))
+        i += 1
+    }
+    d.tag = old_tag
+    d.mat_override = old_mat
+}
+
+priv fn crown_mesh(mut d: Draft, p: Plant, hx: f64, hy: f64, base: f64, cards: u64, desired: u64, seed: u64, mats: [u16; 4]) {
+    let r = (p.width / 2.0).max(0.25)
+    let tree = p.kind == "tree" || p.kind == "olive"
+    let cz = if tree { base + p.height - r * 1.02 } else { base + p.height * 0.55 }
+    let rz = if tree {
+        if p.kind == "olive" { r * 0.78 } else { r }
+    } else {
+        (p.height * 0.52).max(0.18)
+    }
+    let rx = r
+    let boost = (desired.to_f64() / cards.to_f64()).sqrt().clamp(1.0, 2.4)
+    let rng = garden_rand(seed)
+    // Seven rounded lumps make a crown that is not a perfect ball.
+    let lumps: [V3; 7] = [
+        v3(0.0, 0.0, 0.35),
+        v3(0.42 * 1.0, 0.0, 0.08),
+        v3(0.42 * (-0.31), 0.42 * 0.95, 0.08),
+        v3(0.42 * (-0.31), 0.42 * (-0.95), 0.08),
+        v3(0.25, 0.28, -0.28),
+        v3(0.25, -0.28, -0.28),
+        v3(-0.34, 0.0, -0.18),
+    ]
+    let i: u64 = 0
+    while i < cards {
+        let clump = lumps[i % 7]
+        let dx = rng.signed()
+        let dy = rng.signed()
+        let dz = rng.signed()
+        let dl = (dx * dx + dy * dy + dz * dz).sqrt().max(0.0001)
+        let shrink = 0.56 * (0.72 + 0.28 * rng.unit())
+        let px = (clump.x + dx / dl * shrink) * rx
+        let py = (clump.y + dy / dl * shrink) * rx
+        let pz = (clump.z + dz / dl * shrink) * rz
+        let t = if tree {
+            (0.30 + rng.unit() * 0.20) * (0.60 + rx * 0.32) * boost
+        } else {
+            rx * (0.30 + rng.unit() * 0.22) * boost
+        }
+        let t = t.max(0.16)
+        let mut_n = v3(px / rx, py / rx, pz / rz + 0.25)
+        let mut_l = mut_n.dot(mut_n).sqrt()
+        if mut_l < 0.0001 { mut_n = v3(0.0, 0.0, 1.0) } else { mut_n = mut_n.times(1.0 / mut_l) }
+        let shade = rng.unit()
+        let mut_b0 = (shade * 3.0).floor().to_u64()
+        let mut_b = if mut_b0 > 2u64 { 2u64 } else { mut_b0 }
+        if pz > 0.1 * rz { mut_b = 3u64 }
+        let mat = mats[mut_b]
+        add_card(mut d, v3(hx + px, hy + py, cz + pz), t, mut_n, mut rng, mat)
+        i += 1
+    }
+}
+
+priv fn hedge_3d(mut d: Draft, c: Compiled, p: Plant, tag: u32) {
+    let len = p.width.max(0.2)
+    let dep = p.depth ?? 0.6
+    let along_x = p.dir != "y"
+    let n = (len / 0.9).ceil().max(1.0).to_u64()
+    let mat = plant_mat(mut d, p, 2u64, 0.95, "hedge")
+    let old_tag = d.tag
+    let old_mat = d.mat_override
+    d.tag = tag
+    d.mat_override = .Some(mat)
+    let k: u64 = 0
+    while k < n {
+        let a = -len / 2.0 + len * k.to_f64() / n.to_f64()
+        let b = -len / 2.0 + len * (k + 1).to_f64() / n.to_f64()
+        // Corners of this stretch, in plot axes, then in house axes.
+        let corners: [(f64, f64); 4] = if along_x {
+            [(p.x + a, p.y - dep / 2.0), (p.x + b, p.y - dep / 2.0), (p.x + b, p.y + dep / 2.0), (p.x + a, p.y + dep / 2.0)]
+        } else {
+            [(p.x - dep / 2.0, p.y + a), (p.x + dep / 2.0, p.y + a), (p.x + dep / 2.0, p.y + b), (p.x - dep / 2.0, p.y + b)]
+        }
+        let low: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
+        let high: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
+        for j in 0..4 {
+            let q = c.frame.to_house(corners[j].0, corners[j].1)
+            let g = c.ground_at(corners[j].0, corners[j].1)
+            low[j] = v3(q.x, q.y, g - 0.16)
+            high[j] = v3(q.x, q.y, g + p.height)
+        }
+        for j in 0..4 {
+            let j2 = (j + 1) % 4
+            dface(mut d, low[j], low[j2], high[j2], high[j], .Soil)
+        }
+        dface(mut d, high[0], high[1], high[2], high[3], .Soil)
+        dface(mut d, low[3], low[2], low[1], low[0], .Soil)
+        k += 1
+    }
+    d.tag = old_tag
+    d.mat_override = old_mat
+}
+
+/// Adds all plants of the house to the draft mesh.
+pub fn plants_3d(mut d: Draft, c: Compiled) {
+    if c.house.plants.len() == 0 { return }
+    let cards = budgeted_cards(c)
+    let bark = d.palette.add_color("__plant_bark", v3(112.0, 94.0, 74.0), 0.92, "wood_outdoor")
+    for i in 0..c.house.plants.len() {
+        let p = c.house.plants[i]
+        let (hx, hy) = plant_pos(c, p)
+        let base = c.ground_at_house(hx, hy)
+        let tid = make_tag(mut d, .Plant, "", p.id.clone(), "garden", "", "${p.kind} ${p.id}")
+        d.tag = tid
+        let kind_name = if p.kind.is_empty() { "tree" } else { p.kind }
+        if kind_name == "hedge" {
+            hedge_3d(mut d, c, p, tid)
+            continue
+        }
+        let tree = kind_name == "tree" || kind_name == "olive"
+        if tree {
+            let tr = (p.height - (p.width / 2.0).max(0.25) * 1.10).max(0.4)
+            let dist = (hx * hx + hy * hy).sqrt()
+            let sides = if dist < 28.0 { 8u64 } else { 5u64 }
+            trunk_mesh(mut d, hx, hy, base, tr, plant_trunk_radius(p), sides, bark, tid)
+        }
+        d.tag = tid
+        d.mat_override = .None
+        let desired = desired_cards(c, p, i)
+        let seed = (i + 1u64) * 97u64 + (p.x * 13.0 + p.y * 7.0).abs().to_u64() * 3u64 + 13u64
+        // Precompute shades for this plant so the closure stays cheap.
+        let b0 = plant_mat(mut d, p, 0u64, 0.95, "leaves")
+        let b1 = plant_mat(mut d, p, 1u64, 0.95, "leaves")
+        let b2 = plant_mat(mut d, p, 2u64, 0.95, "leaves")
+        let b3 = plant_mat(mut d, p, 3u64, 0.95, "leaves")
+        let sx = p.x * 0.01 + p.y * 0.02 + i.to_f64() * 0.17
+        let seed2 = seed + (sx.abs() * 1000.0).to_u64()
+        let mats: [u16; 4] = [b0, b1, b2, b3]
+        crown_mesh(mut d, p, hx, hy, base, cards[i], desired, seed2, mats)
+    }
+}

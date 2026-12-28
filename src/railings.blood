@@ -5,6 +5,122 @@ pub const RAILING_HEIGHT: f64 = 0.95
 /// From this height on, a drop needs protection.
 priv const MAX_DROP: f64 = 0.55
 
+/// One railing segment: its base runs from `a` to `b`, with its own style.
+pub struct RailSeg {
+    pub id: str
+    pub a: V3
+    pub b: V3
+    pub style: str
+}
+
+pub fn RailSeg.horizontal(s: RailSeg) -> f64 {
+    let dx = s.b.x - s.a.x
+    let dy = s.b.y - s.a.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Distance from a plan point to the segment of a railing.
+priv fn seg_dist(s: RailSeg, x: f64, y: f64) -> f64 {
+    let dx = s.b.x - s.a.x
+    let dy = s.b.y - s.a.y
+    let l2 = dx * dx + dy * dy
+    let t = if l2 > 0.0000001 { (((x - s.a.x) * dx + (y - s.a.y) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+    let ex = x - s.a.x - dx * t
+    let ey = y - s.a.y - dy * t
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// True where a declared railing protects a point at height `z`.
+pub fn seg_protects(s: RailSeg, x: f64, y: f64, z: f64) -> bool {
+    if seg_dist(s, x, y) > 0.35 { return false }
+    let lo = s.a.z.min(s.b.z)
+    let hi = s.a.z.max(s.b.z)
+    z >= lo - 0.4 && z <= hi + 0.4
+}
+
+pub fn railings_protect(segs: [RailSeg], x: f64, y: f64, z: f64) -> bool {
+    for s in segs { if seg_protects(s, x, y, z) { return true } }
+    false
+}
+
+/// Railings the house explicitly declares.
+pub fn explicit_railings(c: Compiled) -> Vec<RailSeg> {
+    let out: Vec<RailSeg> = []
+    for r in c.house.railings {
+        if r.from.len() < 2 || r.to.len() < 2 { continue }
+        let st = if r.style == "bars" { "bars".clone() } else { "glass".clone() }
+        out.push(RailSeg {
+            id: r.id.clone(),
+            a: v3(r.from[0], r.from[1], r.z0), b: v3(r.to[0], r.to[1], r.z1), style: st,
+        })
+    }
+    out
+}
+
+/// Railings that `railings.blood` finds needed around terraces and porches when the house asks for them.
+pub fn auto_railings(c: Compiled, explicit: [RailSeg]) -> Vec<RailSeg> {
+    let out: Vec<RailSeg> = []
+    let st = c.house.railing_style
+    if st != "glass" && st != "bars" { return out }
+    let style = st.clone()
+    let mut_rid: u64 = 0
+    for t in c.house.terraces { site_railing(c, explicit, [t.r], t.z, style.clone(), mut mut_rid, mut out) }
+    for n in c.levels {
+        for e in n.n.rooms {
+            if e.use == "porch" { site_railing(c, explicit, e.r.rs, n.n.z, style.clone(), mut mut_rid, mut out) }
+        }
+    }
+    out
+}
+
+priv fn site_railing(c: Compiled, explicit: [RailSeg], rs: [Rect], z: f64, style: str, mut mut_rid: u64, mut out: Vec<RailSeg>) {
+    for r in rs {
+        for side in 0..4 {
+            let horiz = side < 2
+            let length = if horiz { r.width() } else { r.depth() }
+            if length < 0.12 { continue }
+            let count = (length / 0.2).ceil().max(1.0).to_u64()
+            let from: Option<f64> = .None
+            for i in 0..=count {
+                let t0 = length * i.to_f64() / count.to_f64()
+                let mut_need = false
+                if i < count {
+                    let tmid = length * (i.to_f64() + 0.5) / count.to_f64()
+                    let px = if side == 2 { r.x0 - 0.15 } else if side == 3 { r.x1 + 0.15 } else { r.x0 + tmid }
+                    let py = if side == 0 { r.y0 - 0.15 } else if side == 1 { r.y1 + 0.15 } else { r.y0 + tmid }
+                    let h = falls(c, px, py, z)
+                    mut_need = h > MAX_DROP && !has_obstacle(c, px, py, z) && !railings_protect(explicit, px, py, z)
+                }
+                if mut_need {
+                    if from is .None { from = .Some(t0) }
+                } else if from is .Some(a) {
+                    let edge = t0
+                    if edge - a > 0.15 {
+                        let (p, q) = match side {
+                            0 => ([r.x0 + a, r.y0], [r.x0 + edge, r.y0]),
+                            1 => ([r.x0 + a, r.y1], [r.x0 + edge, r.y1]),
+                            2 => ([r.x0, r.y0 + a], [r.x0, r.y0 + edge]),
+                            _ => ([r.x1, r.y0 + a], [r.x1, r.y0 + edge]),
+                        }
+                        mut_rid += 1u64
+                        out.push(RailSeg { id: "rail_${mut_rid}", a: v3(p[0], p[1], z), b: v3(q[0], q[1], z), style: style.clone() })
+                    }
+                    from = .None
+                }
+            }
+        }
+    }
+}
+
+/// Every free-standing railing the house has: declared and automatically found ones.
+pub fn house_railings(c: Compiled) -> Vec<RailSeg> {
+    let ex = explicit_railings(c)
+    let out: Vec<RailSeg> = []
+    for s in ex { out.push(s.clone()) }
+    for s in auto_railings(c, ex) { out.push(s.clone()) }
+    out
+}
+
 priv fn has_obstacle(c: Compiled, x: f64, y: f64, z: f64) -> bool {
     for o in c.house.obstacles {
         if o.z0 < z + 0.5 && o.z1 >= z + 0.8 && o.r.distance(x, y) < 0.3 { return true }
@@ -86,19 +202,20 @@ priv fn falls(c: Compiled, x: f64, y: f64, z: f64) -> f64 {
 /// The worst unprotected drop of each terrace and each porch.
 pub fn drops(c: Compiled) -> Vec<Drop> {
     let v: Vec<Drop> = []
+    let rsegs = house_railings(c)
     for t in c.house.terraces {
-        if worst_drop(c, "", t.id, [t.r], t.z) is .Some(q) { v.push(q) }
+        if worst_drop(c, rsegs, "", t.id, [t.r], t.z) is .Some(q) { v.push(q) }
     }
     for n in c.levels {
         for e in n.n.rooms {
             if e.use != "porch" { continue }
-            if worst_drop(c, n.n.id, e.id, e.r.rs, n.n.z) is .Some(q) { v.push(q) }
+            if worst_drop(c, rsegs, n.n.id, e.id, e.r.rs, n.n.z) is .Some(q) { v.push(q) }
         }
     }
     v
 }
 
-priv fn worst_drop(c: Compiled, level: str, id: str, rs: [Rect], z: f64) -> Option<Drop> {
+priv fn worst_drop(c: Compiled, rsegs: [RailSeg], level: str, id: str, rs: [Rect], z: f64) -> Option<Drop> {
     let worst = MAX_DROP
     let px = 0.0
     let py = 0.0
@@ -111,7 +228,7 @@ priv fn worst_drop(c: Compiled, level: str, id: str, rs: [Rect], z: f64) -> Opti
                 let x = if horiz { r.x0 + t } else if side == 2 { r.x0 - 0.15 } else { r.x1 + 0.15 }
                 let y = if !horiz { r.y0 + t } else if side == 0 { r.y0 - 0.15 } else { r.y1 + 0.15 }
                 let h = falls(c, x, y, z)
-                if h > worst && !has_obstacle(c, x, y, z) {
+                if h > worst && !has_obstacle(c, x, y, z) && !railings_protect(rsegs, x, y, z) {
                     worst = h
                     px = x
                     py = y
@@ -121,4 +238,90 @@ priv fn worst_drop(c: Compiled, level: str, id: str, rs: [Rect], z: f64) -> Opti
         }
     }
     if worst > MAX_DROP { .Some(Drop { level: level.clone(), id: id.clone(), x: px, y: py, height: worst }) } else { .None }
+}
+
+priv fn rail_box(mut d: Draft, a: V3, b: V3, width: f64, zlo: f64, zhi: f64, m: Material, mat: u16) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = (dx * dx + dy * dy).sqrt()
+    if l < 0.0001 { return }
+    let px = -dy / l * width * 0.5
+    let py = dx / l * width * 0.5
+    let a0 = v3(a.x - px, a.y - py, a.z + zlo)
+    let a1 = v3(a.x + px, a.y + py, a.z + zlo)
+    let b0 = v3(b.x - px, b.y - py, b.z + zlo)
+    let b1 = v3(b.x + px, b.y + py, b.z + zlo)
+    let at0 = v3(a.x - px, a.y - py, a.z + zhi)
+    let at1 = v3(a.x + px, a.y + py, a.z + zhi)
+    let bt0 = v3(b.x - px, b.y - py, b.z + zhi)
+    let bt1 = v3(b.x + px, b.y + py, b.z + zhi)
+    let old = d.mat_override
+    d.mat_override = .Some(mat)
+    dface(mut d, a0, b0, bt0, at0, m)
+    dface(mut d, b1, a1, at1, bt1, m)
+    dface(mut d, a1, a0, at0, at1, m)
+    dface(mut d, b0, b1, bt1, bt0, m)
+    dface(mut d, at0, bt0, bt1, at1, m)
+    dface(mut d, b0, a0, a1, b1, m)
+    d.mat_override = old
+}
+
+priv fn rail_post(mut d: Draft, x: f64, y: f64, z0: f64, z1: f64, w: f64) {
+    if z1 - z0 < 0.02 { return }
+    dbox(mut d, rect(x - w / 2.0, y - w / 2.0, x + w / 2.0, y + w / 2.0), z0, z1, .Black)
+}
+
+/// Draws one railing segment with its chosen style.
+pub fn rail_seg_3d(mut d: Draft, s: RailSeg) {
+    let length = s.horizontal()
+    if length < 0.05 { return }
+    let style = if s.style == "bars" { "bars" } else { "glass" }
+    if style == "glass" {
+        rail_box(mut d, s.a, s.b, 0.02, 0.04, RAILING_HEIGHT - 0.04, .Glass, 7u16)
+        rail_box(mut d, s.a, s.b, 0.045, RAILING_HEIGHT - 0.04, RAILING_HEIGHT + 0.01, .Black, 15u16)
+        rail_box(mut d, s.a, s.b, 0.05, 0.01, 0.06, .Black, 15u16)
+        return
+    }
+    rail_box(mut d, s.a, s.b, 0.045, RAILING_HEIGHT - 0.05, RAILING_HEIGHT + 0.01, .Black, 15u16)
+    rail_box(mut d, s.a, s.b, 0.03, 0.08, 0.11, .Black, 15u16)
+    let posts = (length / 1.0).round().max(1.0).to_u64()
+    let bars = (length / 0.12).round().max(1.0).to_u64()
+    let i: u64 = 0
+    while i <= posts {
+        let t = i.to_f64() / posts.to_f64()
+        let x = s.a.x + (s.b.x - s.a.x) * t
+        let y = s.a.y + (s.b.y - s.a.y) * t
+        let z = s.a.z + (s.b.z - s.a.z) * t
+        rail_post(mut d, x, y, z, z + RAILING_HEIGHT, 0.04)
+        i += 1
+    }
+    let j: u64 = 1
+    while j < bars {
+        let t = j.to_f64() / bars.to_f64()
+        let x = s.a.x + (s.b.x - s.a.x) * t
+        let y = s.a.y + (s.b.y - s.a.y) * t
+        let z = s.a.z + (s.b.z - s.a.z) * t
+        rail_post(mut d, x, y, z + 0.1, z + RAILING_HEIGHT - 0.04, 0.014)
+        j += 1
+    }
+}
+
+/// A flat railing along the long side of a rectangle, for the void railings found in each level.
+pub fn railing_rect_3d(mut d: Draft, r: Rect, z: f64, style: str) {
+    let seg = if r.width() >= r.depth() {
+        RailSeg { id: "".clone(), a: v3(r.x0, r.cy(), z), b: v3(r.x1, r.cy(), z), style: style.clone() }
+    } else {
+        RailSeg { id: "".clone(), a: v3(r.cx(), r.y0, z), b: v3(r.cx(), r.y1, z), style: style.clone() }
+    }
+    rail_seg_3d(mut d, seg)
+}
+
+/// Adds the house's declared and needed railings to the mesh draft.
+pub fn house_railings_3d(mut d: Draft, c: Compiled) {
+    for s in house_railings(c) {
+        let tid = make_tag(mut d, .Railing, "", s.id.clone(), "", "", "railing ${s.id}")
+        d.tag = tid
+        d.mat_override = .None
+        rail_seg_3d(mut d, s)
+    }
 }

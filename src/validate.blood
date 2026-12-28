@@ -41,6 +41,12 @@ pub fn number(mut c: House) {
     for p in c.platforms { used.push(p.id.clone()) }
     for t in c.terraces { used.push(t.id.clone()) }
     for o in c.obstacles { used.push(o.id.clone()) }
+    for p in c.ground_patches { used.push(p.id.clone()) }
+    for p in c.paths { used.push(p.id.clone()) }
+    for m in c.outdoor { used.push(m.id.clone()) }
+    for p in c.plants { used.push(p.id.clone()) }
+    for r in c.railings { used.push(r.id.clone()) }
+    if c.boundary is .Some(b) { for g in b.gates { used.push(g.id.clone()) } }
     for e in mut c.stairs { if e.id.is_empty() { e.id = clear(mut used, "stair") } }
     for p in mut c.platforms { if p.id.is_empty() { p.id = clear(mut used, "platform") } }
     for t in mut c.terraces { if t.id.is_empty() { t.id = clear(mut used, "terrace") } }
@@ -51,6 +57,18 @@ pub fn number(mut c: House) {
     }
     number_systems(mut c)
     for o in mut c.obstacles { if o.id.is_empty() { o.id = clear(mut used, "obstacle") } }
+    for p in mut c.ground_patches { if p.id.is_empty() { p.id = clear(mut used, "patch") } }
+    for p in mut c.paths { if p.id.is_empty() { p.id = clear(mut used, "path") } }
+    for m in mut c.outdoor { if m.id.is_empty() { m.id = clear(mut used, if m.t.is_empty() { "outdoor" } else { m.t.clone() }) } }
+    for p in mut c.plants {
+        if p.id.is_empty() { p.id = clear(mut used, if p.kind.is_empty() { "plant" } else { p.kind.clone() }) }
+    }
+    for r in mut c.railings { if r.id.is_empty() { r.id = clear(mut used, "railing") } }
+    if c.boundary is .Some(q) {
+        let b = q.clone()
+        for g in mut b.gates { if g.id.is_empty() { g.id = clear(mut used, "gate") } }
+        c.boundary = .Some(b)
+    }
     if c.context is .Some(s) {
         let q = s.clone()
         let street_used: Vec<str> = []
@@ -144,6 +162,59 @@ pub fn validate(c: House) -> Vec<str> {
     for p in c.obstacles {
         site_ids.push(p.id.clone())
         check_rect(p.r, "obstacle ${p.id}", mut bad)
+        if !p.kind.is_empty() && !includes(OBSTACLE_KINDS, p.kind) {
+            bad.push("obstacle ${p.id}: unknown kind \"${p.kind}\"; use wall, mesh, slats, hedge or hot_tub")
+        }
+        if !p.material.is_empty() && !material_exists(c, p.material) {
+            bad.push("obstacle ${p.id}: unknown material \"${p.material}\"")
+        }
+    }
+    for m in c.outdoor {
+        site_ids.push(m.id.clone())
+        let d = "outdoor ${m.id}"
+        if catalog(m.t) is .None { bad.push("$d: \"${m.t}\" is not in the catalog; see the guide") }
+        if !includes(["N", "S", "E", "W"], m.f) { bad.push("$d: `f` is N, S, E or W") }
+        if (m.w ?? 1.0) <= 0.0 || (m.d ?? 1.0) <= 0.0 { bad.push("$d: `w` and `d` must be greater than zero") }
+        if !m.material.is_empty() && !material_exists(c, m.material) { bad.push("$d: unknown material \"${m.material}\"") }
+        if !m.variant.is_empty() {
+            if m.t != "wardrobe" { bad.push("$d: `variant` is only for wardrobe") }
+            else if !includes(WARDROBE_VARIANTS, m.variant) { bad.push("$d: unknown variant \"${m.variant}\"; use hinged, sliding or open") }
+        }
+        let names = furniture_parts(m.t)
+        let seen: Vec<str> = []
+        for part in m.parts {
+            if !includes(names, part.part) { bad.push("$d: unknown part \"${part.part}\"") }
+            if includes(seen, part.part) { bad.push("$d: part \"${part.part}\" is repeated") }
+            seen.push(part.part.clone())
+            if part.material.is_empty() { bad.push("$d, part ${part.part}: material is missing") }
+            else if !material_exists(c, part.material) { bad.push("$d, part ${part.part}: unknown material \"${part.material}\"") }
+        }
+    }
+    for p in c.ground_patches {
+        site_ids.push(p.id.clone())
+        validate_ground_patch(c, p, mut bad)
+    }
+    for p in c.paths {
+        site_ids.push(p.id.clone())
+        validate_path(c, p, mut bad)
+    }
+    if c.boundary is .Some(b) { validate_boundary(c, b, mut site_ids, mut bad) }
+    if !c.railing_style.is_empty() && !includes(RAILING_STYLES, c.railing_style) {
+        bad.push("railing_style must be glass or bars")
+    }
+    for r in c.railings {
+        site_ids.push(r.id.clone())
+        let d = if r.id.is_empty() { "railing".clone() } else { "railing ${r.id}".clone() }
+        if r.from.len() != 2 || r.to.len() != 2 { bad.push("$d: from and to are points [x, y]") }
+        else if ((r.to[0] - r.from[0]) * (r.to[0] - r.from[0]) + (r.to[1] - r.from[1]) * (r.to[1] - r.from[1])).sqrt() < 0.1 {
+            bad.push("$d: it is shorter than 10 cm")
+        }
+        if !includes(RAILING_STYLES, r.style) { bad.push("$d: style must be glass or bars") }
+    }
+    if c.plants.len() > 300u64 { bad.push("plants: a garden has at most 300 plants") }
+    for p in c.plants {
+        site_ids.push(p.id.clone())
+        validate_plant(c, p, mut bad)
     }
     if c.structure is .Some(s) { validate_structure(s, ids, mut bad) }
     if c.systems is .Some(_) { for e in validate_systems(c.clone()) { bad.push(e.clone()) } }
@@ -498,6 +569,117 @@ priv fn validate_level(n: Level, mut bad: Vec<str>) {
     }
     for b in n.low_walls { check_rect(b.r, "$d, low_walls", mut bad) }
     check_ids(ids, d, mut bad)
+}
+
+priv fn plot_to_house(c: House, x: f64, y: f64) -> (f64, f64) {
+    let a = c.site.rotation * std.f64.PI / 180.0
+    let cs = a.cos()
+    let sn = a.sin()
+    ((x - c.site.x) * cs + (y - c.site.y) * sn, (y - c.site.y) * cs - (x - c.site.x) * sn)
+}
+
+priv fn validate_ground_patch(c: House, p: GroundPatch, mut bad: Vec<str>) {
+    let d = if p.id.is_empty() { "ground_patch".clone() } else { "ground_patch ${p.id}".clone() }
+    if !includes(GROUND_FINISHES, p.kind) { bad.push("$d: unknown kind \"${p.kind}\"; use one of ${std.text.join(list(GROUND_FINISHES), ", ")}") }
+    let has_r = p.r is .Some(_)
+    let has_c = p.center.len() == 2 && p.radius is .Some(_)
+    let has_p = p.points.len() >= 3
+    if !has_r && !has_c && !has_p { bad.push("$d: it needs r, center with radius, or points") }
+    if has_r {
+        let .Some(r) = p.r else { return }
+        check_rect(r, d, mut bad)
+        if c.plot.outline.len() >= 3 {
+            for q in [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)] {
+                if !in_plot(c.plot, q.0, q.1) { bad.push("$d: it goes outside the plot") }
+            }
+        }
+    }
+    if has_c {
+        if c.plot.outline.len() >= 3 && !in_plot(c.plot, p.center[0], p.center[1]) { bad.push("$d: its center is outside the plot") }
+        let .Some(rr) = p.radius else { return }
+        if rr <= 0.0 { bad.push("$d: radius must be greater than zero") }
+    }
+    if has_p {
+        for v in p.points {
+            if v.len() != 2 { bad.push("$d: each point is [x, y]") }
+            else if c.plot.outline.len() >= 3 && !in_plot(c.plot, v[0], v[1]) { bad.push("$d: a vertex is outside the plot") }
+        }
+    }
+    if !p.color.is_empty() && !is_valid_hex_color(p.color) { bad.push("$d: color must be #rrggbb") }
+}
+
+priv fn validate_path(c: House, p: GardenPath, mut bad: Vec<str>) {
+    let d = if p.id.is_empty() { "path".clone() } else { "path ${p.id}".clone() }
+    if p.points.len() < 2 { bad.push("$d: needs at least 2 points [x, y]") }
+    for v in p.points {
+        if v.len() != 2 { bad.push("$d: each point is [x, y]") }
+        else if c.plot.outline.len() >= 3 && !in_plot(c.plot, v[0], v[1]) && boundary_distance(c.plot, v[0], v[1]) > 0.3 { bad.push("$d: a point is outside the plot") }
+    }
+    if p.width < 0.1 || p.width > 20.0 { bad.push("$d: width is from 0.1 to 20 meters") }
+    if p.kind != "gravel" && p.kind != "paving" { bad.push("$d: kind is gravel or paving") }
+    if !p.material.is_empty() && !material_exists(c, p.material) { bad.push("$d: unknown material \"${p.material}\"") }
+}
+
+priv fn validate_boundary(c: House, b: Boundary, mut site_ids: Vec<str>, mut bad: Vec<str>) {
+    if !includes(BOUNDARY_STYLES, b.style) { bad.push("boundary: unknown style \"${b.style}\"; use mesh, slats or hedge") }
+    if b.height < 0.4 || b.height > 10.0 { bad.push("boundary: height goes from 0.4 to 10 meters") }
+    if !b.material.is_empty() && !material_exists(c, b.material) { bad.push("boundary: unknown material \"${b.material}\"") }
+    if !b.color.is_empty() && !is_valid_hex_color(b.color) { bad.push("boundary: color must be #rrggbb") }
+    let gids: Vec<str> = []
+    for g in b.gates {
+        let d = if g.id.is_empty() { "gate".clone() } else { "gate ${g.id}".clone() }
+        site_ids.push(g.id.clone())
+        gids.push(g.id.clone())
+        if g.at.len() != 2 { bad.push("$d: at is a point [x, y] on the boundary") }
+        else if c.plot.outline.len() >= 3 && boundary_distance(c.plot, g.at[0], g.at[1]) > 1.5 {
+            bad.push("$d: it is not on the plot boundary")
+        }
+        if g.width < 0.5 || g.width > 30.0 { bad.push("$d: width is from 0.5 to 30 meters") }
+    }
+    check_ids(gids, "boundary gates", mut bad)
+    for i in 0..b.gates.len() {
+        for j in 0..i {
+            let gi = b.gates[i]
+            let gj = b.gates[j]
+            if gi.at.len() == 2 && gj.at.len() == 2 {
+                let d = ((gi.at[0] - gj.at[0]) * (gi.at[0] - gj.at[0]) + (gi.at[1] - gj.at[1]) * (gi.at[1] - gj.at[1])).sqrt()
+                if d < (gi.width + gj.width) * 0.5 { bad.push("boundary gates ${gi.id} and ${gj.id} overlap") }
+            }
+        }
+    }
+}
+
+priv fn validate_plant(c: House, p: Plant, mut bad: Vec<str>) {
+    let d = if p.id.is_empty() { "plant".clone() } else { "plant ${p.id}".clone() }
+    if !includes(PLANT_KINDS, p.kind) { bad.push("$d: unknown kind \"${p.kind}\"; use one of ${std.text.join(list(PLANT_KINDS), ", ")}") }
+    if p.height <= 0.0 || p.height > 80.0 { bad.push("$d: height must be greater than zero and at most 80 m") }
+    if p.width <= 0.0 || p.width > 80.0 { bad.push("$d: width must be greater than zero and at most 80 m") }
+    if p.depth is .Some(x) && (x <= 0.0 || x > 40.0) { bad.push("$d: depth must be greater than zero") }
+    if !p.dir.is_empty() && p.dir != "x" && p.dir != "y" { bad.push("$d: dir is x or y") }
+    if !p.color.is_empty() && !is_valid_hex_color(p.color) { bad.push("$d: color must be #rrggbb") }
+    if p.x < -500.0 || p.x > 500.0 || p.y < -500.0 || p.y > 500.0 { bad.push("$d: coordinates beyond 500 m; measurements are in meters") }
+    if c.plot.outline.len() >= 3 {
+        if !in_plot(c.plot, p.x, p.y) { bad.push("$d: it is outside the plot") }
+        if p.kind == "hedge" {
+            let len = p.width / 2.0
+            let dep = (p.depth ?? 0.6) / 2.0
+            let along_x = p.dir != "y"
+            let cs: [(f64, f64); 4] = if along_x {
+                [(p.x - len, p.y - dep), (p.x + len, p.y - dep), (p.x + len, p.y + dep), (p.x - len, p.y + dep)]
+            } else {
+                [(p.x - dep, p.y - len), (p.x + dep, p.y - len), (p.x + dep, p.y + len), (p.x - dep, p.y + len)]
+            }
+            for q in cs { if !in_plot(c.plot, q.0, q.1) { bad.push("$d: the hedge goes outside the plot") } }
+        }
+    }
+    let (hx, hy) = plot_to_house(c, p.x, p.y)
+    for n in c.levels {
+        for e in n.rooms {
+            if in_any(e.r.rs, hx, hy) {
+                bad.push("$d: it is inside room \"${e.id}\" on level \"${n.id}\"; move it outside the house")
+            }
+        }
+    }
 }
 
 priv fn list(xs: [str]) -> Vec<str> {

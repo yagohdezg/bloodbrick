@@ -130,6 +130,21 @@ pub fn hex_color(s: str) -> V3 {
     v3(r.to_f64(), g.to_f64(), b.to_f64())
 }
 
+/// Adds a plain colored shade (garden leaves, bark or fence) to the palette, reused by key.
+pub fn Palette.add_color(mut p: Palette, key: str, color: V3, roughness: f64, texture: str) -> u16 {
+    for i in 0..p.ids.len() {
+        if p.ids[i] == key { return (22 + i).to_u16() }
+    }
+    let idx = (22 + p.ids.len()).to_u16()
+    p.ids.push(key.clone())
+    p.shades.push(Shade {
+        color, opacity: 1.0, roughness,
+        pattern: if texture.is_empty() { "solid".clone() } else { "solid".clone() },
+        texture: texture.clone(), is_terrain: false,
+    })
+    idx
+}
+
 /// Registers a catalog material and returns its palette slot (or 0 if it does not exist).
 pub fn Palette.add_material(mut p: Palette, house: House, mat_id: str) -> u16 {
     for i in 0..p.ids.len() {
@@ -167,7 +182,7 @@ pub fn Palette.add_frame(mut p: Palette, house: House, mat_id: str) -> u16 {
 /// Which building element a triangle belongs to.
 @derive(Copy, Eq)
 pub enum SurfaceKind {
-    None, Wall, Opening, Furniture, Floor, Ceiling, Roof, Beam, Column, Terrace, Terrain, Railing, Door
+    None, Wall, Opening, Furniture, Floor, Ceiling, Roof, Beam, Column, Terrace, Terrain, Railing, Door, Plant, Fence
 }
 
 /// Provenance of a triangle: what it is, where and which face.
@@ -202,6 +217,8 @@ pub struct Tri {
     pub vb: f32 = 0.0,
     pub uc: f32 = 0.0,
     pub vc: f32 = 0.0,
+    /// Shading normal when it is not the geometric one (a leaf card uses the normal of its crown).
+    pub n: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 },
 }
 
 /// Texture coordinates in metres. Walls run horizontally along u and up along v;
@@ -370,6 +387,8 @@ pub struct Scene {
     pub furniture: bool = true
     /// Which MEP discipline to show. House is the ordinary architectural view.
     pub discipline: Discipline = .House
+    /// Include the garden: plants, boundary, railings and outdoor pieces.
+    pub garden: bool = true
 }
 
 priv fn mesh_cell_kind(k: BuiltLevel, i: i64, j: i64) -> CellKind {
@@ -440,6 +459,15 @@ pub fn tagged_mesh(c: Compiled, e: Scene) -> TaggedMesh {
         }
     }
     d.mat_override = .None
+    if e.furniture {
+        for m in c.house.outdoor {
+            let fr = m.r()
+            let tid = make_tag(mut d, .Furniture, "", m.id.clone(), "outdoor", "", "${m.t} ${m.id}")
+            d.tag = tid
+            d.mat_override = .None
+            furniture_3d(mut d, c.house, m, outdoor_base_z(c, fr))
+        }
+    }
     for p in c.house.terraces {
         if p.z < cut {
             let tid = make_tag(mut d, .Terrace, "", p.id.clone(), "", "", "terrace ${p.id}")
@@ -457,7 +485,7 @@ pub fn tagged_mesh(c: Compiled, e: Scene) -> TaggedMesh {
         d.tag = tid
         d.uv_z = 0.0
         d.mat_override = .None
-        dbox(mut d, o.r, o.z0.max(floor_z), o.z1.min(cut), .Stone)
+        obstacle_3d(mut d, c, o, floor_z, cut)
     }
     if e.terrain {
         let tid = make_tag(mut d, .Terrain, "", "terrain", "", "", "terrain")
@@ -465,6 +493,11 @@ pub fn tagged_mesh(c: Compiled, e: Scene) -> TaggedMesh {
         d.uv_z = 0.0
         d.mat_override = .None
         terrain_3d(mut d, c)
+    }
+    if e.terrain && e.garden && e.furniture && e.discipline == .House {
+        plants_3d(mut d, c)
+        boundary_3d(mut d, c)
+        house_railings_3d(mut d, c)
     }
     if e.discipline != .House {
         let old_tris = d.t
@@ -804,7 +837,8 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
         let tid = make_tag(mut d, .Railing, n.n.id.clone(), "${n.n.id}:railing", "", "", "railing")
         d.tag = tid
         d.mat_override = .None
-        railing_3d(mut d, rr, z)
+        let st = c.house.railing_style
+        if st == "glass" || st == "bars" { railing_rect_3d(mut d, rr, z, st) } else { railing_3d(mut d, rr, z) }
     }
     if e.furniture {
         for m in n.n.furniture {
@@ -813,10 +847,13 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
             let tid = make_tag(mut d, .Furniture, n.n.id.clone(), m.id.clone(), room, "", "${m.t} ${m.id}")
             d.tag = tid
             d.mat_override = .None
-            furniture_3d(mut d, c.house, m, z)
+            let fz = if m_is_inside(n.n, fr) { z } else { furniture_base_z(c, z, fr) }
+            furniture_3d(mut d, c.house, m, fz)
         }
     }
 }
+
+priv fn m_is_inside(n: Level, r: Rect) -> bool { room_at(n, r.cx(), r.cy()) is .Some(_) }
 
 /// The wall cell touches the exterior on some side.
 priv fn faces_outside(n: BuiltLevel, r: Rect) -> bool {
@@ -1071,6 +1108,236 @@ priv fn wardrobe_3d(mut d: Draft, house: House, m: Furniture, z: f64, w: f64, f:
     }
 }
 
+priv fn obstacle_3d(mut d: Draft, c: Compiled, o: Obstacle, floor_z: f64, cut: f64) {
+    let z0 = o.z0.max(floor_z)
+    let z1 = o.z1.min(cut)
+    if z1 - z0 < 0.01 || o.kind.is_empty() {
+        dbox(mut d, o.r, z0, z1, .Stone)
+        return
+    }
+    let kind = o.kind.clone()
+    let given = if o.material.is_empty() { 0u16 } else { d.palette.add_material(c.house, o.material) }
+    let old = d.mat_override
+    if kind == "wall" {
+        if given != 0u16 { d.mat_override = .Some(given) }
+        dbox(mut d, o.r, z0, z1, .Stone)
+        d.mat_override = old
+        return
+    }
+    if kind == "hedge" {
+        let idx = if given != 0u16 { given } else { d.palette.add_color("__obstacle_hedge", v3(86.0, 114.0, 62.0), 0.95, "hedge") }
+        d.mat_override = .Some(idx)
+        dbox(mut d, o.r, z0, z1, .Soil)
+        d.mat_override = old
+        return
+    }
+    if kind == "hot_tub" {
+        let body = if given != 0u16 { given } else { d.palette.add_color("__hot_tub_body", v3(108.0, 74.0, 48.0), 0.82, "wood_outdoor") }
+        let rim = d.palette.add_color("__hot_tub_rim", v3(218.0, 213.0, 202.0), 0.7, "concrete")
+        let water = d.palette.add_color("__hot_tub_water", v3(86.0, 162.0, 190.0), 0.25, "solid")
+        let r = o.r
+        let top = z1 - 0.11
+        d.mat_override = .Some(body)
+        dbox(mut d, r, z0, top, .Furniture)
+        d.mat_override = .Some(rim)
+        dbox(mut d, rect(r.x0, r.y0, r.x1, r.y0 + 0.16), top, z1, .Stone)
+        dbox(mut d, rect(r.x0, r.y1 - 0.16, r.x1, r.y1), top, z1, .Stone)
+        dbox(mut d, rect(r.x0, r.y0 + 0.16, r.x0 + 0.16, r.y1 - 0.16), top, z1, .Stone)
+        dbox(mut d, rect(r.x1 - 0.16, r.y0 + 0.16, r.x1, r.y1 - 0.16), top, z1, .Stone)
+        d.mat_override = .Some(water)
+        dbox(mut d, rect(r.x0 + 0.18, r.y0 + 0.18, r.x1 - 0.18, r.y1 - 0.18), z1 - 0.16, z1 - 0.12, .Accent)
+        d.mat_override = old
+        return
+    }
+    let wall = if given != 0u16 { given } else { d.palette.add_color("__obstacle_base", v3(168.0, 163.0, 154.0), 0.9, "concrete") }
+    let wood = d.palette.add_color("__obstacle_wood", v3(150.0, 112.0, 78.0), 0.82, "wood_outdoor")
+    let wire = d.palette.add_color("__obstacle_wire", v3(88.0, 93.0, 98.0), 0.5, "solid")
+    let h = z1 - z0
+    if kind == "slats" {
+        let base = z0 + h.min(0.62)
+        d.mat_override = .Some(wall)
+        dbox(mut d, o.r, z0, base, .Stone)
+        d.mat_override = .Some(wood)
+        let y = base + 0.12
+        while y < z1 - 0.04 {
+            dbox(mut d, o.r, y, (y + 0.105).min(z1), .Wood)
+            y += 0.21
+        }
+        d.mat_override = old
+        return
+    }
+    // Grid or mesh on a base wall.
+    let base = z0 + h.min(0.45)
+    d.mat_override = .Some(wall)
+    dbox(mut d, o.r, z0, base, .Stone)
+    d.mat_override = .Some(wire)
+    let r = o.r
+    let along_x = r.width() >= r.depth()
+    let length = if along_x { r.width() } else { r.depth() }
+    let n = (length / 0.45).ceil().max(1.0).to_u64()
+    let i: u64 = 0
+    while i <= n {
+        let t = i.to_f64() / n.to_f64()
+        if along_x {
+            let x = r.x0 + r.width() * t
+            dbox(mut d, rect(x - 0.008, r.y0, x + 0.008, r.y1), base, z1, .Black)
+        } else {
+            let y = r.y0 + r.depth() * t
+            dbox(mut d, rect(r.x0, y - 0.008, r.x1, y + 0.008), base, z1, .Black)
+        }
+        i += 1
+    }
+    dbox(mut d, r, z1 - 0.035, z1, .Black)
+    dbox(mut d, r, base, base + 0.035, .Black)
+    d.mat_override = old
+}
+
+priv fn car_point(m: Furniture, z0: f64, lx: f64, ly: f64, lz: f64) -> V3 {
+    let r = m.r()
+    match m.f {
+        "N" => v3(r.x1 - lx, r.y0 + ly, z0 + lz),
+        "E" => v3(r.x0 + ly, r.y0 + lx, z0 + lz),
+        "W" => v3(r.x1 - ly, r.y1 - lx, z0 + lz),
+        _ => v3(r.x0 + lx, r.y1 - ly, z0 + lz),
+    }
+}
+
+priv fn car_body_ring(m: Furniture, z0: f64, w: f64, f: f64, h: f64, t: f64) -> [V3; 8] {
+    let sn = (std.f64.PI * t).sin().max(0.0).sqrt()
+    let xc = w * 0.5
+    let half = w * 0.5 * (0.88 + 0.12 * sn)
+    let zbot = h * (0.18 + 0.02 * sn)
+    let ztop = h * (0.40 + 0.24 * sn)
+    let c = (w * 0.09).min((ztop - zbot) * 0.28)
+    let ly = f * t
+    [
+        car_point(m, z0, xc - half + c, ly, zbot), car_point(m, z0, xc + half - c, ly, zbot),
+        car_point(m, z0, xc + half, ly, zbot + c), car_point(m, z0, xc + half, ly, ztop - c),
+        car_point(m, z0, xc + half - c, ly, ztop), car_point(m, z0, xc - half + c, ly, ztop),
+        car_point(m, z0, xc - half, ly, ztop - c), car_point(m, z0, xc - half, ly, zbot + c),
+    ]
+}
+
+priv fn car_cabin_ring(m: Furniture, z0: f64, w: f64, f: f64, h: f64, u: f64) -> [V3; 6] {
+    let sn = (std.f64.PI * u).sin().max(0.0).sqrt()
+    let t = 0.18 + 0.66 * u
+    let xc = w * 0.5
+    let half_b = w * 0.5 * 0.80 * (0.86 + 0.14 * sn)
+    let half_t = half_b * 0.70
+    let zbot = h * 0.55
+    let ztop = h * (0.62 + 0.36 * sn)
+    let c = (w * 0.07).min((ztop - zbot) * 0.22)
+    let ly = f * t
+    [
+        car_point(m, z0, xc - half_b, ly, zbot), car_point(m, z0, xc + half_b, ly, zbot),
+        car_point(m, z0, xc + half_t, ly, ztop - c), car_point(m, z0, xc + half_t - c, ly, ztop),
+        car_point(m, z0, xc - half_t + c, ly, ztop), car_point(m, z0, xc - half_t, ly, ztop - c),
+    ]
+}
+
+priv fn car_cap(mut d: Draft, m: Furniture, z0: f64, w: f64, f: f64, h: f64, front: bool, mat: Material, slot: u16) {
+    let t = if front { 1.0 } else { 0.0 }
+    let ring = car_body_ring(m, z0, w, f, h, t)
+    let c = car_point(m, z0, w * 0.5, f * t, h * (if front { 0.52 } else { 0.30 }))
+    for k in 0..8 {
+        let j = (k + 1) % 8
+        if front { d.t.push(raw_tri_grain(c, ring[j], ring[k], mat, slot, d.tag, 0.0, d.grain)) }
+        else { d.t.push(raw_tri_grain(c, ring[k], ring[j], mat, slot, d.tag, 0.0, d.grain)) }
+    }
+}
+
+priv fn car_cabin_cap(mut d: Draft, m: Furniture, z0: f64, w: f64, f: f64, h: f64, front: bool, mat: Material, slot: u16) {
+    let u = if front { 1.0 } else { 0.0 }
+    let ring = car_cabin_ring(m, z0, w, f, h, u)
+    let c = car_point(m, z0, w * 0.5, f * (0.18 + 0.66 * u), h * 0.72)
+    for k in 0..6 {
+        let j = (k + 1) % 6
+        if front { d.t.push(raw_tri_grain(c, ring[j], ring[k], mat, slot, d.tag, 0.0, d.grain)) }
+        else { d.t.push(raw_tri_grain(c, ring[k], ring[j], mat, slot, d.tag, 0.0, d.grain)) }
+    }
+}
+
+priv fn car_wheels(mut d: Draft, m: Furniture, z0: f64, w: f64, f: f64, h: f64) {
+    let old = d.mat_override
+    d.mat_override = .Some(Material.Black.index())
+    let r = (h * 0.22).min(f * 0.105).min(w * 0.16)
+    let halfw = w * 0.055
+    let ycs: [f64; 2] = [f * 0.20, f * 0.80]
+    let xcs: [f64; 2] = [w * 0.06, w * 0.94]
+    for yc in ycs {
+        for xc in xcs {
+            let x0 = xc - halfw
+            let x1 = xc + halfw
+            let n: u64 = 10
+            let k: u64 = 0
+            while k < n {
+                let a0 = k.to_f64() / n.to_f64() * 2.0 * std.f64.PI
+                let a1 = (k + 1).to_f64() / n.to_f64() * 2.0 * std.f64.PI
+                let p0 = car_point(m, z0, x0, yc + a0.cos() * r, r + a0.sin() * r)
+                let p1 = car_point(m, z0, x0, yc + a1.cos() * r, r + a1.sin() * r)
+                let p2 = car_point(m, z0, x1, yc + a1.cos() * r, r + a1.sin() * r)
+                let p3 = car_point(m, z0, x1, yc + a0.cos() * r, r + a0.sin() * r)
+                d.t.push(raw_tri_grain(p0, p1, p2, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                d.t.push(raw_tri_grain(p0, p2, p3, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                d.t.push(raw_tri_grain(p0, p2, p1, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                d.t.push(raw_tri_grain(p0, p3, p2, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                let c0 = car_point(m, z0, x0, yc, r)
+                let c1 = car_point(m, z0, x1, yc, r)
+                d.t.push(raw_tri_grain(c0, p0, p1, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                d.t.push(raw_tri_grain(c0, p1, p0, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                d.t.push(raw_tri_grain(c1, p2, p3, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                d.t.push(raw_tri_grain(c1, p3, p2, .Black, Material.Black.index(), d.tag, 0.0, d.grain))
+                k += 1
+            }
+        }
+    }
+    d.mat_override = old
+}
+
+priv fn car_3d(mut d: Draft, house: House, m: Furniture, z: f64, w: f64, f: f64, h: f64) {
+    let body_id = furniture_part_material(m, "body")
+    let cabin_id = furniture_part_material(m, "cabin")
+    let body = if body_id.is_empty() { Material.Accent.index() } else { palette_mat(mut d, house, body_id, .Accent) }
+    let cabin = if cabin_id.is_empty() { Material.Black.index() } else { palette_mat(mut d, house, cabin_id, .Black) }
+    d.grain = v3(1.0, 0.0, 0.0)
+    let old = d.mat_override
+    d.mat_override = .Some(body)
+    let n: u64 = 10
+    let i: u64 = 0
+    while i < n {
+        let t0 = i.to_f64() / n.to_f64()
+        let t1 = (i + 1).to_f64() / n.to_f64()
+        let a = car_body_ring(m, z, w, f, h, t0)
+        let b = car_body_ring(m, z, w, f, h, t1)
+        for k in 0..8 {
+            let j = (k + 1) % 8
+            dface(mut d, a[k], b[k], b[j], a[j], .Accent)
+        }
+        i += 1
+    }
+    car_cap(mut d, m, z, w, f, h, false, .Accent, body)
+    car_cap(mut d, m, z, w, f, h, true, .Accent, body)
+    d.mat_override = .Some(cabin)
+    let nc: u64 = 6
+    let ic: u64 = 0
+    while ic < nc {
+        let u0 = ic.to_f64() / nc.to_f64()
+        let u1 = (ic + 1).to_f64() / nc.to_f64()
+        let a = car_cabin_ring(m, z, w, f, h, u0)
+        let b = car_cabin_ring(m, z, w, f, h, u1)
+        for k in 0..6 {
+            let j = (k + 1) % 6
+            dface(mut d, a[k], b[k], b[j], a[j], .Black)
+        }
+        ic += 1
+    }
+    car_cabin_cap(mut d, m, z, w, f, h, false, .Black, cabin)
+    car_cabin_cap(mut d, m, z, w, f, h, true, .Black, cabin)
+    car_wheels(mut d, m, z, w, f, h)
+    d.mat_override = old
+    d.grain = v3(0.0, 1.0, 0.0)
+}
+
 priv fn furniture_3d(mut d: Draft, house: House, m: Furniture, z: f64) {
     let .Some(k) = catalog(m.t) else { return }
     let w = m.w ?? k.w
@@ -1158,9 +1425,53 @@ priv fn furniture_3d(mut d: Draft, house: House, m: Furniture, z: f64) {
             part(mut d, house, m, z, 0.08, 0.08, 0.0, w - 0.16, f - 0.16, 0.34, .White, "pot")
             part(mut d, house, m, z, 0.0, 0.0, 0.42, w, f, 0.8, .Soil, "leaves")
         }
+        "lounger" => {
+            part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, 0.24, .Furniture, "frame")
+            part(mut d, house, m, z, 0.0, 0.0, 0.24, w, f, 0.06, .Furniture, "frame")
+            part(mut d, house, m, z, 0.04, 0.55, 0.30, w - 0.08, f - 0.60, 0.08, .Fabric, "cushion")
+            part(mut d, house, m, z, 0.04, 0.34, 0.30, w - 0.08, 0.21, 0.20, .Fabric, "cushion")
+            part(mut d, house, m, z, 0.04, 0.14, 0.36, w - 0.08, 0.20, 0.34, .Fabric, "cushion")
+            part(mut d, house, m, z, 0.04, 0.02, 0.46, w - 0.08, 0.12, 0.34, .Fabric, "cushion")
+        }
         "car" => {
-            part(mut d, house, m, z, 0.0, 0.0, 0.25, w, f, 0.55, .Accent, "body")
-            part(mut d, house, m, z, 0.12, 0.7, 0.8, w - 0.24, f - 1.9, 0.45, .Black, "cabin")
+            if house_has_garden_look(house) {
+                car_3d(mut d, house, m, z, w, f, k.h)
+            } else {
+                part(mut d, house, m, z, 0.0, 0.0, 0.25, w, f, 0.55, .Accent, "body")
+                part(mut d, house, m, z, 0.12, 0.7, 0.8, w - 0.24, f - 1.9, 0.45, .Black, "cabin")
+            }
+        }
+        "hot_tub" => {
+            let body_h = (k.h - 0.16).max(0.3)
+            part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, body_h, .Furniture, "body")
+            part(mut d, house, m, z, 0.0, 0.0, body_h, w, 0.16, k.h - body_h, .Stone, "rim")
+            part(mut d, house, m, z, 0.0, f - 0.16, body_h, w, 0.16, k.h - body_h, .Stone, "rim")
+            part(mut d, house, m, z, 0.0, 0.16, body_h, 0.16, f - 0.32, k.h - body_h, .Stone, "rim")
+            part(mut d, house, m, z, w - 0.16, 0.16, body_h, 0.16, f - 0.32, k.h - body_h, .Stone, "rim")
+            part(mut d, house, m, z, 0.18, 0.18, body_h + 0.01, w - 0.36, f - 0.36, 0.04, .Accent, "water")
+        }
+        "planter" => {
+            let body_h = k.h * 0.52
+            part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, body_h, .Furniture, "body")
+            part(mut d, house, m, z, 0.05, 0.05, body_h - 0.02, w - 0.10, f - 0.10, 0.06, .Soil, "soil")
+            part(mut d, house, m, z, 0.10, 0.08, body_h, w - 0.20, f - 0.16, (k.h - body_h) * 0.75, .Soil, "leaves")
+            part(mut d, house, m, z, w * 0.32, f * 0.22, body_h + (k.h - body_h) * 0.35, w * 0.36, f * 0.56, (k.h - body_h) * 0.65, .Soil, "leaves")
+        }
+        "pergola" => {
+            let post = 0.10
+            let top = k.h - 0.15
+            part(mut d, house, m, z, 0.0, 0.0, 0.0, post, post, top, .Wood, "frame")
+            part(mut d, house, m, z, w - post, 0.0, 0.0, post, post, top, .Wood, "frame")
+            part(mut d, house, m, z, 0.0, f - post, 0.0, post, post, top, .Wood, "frame")
+            part(mut d, house, m, z, w - post, f - post, 0.0, post, post, top, .Wood, "frame")
+            part(mut d, house, m, z, 0.0, 0.0, top, w, 0.10, 0.15, .Wood, "frame")
+            part(mut d, house, m, z, 0.0, f - 0.10, top, w, 0.10, 0.15, .Wood, "frame")
+            let count = ((w - 0.14) / 0.26).floor().max(1.0).to_u64()
+            let denom = if count > 1u64 { (count - 1u64).to_f64() } else { 1.0 }
+            for i in 0..count {
+                let sx = 0.07 + ((w - 0.14) - 0.045) * i.to_f64() / denom
+                part(mut d, house, m, z, sx, 0.04, k.h - 0.08, 0.045, f - 0.08, 0.08, .Wood, "slats")
+            }
         }
         "cinema_screen" | "cinema_tv" => part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, k.h, .Black, "screen"),
         "fireplace" | "treadmill" | "weights" => part(mut d, house, m, z, 0.0, 0.0, 0.0, w, f, k.h, .Black, "body"),
@@ -1192,6 +1503,10 @@ priv fn stair_3d(mut d: Draft, e: Stair) {
 }
 
 priv fn terrain_3d(mut d: Draft, c: Compiled) {
+    if has_garden_ground(c.house) {
+        detailed_terrain_3d(mut d, c)
+        return
+    }
     let g = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
     for v in c.house.plot.outline {
         let p = c.frame.to_house(v[0], v[1])
