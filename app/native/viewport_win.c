@@ -1403,6 +1403,11 @@ void bb_gpu_hide(void) {
     if (g.view && IsWindow(g.view) && IsWindowVisible(g.view)) (void)ShowWindow(g.view, SW_HIDE);
 }
 
+// Windows presents straight into its child window; there is no off-screen picture to copy.
+int32_t bb_gpu_offscreen(void) { return 0; }
+uint64_t bb_gpu_picture_size(void) { return 0; }
+int32_t bb_gpu_copy(uint8_t *out, size_t len) { (void)out; (void)len; return 0; }
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Mouse and keys to walk
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1820,6 +1825,10 @@ void bb_gpu_set_sun(float dx, float dy, float dz) {
 void bb_gpu_hide(void) {}
 
 void bb_gpu_close(void) {}
+
+int32_t bb_gpu_offscreen(void) { return 0; }
+uint64_t bb_gpu_picture_size(void) { return 0; }
+int32_t bb_gpu_copy(uint8_t *out, size_t len) { (void)out; (void)len; return 0; }
 
 int32_t bb_mouse_available(void) { return 0; }
 

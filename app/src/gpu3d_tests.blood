@@ -94,14 +94,87 @@ test "gpu: a simulation step reaches the card with the transparent fallen red an
     }
 }
 
+/// A graphics card that is not there: opening fails.
+priv layer Gpu.Missing: Gpu {
+    fn open() -> i32 { 0 }
+    fn mesh(slot: i32, tris: [f32], tags: [u32], count: u64) -> i32 { 0 }
+    fn texture(slot: i32, color: [u8], height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 { 0 }
+    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32 { 0 }
+    fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32 { 0 }
+    fn set_sun(x: f32, y: f32, z: f32) {}
+    fn hide() {}
+    fn close() {}
+    fn offscreen() -> i32 { 0 }
+    fn picture_size() -> u64 { 0 }
+    fn copy(mut out: [u8]) -> i32 { 0 }
+}
+
+/// A graphics card that is lost while it draws.
+priv layer Gpu.Lost: Gpu {
+    fn open() -> i32 { 1 }
+    fn mesh(slot: i32, tris: [f32], tags: [u32], count: u64) -> i32 { 1 }
+    fn texture(slot: i32, color: [u8], height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 { 1 }
+    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32 { -1 }
+    fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32 { 1 }
+    fn set_sun(x: f32, y: f32, z: f32) {}
+    fn hide() {}
+    fn close() {}
+    fn offscreen() -> i32 { 0 }
+    fn picture_size() -> u64 { 0 }
+    fn copy(mut out: [u8]) -> i32 { 0 }
+}
+
+/// A graphics card that draws off screen, with no picture to copy back.
+priv layer Gpu.PictureOnly: Gpu {
+    fn open() -> i32 { 1 }
+    fn mesh(slot: i32, tris: [f32], tags: [u32], count: u64) -> i32 { 1 }
+    fn texture(slot: i32, color: [u8], height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 { 1 }
+    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32 { 3 }
+    fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32 { 1 }
+    fn set_sun(x: f32, y: f32, z: f32) {}
+    fn hide() {}
+    fn close() {}
+    fn offscreen() -> i32 { 1 }
+    fn picture_size() -> u64 { 0 }
+    fn copy(mut out: [u8]) -> i32 { 0 }
+}
+
 test "gpu: without a window the processor draws" {
     let s = walking()?
     let p = Picture {}
     let g = Gpu3d {}
-    provide { GpuFfi, MouseFfi } {
+    provide { Gpu.Missing, MouseFfi } {
         assert g.update(mut s, mut p, 1.0) == .Off && g.update(mut s, mut p, 1.0) == .Off && !g.shown
         // Nor can the mouse be captured, and dragging still works.
         assert !mouse_tick(mut s, 1, 1.0) && !s.mouse_held && !s.look
+    }
+}
+
+test "gpu: a lost device falls back to the processor and opens again later" {
+    let s = walking()?
+    let p = Picture {}
+    let g = Gpu3d {}
+    provide { Gpu.Lost, MouseFfi } {
+        assert g.update(mut s, mut p, 1.0) == .Off && !g.shown
+        assert g.lost == 1u64
+        // It tries the card again, up to the limit, and never shows a partial frame.
+        assert g.update(mut s, mut p, 1.0) == .Off
+        assert g.lost == 2u64
+        assert g.update(mut s, mut p, 1.0) == .Off
+        assert g.lost == 3u64
+        assert g.update(mut s, mut p, 1.0) == .Off
+        assert g.lost == 3u64
+    }
+}
+
+test "gpu: an off-screen picture is asked for as an image, not a hole" {
+    let s = walking()?
+    let p = Picture {}
+    let g = Gpu3d {}
+    provide { Gpu.PictureOnly, MouseFfi } {
+        assert g.update(mut s, mut p, 1.0) == .Picture
+        assert !g.shown
+        assert s.native == false
     }
 }
 
@@ -250,4 +323,14 @@ test "walk: what is moved, removed or undone in the plan is seen when walking ag
         tell(mut s, .Undo)
         assert walk_is_fresh(mut p, s)
     }
+}
+
+test "an off-screen picture is as sharp as the screen, up to a limit" {
+    assert picture_scale(1.0, 1.0, 1392.0, 912.0) == 1.0
+    assert picture_scale(2.0, 1.0, 1392.0, 912.0) == 2.0
+    assert picture_scale(1.5, 1.25, 752.0, 632.0) == 1.875
+    // The screen does not say its scale.
+    assert picture_scale(0.0, 1.0, 752.0, 632.0) == 1.0
+    let k = picture_scale(2.0, 1.0, 3300.0, 1900.0)
+    assert k < 2.0 && 3300.0 * 1900.0 * k * k < 8_300_001.0
 }
