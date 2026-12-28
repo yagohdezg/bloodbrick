@@ -1,0 +1,717 @@
+/// What every beam, column, wall and footing carries, where each share comes from, and where it goes.
+/// The normal trace stays as it is; this walks the same loads one source and one level at a time beside it.
+namespace bloodbrick
+
+/// One source's share of a piece, in kN without safety factors.
+@derive(std.Json)
+pub struct SourceLoad { pub source: str, pub level: str = "", pub load: f64 }
+
+/// A piece that holds another, or that it holds up. `load` is how much passes between them.
+@derive(std.Json)
+pub struct PieceLink { pub kind: str, pub id: str, pub level: str = "", pub load: f64 }
+
+/// One part of the structure and all that is known about its load.
+@derive(std.Json)
+pub struct PieceLoad {
+    pub kind: str,
+    pub id: str,
+    pub level: str = "",
+    pub x: f64,
+    pub y: f64,
+    /// kN, unfactored, including the piece's own weight when it has one.
+    pub total: f64,
+    /// kN from each source and the level that source comes from.
+    pub sources: Vec<SourceLoad>,
+    /// What it rests on directly, and how much goes to each support.
+    pub rests_on: Vec<PieceLink>,
+    /// What rests on it directly, and how much comes from each.
+    pub holds_up: Vec<PieceLink>,
+    /// Everything down to the footings, with the share that goes that way.
+    pub path_to_ground: Vec<PieceLink>,
+    /// Ids of the footings this piece reaches.
+    pub footings: Vec<str>,
+    @std.Json(omit_empty) pub note: str = "",
+    @std.Json(omit_empty) pub section: str = "",
+    @std.Json(omit_empty) pub rects: Vec<Vec<f64>> = [],
+    @std.Json(omit_empty) pub ends: Vec<f64> = [],
+    pub thickness: f64 = 0.0,
+    pub level_index: u64 = 0,
+    pub line: u64 = 0,
+    @std.Json(omit_empty) pub items: Vec<u64> = [],
+}
+
+/// The whole breakdown: every piece, the house by source and material, and any load that did not add up.
+@derive(std.Json)
+pub struct LoadBreakdown {
+    pub pieces: Vec<PieceLoad>,
+    pub by_source: Vec<WeightPart>,
+    pub by_material: Vec<WeightPart>,
+    pub by_source_level: Vec<SourceLoad>,
+    /// Weight of the house from the normal trace, kN.
+    pub total: f64,
+    /// Sum of all sources from the breakdown traces, kN.
+    pub sources_total: f64,
+    /// Sum of what the breakdown traces reach at the ground, kN.
+    pub ground_total: f64,
+    /// Sum of the load of every footing piece, kN.
+    pub footings_total: f64,
+    /// Greatest difference between a breakdown sum and the normal design, relative to the load.
+    pub error: f64,
+    pub ok: bool,
+    /// Anything that did not add up, piece by piece or at the ground.
+    pub problems: Vec<str>,
+}
+
+/// Finds a piece by id, or by kind (`masonry`, `wall`, `footing`, or `kind:id`).
+pub fn piece_named(b: LoadBreakdown, name: str) -> Option<PieceLoad> {
+    for q in b.pieces { if q.id == name { return .Some(q.clone()) } }
+    for q in b.pieces { if "${q.kind}:${q.id}" == name { return .Some(q.clone()) } }
+    if name == "masonry" || name == "wall" {
+        for q in b.pieces { if q.kind == "wall" { return .Some(q.clone()) } }
+    }
+    if name == "footing" || name == "pad" || name == "strip" {
+        for q in b.pieces { if q.kind == "footing" && (name == "footing" || q.note == name) { return .Some(q.clone()) } }
+    }
+    if name == "beam" || name == "column" || name == "lintel" {
+        for q in b.pieces { if q.kind == name { return .Some(q.clone()) } }
+    }
+    .None
+}
+
+/// The same with a normal trace and its footings worked out first.
+pub fn house_breakdown(c: Compiled, s: Structure) -> LoadBreakdown {
+    let t = trace(c, s, "")
+    let plan = plan_footings(c, s, t, subsoil(c.house))
+    load_breakdown(c, s, t, plan)
+}
+
+/// Works out the breakdown beside an existing trace and footing plan. The design is not changed.
+pub fn load_breakdown(c: Compiled, s: Structure, full: Paths, plan: FootingPlan) -> LoadBreakdown {
+    let pieces: Vec<PieceLoad> = []
+    // 1. Beams.
+    for p in full.beams {
+        let g = match section(p.section) { .Some(x) => x.g, .None => 0.0 }
+        let length = p.line.hi - p.line.lo
+        let total = sum4(self_loads(p)) + g * length
+        let ends: Vec<f64> = if p.line.x { [p.line.pos, p.line.lo, p.line.pos, p.line.hi] } else { [p.line.lo, p.line.pos, p.line.hi, p.line.pos] }
+        let x = if p.line.x { p.line.pos } else { (p.line.lo + p.line.hi) / 2.0 }
+        let y = if p.line.x { (p.line.lo + p.line.hi) / 2.0 } else { p.line.pos }
+        pieces.push(PieceLoad {
+            kind: "beam".clone(), id: p.id.clone(), level: c.levels[p.level].n.id.clone(), x, y, total,
+            sources: [], rests_on: [], holds_up: [], path_to_ground: [], footings: [],
+            section: p.section.clone(), ends, level_index: p.level,
+            ..empty_piece()
+        })
+    }
+    // 2. Columns.
+    for p in full.columns {
+        let total = sum4(p.n)
+        pieces.push(PieceLoad {
+            kind: "column".clone(), id: p.id.clone(), level: c.levels[p.level].n.id.clone(), x: p.x, y: p.y, total,
+            sources: [], rests_on: [], holds_up: [], path_to_ground: [], footings: [],
+            section: p.section.clone(), level_index: p.level,
+            ..empty_piece()
+        })
+    }
+    // 3. Bearing walls, one per line and level.
+    for p in full.walls {
+        let idx: Option<u64> = .None
+        for i in 0..pieces.len() {
+            if pieces[i].kind == "wall" && pieces[i].level_index == p.level && pieces[i].line == p.line { idx = .Some(i); break }
+        }
+        if idx is .None {
+            let lines = bearing_lines(c, s, p.level)
+            if p.line >= lines.len() { continue }
+            let l = lines[p.line]
+            let mid = l.spot((l.lo + l.hi) / 2.0)
+            let ends: Vec<f64> = if l.x { [l.pos, l.lo, l.pos, l.hi] } else { [l.lo, l.pos, l.hi, l.pos] }
+            let id = wall_piece_id(c, s, p.level, p.line)
+            pieces.push(PieceLoad {
+                kind: "wall".clone(), id, level: c.levels[p.level].n.id.clone(), x: mid.0, y: mid.1, total: 0.0,
+                sources: [], rests_on: [], holds_up: [], path_to_ground: [], footings: [],
+                ends, thickness: l.t, level_index: p.level, line: p.line,
+                ..empty_piece()
+            })
+            idx = .Some(pieces.len() - 1)
+        }
+        if idx is .Some(i) {
+            let piece = pieces[i].clone()
+            piece.total += sum4(p.n)
+            pieces[i] = piece
+        }
+    }
+    // 4. Lintels.
+    for p in full.lintels {
+        let x = 0.0
+        let y = 0.0
+        for h in c.levels[p.level].openings {
+            if h.id == p.id { x = h.r.cx(); y = h.r.cy() }
+        }
+        let total = 0.0
+        for h in p.loads { total += sum4(h.v) }
+        pieces.push(PieceLoad {
+            kind: "lintel".clone(), id: p.id.clone(), level: c.levels[p.level].n.id.clone(), x, y, total,
+            sources: [], rests_on: [], holds_up: [], path_to_ground: [], footings: [],
+            level_index: p.level,
+            ..empty_piece()
+        })
+    }
+    // 5. Footings, one per pad and one per strip, with the items of the plan they stand for.
+    let first_footing = pieces.len()
+    let item_piece: Vec<u64> = []
+    let strip_piece: Vec<(u64, u64)> = []
+    for i in 0..plan.items.len() {
+        let q = plan.items[i]
+        if q.kind == "strip" && q.strip > 0 {
+            let found: Option<u64> = .None
+            for pair in strip_piece { if pair.0 == q.strip { found = .Some(pair.1) } }
+            if found is .None {
+                let id = "footing${pieces.len() - first_footing + 1}"
+                pieces.push(PieceLoad {
+                    kind: "footing".clone(), id, x: q.x, y: q.y, total: 0.0,
+                    sources: [], rests_on: [], holds_up: [], path_to_ground: [], footings: [],
+                    note: "strip".clone(),
+                    ..empty_piece()
+                })
+                let at = pieces.len() - 1
+                strip_piece.push((q.strip, at))
+                found = .Some(at)
+            }
+            if found is .Some(at) {
+                let piece = pieces[at].clone()
+                piece.total += q.load
+                piece.rects.push(rect_vec(q.rect()))
+                piece.items.push(i)
+                pieces[at] = piece
+                item_piece.push(at)
+            }
+        } else {
+            let id = "footing${pieces.len() - first_footing + 1}"
+            pieces.push(PieceLoad {
+                kind: "footing".clone(), id, x: q.x, y: q.y, total: q.load,
+                sources: [], rests_on: [], holds_up: [], path_to_ground: [], footings: [],
+                note: q.kind.clone(),
+                ..empty_piece()
+            })
+            let at = pieces.len() - 1
+            let piece = pieces[at].clone()
+            piece.rects.push(rect_vec(q.rect()))
+            piece.items.push(i)
+            pieces[at] = piece
+            item_piece.push(at)
+        }
+    }
+
+    // 6. Trace each source at each level where it can exist, beside the normal path.
+    let strip_layout = strip_bins(c, s, full, plan, item_piece)
+    let by_source_level: Vec<SourceLoad> = []
+    let source_total: f64 = 0.0
+    let ground_total: f64 = 0.0
+    for source in LOAD_SOURCES {
+        for lvl in 0..c.levels.len() {
+            if !source_possible(c, s, source, lvl) { continue }
+            let t = trace_source(c, s, "", source, lvl)
+            let a = sum4(t.applied)
+            if a.abs() < 0.000000001 { continue }
+            let ar = sum4(t.arrived)
+            let lvl_name = c.levels[lvl].n.id.clone()
+            push_source_load(mut by_source_level, source, lvl_name.clone(), a)
+            source_total += a
+            ground_total += ar
+            pieces = accumulate_pieces(c, s, t, plan, source, lvl_name.clone(), move pieces, item_piece, strip_layout)
+        }
+    }
+
+    // 7. The house totals from the source-level rows.
+    let by_material: Vec<WeightPart> = build_material_rows(c, s, full, by_source_level)
+    let by_source: Vec<WeightPart> = []
+    for row in by_source_level { add_weight(mut by_source, row.source.clone(), row.load) }
+
+    // 8. Link the pieces down to the ground.
+    pieces = link_pieces(c, s, plan, move pieces, item_piece)
+
+    // 9. Check that everything adds up and report what does not.
+    let total = sum4(full.applied)
+    let arrived = sum4(full.arrived)
+    let footings_total = 0.0
+    for p in pieces { if p.kind == "footing" { footings_total += p.total } }
+    let problems: Vec<str> = []
+    let err: f64 = 0.0
+    let checked = pieces.clone()
+    for i in 0..checked.len() {
+        let p = checked[i]
+        let sum = 0.0
+        for q in p.sources { sum += q.load }
+        let d = (sum - p.total).abs()
+        let rel = d / p.total.abs().max(1.0)
+        if rel > err { err = rel }
+        if d > 0.0001 + p.total.abs() * 0.000001 {
+            problems.push("${p.kind} ${p.id} (${p.level}): sources add to ${dec(sum)} kN, not ${dec(p.total)} kN")
+        }
+    }
+    let d0 = (total - arrived).abs()
+    let rel0 = d0 / total.abs().max(1.0)
+    if rel0 > err { err = rel0 }
+    if d0 > total.abs() * 0.005 + 0.001 { problems.push("Only ${dec(arrived)} kN of the ${dec(total)} kN put on reaches the ground.") }
+    let d1 = (source_total - total).abs()
+    let rel1 = d1 / total.abs().max(1.0)
+    if rel1 > err { err = rel1 }
+    if d1 > 0.0001 + total.abs() * 0.000001 { problems.push("The sources add to ${dec(source_total)} kN, not the balance ${dec(total)} kN.") }
+    let in_materials = 0.0
+    for q in by_material { in_materials += q.load }
+    let d3 = (in_materials - total).abs()
+    if d3 > 0.0001 + total.abs() * 0.000001 { problems.push("The materials add to ${dec(in_materials)} kN, not the balance ${dec(total)} kN.") }
+    let d2 = (ground_total - arrived).abs()
+    let rel2 = d2 / arrived.abs().max(1.0)
+    if rel2 > err { err = rel2 }
+    if d2 > 0.001 + arrived.abs() * 0.00001 { problems.push("The breakdown reaches ${dec(ground_total)} kN at the ground, not ${dec(arrived)} kN.") }
+    // A strip shares each meter with its neighbors and does not always keep its sum at the ends; the normal
+    // footing design already works that way. The pieces still match their own footing loads source by source.
+    load_breakdown_finish(
+        move checked, move by_source, move by_material, move by_source_level, total, source_total, ground_total, footings_total, err, move problems,
+    )
+}
+
+/// Keeps struct update syntax readable for pieces without optional parts.
+priv fn empty_piece() -> PieceLoad {
+    PieceLoad {
+        kind: "".clone(), id: "".clone(), level: "".clone(), x: 0.0, y: 0.0, total: 0.0,
+        sources: [], rests_on: [], holds_up: [], path_to_ground: [], footings: [],
+        note: "", section: "", rects: [], ends: [], thickness: 0.0, level_index: 0, line: 0, items: [],
+    }
+}
+
+priv fn load_breakdown_finish(move pieces: Vec<PieceLoad>, move by_source: Vec<WeightPart>, move by_material: Vec<WeightPart>, move by_source_level: Vec<SourceLoad>, total: f64, sources_total: f64, ground_total: f64, footings_total: f64, error: f64, move problems: Vec<str>) -> LoadBreakdown {
+    LoadBreakdown {
+        pieces, by_source, by_material, by_source_level, total, sources_total, ground_total, footings_total, error,
+        ok: problems.len() == 0,
+        problems,
+    }
+}
+
+priv fn rect_vec(r: Rect) -> Vec<f64> {
+    let out: Vec<f64> = []
+    out.push(r.x0); out.push(r.y0); out.push(r.x1); out.push(r.y1)
+    out
+}
+
+priv fn self_load_total(p: BeamPath) -> [f64; 4] {
+    let out = four(0.0, 0.0, 0.0, 0.0)
+    for h in p.loads { out = plus4(out, h.v, 1.0) }
+    out
+}
+
+priv fn self_loads(p: BeamPath) -> [f64; 4] { self_load_total(p) }
+
+priv fn push_source_load(mut v: Vec<SourceLoad>, source: str, level: str, load: f64) {
+    if load.abs() < 0.000000001 { return }
+    for i in 0..v.len() {
+        if v[i].source == source && v[i].level == level { v[i].load += load; return }
+    }
+    v.push(SourceLoad { source: source.clone(), level: level.clone(), load })
+}
+
+priv fn add_weight(mut v: Vec<WeightPart>, name: str, load: f64) {
+    if load.abs() < 0.000000001 { return }
+    for i in 0..v.len() {
+        if v[i].name == name { v[i].load += load; return }
+    }
+    v.push(WeightPart { name: name.clone(), load })
+}
+
+/// The house by material: what the loads were weighed with, the frame by its own, and use and snow apart.
+priv fn build_material_rows(c: Compiled, s: Structure, full: Paths, rows: [SourceLoad]) -> Vec<WeightPart> {
+    let out: Vec<WeightPart> = []
+    for q in full.beams {
+        if section(q.section) is .Some(x) { add_weight(mut out, stuff_name(x.stuff), x.g * (q.line.hi - q.line.lo)) }
+    }
+    for q in full.columns {
+        if section(q.section) is .Some(x) { add_weight(mut out, stuff_name(x.stuff), x.g * (c.levels[q.level].n.height + SLAB)) }
+    }
+    for q in full.materials { add_weight(mut out, q.name, q.load) }
+    for row in rows { if row.source == "use" || row.source == "snow" { add_weight(mut out, row.source, row.load) } }
+    out
+}
+
+priv fn stuff_name(x: Stuff) -> str {
+    match x { .Steel => "structural steel", .Timber => "structural timber", .Concrete => "structural concrete" }
+}
+
+priv fn level_index(c: Compiled, name: str) -> u64 {
+    for i in 0..c.levels.len() { if c.levels[i].n.id == name { return i } }
+    0
+}
+
+/// One meter strip of the footing plan, as the full grouping laid it out.
+@derive(Copy)
+priv struct StripBin { pub strip: u64, pub piece: u64, pub along: f64, pub step: f64 }
+
+/// A whole strip of footings: its bins and how they share load with their neighbors.
+@derive(Copy)
+priv struct StripGroup { pub strip: u64, pub start: u64, pub n: u64, pub lo: f64, pub step: f64 }
+
+priv struct StripLayout { pub bins: Vec<StripBin>, pub groups: Vec<StripGroup> }
+
+/// The fixed layout of the full footing plan, so one source's loads share exactly like the whole.
+priv fn strip_bins(c: Compiled, s: Structure, full: Paths, plan: FootingPlan, item_piece: [u64]) -> StripLayout {
+    let raw = grouped(c, s, full, 1.0)
+    let plan_strips: Vec<u64> = []
+    for i in 0..plan.items.len() { if plan.items[i].kind == "strip" { plan_strips.push(i) } }
+    let bins: Vec<StripBin> = []
+    let groups: Vec<StripGroup> = []
+    if plan_strips.len() != raw.strips.len() { return StripLayout { bins, groups } }
+    for k in 0..raw.strips.len() {
+        let q = raw.strips[k]
+        let item = plan_strips[k]
+        let fp = item_piece[item]
+        let x_line = q.w == 0.0
+        let along = if x_line { q.y } else { q.x }
+        let step = if x_line { q.d } else { q.w }
+        bins.push(StripBin { strip: q.strip, piece: fp, along, step })
+    }
+    let k: u64 = 0
+    while k < bins.len() {
+        let id = bins[k].strip
+        let start = k
+        while k < bins.len() && bins[k].strip == id { k += 1 }
+        groups.push(StripGroup { strip: id, start, n: k - start, lo: bins[start].along - bins[start].step / 2.0, step: bins[start].step })
+    }
+    StripLayout { bins, groups }
+}
+
+/// Adds one source-level trace to the sources of every piece it touches.
+priv fn accumulate_pieces(c: Compiled, s: Structure, t: Paths, plan: FootingPlan, source: str, level_name: str, move before: Vec<PieceLoad>, item_piece: [u64], layout: StripLayout) -> Vec<PieceLoad> {
+    let pieces = before
+    for p in t.beams {
+        let val = sum4(self_loads(p))
+        if source == "own weight" && p.level == level_index(c, level_name) {
+            let g = match section(p.section) { .Some(x) => x.g, .None => 0.0 }
+            val += g * (p.line.hi - p.line.lo)
+        }
+        if find_piece(pieces, "beam", p.level, p.id) is .Some(i) {
+            let piece = pieces[i].clone()
+            push_source_load(mut piece.sources, source, level_name.clone(), val)
+            pieces[i] = piece
+        }
+    }
+    for p in t.columns {
+        if find_piece(pieces, "column", p.level, p.id) is .Some(i) {
+            let piece = pieces[i].clone()
+            push_source_load(mut piece.sources, source, level_name.clone(), sum4(p.n))
+            pieces[i] = piece
+        }
+    }
+    for p in t.walls {
+        for i in 0..pieces.len() {
+            if pieces[i].kind == "wall" && pieces[i].level_index == p.level && pieces[i].line == p.line {
+                let piece = pieces[i].clone()
+                push_source_load(mut piece.sources, source, level_name.clone(), sum4(p.n))
+                pieces[i] = piece
+                break
+            }
+        }
+    }
+    for p in t.lintels {
+        if find_piece(pieces, "lintel", p.level, p.id) is .Some(i) {
+            let val = 0.0
+            for h in p.loads { val += sum4(h.v) }
+            let piece = pieces[i].clone()
+            push_source_load(mut piece.sources, source, level_name.clone(), val)
+            pieces[i] = piece
+        }
+    }
+    // Footings: columns to pads, loose loads to pads, and wall loads shared on the fixed strip layout.
+    let wl = wall_lines(c, s)
+    let sums: Vec<f64> = Vec.filled(layout.bins.len(), 0.0)
+    for l in t.ground {
+        let w = total_at(l, 1.0)
+        if w.abs() < 0.000000001 { continue }
+        if l.column {
+            if pad_under(plan.items, l.x, l.y) is .Some(item) {
+                if item < item_piece.len() {
+                    let fp = item_piece[item]
+                    let piece = pieces[fp].clone()
+                    push_source_load(mut piece.sources, source, level_name.clone(), w)
+                    pieces[fp] = piece
+                }
+            }
+            continue
+        }
+        if strip_line(c, wl, l) is .Some(line_i) {
+            let along = wl[line_i].0.along(l.x, l.y)
+            for gi in 0..layout.groups.len() {
+                let g = layout.groups[gi]
+                if g.strip != line_i + 1 || g.n == 0 { continue }
+                let idx = ((along - g.lo) / g.step).floor().max(0.0).min((g.n - 1).to_f64()).to_u64()
+                sums[g.start + idx] += w
+            }
+        } else if pad_under(plan.items, l.x, l.y) is .Some(item) {
+            if item < item_piece.len() {
+                let fp = item_piece[item]
+                let piece = pieces[fp].clone()
+                push_source_load(mut piece.sources, source, level_name.clone(), w)
+                pieces[fp] = piece
+            }
+        }
+    }
+    for gi in 0..layout.groups.len() {
+        let g = layout.groups[gi]
+        for j in 0..g.n {
+            let a = if j > 0 { j - 1 } else { 0 }
+            let b = if j + 2 < g.n { j + 2 } else { g.n }
+            let e = 0.0
+            for r in a..b { e += sums[g.start + r] }
+            let val = e / (b - a).to_f64()
+            let fp = layout.bins[g.start + j].piece
+            let piece = pieces[fp].clone()
+            push_source_load(mut piece.sources, source, level_name.clone(), val)
+            pieces[fp] = piece
+        }
+    }
+    pieces
+}
+
+priv fn find_piece(pieces: [PieceLoad], kind: str, level_index: u64, id: str) -> Option<u64> {
+    for i in 0..pieces.len() {
+        if pieces[i].kind == kind && pieces[i].level_index == level_index && pieces[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_link_piece(pieces: [PieceLoad], kind: str, id: str, level: str) -> Option<u64> {
+    for i in 0..pieces.len() {
+        if pieces[i].kind != kind || pieces[i].id != id { continue }
+        if level.is_empty() || pieces[i].level == level || pieces[i].kind == "footing" { return .Some(i) }
+    }
+    .None
+}
+
+/// The id given to the bearing wall of `line` at level `k`.
+priv fn wall_piece_id(c: Compiled, s: Structure, k: u64, line: u64) -> str {
+    let n = c.levels[k]
+    let facades = if s.facades { facade_lines(c, s, k).len() } else { 0 }
+    if line < facades { return "facade${line + 1}@${n.n.id}" }
+    let own_i = line - facades
+    let seen: u64 = 0
+    for w in s.walls {
+        if w.level != n.n.id { continue }
+        if seen == own_i {
+            if !w.id.is_empty() { return w.id.clone() }
+            return "wall${line + 1}@${n.n.id}"
+        }
+        seen += 1
+    }
+    "wall${line + 1}@${n.n.id}"
+}
+
+/// Which of the source and level combinations can exist in `s`.
+priv fn source_possible(c: Compiled, s: Structure, source: str, lvl: u64) -> bool {
+    let n = c.levels[lvl].n
+    match source {
+        "own weight" => {
+            for b in s.beams { if b.level == n.id { if section(b.section) is .Some(x) { if x.g > 0.0 { return true } } } }
+            for q in s.columns { if q.level == n.id { if section(q.section) is .Some(x) { if x.g > 0.0 { return true } } } }
+            false
+        },
+        "exterior walls" => facade_lines(c, s, lvl).len() > 0,
+        "inner bearing walls" => {
+            for w in s.walls { if w.level == n.id { return true } }
+            false
+        },
+        "roof covering" | "snow" => roof_possible(c, lvl),
+        "slab" => floor_below(c, lvl) || roof_possible(c, lvl),
+        "floor finish" | "use" | "partitions" => floor_below(c, lvl),
+        "ceiling" | "wall finishes" => is_materials(s) && floor_below(c, lvl),
+        _ => false,
+    }
+}
+
+/// Level `upper` has a floor whose ceiling rests on a level below it.
+priv fn floor_below(c: Compiled, upper: u64) -> bool {
+    let u = c.levels[upper]
+    for k in 0..c.levels.len() {
+        if k == upper { continue }
+        let gap = u.n.z - c.levels[k].n.z - c.levels[k].n.height
+        if gap >= -0.3 && gap <= 1.0 { return true }
+    }
+    false
+}
+
+/// A level has another floor directly over it.
+priv fn floor_above(c: Compiled, lower: u64) -> bool {
+    let n = c.levels[lower]
+    for i in 0..c.levels.len() {
+        if i == lower { continue }
+        let gap = c.levels[i].n.z - n.n.z - n.n.height
+        if gap >= -0.3 && gap <= 1.0 { return true }
+    }
+    false
+}
+
+priv fn roof_possible(c: Compiled, lvl: u64) -> bool {
+    let n = c.levels[lvl]
+    let covered: Vec<Rect> = []
+    for i in 0..c.levels.len() {
+        if i == lvl { continue }
+        let gap = c.levels[i].n.z - n.n.z - n.n.height
+        if gap >= -0.3 && gap <= 1.0 { for r in c.levels[i].footings { covered.push(r) } }
+    }
+    let planes: Vec<Rect> = []
+    for f in n.n.roof_planes {
+        if f.hidden { continue }
+        if subtract(subtract([f.r], planes), covered).len() > 0 { return true }
+        planes.push(f.r)
+    }
+    subtract(subtract(n.footings, planes), covered).len() > 0
+}
+
+/// The piece that stands for a part of the trace.
+priv fn piece_of_part(pieces: [PieceLoad], p: Part) -> Option<u64> {
+    let seen: u64 = 0
+    for i in 0..pieces.len() {
+        let q = pieces[i]
+        if q.level_index != p.level { continue }
+        if p.kind == PART_WALL {
+            if q.kind == "wall" && q.line == p.i { return .Some(i) }
+        } else if (p.kind == PART_COLUMN && q.kind == "column") || (p.kind == PART_BEAM && q.kind == "beam") {
+            if seen == p.i { return .Some(i) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// Fills rests_on, holds_up, path_to_ground and footings for every piece, from what the trace itself wrote down.
+priv fn link_pieces(c: Compiled, s: Structure, plan: FootingPlan, move pieces: Vec<PieceLoad>, item_piece: [u64]) -> Vec<PieceLoad> {
+    let t = trace_links(c, s)
+    // The same pair passes load many times, a little at each point: first the sums.
+    let sums: Vec<Handed> = []
+    for h in t.handed {
+        let found = false
+        for i in 0..sums.len() {
+            if same_part(sums[i].from, h.from) && same_part(sums[i].to, h.to) { sums[i].load += h.load; found = true; break }
+        }
+        if !found { sums.push(h) }
+    }
+    for h in sums {
+        let .Some(a) = piece_of_part(pieces, h.from) else { continue }
+        let level = c.levels[h.to.level].n.id
+        if h.to.kind == PART_SLAB { add_rest_link(mut pieces, a, "slab", "slab", level, h.load); continue }
+        let .Some(b) = piece_of_part(pieces, h.to) else { continue }
+        add_rest_link(mut pieces, a, pieces[b].kind.clone(), pieces[b].id.clone(), level, h.load)
+    }
+    // At the ground, each load goes to the footing that was made for it.
+    let wl = wall_lines(c, s)
+    for l in t.ground {
+        let .Some(a) = piece_of_part(pieces, l.from) else { continue }
+        let item = footing_item(c, plan, wl, l)
+        if item is .Some(i) {
+            add_rest_link(mut pieces, a, "footing", pieces[item_piece[i]].id.clone(), "", sum4(l.v))
+        } else {
+            add_rest_link(mut pieces, a, "ground", "soil", "", sum4(l.v))
+        }
+    }
+
+    // Footings rest on the ground.
+    for i in 0..pieces.len() {
+        if pieces[i].kind != "footing" { continue }
+        if pieces[i].total.abs() < 0.000000001 { continue }
+        add_rest_link(mut pieces, i, "ground", "soil", "".clone(), pieces[i].total)
+    }
+
+    // What rests on each piece, as the opposite of rests_on.
+    let n = pieces.len()
+    for a in 0..n {
+        let links = pieces[a].rests_on.clone()
+        for l in links {
+            if find_link_piece(pieces, l.kind, l.id, l.level) is .Some(b) {
+                if a == b { continue }
+                let piece = pieces[b].clone()
+                add_link(mut piece.holds_up, pieces[a].kind.clone(), pieces[a].id.clone(), pieces[a].level.clone(), l.load)
+                pieces[b] = piece
+            }
+        }
+    }
+
+    // The transitive path down to the footings for every piece.
+    for i in 0..n {
+        let acc: Vec<PieceLink> = []
+        let root_links = pieces[i].rests_on.clone()
+        for l in root_links {
+            let out = acc.clone()
+            follow_path(pieces, l.kind.clone(), l.id.clone(), l.level.clone(), l.load, 0, mut out)
+            acc = out
+        }
+        pieces[i].path_to_ground = acc
+        let fset: Vec<str> = []
+        for q in pieces[i].path_to_ground {
+            if q.kind == "footing" && !fset.contains(q.id) { fset.push(q.id.clone()) }
+        }
+        if pieces[i].kind == "footing" && !fset.contains(pieces[i].id) { fset.push(pieces[i].id.clone()) }
+        pieces[i].footings = fset
+    }
+    pieces
+}
+
+priv fn same_part(a: Part, b: Part) -> bool { a.kind == b.kind && a.level == b.level && a.i == b.i }
+
+/// The item of the footing plan under a load: the pad of a column, the piece of the strip of a wall, or a pad of its own.
+priv fn footing_item(c: Compiled, plan: FootingPlan, wl: [(Line, u64)], l: Load) -> Option<u64> {
+    if l.column { return pad_under(plan.items, l.x, l.y) }
+    if strip_line(c, wl, l) is .Some(line) {
+        let best: Option<u64> = .None
+        let near = UNBOUNDED
+        for i in 0..plan.items.len() {
+            let q = plan.items[i]
+            if q.kind != "strip" || q.strip != line + 1 { continue }
+            let d = (q.x - l.x).abs() + (q.y - l.y).abs()
+            if d < near { near = d; best = .Some(i) }
+        }
+        return best
+    }
+    pad_under(plan.items, l.x, l.y)
+}
+
+/// The wall line whose strip takes a load that reaches the ground, as `grouped` chooses it.
+priv fn strip_line(c: Compiled, wl: [(Line, u64)], l: Load) -> Option<u64> {
+    let low = floor_over(c, l.x, l.y)
+    let best: Option<u64> = .None
+    let near: f64 = 0.35
+    for i in 0..wl.len() {
+        let q = wl[i].0
+        if !q.covers(q.along(l.x, l.y), 0.2) || q.off(l.x, l.y) >= near { continue }
+        if low is .Some(k) && k != wl[i].1 { continue }
+        near = q.off(l.x, l.y)
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn add_rest_link(mut pieces: Vec<PieceLoad>, pi: u64, kind: str, id: str, level: str, load: f64) {
+    if load.abs() < 0.000000001 && kind != "ground" { return }
+    let piece = pieces[pi].clone()
+    add_link(mut piece.rests_on, kind, id, level, load)
+    pieces[pi] = piece
+}
+
+priv fn add_link(mut v: Vec<PieceLink>, kind: str, id: str, level: str, load: f64) {
+    for i in 0..v.len() {
+        if v[i].kind == kind && v[i].id == id && v[i].level == level { v[i].load += load; return }
+    }
+    v.push(PieceLink { kind: kind.clone(), id: id.clone(), level: level.clone(), load })
+}
+
+/// Follows a share of a piece down through its supports, multiplying by the share of each support.
+priv fn follow_path(pieces: [PieceLoad], kind: str, id: str, level: str, amount: f64, depth: u64, mut acc: Vec<PieceLink>) {
+    if depth > 24 || kind == "ground" { return }
+    add_link(mut acc, kind.clone(), id.clone(), level.clone(), amount)
+    if kind == "footing" || kind == "slab" { return }
+    let .Some(pi) = find_link_piece(pieces, kind, id, level) else { return }
+    let total = pieces[pi].total
+    if total.abs() < 0.000000001 { return }
+    let share = amount / total
+    let links = pieces[pi].rests_on.clone()
+    for l in links {
+        follow_path(pieces, l.kind.clone(), l.id.clone(), l.level.clone(), l.load * share, depth + 1, mut acc)
+    }
+}

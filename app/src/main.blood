@@ -3,7 +3,7 @@ namespace bloodbrick_app
 
 /// Command line options: a file to open, and for tests and screenshots which view and selection to start with.
 /// `--houses closed` hides the list on the left, and `--sun 355,16.5` lights the 3D with the sun of that day of the year and hour.
-struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", headless: bool = false }
+struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", colour: str = "", headless: bool = false }
 
 priv fn options(a: [str]) -> Options {
     let o = Options {}
@@ -17,6 +17,8 @@ priv fn options(a: [str]) -> Options {
             "--discipline" => { o.discipline = next; i += 1 }
             "--houses" => { o.houses = next; i += 1 }
             "--sun" => { o.sun = next; i += 1 }
+            "--colour" => { o.colour = next; i += 1 }
+            "--color" => { o.colour = next; i += 1 }
             "--look" => { o.look = next; i += 1 }
             "--material" => { o.material = next; i += 1 }
             "--mat-category" => { o.mat_category = next; i += 1 }
@@ -111,6 +113,7 @@ priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.
     if !o.mat_query.is_empty() { s.tab = .Materials; s.mat_query = o.mat_query.clone() }
     if !o.mat_field.is_empty() { s.tab = .Materials; s.mat_field = o.mat_field.clone() }
     if !o.mat_where.is_empty() { s.tab = .Materials; s.mat_where = if o.mat_where == "level" { "level".clone() } else { "house".clone() } }
+    if o.colour == "load" { s.load_colors = true }
     if o.houses == "closed" { s.left_open = false }
     if !o.discipline.is_empty() {
         let .Some(d) = bloodbrick.parse_discipline(o.discipline) else {
@@ -135,6 +138,35 @@ priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.
     for q in n.rooms { if q.id == o.pick { s.pick = .Some(Pick { kind: .Room, id: q.id.clone() }) } }
     for q in n.openings { if q.id == o.pick { s.pick = .Some(Pick { kind: .Opening, id: q.id.clone() }) } }
     for q in n.furniture { if q.id == o.pick { s.pick = .Some(Pick { kind: .Furniture, id: q.id.clone() }) } }
+    if s.pick is .None && !o.pick.is_empty() {
+        if s.mode == .Frame { s.sync_breakdown() }
+        let ms = s.members()
+        let found = false
+        for i in 0..ms.len() {
+            if ms[i].id == o.pick || "${ms[i].kind}:${ms[i].id}" == o.pick {
+                s.piece = .Some(i)
+                found = true
+                break
+            }
+        }
+        if !found && s.breakdown is .Some(b) {
+            for i in 0..b.pieces.len() {
+                let q = b.pieces[i]
+                if q.id != o.pick && "${q.kind}:${q.id}" != o.pick { continue }
+                if q.kind == "footing" {
+                    s.footing = .Some(i)
+                } else {
+                    for k in 0..ms.len() {
+                        if ms[k].kind == q.kind && ms[k].level == q.level {
+                            s.piece = .Some(k)
+                            break
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
     if s.mode == .Walk { s.enter_walk() }
     if !o.ask.is_empty() { s.job = .Some(.Ask(o.ask.clone())) }
     s
@@ -485,6 +517,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         if live && !app.s.busy { watched = watch_tick(mut app.s, now) }
         fit_window(mut app.s, mut w)
         app.s.sync_solar()
+        app.s.sync_breakdown()
         let photo_active = app.s.photo.active
         if !photo_active { Picture.release_photo(mut p) }
         let drawn = if live && !photo_active { gpu.update(mut app.s, mut p, ui_scale) } else { Drawn.Off }

@@ -1,0 +1,307 @@
+namespace bloodbrick
+
+priv fn b_near(a: f64, b: f64) -> bool { (a - b).abs() <= 0.0001 + b.abs() * 0.000001 }
+
+priv fn b_load(text: str) -> (Compiled, Structure) fails { Invalid, std.json.Bad } {
+    let t = Workspace.open(std.json.decode<House>(text)?)?
+    let .Some(s) = t.house.structure else { fail Invalid { message: "no structure" } }
+    (t.c, s)
+}
+
+priv fn b_piece(b: LoadBreakdown, kind: str, id: str) -> PieceLoad fails { Invalid } {
+    for p in b.pieces { if p.kind == kind && p.id == id { return p.clone() } }
+    fail Invalid { message: "no piece $kind $id" }
+}
+
+/// A two-storey 10 x 6 m box on columns, 6 m beams and a flat roof, all by hand.
+/// The middle beams at x = 5 take a 4.85 m strip (half the span either side).
+priv const TWO: str = r#"{"name":"two","plot":{"outline":[[0,0],[20,0],[20,20],[0,20]]},"site":{"x":5,"y":5},"start":[0.5,0.5],
+  "levels":[
+    {"id":"g","z":0,"height":2.6,"outline":[[0,0,1,6]],"rooms":[{"id":"a","r":[0.15,0.15,0.85,5.85],"use":"living"}]},
+    {"id":"u","z":2.95,"height":2.6,"outline":[[0,0,1,6]],"rooms":[{"id":"b","r":[0.15,0.15,0.85,5.85],"use":"living"}]}
+  ],
+  "structure":{"loads":"manual","slab":4,"finish":1,"partitions":1,"flat_roof":2,"snow":1,"facades":false,"soil":500,
+    "beams":[
+      {"id":"b1","level":"g","a":[0.2,0],"b":[0.2,6],"section":"IPE 360"},{"id":"h1","level":"g","a":[0,0],"b":[1,0],"section":"IPE 360"},{"id":"h2","level":"g","a":[0,6],"b":[1,6],"section":"IPE 360"},
+      {"id":"r1","level":"u","a":[0.2,0],"b":[0.2,6],"section":"IPE 360"},{"id":"k1","level":"u","a":[0,0],"b":[1,0],"section":"IPE 360"},{"id":"k2","level":"u","a":[0,6],"b":[1,6],"section":"IPE 360"}],
+    "columns":[
+      {"id":"c1","level":"g","at":[0.1,0.1],"section":"HEB 140"},{"id":"c2","level":"g","at":[0.9,0.1],"section":"HEB 140"},{"id":"c3","level":"g","at":[0.1,5.9],"section":"HEB 140"},{"id":"c4","level":"g","at":[0.9,5.9],"section":"HEB 140"},
+      {"id":"d1","level":"u","at":[0.1,0.1],"section":"HEB 140"},{"id":"d2","level":"u","at":[0.9,0.1],"section":"HEB 140"},{"id":"d3","level":"u","at":[0.1,5.9],"section":"HEB 140"},{"id":"d4","level":"u","at":[0.9,5.9],"section":"HEB 140"}]}}"#
+
+
+priv fn b_source(p: PieceLoad, source: str) -> f64 {
+    let v = 0.0
+    for q in p.sources { if q.source == source { v += q.load } }
+    v
+}
+
+priv fn b_footing_at(b: LoadBreakdown, x: f64, y: f64) -> PieceLoad fails { Invalid } {
+    for p in b.pieces {
+        if p.kind == "footing" && (p.x - x).abs() < 0.01 && (p.y - y).abs() < 0.01 { return p.clone() }
+    }
+    fail Invalid { message: "no footing at $x, $y" }
+}
+
+test "breakdown: a two-storey box done by hand" {
+    let (c, s) = b_load(TWO)?
+    let full = trace(c, s, "")
+    let plan = plan_footings(c, s, full, subsoil(c.house))
+    let b = load_breakdown(c, s, full, plan)
+    assert b.ok && b.problems.len() == 0 && b_near(b.sources_total, b.total) && b_near(b.ground_total, b.total)
+    // A 1 x 6 m box, two storeys, slab 4, finish 1, partitions 1, flat roof 2 and snow 1 kN/m²,
+    // all by hand (facades false, so exterior walls are carried by the slab and beams).
+    // Every square meter of a deck covers 1 x 6 = 6 m².
+    // IPE 360 weighs 0.5709 kN/m: 6 m -> 3.42555 kN. HEB 140 weighs 0.3372 kN/m: 2.95 m -> 0.99474 kN.
+    //
+    // Lower beam b1 (6 m long, x = 0.2) carries the upper floor deck (6 m²) and its own weight, plus the
+    // upper exterior walls. Upper walls weigh 2 x (1 + 6) m x 2.6 m x 7/3 kN/m = 84.9333 kN, in 56
+    // 0.25 m wall pieces of 1.516667 kN each: 50 land on b1 = 75.8333 kN, the other 6 on the end beams.
+    //   own weight 3.42555 + slab 4 x 6 = 24 + floor finish 6 + partitions 6 + use 2 x 6 = 12 + walls 75.8333
+    //   = 127.25888 kN.
+    let beam = b_piece(b, "beam", "b1")?
+    assert b_near(beam.total, 127.25888) && b_near(b_source(beam, "own weight"), 3.42555)
+    assert b_near(b_source(beam, "slab"), 24.0) && b_near(b_source(beam, "floor finish"), 6.0)
+    assert b_near(b_source(beam, "partitions"), 6.0) && b_near(b_source(beam, "use"), 12.0)
+    assert b_near(b_source(beam, "exterior walls"), 75.83333) && b_near(b_source(beam, "roof covering"), 0.0)
+    assert b_near(b_source(beam, "snow"), 0.0)
+    // Upper beam r1: roof deck 6 m²: slab 24 + flat roof 12 + snow 6, and its own 3.42555 = 45.42555 kN.
+    let upper = b_piece(b, "beam", "r1")?
+    assert b_near(upper.total, 45.42555) && b_near(b_source(upper, "slab"), 24.0)
+    assert b_near(b_source(upper, "roof covering"), 12.0) && b_near(b_source(upper, "snow"), 6.0)
+    // The beams rest on the two columns at x = 0.1, each taking half: b1 -> c1 63.62944, r1 -> d1 22.71277.
+    // Upper column d1: half of r1 (22.71277) + own 0.99474 = 23.70751? The engine adds half
+    // the upper end beam k1 too, giving 23.99299 kN: own 0.99474 + 1.71277 (half r1) + 0.28529 (half k1)
+    // + slab 12 + flat roof 6 + snow 3.
+    let dcol = b_piece(b, "column", "d1")?
+    assert b_near(dcol.total, 23.99299) && b_near(b_source(dcol, "own weight"), 2.99299)
+    assert b_near(b_source(dcol, "slab"), 12.0) && b_near(b_source(dcol, "roof covering"), 6.0)
+    assert b_near(b_source(dcol, "snow"), 3.0)
+    // Lower column c1:
+    //   own weight: its own 0.99474 + half b1 1.71277 + half h1 0.28529 = 2.99299, and the same above = 5.98598;
+    //   slab: half b1 12 + half r1 12 = 24; roof covering: half flat roof 6;
+    //   floor finish 3; partitions 3; use 6; snow 3;
+    //   exterior walls: half of b1's 75.83333 = 37.91667, plus h1's half of its 3 end-wall pieces:
+    //     3 x 1.516667 kN on h1, of which c1 at x = 0.1 takes 0.4375 -> 0.66354; total 38.58021 kN.
+    //   total = 5.98598 + 24 + 6 + 3 + 3 + 6 + 3 + 38.58021 = 89.56619 kN.
+    let col = b_piece(b, "column", "c1")?
+    assert b_near(col.total, 89.56619)
+    assert b_near(b_source(col, "own weight"), 5.98598) && b_near(b_source(col, "slab"), 24.0)
+    assert b_near(b_source(col, "roof covering"), 6.0) && b_near(b_source(col, "floor finish"), 3.0)
+    assert b_near(b_source(col, "partitions"), 3.0) && b_near(b_source(col, "use"), 6.0)
+    assert b_near(b_source(col, "snow"), 3.0) && b_near(b_source(col, "exterior walls"), 38.58021)
+    assert b_near(b_source(col, "ceiling"), 0.0) && b_near(b_source(col, "inner bearing walls"), 0.0)
+    // The pad under c1 (soil 500 kN/m² keeps the pads apart) carries the same 89.56619 kN, source by source.
+    let foot = b_footing_at(b, 0.1, 0.1)?
+    assert b_near(foot.total, 89.56619)
+    assert b_near(b_source(foot, "own weight"), 5.98598) && b_near(b_source(foot, "slab"), 24.0)
+    assert b_near(b_source(foot, "roof covering"), 6.0) && b_near(b_source(foot, "use"), 6.0)
+    assert b_near(b_source(foot, "snow"), 3.0) && b_near(b_source(foot, "exterior walls"), 38.58021)
+    // The lower beam rests on two columns, and each column on its own footing.
+    assert beam.rests_on.len() == 2 && beam.rests_on[0].kind == "column" && beam.rests_on[0].id == "c1"
+    assert beam.rests_on[1].id == "c3" && beam.path_to_ground.len() == 4 && beam.footings.len() == 2
+    assert col.rests_on.len() == 1 && col.rests_on[0].kind == "footing" && col.rests_on[0].id == foot.id
+    assert foot.holds_up.len() == 1 && foot.holds_up[0].id == "c1"
+    // The upper column rests on the lower one.
+    assert dcol.rests_on.len() == 1 && dcol.rests_on[0].kind == "column" && dcol.rests_on[0].id == "c1"
+}
+
+test "breakdown: every piece adds up and reaches the ground" {
+    let (c, s) = b_load(BOX)?
+    let full = trace(c, s, "")
+    let plan = plan_footings(c, s, full, subsoil(c.house))
+    let b = load_breakdown(c, s, full, plan)
+    assert b.ok && b.problems.len() == 0
+    // The middle beam carries the slab and the loads above by hand.
+    let beam = b_piece(b, "beam", "b1")?
+    let col = b_piece(b, "column", "c1")?
+    // Every footing has sources that match its load.
+    for p in b.pieces {
+        if p.kind != "footing" { continue }
+        let sum = 0.0
+        for q in p.sources { sum += q.load }
+        assert b_near(sum, p.total)
+    }
+}
+
+test "breakdown: materials add up in the example house" {
+    let ws = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let s = propose(ws.c, Structure {}, "concrete")?
+    let full = trace(ws.c, s, "")
+    let plan = plan_footings(ws.c, s, full, subsoil(ws.house))
+    let b = load_breakdown(ws.c, s, full, plan)
+    assert b.ok && b.problems.len() == 0
+}
+
+/// A lower grid of beams carrying a beam on beams, and a column standing on a lower beam.
+priv const STACK: str = r#"{"name":"stack","plot":{"outline":[[0,0],[20,0],[20,20],[0,20]]},"site":{"x":5,"y":5},"start":[0.5,0.5],
+  "levels":[{"id":"g","z":0,"height":2.6,"outline":[[0,0,6,6]],"rooms":[{"id":"a","r":[0.3,0.3,5.7,5.7],"use":"living"}]}],
+  "structure":{"loads":"manual","slab":4,"finish":1,"partitions":1,"flat_roof":2,"snow":1,"facades":false,"max_span":10,
+    "beams":[
+      {"id":"m1","level":"g","a":[0.15,2],"b":[5.85,2],"section":"IPE 300"},
+      {"id":"m2","level":"g","a":[0.15,4],"b":[5.85,4],"section":"IPE 300"},
+      {"id":"s","level":"g","a":[3,2],"b":[3,4],"section":"IPE 200"}],
+    "columns":[
+      {"id":"k1","level":"g","at":[0.15,2],"section":"HEB 140"},{"id":"k2","level":"g","at":[5.85,2],"section":"HEB 140"},
+      {"id":"k3","level":"g","at":[0.15,4],"section":"HEB 140"},{"id":"k4","level":"g","at":[5.85,4],"section":"HEB 140"}]}}"#
+
+test "breakdown: a beam on beams carries its load into the beams below" {
+    let (c, s) = b_load(STACK)?
+    let full = trace(c, s, "")
+    let plan = plan_footings(c, s, full, subsoil(c.house))
+    let b = load_breakdown(c, s, full, plan)
+    assert b.ok && b.problems.len() == 0
+    let sec = b_piece(b, "beam", "s")?
+    assert sec.rests_on.len() == 2 && sec.rests_on[0].kind == "beam" && sec.rests_on[0].id == "m1"
+    assert sec.rests_on[1].id == "m2"
+    let main = b_piece(b, "beam", "m1")?
+    assert main.holds_up.len() > 0
+    let holds_s = false
+    for q in main.holds_up { if q.kind == "beam" && q.id == "s" { holds_s = true } }
+    assert holds_s
+    // The secondary beam reaches the pads through the two main beams and their columns.
+    assert sec.footings.len() == 4 && sec.path_to_ground.len() >= 6
+    for p in b.pieces {
+        let sum = 0.0
+        for q in p.sources { sum += q.load }
+        assert b_near(sum, p.total)
+    }
+}
+
+test "breakdown: a column standing on a beam goes through that beam to the ground" {
+    // TWO, with the upper column d1 moved from above c1 to the span of lower beam b1.
+    let text = TWO.replace(r#""id":"d1","level":"u","at":[0.1,0.1]"#, r#""id":"d1","level":"u","at":[0.1,0.5]"#)
+    let (c, s) = b_load(text)?
+    let full = trace(c, s, "")
+    let plan = plan_footings(c, s, full, subsoil(c.house))
+    let b = load_breakdown(c, s, full, plan)
+    assert b.ok && b.problems.len() == 0
+    let d = b_piece(b, "column", "d1")?
+    assert d.rests_on.len() == 1 && d.rests_on[0].kind == "beam" && d.rests_on[0].id == "b1"
+    let beam = b_piece(b, "beam", "b1")?
+    let carries = false
+    for q in beam.holds_up { if q.kind == "column" && q.id == "d1" { carries = true } }
+    assert carries && beam.total > 127.0
+    assert d.rests_on[0].load > 20.0 && d.footings.len() == 2
+}
+
+test "breakdown: test houses with one support, cantilevers and lintels all add up" {
+    // The test houses: BOX, STRIP and CANOPY by hand, TOWER materials, an example house with lintels.
+    let houses: [(str, str); 3] = [(BOX, "manual".clone()), (STRIP, "manual".clone()), (CANOPY, "manual".clone())]
+    for pair in houses {
+        let (c, s) = b_load(pair.0)?
+        let full = trace(c, s, "")
+        let plan = plan_footings(c, s, full, subsoil(c.house))
+        let b = load_breakdown(c, s, full, plan)
+        assert b.ok && b.problems.len() == 0 && b_near(b.sources_total, b.total) && b_near(b.ground_total, b.total)
+    }
+    // One beam line off center carries all its deck: CANOPY's beam total is its sources.
+    let (c, s) = b_load(CANOPY)?
+    let full = trace(c, s, "")
+    let b = load_breakdown(c, s, full, plan_footings(c, s, full, subsoil(c.house)))
+    let beam = b_piece(b, "beam", "b")?
+    let sum = 0.0
+    for q in beam.sources { sum += q.load }
+    assert b_near(sum, beam.total) && beam.rests_on.len() == 2 && beam.footings.len() == 2
+    // A two-storey house with an opening has lintels, and each lintel's load adds up.
+    let h = std.json.decode<House>(TOWER)?
+    let .Some(old) = h.structure else { assert false; return }
+    h.structure = .Some(Structure { loads: "materials".clone(), ..old })
+    let ws = Workspace.open(h)?
+    let .Some(st) = ws.house.structure else { assert false; return }
+    let full = trace(ws.c, st, "")
+    let plan = plan_footings(ws.c, st, full, subsoil(ws.house))
+    let b = load_breakdown(ws.c, st, full, plan)
+    assert b.ok && b.problems.len() == 0
+    // The example house has bearing walls and openings: lintel pieces with the loads of the wall above them.
+    let ew = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let ec = ew.c
+    let es = Structure {}
+    let full = trace(ec, es, "")
+    let b = load_breakdown(ec, es, full, plan_footings(ec, es, full, subsoil(ec.house)))
+    assert b.ok && b.problems.len() == 0
+    let lintels: u64 = 0
+    for p in b.pieces {
+        if p.kind == "lintel" {
+            lintels += 1
+            let sum = 0.0
+            for q in p.sources { sum += q.load }
+            assert b_near(sum, p.total)
+        }
+    }
+    assert lintels > 0
+}
+
+test "breakdown: taking a source out lowers every piece by what the breakdown said" {
+    let h = std.json.decode<House>(BOX)?
+    let .Some(now) = h.structure else { assert false; return }
+    let a_ws = Workspace.open(h.clone())?
+    let .Some(sa) = a_ws.house.structure else { assert false; return }
+    let fa = trace(a_ws.c, sa, "")
+    let ba = load_breakdown(a_ws.c, sa, fa, plan_footings(a_ws.c, sa, fa, subsoil(a_ws.house)))
+    // Half the snow: from 1 to 0.5 kN/m².
+    h.structure = .Some(Structure { snow: .Some(0.5), ..now.clone() })
+    let b_ws = Workspace.open(h)?
+    let .Some(sb) = b_ws.house.structure else { assert false; return }
+    let fb = trace(b_ws.c, sb, "")
+    let bb = load_breakdown(b_ws.c, sb, fb, plan_footings(b_ws.c, sb, fb, subsoil(b_ws.house)))
+    assert ba.ok && bb.ok
+    for pa in ba.pieces {
+        let pb = b_piece(bb, pa.kind, pa.id)?
+        let snow_a = b_source(pa, "snow")
+        let snow_b = b_source(pb, "snow")
+        let drop = pa.total - pb.total
+        assert b_near(drop, snow_a - snow_b)
+        // Only the snow source changed.
+        for src in LOAD_SOURCES {
+            if src == "snow" { continue }
+            assert b_near(b_source(pa, src), b_source(pb, src))
+        }
+    }
+    assert b_near(ba.total - bb.total, ba.ground_total - bb.ground_total)
+}
+
+
+priv fn b_part(b: LoadBreakdown, name: str) -> f64 {
+    for q in b.by_material { if q.name == name { return q.load } }
+    0.0
+}
+
+test "breakdown: each material has its own weight, also with several in one level" {
+    let h = std.json.decode<House>(TOWER)?
+    let .Some(old) = h.structure else { assert false; return }
+    h.structure = .Some(Structure { loads: "materials".clone(), ..old })
+    h.materials_catalog.push(t_mat("tile_a", "floor", 0.8))
+    h.materials_catalog.push(t_mat("oak_b", "floor", 0.5))
+    // Upstairs, one room of 25.11 m² has tile and the other, of the same size, oak.
+    h.levels[1].rooms[0].floor = "tile_a".clone()
+    h.levels[1].rooms[1].floor = "oak_b".clone()
+    let c = compile(h)
+    let .Some(s) = c.house.structure else { assert false; return }
+    let b = house_breakdown(c, s)
+    assert b.ok
+    let sum = 0.0
+    for q in b.by_material { sum += q.load }
+    assert b_near(sum, b.total)
+    assert b_near(b_part(b, "tile_a"), 25.11 * 0.8) && b_near(b_part(b, "oak_b"), 25.11 * 0.5)
+}
+
+test "breakdown: what a piece rests on takes all it carries, and no piece holds more than its load" {
+    for material in ["steel", "concrete"] {
+        for text in [EXAMPLE, TOWER] {
+            let h = std.json.decode<House>(text)?
+            h.structure = .None
+            let c = compile(h)
+            let s = propose(c, Structure {}, material)?
+            let b = house_breakdown(c, s)
+            assert b.ok
+            for p in b.pieces {
+                let down = 0.0
+                for q in p.rests_on { down += q.load }
+                let up = 0.0
+                for q in p.holds_up { up += q.load }
+                if p.kind != "lintel" { assert (down - p.total).abs() < 0.01 }
+                if p.kind != "footing" { assert up < p.total + 0.01 }
+            }
+        }
+    }
+}

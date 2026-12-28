@@ -125,6 +125,8 @@ pub enum Msg {
     Resize
     Live(f64)
     Piece(u64)
+    Footing(u64)
+    ColorLoad(bool)
     TakeAway
     EndTest
     PreviewLoads(str)
@@ -320,6 +322,13 @@ pub struct State {
     pub flat: bool = false
     /// Piece of the structure whose checks are shown, by its place in the list.
     pub piece: Option<u64> = .None
+    /// Footing of the structure whose load and checks are shown, by its index in the breakdown.
+    pub footing: Option<u64> = .None
+    /// Load breakdown of the open structure, worked out only when the Structure tab is shown.
+    pub breakdown: Option<bloodbrick.LoadBreakdown> = .None
+    pub breakdown_rev: u64 = 0
+    /// Color the structure by load carried instead of share of strength used.
+    pub load_colors: bool = false
     /// Stress test: how much use and snow are multiplied, the piece taken away, and what happens.
     pub live: f64 = 1.0
     pub without: str = ""
@@ -505,6 +514,62 @@ pub fn State.members(s: State) -> Vec<bloodbrick.Member> {
     if s.ws.report.frame is .Some(f) { f.report.members.clone() } else { [] }
 }
 
+/// Works out the load breakdown once per version of the house, only while the Structure tab is open.
+pub fn State.sync_breakdown(mut s: State) {
+    if s.mode != .Frame { return }
+    if s.breakdown is .Some(_) && s.breakdown_rev == s.rev { return }
+    let .Some(f) = s.ws.report.frame else { s.breakdown = .None; return }
+    let .Some(st) = s.ws.house.structure else { s.breakdown = .None; return }
+    s.breakdown = .Some(bloodbrick.load_breakdown(s.ws.c, st, f.paths, f.report.footings))
+    s.breakdown_rev = s.rev
+}
+
+/// Distance in plan from a point to the wall segment of a breakdown piece.
+priv fn plan_distance(p: bloodbrick.PieceLoad, x: f64, y: f64) -> f64 {
+    if p.ends.len() < 4 { return (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) }
+    let x0 = p.ends[0]; let y0 = p.ends[1]; let x1 = p.ends[2]; let y1 = p.ends[3]
+    let dx = x1 - x0; let dy = y1 - y0
+    let l2 = dx * dx + dy * dy
+    if l2 <= 0.0000001 { return (x0 - x) * (x0 - x) + (y0 - y) * (y0 - y) }
+    let t = (((x - x0) * dx + (y - y0) * dy) / l2).clamp(0.0, 1.0)
+    let qx = x0 + dx * t; let qy = y0 + dy * t
+    (qx - x) * (qx - x) + (qy - y) * (qy - y)
+}
+
+/// The breakdown piece that matches one member of the report.
+pub fn State.member_load(s: State, m: bloodbrick.Member) -> Option<bloodbrick.PieceLoad> {
+    let .Some(b) = s.breakdown else { return .None }
+    if m.kind == "wall" {
+        let best: Option<u64> = .None
+        let near = 1.0e300
+        for i in 0..b.pieces.len() {
+            let p = b.pieces[i]
+            if p.kind != "wall" || p.level != m.level { continue }
+            let d = plan_distance(p, m.at[0], m.at[1])
+            if d < near { near = d; best = .Some(i) }
+        }
+        if best is .Some(i) { return .Some(b.pieces[i].clone()) }
+        return .None
+    }
+    for p in b.pieces {
+        if p.kind == m.kind && p.id == m.id && (p.level == m.level || p.level.is_empty()) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The piece currently chosen in the Structure tab, as a breakdown piece.
+pub fn State.selected_load(s: State) -> Option<bloodbrick.PieceLoad> {
+    let .Some(b) = s.breakdown else { return .None }
+    if s.footing is .Some(i) {
+        if i < b.pieces.len() && b.pieces[i].kind == "footing" { return .Some(b.pieces[i].clone()) }
+    }
+    if s.piece is .Some(i) {
+        let ms = s.members()
+        if i < ms.len() { return s.member_load(ms[i]) }
+    }
+    .None
+}
+
 priv fn load_counts(ws: bloodbrick.Workspace) -> (f64, u64, u64) {
     let .Some(f) = ws.report.frame else { return (0.0, 0, 0) }
     let r = f.report
@@ -544,6 +609,7 @@ priv fn State.accept_loads(mut s: State) {
 priv fn State.run_test(mut s: State) {
     s.tests += 1
     s.piece = .None
+    s.footing = .None
     if s.live == 1.0 && s.without.is_empty() { s.trial = .None; return }
     let t: Option<bloodbrick.WhatIf> = if s.ws.house.structure is .Some(q) { .Some(bloodbrick.what_if(s.ws.c, q, s.live, s.without)) } else { .None }
     s.trial = t
@@ -1017,6 +1083,7 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     s.without = ""
     s.trial = .None
     s.piece = .None
+    s.footing = .None
     s.load_offer = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.shape().len() == 0 { s.pick = .None }
@@ -1061,6 +1128,7 @@ pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool
     s.without = ""
     s.trial = .None
     s.piece = .None
+    s.footing = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.shape().len() == 0 { s.pick = .None }
     let t = "Reloaded changes from disk"
@@ -1092,6 +1160,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.without = ""
     s.trial = .None
     s.piece = .None
+    s.footing = .None
     s.load_offer = .None
     s.csv_preview = .None
     s.drafts = []
@@ -2026,6 +2095,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.menu = ""
             if m != .Plan { s.plan_panning = false }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
+            if m == .Frame { s.sync_breakdown() }
             } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
         }
         .Level(i) => {
@@ -2246,7 +2316,17 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.live = ((s.live + d) * 4.0).round().max(0.0).min(80.0) / 4.0
             s.run_test()
         }
-        .Piece(i) => s.piece = if s.piece == .Some(i) { .None } else { .Some(i) }
+        .Piece(i) => {
+            s.piece = if s.piece == .Some(i) { .None } else { .Some(i) }
+            if s.piece is .Some(_) { s.footing = .None }
+            s.sync_breakdown()
+        }
+        .Footing(i) => {
+            s.footing = if s.footing == .Some(i) { .None } else { .Some(i) }
+            if s.footing is .Some(_) { s.piece = .None }
+            s.sync_breakdown()
+        }
+        .ColorLoad(x) => s.load_colors = x
         .TakeAway => if s.piece is .Some(i) {
             let v = s.members()
             if i < v.len() {

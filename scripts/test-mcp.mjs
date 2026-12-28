@@ -45,6 +45,8 @@ try {
   assert.ok(r.structuredContent.balance.ok && r.structuredContent.errors === 0 && r.structuredContent.pieces.length > 5)
   r = await use('structure', { action: 'test', load: 10 }); assert.match(r.content[0].text, /pieces fail/)
   r = await use('structure', { id: 'beam1' }); assert.ok(r.structuredContent.checks.length > 1)
+  r = await use('structure', { piece: 'beam1' }); assert.ok(r.structuredContent.total > 0 && r.structuredContent.sources.length > 0 && r.structuredContent.rests_on.length > 0)
+  r = await use('structure', { breakdown: true }); assert.ok(r.structuredContent.ok && r.structuredContent.by_source.length > 0 && r.structuredContent.by_material.length > 0 && Math.abs(r.structuredContent.sources_total - r.structuredContent.total) < 0.01 && r.structuredContent.pieces.some(q => q.kind === 'footing' && q.sources.length > 0))
   for (const view of ['structure', 'structure_plan']) assert.equal((await use('view', { view, width: 600 })).content[0].mimeType, 'image/png')
   await use('undo')
   for (const a of [{}, { view: 'exterior', rotation: 30, elevation: 40 }, { view: 'cutaway' }, { view: 'plot' }, { view: 'interior', from: [5.5, 1], to: [1, 6] }]) {

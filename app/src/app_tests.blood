@@ -214,6 +214,49 @@ test "a structure can be designed, tested and undone" {
     }
 }
 
+test "structure breakdown follows the selected piece and color choice" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        send(mut s, .Propose(2))
+        send(mut s, .Show(.Frame))
+        assert s.breakdown is .Some(_)
+        let .Some(b) = s.breakdown else { assert false; return }
+        assert b.ok && b.problems.len() == 0 && b.pieces.len() > 0 && b.by_source.len() > 0 && b.by_material.len() > 0
+        let line: Option<u64> = .None
+        let ms = s.members()
+        for i in 0..ms.len() { if ms[i].kind == "beam" && line is .None { line = .Some(i) } }
+        let .Some(bi) = line else { assert false; return }
+        send(mut s, .Piece(bi))
+        assert s.piece == .Some(bi) && s.footing is .None
+        if s.selected_load() is .Some(lp) { assert lp.kind == "beam" && lp.sources.len() > 0 && lp.rests_on.len() > 0 } else { assert false }
+        // The picture is redrawn when the chosen piece or the color choice changes, and stays cached otherwise.
+        s.area = Spot { x: 300.0, y: 220.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        send(mut s, .ColorLoad(true))
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        // The footprint is included too, and a footing can be chosen from its own list of pieces.
+        send(mut s, .Flat(true))
+        assert p.update(mut s, mut sh, 1.0)
+        let .Some(bb) = s.breakdown else { assert false; return }
+        let foot: Option<u64> = .None
+        for i in 0..bb.pieces.len() { if bb.pieces[i].kind == "footing" && foot is .None { foot = .Some(i) } }
+        let .Some(fi) = foot else { assert false; return }
+        send(mut s, .Footing(fi))
+        assert s.footing == .Some(fi) && s.piece is .None
+        if s.selected_load() is .Some(fp) { assert fp.kind == "footing" && fp.sources.len() > 0 && fp.items.len() > 0 } else { assert false }
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        // Changing the house clears the breakdown and the old choice, and it is worked out again.
+        send(mut s, .Propose(0))
+        send(mut s, .Show(.Frame))
+        assert s.breakdown is .Some(_) && s.footing is .None && s.piece is .None
+    }
+}
+
 test "loads change between materials and flat numbers with a preview and undo" {
     provide { std.sys.MemFs } {
         let s = open()?
