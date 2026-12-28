@@ -11,6 +11,48 @@ pub extern service GpuFfi {
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn hide() = "bb_gpu_hide"
     fn close() = "bb_gpu_close"
+    /// Whether the card draws off screen and the app shows its picture as a `ui` image (Linux).
+    fn offscreen() -> i32 = "bb_gpu_offscreen"
+    /// Pixel size of the last off-screen picture, width in the high 32 bits and height in the low.
+    fn picture_size() -> u64 = "bb_gpu_picture_size"
+    /// Copies the last off-screen picture into `out` as RGBA8.
+    fn copy(mut out: [u8]) -> i32 = "bb_gpu_copy"
+}
+
+/// The graphics card as the 3D views ask for it. `Gpu.Live` is the native one; tests can put a failing card here.
+pub service Gpu {
+    fn open() -> i32
+    fn mesh(slot: i32, tris: [f32], tags: [u32], count: u64) -> i32
+    fn texture(slot: i32, color: [u8], height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32
+    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32
+    fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32
+    fn set_sun(x: f32, y: f32, z: f32)
+    fn hide()
+    fn close()
+    fn offscreen() -> i32
+    fn picture_size() -> u64
+    fn copy(mut out: [u8]) -> i32
+}
+
+/// The real card, through the native host.
+pub layer Gpu.Live: Gpu needs { GpuFfi } {
+    fn open() -> i32 { GpuFfi.open() }
+    fn mesh(slot: i32, tris: [f32], tags: [u32], count: u64) -> i32 { GpuFfi.mesh(slot, tris, tags, count) }
+    fn texture(slot: i32, color: [u8], height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 {
+        GpuFfi.texture(slot, color, height, size, inv_size, gain_r, gain_g, gain_b)
+    }
+    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32 {
+        GpuFfi.frame(cam, highlight, look, interior, x, y, w, h)
+    }
+    fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32 {
+        GpuFfi.penumbra(w, h, count, x0, y0, sx, sy, info, data)
+    }
+    fn set_sun(x: f32, y: f32, z: f32) { GpuFfi.set_sun(x, y, z) }
+    fn hide() { GpuFfi.hide() }
+    fn close() { GpuFfi.close() }
+    fn offscreen() -> i32 { GpuFfi.offscreen() }
+    fn picture_size() -> u64 { GpuFfi.picture_size() }
+    fn copy(mut out: [u8]) -> i32 { GpuFfi.copy(mut out) }
 }
 
 pub extern service MouseFfi {
@@ -26,7 +68,8 @@ pub extern service WinFfi {
 }
 
 /// What came of asking for a frame. `Off`: the processor has to draw it. `Unseen`: the window is covered or minimized.
-@derive(Copy, Eq) pub enum Drawn { Off, Same, Shown, Unseen }
+/// `Picture`: the card drew an off-screen picture that has to be copied into the `ui` image.
+@derive(Copy, Eq) pub enum Drawn { Off, Same, Shown, Unseen, Picture }
 
 /// Eye, right, up and forward, tangent of half the vertical field of view, and near plane.
 pub const CAM_FLOATS: u64 = 14
@@ -55,6 +98,8 @@ pub struct Gpu3d {
     tex_loaded: Vec<bool> = []
     pen_rev: Option<u64> = .None
     pen: Option<bloodbrick.PenumbraSet> = .None
+    /// The off-screen picture, reused between frames (Linux).
+    pix: Vec<u8> = []
 }
 
 priv fn pattern_number(p: str) -> f32 {
@@ -163,7 +208,7 @@ priv fn same_floats(a: [f32], b: [f32]) -> bool {
     true
 }
 
-priv fn send_textures(mut g: Gpu3d, tris: [bloodbrick.Tri], palette: bloodbrick.Palette) needs { GpuFfi } {
+priv fn send_textures(mut g: Gpu3d, tris: [bloodbrick.Tri], palette: bloodbrick.Palette) -> bool needs { Gpu } {
     let n = bloodbrick.TEXTURE_NAMES.len() + 1
     if g.tex_loaded.len() != n {
         let flags: Vec<bool> = Vec.filled(n, false)
@@ -179,20 +224,23 @@ priv fn send_textures(mut g: Gpu3d, tris: [bloodbrick.Tri], palette: bloodbrick.
     for i in 1..n {
         if !used[i] || g.tex_loaded[i] { continue }
         let tex = bloodbrick.draw_texture(bloodbrick.TEXTURE_NAMES[i - 1])
-        let _ = GpuFfi.texture(i.to_i32(), tex.colors, tex.heights, 512u32, (1.0 / tex.size_m).to_f32(), (tex.gain_r * 255.0).to_f32(), (tex.gain_g * 255.0).to_f32(), (tex.gain_b * 255.0).to_f32())
+        let ok = Gpu.texture(i.to_i32(), tex.colors, tex.heights, 512u32, (1.0 / tex.size_m).to_f32(), (tex.gain_r * 255.0).to_f32(), (tex.gain_g * 255.0).to_f32(), (tex.gain_b * 255.0).to_f32()) == 1
+        // Windows keeps its flat pattern when a texture fails; on Linux any failure falls back to the processor.
+        if !ok && Gpu.offscreen() == 1 { return false }
         g.tex_loaded[i] = true
     }
+    true
 }
 
-priv fn Gpu3d.send(mut g: Gpu3d, slot: i32, tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag], c: bloodbrick.Compiled) -> bool needs { GpuFfi } {
-    send_textures(mut g, tris, palette)
+priv fn Gpu3d.send(mut g: Gpu3d, slot: i32, tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag], c: bloodbrick.Compiled) -> bool needs { Gpu } {
+    if !send_textures(mut g, tris, palette) { return false }
     let names: Vec<str> = []
     for k in c.levels { names.push(k.n.id.clone()) }
     let (v, ids) = gpu_tris_levels(tris, palette, tags, names)
-    GpuFfi.mesh(slot, v, ids, ids.len()) == 1
+    Gpu.mesh(slot, v, ids, ids.len()) == 1
 }
 
-priv fn send_penumbra(pen: bloodbrick.PenumbraSet) -> bool needs { GpuFfi } {
+priv fn send_penumbra(pen: bloodbrick.PenumbraSet) -> bool needs { Gpu } {
     if !pen.present() { return true }
     let count = std.num.min(pen.levels.len(), bloodbrick.PENUMBRA_MAX_LEVELS)
     let info: Vec<f32> = Vec.with_capacity(count * 4)
@@ -205,7 +253,7 @@ priv fn send_penumbra(pen: bloodbrick.PenumbraSet) -> bool needs { GpuFfi } {
         info.push(lv.top.to_f32())
         data.push_bytes(lv.data.view_of())
     }
-    GpuFfi.penumbra(pen.w.to_u32(), pen.h.to_u32(), count.to_u32(), pen.x0.to_f32(), pen.y0.to_f32(), pen.span_x.to_f32(), pen.span_y.to_f32(), info, data) == 1
+    Gpu.penumbra(pen.w.to_u32(), pen.h.to_u32(), count.to_u32(), pen.x0.to_f32(), pen.y0.to_f32(), pen.span_x.to_f32(), pen.span_y.to_f32(), info, data) == 1
 }
 
 /// Forgets what the card had, because it is gone.
@@ -220,11 +268,23 @@ priv fn Gpu3d.drop(mut g: Gpu3d) {
     g.pen = .None
 }
 
-/// Draws the 3D view of the moment if it is not on the screen already. `scale` is pixels per point, without the screen's own.
-pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> Drawn needs { GpuFfi } {
+/// The most pixels of an off-screen picture, about a 4K screen: beyond it the picture is enlarged a little instead of getting slow.
+priv const MAX_PICTURE: f64 = 8_300_000.0
+
+/// Pixels per point of an off-screen picture, so that it is as sharp as the text around it: the scale of the screen by the zoom
+/// of the interface, unless a view of `w` by `h` points would pass `MAX_PICTURE`.
+pub fn picture_scale(screen: f64, zoom: f64, w: f64, h: f64) -> f64 {
+    let k = if screen > 0.0 && zoom > 0.0 { (screen * zoom).clamp(0.5, 4.0) } else { 1.0 }
+    if w <= 0.0 || h <= 0.0 { return k }
+    k.min((MAX_PICTURE / (w * h)).sqrt())
+}
+
+/// Draws the 3D view of the moment if it is not on the screen already. `scale` is pixels per point: on Windows without the
+/// screen's own, which `viewport_win.c` applies, and off screen all of them, from `picture_scale`.
+pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> Drawn needs { Gpu } {
     if s.is_flat() || g.lost >= MAX_LOST { return .Off }
     if !g.open {
-        if GpuFfi.open() != 1 {
+        if Gpu.open() != 1 {
             g.lost = MAX_LOST
             return .Off
         }
@@ -237,7 +297,12 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     let look_code: u32 = if look == .Realistic { 1u32 } else { 0u32 }
     if look == .Realistic && g.pen_rev != .Some(s.rev) {
         let pen = bloodbrick.PenumbraSet.from_compiled(s.ws.c)
-        let _ = send_penumbra(pen)
+        let ok = send_penumbra(pen)
+        if !ok && Gpu.offscreen() == 1 {
+            Gpu.close()
+            g.drop()
+            return .Off
+        }
         g.pen = .Some(pen)
         g.pen_rev = .Some(s.rev)
     }
@@ -271,7 +336,7 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
         shot = orbit_cam_floats(scene_camera(s, s.area.x / s.area.y))
     }
     if !sent {
-        GpuFfi.close()
+        Gpu.close()
         g.drop()
         return .Off
     }
@@ -289,8 +354,8 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     shot.push(interior_code.to_f32())
     for q in [x * scale, y * scale, w * scale, h * scale, sun.x, sun.y, sun.z] { shot.push(q.to_f32()) }
     if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
-    GpuFfi.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
-    match GpuFfi.frame(cam, tag, look_code, interior_code, x * scale, y * scale, w * scale, h * scale) {
+    Gpu.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
+    match Gpu.frame(cam, tag, look_code, interior_code, x * scale, y * scale, w * scale, h * scale) {
         1 => {
             g.last = shot
             g.tag = tag
@@ -303,12 +368,47 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
             g.shown = true
             .Unseen
         }
+        3 => {
+            // Draw off screen; `upload` copies it into the `ui` image and marks it shown.
+            g.last = shot
+            g.tag = tag
+            .Picture
+        }
         _ => {
-            GpuFfi.close()
+            Gpu.close()
             g.drop()
             .Off
         }
     }
+}
+
+/// Copies the off-screen picture into `p` as an ordinary `ui` image, reusing its image id.
+pub fn Gpu3d.upload(mut g: Gpu3d, mut p: Picture, mut sh: ui.Window) -> bool needs { Gpu, ui.WindowHost } {
+    let packed = Gpu.picture_size()
+    let pw = packed >> 32u64
+    let ph = packed & 0xffffffffu64
+    if pw == 0u64 || ph == 0u64 || pw * ph > 16_000_000u64 {
+        Gpu.close()
+        g.drop()
+        return false
+    }
+    let n = pw * ph * 4u64
+    if g.pix.len() != n { g.pix = Vec.filled<u8>(n, 0u8) }
+    if Gpu.copy(mut g.pix) != 1 {
+        Gpu.close()
+        g.drop()
+        return false
+    }
+    let id = sh.replace_image(p.id, g.pix, pw, ph)
+    if id.is_none() {
+        Gpu.close()
+        g.drop()
+        return false
+    }
+    p.id = id
+    p.forget_processor()
+    g.shown = true
+    true
 }
 
 priv fn Gpu3d.last_camera(g: Gpu3d) -> Vec<f32> {
@@ -331,9 +431,9 @@ pub fn Gpu3d.hud_due(mut g: Gpu3d, now: u64) -> bool {
 pub fn Gpu3d.hud_waits(g: Gpu3d) -> bool { g.hud_stale }
 
 /// Takes the 3D away, once the interface has covered its hole.
-pub fn Gpu3d.hide(mut g: Gpu3d) needs { GpuFfi } {
+pub fn Gpu3d.hide(mut g: Gpu3d) needs { Gpu } {
     if !g.shown { return }
-    GpuFfi.hide()
+    Gpu.hide()
     g.shown = false
 }
 
