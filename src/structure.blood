@@ -99,6 +99,16 @@ priv struct Picked { pub weight: f64, pub source: str, pub note: str, pub mix: V
 /// A single source at one level, for tracing a breakdown beside the normal path. An empty source is the normal path.
 priv struct Only { pub source: str, pub level: u64, pub links: bool = false }
 
+/// Extra loads that a simulation adds to the normal trace without changing it: a fuller room, or
+/// the dynamic extra load at the place where a piece was lost.
+priv struct Extra {
+    pub storage: bool = false,
+    pub storage_level: u64 = 0,
+    pub storage_rects: Vec<Rect> = [],
+    pub storage_extra: f64 = 0.0,
+    pub points: Vec<(u64, Load)> = [],
+}
+
 /// The sources that a piece of the structure can carry, in the order shown everywhere.
 pub const LOAD_SOURCES: [str; 11] = [
     "own weight", "slab", "roof covering", "floor finish", "ceiling", "partitions",
@@ -334,7 +344,7 @@ pub struct WallPath { pub level: u64, pub line: u64, pub x: f64, pub y: f64, pub
 /// The load over a door or window, which goes to its sides.
 pub struct LintelPath { pub id: str, pub level: u64, pub span: f64, pub loads: Vec<Held> }
 
-pub struct SlabPath { pub level: u64, pub x: bool, pub span: f64, pub cantilever: f64, pub at: (f64, f64), pub lost: f64, pub slip: (f64, f64) }
+pub struct SlabPath { pub level: u64, pub x: bool, pub span: f64, pub cantilever: f64, pub at: (f64, f64), pub lost: f64, pub slip: (f64, f64), pub lost_area: f64 }
 
 pub struct Paths {
     pub beams: Vec<BeamPath>
@@ -358,6 +368,8 @@ pub struct Paths {
     pub handed: Vec<Handed>
     /// Load assumptions made while weighing materials, such as a fallback to a flat number.
     pub assumed_loads: Vec<str>
+    /// Area of all decks put on the floors and roofs, m².
+    pub deck_area: f64
 }
 
 pub fn meet(a: Rect, b: Rect) -> Option<Rect> {
@@ -389,14 +401,14 @@ pub fn level_under(c: Compiled, x: f64, y: f64, z: f64) -> Option<u64> {
 /// Everything the ceiling of level `k` carries: the floors above it and its own roof.
 pub fn decks(c: Compiled, s: Structure, k: u64) -> Vec<Deck> {
     let ctx = LoadCtx { cache: [], summary: [], parts: [], assumed: [] }
-    decks_with(c, s, k, mut ctx, Only { source: "", level: 0 })
+    decks_with(c, s, k, mut ctx, Only { source: "", level: 0 }, Extra {})
 }
 
 /// The same, sharing the weights already resolved in this trace.
-priv fn decks_with(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx, only: Only) -> Vec<Deck> {
+priv fn decks_with(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx, only: Only, extra: Extra) -> Vec<Deck> {
     if is_materials(s) {
         if filtering(only) { return decks_materials_only(c, s, k, mut ctx, only) }
-        return decks_materials(c, s, k, mut ctx)
+        return decks_materials(c, s, k, mut ctx, extra)
     }
     let v: Vec<Deck> = []
     let n = c.levels[k]
@@ -430,6 +442,12 @@ priv fn decks_with(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx, only: On
                 note_load(mut ctx, "slab", s.slab, "by hand", "flat number", r.area())
                 note_load(mut ctx, "floor finish", s.finish, "by hand", "flat finish (floor and ceiling)", r.area())
                 note_load(mut ctx, "partitions", s.partitions, "by hand", "flat number", r.area())
+            }
+        }
+        if extra.storage && extra.storage_level == i {
+            for r in subtract(pieces(mine, extra.storage_rects), stairs) {
+                v.push(Deck { r, v: four(0.0, 0.0, extra.storage_extra, 0.0) })
+                if !filtering(only) { note_load(mut ctx, "use", extra.storage_extra, "by hand", "full room", r.area()) }
             }
         }
     }
@@ -659,7 +677,7 @@ priv fn decks_materials_only(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx
 }
 
 /// Ceiling of level `k` with the loads weighed from the materials of the house.
-priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> Vec<Deck> {
+priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx, extra: Extra) -> Vec<Deck> {
     let v: Vec<Deck> = []
     let n = c.levels[k]
     let covered: Vec<Rect> = []
@@ -679,6 +697,12 @@ priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> 
         let lining = wall_finish_equivalent(c, i, mut ctx)
         for r in subtract(mine, stairs) { material_floor(c, s, k, i, r, 2.0, part, lining, mut ctx, mut v) }
         for r in pieces(mine, stairs) { material_floor(c, s, k, i, r, 3.0, part, lining, mut ctx, mut v) }
+        if extra.storage && extra.storage_level == i {
+            for r in subtract(pieces(mine, extra.storage_rects), stairs) {
+                v.push(Deck { r, v: four(0.0, 0.0, extra.storage_extra, 0.0) })
+                note_load(mut ctx, "use", extra.storage_extra, "by hand", "full room", r.area())
+            }
+        }
     }
     let snow = ground_snow(s)
     let planes: Vec<Rect> = []
@@ -891,7 +915,7 @@ priv fn rests_along(sups: [Line], along_x: bool, c: f64, at: f64) -> bool {
 /// Spreads the ceiling of a level over its supports, with the slab spanning along x or along y.
 pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<Hit>, SlabPath) {
     let hits: Vec<Hit> = []
-    let path = SlabPath { level: 0, x: along_x, span: 0.0, cantilever: 0.0, at: (0.0, 0.0), lost: 0.0, slip: (0.0, 0.0) }
+    let path = SlabPath { level: 0, x: along_x, span: 0.0, cantilever: 0.0, at: (0.0, 0.0), lost: 0.0, slip: (0.0, 0.0), lost_area: 0.0 }
     // The worst place so far, comparing spans, cantilevers and slabs in the air.
     let worst: f64 = 0.0
     let marks: Vec<f64> = []
@@ -965,6 +989,7 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
                             reach = reach.min((sups[j].pos - c).abs())
                         }
                         if beside.len() == 0 {
+                            path.lost_area += wide * bit
                             if b - a > path.lost {
                                 path.lost = b - a
                                 path.at = spot
@@ -1101,31 +1126,51 @@ pub fn parts_of(c: Compiled, ds: [Deck], k: u64) -> [Vec<Deck>; 2] {
     [a, b]
 }
 
+priv fn listed(without: [str], id: str) -> bool {
+    for x in without { if x == id { return true } }
+    false
+}
+
 /// Follows all the loads down. `without` is a beam or column that is taken away, to see what happens.
 pub fn trace(c: Compiled, s: Structure, without: str) -> Paths {
-    trace_with(c, s, without, Only { source: "", level: 0 })
+    let miss: Vec<str> = []
+    if !without.is_empty() { miss.push(without.clone()) }
+    trace_spec(c, s, miss, Only { source: "", level: 0 }, Extra {})
+}
+
+/// The same with a list of missing pieces: beams and columns by id, and bearing wall lines by
+/// `wall:<level index>:<line index>`. Empty or one piece gives exactly the result of `trace`.
+pub fn trace_missing(c: Compiled, s: Structure, without: [str]) -> Paths {
+    trace_spec(c, s, without, Only { source: "", level: 0 }, Extra {})
 }
 
 /// Follows one source at one level down the same path, without changing the design.
 /// The result is that source's share of every piece and of the ground.
 pub fn trace_source(c: Compiled, s: Structure, without: str, source: str, level: u64) -> Paths {
-    trace_with(c, s, without, Only { source: source.clone(), level })
+    let miss: Vec<str> = []
+    if !without.is_empty() { miss.push(without.clone()) }
+    trace_spec(c, s, miss, Only { source: source.clone(), level }, Extra {})
 }
 
 /// The normal path of the loads, writing down as well what each part hands to the one that holds it.
 pub fn trace_links(c: Compiled, s: Structure) -> Paths {
-    trace_with(c, s, "", Only { source: "", level: 0, links: true })
+    trace_spec(c, s, [], Only { source: "", level: 0, links: true }, Extra {})
+}
+
+/// A trace with the extra loads that the simulation needs.
+priv fn trace_extra(c: Compiled, s: Structure, without: [str], extra: Extra) -> Paths {
+    trace_spec(c, s, without, Only { source: "", level: 0 }, extra)
 }
 
 priv fn hand(mut out: Paths, only: Only, from: Part, to: Part, v: [f64; 4]) {
     if only.links && from.kind != PART_NONE { out.handed.push(Handed { from, to, load: sum4(v) }) }
 }
 
-priv fn trace_with(c: Compiled, s: Structure, without: str, only: Only) -> Paths {
+priv fn trace_spec(c: Compiled, s: Structure, without: [str], only: Only, extra: Extra) -> Paths {
     let out = Paths {
         beams: [], columns: [], walls: [], lintels: [], slabs: [], ground: [], broken: [],
         applied: four(0.0, 0.0, 0.0, 0.0), turn: (0.0, 0.0), arrived: four(0.0, 0.0, 0.0, 0.0), arrived_turn: (0.0, 0.0),
-        load_sources: [], materials: [], handed: [], assumed_loads: [],
+        load_sources: [], materials: [], handed: [], assumed_loads: [], deck_area: 0.0,
     }
     let ctx = LoadCtx { cache: [], summary: [], parts: [], assumed: [] }
     let order: Vec<u64> = []
@@ -1133,7 +1178,10 @@ priv fn trace_with(c: Compiled, s: Structure, without: str, only: Only) -> Paths
     order.sort_by { a, b => if c.levels[a].n.z > c.levels[b].n.z { Ordering.Less } else if c.levels[a].n.z < c.levels[b].n.z { Ordering.Greater } else { Ordering.Equal } }
     let coming: Vec<Vec<Load>> = []
     for _ in 0..c.levels.len() { coming.push([]) }
-    for k in order { floor_path(c, s, k, without, only, mut coming, mut out, mut ctx) }
+    for k in order {
+        for p in extra.points { if p.0 == k { coming[k].push(p.1) } }
+        floor_path(c, s, k, without, only, extra, mut coming, mut out, mut ctx)
+    }
     out.assumed_loads = ctx.assumed.clone()
     out.load_sources = summarize(ctx.summary)
     if !filtering(only) { out.materials = weigh_materials(ctx.parts) }
@@ -1163,15 +1211,25 @@ priv fn drop_down(c: Compiled, l: Load, z: f64, only: Only, mut coming: Vec<Vec<
     if level_under(c, l.x, l.y, z) is .Some(j) { coming[j].push(l) } else { out.ground.push(l) }
 }
 
-priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, mut coming: Vec<Vec<Load>>, mut out: Paths, mut ctx: LoadCtx) {
+priv fn floor_path(c: Compiled, s: Structure, k: u64, without: [str], only: Only, extra: Extra, mut coming: Vec<Vec<Load>>, mut out: Paths, mut ctx: LoadCtx) {
     let n = c.levels[k]
-    let ds = decks_with(c, s, k, mut ctx, only)
-    for d in ds { put(mut out, d.r.cx(), d.r.cy(), plus4(four(0.0, 0.0, 0.0, 0.0), d.v, d.r.area())) }
-    let walls = bearing_lines(c, s, k)
+    let ds = decks_with(c, s, k, mut ctx, only, extra)
+    for d in ds {
+        put(mut out, d.r.cx(), d.r.cy(), plus4(four(0.0, 0.0, 0.0, 0.0), d.v, d.r.area()))
+        out.deck_area += d.r.area()
+    }
+    let all_walls = bearing_lines(c, s, k)
+    let walls: Vec<Line> = []
+    let wall_line: Vec<u64> = []
+    for i in 0..all_walls.len() {
+        if listed(without, "wall:${k}:${i}") { continue }
+        walls.push(all_walls[i])
+        wall_line.push(i)
+    }
     let bs: Vec<BeamPath> = []
-    for b in s.beams { if b.level == n.n.id && b.id != without { bs.push(BeamPath { id: b.id.clone(), level: k, line: beam_line(b), section: b.section.clone(), supports: [], loads: [] }) } }
+    for b in s.beams { if b.level == n.n.id && !listed(without, b.id) { bs.push(BeamPath { id: b.id.clone(), level: k, line: beam_line(b), section: b.section.clone(), supports: [], loads: [] }) } }
     let cs: Vec<ColumnPath> = []
-    for q in s.columns { if q.level == n.n.id && q.id != without { cs.push(ColumnPath { id: q.id.clone(), level: k, x: q.at[0], y: q.at[1], section: q.section.clone(), height: n.n.height, n: four(0.0, 0.0, 0.0, 0.0) }) } }
+    for q in s.columns { if q.level == n.n.id && !listed(without, q.id) { cs.push(ColumnPath { id: q.id.clone(), level: k, x: q.at[0], y: q.at[1], section: q.section.clone(), height: n.n.height, n: four(0.0, 0.0, 0.0, 0.0) }) } }
     let on_wall: Vec<(u64, f64, [f64; 4], Part)> = []
 
     // What comes from above lands on a column, a beam, a wall or, if there is nothing else, the slab.
@@ -1244,7 +1302,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
     let height = n.n.height + SLAB
     let own: Vec<BearingWall> = []
     for bw in s.walls { if bw.level == n.n.id { own.push(bw.clone()) } }
-    let start = walls.len() - own.len()
+    let facade_count = if s.facades { facade_lines(c, s, k).len() } else { 0 }
     let facade_flat = 7.0 / 3.0
     let facade = if only_allows(only, "exterior walls", k) {
         if is_materials(s) {
@@ -1261,14 +1319,15 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
     let facade_note = facade.note.clone()
     for i in 0..walls.len() {
         let w = walls[i]
-        let inner = i >= start
+        let orig_i = wall_line[i]
+        let inner = orig_i >= facade_count
         let wall_source = if inner { "inner bearing walls" } else { "exterior walls" }
         if !only_allows(only, wall_source, k) { continue }
         let old = if inner { w.t * 15.0 + 0.3 } else { 7.0 / 3.0 }
         // Outer leaf, insulation and inner lining are carried too. Inner walls, perforated brick.
         let (weigh, src, note) = if !inner { (facade_w, facade_src.clone(), facade_note.clone()) }
             else if is_materials(s) {
-                let bw = own[i - start]
+                let bw = own[orig_i - facade_count]
                 if bw.material.is_empty() { (old, "by hand".clone(), "no wall material chosen; flat thickness formula used".clone()) }
                 else {
                     let p = pick_whole(c, mut ctx, bw.material, old, "Bearing wall ${bw.id} in level ${n.n.id}")
@@ -1340,7 +1399,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
                 }
             }
             if taken { continue }
-            let wall = Part { kind: PART_WALL, level: k, i: p.0 }
+            let wall = Part { kind: PART_WALL, level: k, i: wall_line[p.0] }
             hand(mut out, only, p.3, wall, q.1)
             drop_down(c, Load { x: spot.0, y: spot.1, v: q.1, column: false, from: wall }, n.n.z, only, mut coming, mut out)
             let b = (q.0 - w.lo).floor().to_i64()
@@ -1367,7 +1426,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
             if !hole { solid += (to - from) / 50.0 }
         }
         let spot = w.spot((from + to) / 2.0)
-        out.walls.push(WallPath { level: k, line: m.0, x: spot.0, y: spot.1, t: w.t, solid: solid.max(0.05), height: n.n.height, n: m.2 })
+        out.walls.push(WallPath { level: k, line: wall_line[m.0], x: spot.0, y: spot.1, t: w.t, solid: solid.max(0.05), height: n.n.height, n: m.2 })
     }
     for l in above { if l.loads.len() > 0 { out.lintels.push(l.clone()) } }
 

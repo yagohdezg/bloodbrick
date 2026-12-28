@@ -50,6 +50,9 @@ priv const HELP: str = """
                                              where every piece's load comes from and where it goes
     bloodbrick structure house.json --piece <id> [output.json]
                                              one beam, column, wall or footing: sources, supports and paths
+    bloodbrick structure house.json --simulate <scenario> [--room id] [--without id] [--soil f] [output.json]
+                                             loads the house until it fails, or takes a piece away:
+                                             all, people, snow, storage, lost or soil
     bloodbrick view house.json output.png [options as JSON]
                                              for example '{"view":"exterior","rotation":40}'
                                              discipline: house, plumbing, electricity or coordination
@@ -180,6 +183,10 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, st
             let piece = ""
             let breakdown = false
             let out = ""
+            let sim_kind = ""
+            let sim_room = ""
+            let sim_without = ""
+            let sim_soil = 0.5
             let i: u64 = 2
             while i < a.len() {
                 let arg = a[i].clone()
@@ -189,6 +196,22 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, st
                 } else if arg == "--piece" || arg == "piece" {
                     if i + 1 >= a.len() { fail Invalid { message: "`--piece` needs the id of a beam, column, wall or footing" } }
                     piece = a[i + 1].clone()
+                    i += 2
+                } else if arg == "--simulate" || arg == "simulate" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--simulate` needs a scenario: all, people, snow, storage, lost or soil" } }
+                    sim_kind = a[i + 1].clone()
+                    i += 2
+                } else if arg == "--room" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--room` needs a room id" } }
+                    sim_room = a[i + 1].clone()
+                    i += 2
+                } else if arg == "--without" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--without` needs the id of a beam, column or bearing wall" } }
+                    sim_without = a[i + 1].clone()
+                    i += 2
+                } else if arg == "--soil" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--soil` needs the share of bearing strength that remains" } }
+                    sim_soil = std.num.parse_f64(a[i + 1]) catch { _ => fail Invalid { message: "`--soil` must be a number from 0 to 1" } }
                     i += 2
                 } else {
                     let is_material = arg == "steel" || arg == "timber" || arg == "concrete"
@@ -202,13 +225,21 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, st
                     i += 1
                 }
             }
+            if !sim_kind.is_empty() && material.is_empty() && t.house.structure is .None {
+                material = "concrete".clone()
+            }
             if !material.is_empty() {
                 let h = t.house.clone()
                 h.structure = .Some(propose(t.c, t.house.structure ?? Structure {}, material)?)
                 let _ = t.adopt(h)?
             }
             let .Some(f) = t.report.frame else { fail Invalid { message: "The house has no structure. Add steel, timber or concrete to propose one." } }
-            if !breakdown && piece.is_empty() {
+            if !sim_kind.is_empty() {
+                let .Some(s) = t.house.structure else { fail Invalid { message: "The house has no structure." } }
+                let sc = Scenario { kind: sim_kind.clone(), room: sim_room.clone(), without: sim_without.clone(), soil: sim_soil }
+                let sim = simulate(t.c, s, sc)?
+                say(std.json.format_pretty(std.json.encode(sim))?)?
+            } else if !breakdown && piece.is_empty() {
                 say(std.json.format_pretty(std.json.encode(f.report))?)?
             } else {
                 let .Some(s) = t.house.structure else { fail Invalid { message: "The house has no structure." } }

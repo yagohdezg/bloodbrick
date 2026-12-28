@@ -1,0 +1,1463 @@
+/// Loads the house until it fails, or takes a piece away, with a series of static calculations.
+/// Nothing here moves debris: each step is a new static calculation of the remaining pieces.
+namespace bloodbrick
+
+/// The growth or loss to try.
+@derive(std.Json)
+pub struct Scenario {
+    /// `all`, `people`, `snow`, `storage`, `lost` or `soil`.
+    pub kind: str = "all"
+    /// Room of `storage`; empty takes the largest room whose floor rests on the structure.
+    pub room: str = ""
+    /// Piece taken away by `lost` (or by any scenario when given): a beam, column or bearing wall.
+    pub without: str = ""
+    /// Share of the ground bearing strength that remains in `soil` (1 keeps it, 0 removes it).
+    pub soil: f64 = 0.5
+}
+
+/// One check that reached its limit. Strength and bearing failures remove a piece; damage does not.
+@derive(std.Json)
+pub struct Failed {
+    pub kind: str,
+    pub id: str,
+    pub level: str,
+    pub check: str,
+    pub value: f64,
+    pub limit: f64,
+    pub unit: str,
+    pub rule: str,
+    pub removed: bool,
+    pub area_m2: f64 = 0.0,
+    @std.Json(omit_empty)
+    pub note: str = "",
+}
+
+/// A serviceability or settlement limit that was crossed. It is recorded, but nothing is removed.
+@derive(std.Json)
+pub struct Damage {
+    pub factor: f64,
+    pub kind: str,
+    pub id: str,
+    pub level: str,
+    pub check: str,
+    pub value: f64,
+    pub limit: f64,
+    pub unit: str,
+    pub rule: str,
+}
+
+/// Strength used by a piece that still stands.
+@derive(std.Json)
+pub struct PieceStrength {
+    pub kind: str,
+    pub id: str,
+    pub level: str,
+    pub section: str,
+    pub used: f64,
+    pub governs: str,
+}
+
+/// Largest calculated deflection of one beam that still stands, in mm.
+@derive(std.Json)
+pub struct BeamDeflection {
+    pub id: str,
+    pub level: str,
+    pub mm: f64,
+}
+
+/// Load balance of one step, kN.
+@derive(std.Json)
+pub struct StepBalance {
+    pub applied: f64,
+    pub arrived: f64,
+    pub fallen: f64,
+    pub error: f64,
+    pub ok: bool,
+}
+
+/// One failure and all that it dragged along at the same load.
+@derive(std.Json)
+pub struct SimStep {
+    pub factor: f64,
+    pub failure: Failed,
+    pub dragged: Vec<Failed>,
+    pub strength: Vec<PieceStrength>,
+    pub deflections: Vec<BeamDeflection>,
+    pub damage: Vec<Damage>,
+    pub balance: StepBalance,
+}
+
+/// A cheaper or stronger piece to try for the first failure, checked by another calculation.
+@derive(std.Json)
+pub struct Suggestion {
+    pub fix: str,
+    pub cost: f64,
+    /// `price` or `weight`.
+    pub basis: str,
+    pub added_weight: f64,
+    pub new_factor: f64,
+    pub fails: bool,
+    pub note: str,
+}
+
+/// The whole simulation, plain data.
+@derive(std.Json)
+pub struct Simulation {
+    pub scenario: str,
+    pub method: str,
+    pub summary: str,
+    /// Factor of the first failure, or 0 when nothing fails up to the cap.
+    pub first_factor: f64,
+    pub floor_area_lost: f64,
+    pub floor_area_total: f64,
+    /// True when the first failure did not drag another piece or a large floor area with it.
+    pub local: bool,
+    /// Dynamic factor applied to the load that a lost piece carried (1 when no piece is lost).
+    pub dynamic_factor: f64,
+    pub dynamic_source: str,
+    pub steps: Vec<SimStep>,
+    pub damage: Vec<Damage>,
+    @std.Json(omit_empty)
+    pub suggestion: Option<Suggestion> = .None,
+    pub timeline: Vec<str>,
+    @std.Json(omit_empty)
+    pub assumed: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub room: str = "",
+    @std.Json(omit_empty)
+    pub without: str = "",
+}
+
+const CAP: f64 = 20.0
+const MAX_STEPS: u64 = 400
+const MAX_CASCADE: u64 = 400
+const METHOD: str = "A series of static calculations at growing load factors; not an animation of falling debris."
+/// Sudden loss: GSA 2016 Revision 1, Alternate Path Analysis and Design Guidelines, section 3.2.11.5,
+/// table 4: load increase factor for force-controlled actions in linear static analysis, Omega_LF = 2.0
+/// (the same value in UFC 4-023-03 Change 4, section 3-2.11.5, table 3-4). EN 1991-1-7 A.4 gives the
+/// notional removal and DB SE 4.2.2 the accidental combination, but neither fixes a numerical dynamic factor.
+/// Source: https://stonesecurityengineering.com/wp-content/uploads/2009/10/140213_GSA_Progressive_Collapse_Guidlines_Final-signed-copy.pdf
+const DYNAMIC: f64 = 2.0
+const DYNAMIC_SOURCE: str = "GSA 2016 Rev. 1, 3.2.11.5 table 4 (Omega_LF = 2.0 for force-controlled actions, linear static); also UFC 4-023-03 Change 4, 3-2.11.5 table 3-4. EN 1991-1-7 A.4 and DB SE 4.2.2 set the accidental combination but no numerical factor. GSA: https://stonesecurityengineering.com/wp-content/uploads/2009/10/140213_GSA_Progressive_Collapse_Guidlines_Final-signed-copy.pdf"
+const ASSUMED_CONCRETE: str = "Concrete beam deflections shown here are elastic and uncracked; the design checks concrete beams by slenderness (Codigo Estructural A19 7.4.2)."
+
+priv struct Setup {
+    pub kind: str,
+    pub accident: bool,
+    pub soil: f64,
+    pub storage_active: bool,
+    pub storage_level: u64,
+    pub storage_rects: Vec<Rect>,
+    pub points: Vec<(u64, Load)>,
+    pub room_name: str,
+    pub lost_text: str,
+    pub assumed: Vec<str>,
+}
+
+@derive(Copy)
+priv struct WallBest {
+    pub level: u64,
+    pub line: u64,
+    pub n: f64,
+    pub r: f64,
+    pub used: f64,
+    pub height: f64,
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+priv struct WallCheck {
+    pub level: u64,
+    pub line: u64,
+    pub member: Member,
+}
+
+priv struct Eval {
+    pub members: Vec<Member>,
+    pub walls: Vec<WallCheck>,
+    pub footings: FootingStress,
+    pub deflections: Vec<BeamDeflection>,
+    pub damage: Vec<Damage>,
+}
+
+priv struct SimHit {
+    pub kind: u8, // 0 beam, 1 column, 2 wall, 3 lintel, 4 footing, 5 slab
+    pub phase: u8, // 0 support lost, 1 strength, 2 ground bearing
+    pub level: u64,
+    pub line: u64,
+    pub item: u64,
+    pub check: str,
+    pub value: f64,
+    pub limit: f64,
+    pub unit: str,
+    pub rule: str,
+    pub area: f64,
+    pub note: str,
+    pub score: f64,
+    pub id: str,
+    pub level_name: str,
+}
+
+priv struct SimState {
+    pub missing: Vec<str>,
+    pub failed_footings: Vec<u64>,
+    pub failed_lintels: Vec<str>,
+    pub slab_recorded: Vec<f64>,
+    pub damage_seen: Vec<str>,
+    pub damage: Vec<Damage>,
+    pub steps: Vec<SimStep>,
+    pub cached: Paths,
+    pub cached_valid: bool,
+    pub cached_factor: f64,
+    pub memo: Memo,
+}
+
+
+priv struct MemoSolved {
+    pub key: str,
+    pub section: str,
+    pub solved: Option<Solved>,
+}
+
+priv struct Memo {
+    pub items: Vec<MemoSolved>,
+}
+
+priv fn memo_solved(mut m: Memo, key: str, p: BeamPath) -> Option<Solved> {
+    for i in 0..m.items.len() {
+        if m.items[i].key == key && m.items[i].solved is .Some(x) { return .Some(x.clone()) }
+    }
+    let sv = solve_path(p)
+    let found = false
+    for i in 0..m.items.len() {
+        if m.items[i].key == key {
+            m.items[i].solved = sv.clone()
+            found = true
+            break
+        }
+    }
+    if !found { m.items.push(MemoSolved { key: key.clone(), section: "".clone(), solved: sv.clone() }) }
+    sv
+}
+
+priv fn memo_lintel_section(mut m: Memo, p: LintelPath, level: str, x: f64, y: f64, accident: bool) -> str {
+    let key = "lintel_sec|${p.level}|${p.id}"
+    for i in 0..m.items.len() {
+        if m.items[i].key == key { return m.items[i].section.clone() }
+    }
+    let one = design_lintel(p, level, Case { accident }, x, y)
+    let sec = one.section.clone()
+    m.items.push(MemoSolved { key: key.clone(), section: sec.clone(), solved: .None })
+    sec
+}
+
+priv fn kind_name(k: u8) -> str {
+    match k { 0 => "beam", 1 => "column", 2 => "wall", 3 => "lintel", 4 => "footing", _ => "slab" }
+}
+
+priv fn sim_level(c: Compiled, name: str) -> u64 {
+    for i in 0..c.levels.len() { if c.levels[i].n.id == name { return i } }
+    0
+}
+
+priv fn bottom_level(c: Compiled) -> u64 {
+    let k: u64 = 0
+    let z = UNBOUNDED
+    for i in 0..c.levels.len() {
+        if c.levels[i].n.z < z { z = c.levels[i].n.z; k = i }
+    }
+    k
+}
+
+priv fn failed_of(h: SimHit) -> Failed {
+    Failed {
+        kind: kind_name(h.kind).clone(), id: h.id.clone(), level: h.level_name.clone(),
+        check: h.check.clone(), value: h.value, limit: h.limit, unit: h.unit.clone(), rule: h.rule.clone(),
+        removed: true, area_m2: h.area, note: h.note.clone(),
+    }
+}
+
+priv fn stacked(v: [str], x: str) -> bool {
+    for y in v { if y == x { return true } }
+    false
+}
+
+priv fn has_num(v: [u64], x: u64) -> bool {
+    for y in v { if y == x { return true } }
+    false
+}
+
+/// Finds the wall line with the id of its piece or of its wall in the house.
+priv fn wall_id_at(c: Compiled, s: Structure, k: u64, line: u64) -> str {
+    wall_piece_id(c, s, k, line)
+}
+
+priv fn find_wall(c: Compiled, s: Structure, id: str) -> Option<(u64, u64)> {
+    for k in 0..c.levels.len() {
+        let lines = bearing_lines(c, s, k)
+        let facades = if s.facades { facade_lines(c, s, k).len() } else { 0 }
+        for i in 0..lines.len() {
+            if wall_piece_id(c, s, k, i) == id { return .Some((k, i)) }
+            if i >= facades {
+                let own = i - facades
+                let seen: u64 = 0
+                for w in s.walls {
+                    if w.level != c.levels[k].n.id { continue }
+                    if seen == own { if w.id == id { return .Some((k, i)) } }
+                    seen += 1
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The normal trace of a piece's carried load, without its own weight where the trace tells them apart.
+priv fn carried_vector(c: Compiled, s: Structure, t: Paths, kind: str, id: str, level: u64, line: u64) -> [f64; 4] {
+    let v = four(0.0, 0.0, 0.0, 0.0)
+    if kind == "beam" {
+        for b in t.beams {
+            if b.id == id && b.level == level {
+                for h in b.loads { v = plus4(v, h.v, 1.0) }
+            }
+        }
+    } else if kind == "column" {
+        for p in t.columns {
+            if p.id == id && p.level == level {
+                v = plus4(four(0.0, 0.0, 0.0, 0.0), p.n, 1.0)
+                if section(p.section) is .Some(sec) {
+                    let own = sec.g * (c.levels[p.level].n.height + SLAB)
+                    v[0] = (v[0] - own).max(0.0)
+                }
+            }
+        }
+    } else if kind == "wall" {
+        for w in t.walls {
+            if w.level == level && w.line == line { v = plus4(v, w.n, 1.0) }
+        }
+    }
+    v
+}
+
+/// Spreads a dynamic extra load along a line or at a point, as coming loads on its level.
+priv fn dynamic_points(kind: str, level: u64, x: f64, y: f64, line: Line, has_line: bool, v: [f64; 4]) -> Vec<(u64, Load)> {
+    let out: Vec<(u64, Load)> = []
+    if kind == "column" {
+        out.push((level, Load { x, y, v, column: false, from: Part {} }))
+        return out
+    }
+    if has_line {
+        let n: u64 = 5
+        for i in 0..n {
+            let t = (i.to_f64() + 0.5) / n.to_f64()
+            let s = line.lo + (line.hi - line.lo) * t
+            let at = line.spot(s)
+            out.push((level, Load { x: at.0, y: at.1, v: plus4(four(0.0, 0.0, 0.0, 0.0), v, 1.0 / n.to_f64()), column: false, from: Part {} }))
+        }
+    }
+    out
+}
+
+/// Prepares a scenario: the room of storage, the lost piece and its dynamic load.
+priv fn setup_of(c: Compiled, s: Structure, scen: Scenario) -> Setup fails { Invalid } {
+    let kind = scen.kind.clone()
+    if kind != "all" && kind != "people" && kind != "snow" && kind != "storage" && kind != "lost" && kind != "soil" {
+        fail Invalid { message: "unknown scenario \"${scen.kind}\": use all, people, snow, storage, lost or soil" }
+    }
+    if kind == "soil" && (scen.soil < 0.0 || scen.soil > 1.0) {
+        fail Invalid { message: "`soil` goes from 0 to 1: the share of bearing strength that remains" }
+    }
+    let assumed: Vec<str> = []
+    if kind == "soil" && scen.soil != 1.0 { assumed.push("Ground bearing strength is multiplied by ${f3(scen.soil)} in this scenario.") }
+    assumed.push(ASSUMED_CONCRETE.clone())
+    let storage_active = kind == "storage"
+    let storage_level: u64 = 0
+    let storage_rects: Vec<Rect> = []
+    let room_name = ""
+    if kind == "storage" {
+        let chosen: Option<(u64, u64)> = .None
+        if !scen.room.is_empty() {
+            for li in 0..c.levels.len() {
+                let rooms = c.house.levels[li].rooms
+                for ri in 0..rooms.len() {
+                    if rooms[ri].id == scen.room { chosen = .Some((li, ri)) }
+                }
+            }
+            if chosen is .None { fail Invalid { message: "there is no room \"${scen.room}\"" } }
+        } else {
+            let best: f64 = -1.0
+            for li in 0..c.levels.len() {
+                let rooms = c.house.levels[li].rooms
+                for ri in 0..rooms.len() {
+                    let r = rooms[ri]
+                    if r.void || r.use == "stair" || r.use == "porch" { continue }
+                    if !floor_below(c, li) { continue }
+                    let a = area_union(r.r.rs)
+                    if a > best && (chosen is .None || a > best) { best = a; chosen = .Some((li, ri)) }
+                }
+            }
+            if chosen is .None {
+                // No floor above the ground: take the largest room anyway and tell that nothing is carried.
+                for li in 0..c.levels.len() {
+                    let rooms = c.house.levels[li].rooms
+                    for ri in 0..rooms.len() {
+                        let r = rooms[ri]
+                        if r.void { continue }
+                        let a = area_union(r.r.rs)
+                        if a > best { best = a; chosen = .Some((li, ri)) }
+                    }
+                }
+            }
+        }
+        let .Some((li, ri)) = chosen else { fail Invalid { message: "the house has no room for storage" } }
+        let r = c.house.levels[li].rooms[ri]
+        room_name = r.id.clone()
+        if !floor_below(c, li) {
+            assumed.push("The floor of room ${r.id} rests on the ground, not on the frame; a storage load there does not pass through the structure.")
+        } else {
+            storage_level = li
+            for rr in r.r.rs { storage_rects.push(rr) }
+        }
+    }
+    let points: Vec<(u64, Load)> = []
+    let lost_text = ""
+    if kind == "lost" && scen.without.is_empty() {
+        fail Invalid { message: "scenario `lost` needs `without`: the id of a beam, column or bearing wall" }
+    }
+    if !scen.without.is_empty() {
+        let normal = trace(c, s, "")
+        // Find the piece and its level.
+        let pk = ""
+        let pk_idx: u8 = 9
+        let plevel: u64 = 0
+        let pline: u64 = 0
+        let pkind = ""
+        let px = 0.0
+        let py = 0.0
+        for b in s.beams {
+            if b.id == scen.without {
+                pk = "beam".clone(); pk_idx = 0; plevel = sim_level(c, b.level); pkind = b.id.clone()
+                let l = beam_line(b)
+                let mid = l.spot((l.lo + l.hi) / 2.0)
+                px = mid.0; py = mid.1
+            }
+        }
+        if pk_idx == 9 {
+            for q in s.columns {
+                if q.id == scen.without {
+                    pk = "column".clone(); pk_idx = 1; plevel = sim_level(c, q.level); pkind = q.id.clone()
+                    px = q.at[0]; py = q.at[1]
+                }
+            }
+        }
+        if pk_idx == 9 {
+            if find_wall(c, s, scen.without) is .Some(w) {
+                pk = "wall".clone(); pk_idx = 2; plevel = w.0; pline = w.1
+                pkind = wall_piece_id(c, s, w.0, w.1)
+                let lines = bearing_lines(c, s, w.0)
+                if w.1 < lines.len() {
+                    let mid = lines[w.1].spot((lines[w.1].lo + lines[w.1].hi) / 2.0)
+                    px = mid.0; py = mid.1
+                }
+            }
+        }
+        if pk_idx == 9 { fail Invalid { message: "there is no beam, column or bearing wall \"${scen.without}\"" } }
+        lost_text = "${pk} ${pkind} (${c.levels[plevel].n.id})"
+        if kind == "lost" {
+            let lline = Line { x: true, pos: 0.0, lo: 0.0, hi: 0.0, t: 0.0 }
+            let hasline = false
+            if pk_idx == 0 {
+                let .Some(b) = beam_by_id(s, scen.without) else { fail Invalid { message: "lost piece" } }
+                lline = beam_line(b)
+                hasline = true
+            } else if pk_idx == 2 {
+                let lines = bearing_lines(c, s, pline)
+                if pline < lines.len() { lline = lines[pline]; hasline = true }
+            }
+            let q = carried_vector(c, s, normal, if pk_idx == 0 { "beam" } else if pk_idx == 1 { "column" } else { "wall" }, scen.without, plevel, pline)
+            let extra = plus4(four(0.0, 0.0, 0.0, 0.0), q, DYNAMIC - 1.0)
+            points = dynamic_points(if pk_idx == 0 { "beam" } else if pk_idx == 1 { "column" } else { "wall" }, plevel, px, py, lline, hasline, extra)
+        }
+    }
+    Setup { kind: kind.clone(), accident: kind == "lost", soil: if kind == "soil" { scen.soil } else { 1.0 }, storage_active, storage_level, storage_rects, points, room_name, lost_text, assumed }
+}
+
+/// Finds a beam of the structure by id.
+priv fn beam_by_id(s: Structure, id: str) -> Option<Beam> {
+    for b in s.beams { if b.id == id { return .Some(b.clone()) } }
+    .None
+}
+
+priv fn f3(x: f64) -> str { std.text.fmt_f64_fixed(x, 3) }
+
+/// Extra loads for a trace: storage in one room, or the dynamic load of a lost piece.
+priv fn extra_for(setup: Setup, factor: f64) -> Extra {
+    if setup.storage_active && factor > 1.0 && setup.storage_extra_on() {
+        return Extra { storage: true, storage_level: setup.storage_level, storage_rects: setup.storage_rects.clone(), storage_extra: 2.0 * (factor - 1.0), points: [] }
+    }
+    if setup.points.len() > 0 {
+        return Extra { points: setup.points.clone() }
+    }
+    Extra {}
+}
+
+priv fn Setup.storage_extra_on(s: Setup) -> bool { s.storage_active && s.storage_rects.len() > 0 }
+
+/// One ground load is carried by this footing item, as check_footings groups them.
+priv fn ground_on_item(c: Compiled, s: Structure, plan: FootingPlan, wl: [(Line, u64)], item: u64, l: Load) -> bool {
+    let f = plan.items[item]
+    if f.kind == "strip" {
+        if l.column || f.strip == 0 || f.strip > wl.len() { return false }
+        let q = wl[f.strip - 1].0
+        if q.off(l.x, l.y) >= 0.35 || !q.covers(q.along(l.x, l.y), 0.2) { return false }
+        if floor_over(c, l.x, l.y) is .Some(k) && k != wl[f.strip - 1].1 { return false }
+        let along = q.along(l.x, l.y)
+        let best: i64 = -1
+        let near = UNBOUNDED
+        for j in 0..plan.items.len() {
+            let g = plan.items[j]
+            if g.kind != "strip" || g.strip != f.strip { continue }
+            let d = (q.along(g.x, g.y) - along).abs()
+            if d < near { near = d; best = j.to_i64() }
+        }
+        return best == item.to_i64()
+    }
+    if l.column || true {
+        if pad_under(plan.items, l.x, l.y) is .Some(i) { return i == item }
+        return false
+    }
+    false
+}
+
+/// Drops ground loads that reach a footing that already failed bearing, and recomputes arrival.
+priv fn filter_ground(c: Compiled, s: Structure, plan: FootingPlan, failed: [u64], mut t: Paths) {
+    if failed.len() == 0 { return }
+    let wl = wall_lines(c, s)
+    let kept: Vec<Load> = []
+    for l in t.ground {
+        let gone = false
+        for item in failed { if ground_on_item(c, s, plan, wl, item, l) { gone = true } }
+        if !gone { kept.push(l) }
+    }
+    t.ground = kept
+}
+
+/// Recomputes the arrival totals after filtering ground loads, in the same order as the trace.
+priv fn recount_arrived(mut t: Paths) {
+    let a = four(0.0, 0.0, 0.0, 0.0)
+    let at: (f64, f64) = (0.0, 0.0)
+    for g in t.ground {
+        a = plus4(a, g.v, 1.0)
+        let q = g.v[0] + g.v[1] + g.v[2] + g.v[3]
+        at = (at.0 + q * g.x, at.1 + q * g.y)
+    }
+    t.arrived = a
+    t.arrived_turn = at
+}
+
+priv fn paths_at(c: Compiled, s: Structure, plan: FootingPlan, setup: Setup, missing: [str], failed_footings: [u64], failed_lintels: [str], factor: f64) -> Paths {
+    let extra = extra_for(setup, factor)
+    let t = trace_extra(c, s, missing, extra)
+    if failed_footings.len() > 0 {
+        filter_ground(c, s, plan, failed_footings, mut t)
+        recount_arrived(mut t)
+    }
+    if failed_lintels.len() > 0 {
+        let kept: Vec<LintelPath> = []
+        for l in t.lintels {
+            if !stacked(failed_lintels, l.id) { kept.push(l.clone()) }
+        }
+        t.lintels = kept
+    }
+    t
+}
+
+/// Checks every bearing wall line, not only the worst of each level.
+priv fn wall_checks(c: Compiled, s: Structure, t: Paths, q: Case) -> Vec<WallCheck> {
+    let bests: Vec<WallBest> = []
+    for w in t.walls {
+        let n = ultimate(w.n, q)
+        let r = wall_strength(s, w)
+        let used = if r > 0.0 { n / r } else { 99.0 }
+        let found = false
+        for i in 0..bests.len() {
+            if bests[i].level == w.level && bests[i].line == w.line {
+                found = true
+                if used > bests[i].used {
+                    bests[i] = WallBest { level: w.level, line: w.line, n, r, used, height: w.height, t: w.t, x: w.x, y: w.y }
+                }
+            }
+        }
+        if !found {
+            bests.push(WallBest { level: w.level, line: w.line, n, r, used, height: w.height, t: w.t, x: w.x, y: w.y })
+        }
+    }
+    let out: Vec<WallCheck> = []
+    for b in bests {
+        let checks: Vec<Check> = [
+            check_of("compression", b.n, b.r, "kN in 1 m", "DB SE-F 5.2"),
+            check_of("slenderness", b.height / b.t, 27.0, "", "DB SE-F 5.2.4"),
+        ]
+        let m = member("wall", wall_piece_id(c, s, b.level, b.line), c.levels[b.level].n.id, "${(b.t * 100.0).round().to_u64()} cm", b.x, b.y, checks, "")
+        out.push(WallCheck { level: b.level, line: b.line, member: m })
+    }
+    out
+}
+
+/// Elastic uncracked deflection of a concrete beam for the picture, mm.
+priv fn concrete_deflection(p: BeamPath, q: Case) -> f64 {
+    let .Some(sec) = section(p.section) else { return 0.0 }
+    let .Some(sv) = solve_path(p) else { return 0.0 }
+    let ei = sec.e * sec.iy / 1000000000.0
+    if ei <= 0.0 { return 0.0 }
+    let m = 0.0
+    for i in 0..sv.at.len() {
+        let u = pick4(sv, i, 2)
+        let service = u[0] + u[1] + u[2] * use_factor(q) + u[3] * snow_factor(q)
+        m = m.max((service / ei * 1000.0).abs())
+    }
+    m
+}
+
+priv fn service_case(q: Case) -> Case {
+    Case { live: 1.0, accident: false, use_live: use_factor(q), snow_live: snow_factor(q) }
+}
+
+/// Largest calculated deflection of every remaining beam, mm.
+priv fn beam_deflections(c: Compiled, t: Paths, q: Case) -> Vec<BeamDeflection> {
+    let out: Vec<BeamDeflection> = []
+    let svc = service_case(q)
+    for p in t.beams {
+        if p.supports.len() < 2 { continue }
+        let .Some(sec) = section(p.section) else { continue }
+        let mm = if sec.stuff == .Concrete {
+            concrete_deflection(p, svc)
+        } else {
+            match design_beam(p, c.levels[p.level].n.id, svc) {
+                .Some(r) => {
+                    let m: f64 = 0.0
+                    for k in r.0.checks { if k.unit == "mm" { m = m.max(k.value) } }
+                    m
+                },
+                .None => 0.0,
+            }
+        }
+        out.push(BeamDeflection { id: p.id.clone(), level: c.levels[p.level].n.id.clone(), mm })
+    }
+    out
+}
+
+priv fn damage_of(factor: f64, kind: str, id: str, level: str, k: Check) -> Damage {
+    Damage { factor, kind: kind.clone(), id: id.clone(), level: level.clone(), check: k.name.clone(), value: k.value, limit: k.limit, unit: k.unit.clone(), rule: k.rule.clone() }
+}
+
+/// Records damage from a member's checks: mm deflections and slenderness only.
+priv fn add_member_damage(mut v: Vec<Damage>, factor: f64, m: Member) {
+    for k in m.checks {
+        if k.unit == "mm" || k.name == "slenderness" {
+            if k.limit > 0.0 && k.value > k.limit * 1.0000001 {
+                v.push(damage_of(factor, m.kind.clone(), m.id.clone(), m.level.clone(), k))
+            }
+        }
+    }
+}
+
+
+priv fn sim_design_beam(p: BeamPath, level: str, q: Case, sv: Solved) -> Option<(Member, f64)> {
+    let .Some(sec) = section(p.section) else { return .None }
+    let s = sv
+    let m: f64 = 0.0
+    let v: f64 = 0.0
+    for i in 0..s.at.len() {
+        let mi = pick4(s, i, 0)
+        let vi = pick4(s, i, 1)
+        m = m.max(if sec.stuff == .Timber { lasting(mi, q) } else { ultimate(mi, q) })
+        v = v.max(if sec.stuff == .Timber { lasting(vi, q) } else { ultimate(vi, q) })
+    }
+    let checks: Vec<Check> = []
+    let note = ""
+    // Each span with its length: between supports, or twice an overhang.
+    let spans: Vec<(f64, f64, f64)> = []
+    let length = p.line.hi - p.line.lo
+    let n = p.supports.len()
+    for i in 1..n { spans.push((p.supports[i - 1], p.supports[i], p.supports[i] - p.supports[i - 1])) }
+    if p.supports[0] > 0.2 { spans.push((0.0, p.supports[0], 2.0 * p.supports[0])) }
+    if length - p.supports[n - 1] > 0.2 { spans.push((p.supports[n - 1], length, 2.0 * (length - p.supports[n - 1]))) }
+    match sec.stuff {
+        .Steel => {
+            let vr = sec.av * sec.fyd / 1.7320508 / 1000.0
+            let rho = if v > vr / 2.0 { ((2.0 * v / vr - 1.0) * (2.0 * v / vr - 1.0)).min(0.8) } else { 0.0 }
+            checks.push(check_of("bending", m, sec.w * sec.fyd / 1000000.0 * (1.0 - rho), "kNm", "DB SE-A 6.2.6"))
+            checks.push(check_of("shear", v, vr, "kN", "DB SE-A 6.2.4"))
+        }
+        .Timber => {
+            checks.push(check_of("bending", m * 1000000.0 / sec.w, sec.grade.fm / sec.grade.gamma, "N/mm²", "DB SE-M 6.1.6"))
+            checks.push(check_of("shear", 1.5 * v * 1000.0 / (0.67 * sec.a), sec.grade.fv / sec.grade.gamma, "N/mm²", "DB SE-M 6.1.8"))
+        }
+        .Concrete => {
+            let bend = concrete_bending(m, sec.b, sec.h)
+            let d = sec.h - 50.0
+            checks.push(check_of("bending", m, m / bend.0.max(0.000001), "kNm", "Código Estructural A19 6.1"))
+            checks.push(check_of("shear", v, sec.b * 0.9 * d * 0.6 * FCD / 2.0 / 1000.0, "kN", "Código Estructural A19 6.2.3"))
+            for i in 0..spans.len() {
+                let over = i >= n - 1
+                let k = if over { 0.4 } else if n == 2 { 1.0 } else if i == 0 || i == n - 2 { 1.3 } else { 1.5 }
+                let l = if over { spans[i].2 / 2.0 } else { spans[i].2 }
+                checks.push(check_of("slenderness", l * 1000.0 / d, slenderness_limit(k, bend.1, sec.b, d) * (if l > 7.0 { 7.0 / l } else { 1.0 }), "", "Código Estructural A19 7.4.2"))
+            }
+            let links = v * 1000.0 / (0.9 * d * FYD_BAR)
+            // Two legs of 8 mm.
+            let gap = (100.5 / links.max(0.0001)).min(0.75 * d).min(300.0)
+            note = "Main bars ${bars(bend.1, 2)}, links Ø8 every ${((gap / 25.0).floor() * 2.5).to_u64()} cm"
+        }
+    }
+    if sec.stuff != .Concrete && !q.accident {
+        // kN·m³ over EI in kN·m² gives meters.
+        let ei = sec.e * sec.iy / 1000000000.0
+        let creep = if sec.stuff == .Timber { 0.6 } else { 0.0 }
+        let worst: [f64; 3] = [0.0, 0.0, 0.0]
+        let limit: [f64; 3] = [1.0, 1.0, 1.0]
+        let ks: [f64; 3] = [400.0, 350.0, 300.0]
+        for a in spans {
+            for i in 0..s.at.len() {
+                if s.at[i] < a.0 || s.at[i] > a.1 { continue }
+                let u = pick4(s, i, 2)
+                let steady = u[0] + u[1] + 0.3 * u[2]
+                // After the partitions are up; under use alone; and for good.
+                let now: [f64; 3] = if use_factor(q) == snow_factor(q) {
+                    [(u[1] + (u[2] + 0.5 * u[3]).max(0.7 * u[2] + u[3]) * use_factor(q) + creep * steady).abs(), (u[2] * use_factor(q)).abs().max((u[3] * use_factor(q)).abs()), (steady * (1.0 + creep)).abs()]
+                } else {
+                    [(u[1] + (u[2] * use_factor(q) + 0.5 * u[3] * snow_factor(q)).max(0.7 * u[2] * use_factor(q) + u[3] * snow_factor(q)) + creep * steady).abs(), (u[2] * use_factor(q)).abs().max((u[3] * snow_factor(q)).abs()), (steady * (1.0 + creep)).abs()]
+                }
+                for j in 0..3 {
+                    let mm = now[j] / ei * 1000.0
+                    let most = a.2 * 1000.0 / ks[j]
+                    if mm / most > worst[j] / limit[j] {
+                        worst[j] = mm
+                        limit[j] = most
+                    }
+                }
+            }
+        }
+        let names: [str; 3] = ["deflection that can crack partitions", "deflection felt in use", "visible deflection"]
+        for j in 0..3 { checks.push(check_of(names[j], worst[j], limit[j], "mm", "DB SE 4.3.3.1")) }
+    }
+    let mid = if p.line.x { (p.line.pos, (p.line.lo + p.line.hi) / 2.0) } else { ((p.line.lo + p.line.hi) / 2.0, p.line.pos) }
+    .Some((member("beam", p.id, level, p.section, mid.0, mid.1, checks, note), s.agree))
+}
+
+/// The members of a trace, reusing the beam solutions while only the load factor changes.
+priv fn sim_members(c: Compiled, s: Structure, t: Paths, q: Case, mut memo: Memo) -> Vec<Member> {
+    let v: Vec<Member> = []
+    for b in t.beams {
+        let .Some(sec) = section(b.section) else { continue }
+        let key = "beam|${b.level}|${b.id}|${b.section}"
+        if memo_solved(mut memo, key, b.clone()) is .Some(sv) {
+            if sim_design_beam(b.clone(), c.levels[b.level].n.id, q, sv) is .Some(r) { v.push(r.0) }
+        }
+    }
+    for p in t.columns {
+        if design_column(p.clone(), c.levels[p.level].n.id, q) is .Some(m) { v.push(m) }
+    }
+    for l in t.lintels {
+        for h in c.levels[l.level].openings {
+            if h.id != l.id { continue }
+            let x = h.r.cx()
+            let y = h.r.cy()
+            let sec = memo_lintel_section(mut memo, l.clone(), c.levels[l.level].n.id, x, y, q.accident)
+            let .Some(_) = section(sec) else { continue }
+            let bp = BeamPath { id: l.id.clone(), level: l.level, line: Line { x: false, pos: y, lo: 0.0, hi: l.span, t: 0.0 }, section: sec.clone(), supports: [0.0, l.span], loads: l.loads.clone() }
+            let key = "lintel|${l.level}|${l.id}|${sec}"
+            if memo_solved(mut memo, key, bp.clone()) is .Some(sv) {
+                if sim_design_beam(bp, c.levels[l.level].n.id, q, sv) is .Some(r) {
+                    let m = r.0
+                    m.kind = "lintel".clone()
+                    m.at = [x, y]
+                    v.push(m)
+                }
+            }
+        }
+    }
+    v
+}
+
+/// The full check of one load factor: design, wall lines, footings and, if asked, deflections and damage.
+priv fn eval_at(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, t: Paths, q: Case, soil: f64, factor: f64, full: bool, mut memo: Memo) -> Eval {
+    let members = sim_members(c, s, t, q, mut memo)
+    let walls = wall_checks(c, s, t, q)
+    let ft = check_footings_pair(c, s, g, plan, t, use_factor(q), snow_factor(q))
+    if soil != 1.0 {
+        for i in 0..ft.items.len() {
+            ft.items[i].allowed = ft.items[i].allowed * soil
+            ft.items[i].ok = ft.items[i].pressure <= ft.items[i].allowed * 1.0001 && ft.items[i].settles <= MAX_SINK + 0.001
+        }
+    }
+    let deflections: Vec<BeamDeflection> = if full { beam_deflections(c, t, q) } else { [] }
+    let damage: Vec<Damage> = if !full { [] } else {
+        let v: Vec<Damage> = []
+        for m in members { add_member_damage(mut v, factor, m) }
+        for w in walls { add_member_damage(mut v, factor, w.member) }
+        let b = bottom_level(c)
+        for i in 0..ft.items.len() {
+            let f = ft.items[i]
+            let id = "footing${i + 1}"
+            if f.settles > MAX_SINK + 0.001 {
+                v.push(Damage { factor, kind: "footing".clone(), id: id.clone(), level: c.levels[b].n.id.clone(), check: "settlement".clone(), value: f.settles, limit: MAX_SINK, unit: "mm".clone(), rule: "DB SE-C 4.3.3".clone() })
+            }
+        }
+        if ft.slant > MAX_SLANT * 1.0001 {
+            v.push(Damage { factor, kind: "ground".clone(), id: "footings".clone(), level: "".clone(), check: "uneven settlement".clone(), value: ft.slant, limit: MAX_SLANT, unit: "".clone(), rule: "DB SE-C 4.3.3".clone() })
+        }
+        // For a lost piece with the accidental case the design skips deflection checks; add the service ones.
+        if q.accident {
+            let svc = service_case(q)
+            for p in t.beams {
+                if p.supports.len() < 2 { continue }
+                let .Some(sec) = section(p.section) else { continue }
+                if sec.stuff == .Concrete { continue }
+                if design_beam(p, c.levels[p.level].n.id, svc) is .Some(r) { add_member_damage(mut v, factor, r.0) }
+            }
+        }
+        v
+    }
+    Eval { members, walls, footings: ft, deflections, damage }
+}
+
+/// The worst strength check of a member, excluding deflection and slenderness.
+priv fn strength_check(m: Member) -> Option<Check> {
+    let best: Option<Check> = .None
+    let top: f64 = -1.0
+    for k in m.checks {
+        if k.unit == "mm" || k.name == "slenderness" { continue }
+        if k.used > top { top = k.used; best = .Some(k.clone()) }
+    }
+    best
+}
+
+/// Every limit crossed at this factor that can remove a piece or make it fall.
+priv fn hard_hits(c: Compiled, s: Structure, e: Eval, t: Paths, slab_recorded: [f64], failed_footings: [u64]) -> Vec<SimHit> {
+    let hits: Vec<SimHit> = []
+    // 1. Beams that lost their support in the trace.
+    for b in t.broken {
+        if b.0 != "beam_without_support" && b.0 != "beam_in_a_ring" { continue }
+        let p = find_beam_path(t, b.1, b.2)
+        let nsup = match p { .Some(x) => x.supports.len(), .None => 0 }
+        if nsup >= 2 && b.0 == "beam_without_support" { continue }
+        hits.push(SimHit {
+            kind: 0, phase: 0, level: b.1, line: 0, item: 0,
+            check: "support".clone(), value: nsup.to_f64(), limit: 2.0, unit: "".clone(), rule: "stable path to ground".clone(),
+            area: 0.0, note: if b.0 == "beam_in_a_ring" { "beam rests on beams that rest on it".clone() } else { "fewer than two supports".clone() },
+            score: 2.0, id: b.2.clone(), level_name: c.levels[b.1].n.id.clone(),
+        })
+    }
+    // 2. Slab area that lost its support since the last recording.
+    let lost: Vec<f64> = Vec.filled(c.levels.len(), 0.0)
+    for p in t.slabs { lost[p.level] += p.lost_area }
+    for k in 0..c.levels.len() {
+        let delta = lost[k] - if k < slab_recorded.len() { slab_recorded[k] } else { 0.0 }
+        if delta > 0.0001 {
+            hits.push(SimHit {
+                kind: 5, phase: 0, level: k, line: 0, item: 0,
+                check: "support".clone(), value: delta, limit: 0.0, unit: "m²".clone(), rule: "slab support".clone(),
+                area: delta, note: "its load no longer reaches the rest".clone(), score: delta,
+                id: "slab@${c.levels[k].n.id}", level_name: c.levels[k].n.id.clone(),
+            })
+        }
+    }
+    // 3. Strength of beams, columns and lintels.
+    for m in e.members {
+        if m.strength <= 1.0 { continue }
+        if strength_check(m) is .Some(k) {
+            let lv = sim_level(c, m.level)
+            hits.push(SimHit {
+                kind: match m.kind { "beam" => 0u8, "column" => 1, "lintel" => 3, _ => 3 }, phase: 1, level: lv, line: 0, item: 0,
+                check: k.name.clone(), value: k.value, limit: k.limit, unit: k.unit.clone(), rule: k.rule.clone(),
+                area: 0.0, note: "".clone(), score: m.strength, id: m.id.clone(), level_name: m.level.clone(),
+            })
+        }
+    }
+    // 4. Strength of bearing wall lines.
+    for w in e.walls {
+        let m = w.member
+        if m.strength <= 1.0 { continue }
+        if strength_check(m) is .Some(k) {
+            let token = "wall:${w.level}:${w.line}"
+            let already = false
+            hits.push(SimHit {
+                kind: 2, phase: 1, level: w.level, line: w.line, item: 0,
+                check: k.name.clone(), value: k.value, limit: k.limit, unit: k.unit.clone(), rule: k.rule.clone(),
+                area: 0.0, note: "".clone(), score: m.strength, id: m.id.clone(), level_name: m.level.clone(),
+            })
+        }
+    }
+    // 5. Footings over their bearing strength.
+    let bl = bottom_level(c)
+    for i in 0..e.footings.items.len() {
+        if has_num(failed_footings, i) { continue }
+        let f = e.footings.items[i]
+        if f.allowed >= 0.0 && f.pressure > f.allowed * 1.0001 && f.pressure > 0.0 {
+            let score = if f.allowed > 0.0 { f.pressure / (f.allowed * 1.0001) } else { 99.0 }
+            hits.push(SimHit {
+                kind: 4, phase: 2, level: bl, line: 0, item: i,
+                check: "bearing".clone(), value: f.pressure, limit: f.allowed, unit: "kN/m²".clone(), rule: "DB SE-C 4".clone(),
+                area: 0.0, note: f.kind.clone(), score, id: "footing${i + 1}", level_name: c.levels[bl].n.id.clone(),
+            })
+        }
+    }
+    hits
+}
+
+priv fn find_beam_path(t: Paths, level: u64, id: str) -> Option<BeamPath> {
+    for p in t.beams { if p.level == level && p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// The index of the hit to apply first: support loss first, then the piece that uses most strength.
+priv fn pick_hit(hits: [SimHit]) -> u64 {
+    let best: u64 = 0
+    let top = -1.0
+    for i in 0..hits.len() {
+        if hits[i].phase == 0 { return i }
+        if hits[i].score > top { top = hits[i].score; best = i }
+    }
+    best
+}
+
+/// Removes the pieces that rest on a failed footing, from the current trace.
+priv fn footing_removals(c: Compiled, s: Structure, plan: FootingPlan, t: Paths, item: u64, mut st: SimState) -> Vec<Failed> {
+    let out: Vec<Failed> = []
+    let wl = wall_lines(c, s)
+    let added_tokens: Vec<str> = []
+    for l in t.ground {
+        if !ground_on_item(c, s, plan, wl, item, l) { continue }
+        if l.from.kind == PART_COLUMN {
+            if l.from.i < t.columns.len() {
+                let col = t.columns[l.from.i]
+                if col.level == l.from.level {
+                    let token = col.id.clone()
+                    if !stacked(st.missing, token) && !stacked(added_tokens, token) {
+                        added_tokens.push(token.clone())
+                        out.push(Failed {
+                            kind: "column".clone(), id: col.id.clone(), level: c.levels[col.level].n.id.clone(),
+                            check: "support".clone(), value: 1.0, limit: 0.0, unit: "".clone(), rule: "the footing under it failed".clone(),
+                            removed: true, area_m2: 0.0, note: "".clone(),
+                        })
+                    }
+                }
+            }
+        } else if l.from.kind == PART_WALL {
+            let token = "wall:${l.from.level}:${l.from.i}"
+            if !stacked(st.missing, token) && !stacked(added_tokens, token) {
+                added_tokens.push(token.clone())
+                out.push(Failed {
+                    kind: "wall".clone(), id: wall_piece_id(c, s, l.from.level, l.from.i), level: c.levels[l.from.level].n.id.clone(),
+                    check: "support".clone(), value: 1.0, limit: 0.0, unit: "".clone(), rule: "the footing under it failed".clone(),
+                    removed: true, area_m2: 0.0, note: "".clone(),
+                })
+            }
+        }
+    }
+    for token in added_tokens { st.missing.push(token.clone()) }
+    out
+}
+
+/// Applies one failure to the state. Returns the extra pieces dragged by a failed footing.
+priv fn apply_hit(c: Compiled, s: Structure, plan: FootingPlan, h: SimHit, mut st: SimState) -> Vec<Failed> {
+    st.cached_valid = false
+    if h.kind == 0 || h.kind == 1 {
+        if !stacked(st.missing, h.id.clone()) { st.missing.push(h.id.clone()) }
+    } else if h.kind == 2 {
+        let token = "wall:${h.level}:${h.line}"
+        if !stacked(st.missing, token) { st.missing.push(token) }
+    } else if h.kind == 3 {
+        if !stacked(st.failed_lintels, h.id.clone()) { st.failed_lintels.push(h.id.clone()) }
+    } else if h.kind == 5 {
+        if h.level < st.slab_recorded.len() { st.slab_recorded[h.level] += h.area }
+        st.cached_valid = true
+    } else if h.kind == 4 {
+        if !has_num(st.failed_footings, h.item) { st.failed_footings.push(h.item) }
+        let out = footing_removals(c, s, plan, st.cached, h.item, mut st)
+        st.cached_valid = false
+        return out
+    }
+    []
+}
+
+priv fn strength_list(e: Eval) -> Vec<PieceStrength> {
+    let out: Vec<PieceStrength> = []
+    for m in e.members {
+        out.push(PieceStrength { kind: m.kind.clone(), id: m.id.clone(), level: m.level.clone(), section: m.section.clone(), used: m.strength, governs: m.governs.clone() })
+    }
+    for w in e.walls {
+        let m = w.member
+        out.push(PieceStrength { kind: m.kind.clone(), id: m.id.clone(), level: m.level.clone(), section: m.section.clone(), used: m.strength, governs: m.governs.clone() })
+    }
+    out
+}
+
+priv fn balance_of(t: Paths) -> StepBalance {
+    let applied = t.applied[0] + t.applied[1] + t.applied[2] + t.applied[3]
+    let arrived = t.arrived[0] + t.arrived[1] + t.arrived[2] + t.arrived[3]
+    let raw = applied - arrived
+    let fallen = if raw < 0.0 && raw > -0.001 { 0.0 } else { raw }
+    let total = applied.abs().max(1.0)
+    let error = (applied - arrived - fallen).abs() / total
+    StepBalance { applied, arrived, fallen, error, ok: error <= 0.005 }
+}
+
+priv fn slab_total(t: Paths) -> f64 {
+    let s: f64 = 0.0
+    for p in t.slabs { s += p.lost_area }
+    s
+}
+
+priv fn no_floor_or_roof(t: Paths) -> bool {
+    if t.deck_area > 0.0 && slab_total(t) >= t.deck_area - 0.001 { return true }
+    t.beams.len() == 0 && t.walls.len() == 0
+}
+
+/// Evaluates at a factor, keeping the trace of a state while only the load grows.
+priv fn eval_state(mut st: SimState, c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, setup: Setup, factor: f64, full: bool) -> Eval {
+    let need = !st.cached_valid || (setup.storage_active && setup.storage_rects.len() > 0 && st.cached_factor != factor)
+    if need {
+        st.cached = paths_at(c, s, plan, setup, st.missing, st.failed_footings, st.failed_lintels, factor)
+        st.cached_valid = true
+        st.cached_factor = factor
+        st.memo.items.clear()
+    }
+    let accident = setup.accident
+    let use_l: f64 = if setup.kind == "snow" { 1.0 } else if setup.kind == "storage" { 1.0 } else { factor }
+    let snow_l: f64 = if setup.kind == "people" { 1.0 } else if setup.kind == "storage" { 1.0 } else { factor }
+    let q = Case { live: 1.0, accident, use_live: use_l, snow_live: snow_l }
+    eval_at(c, s, g, plan, st.cached, q, setup.soil, factor, full, mut st.memo)
+}
+
+
+/// Resolves the piece taken away by `without` into missing tokens.
+priv fn initial_missing(c: Compiled, s: Structure, scen: Scenario, setup: Setup) -> Vec<str> fails { Invalid } {
+    let missing: Vec<str> = []
+    if scen.without.is_empty() { return missing }
+    if find_wall(c, s, scen.without) is .Some(w) && beam_by_id(s, scen.without) is .None {
+        let is_col = false
+        for q in s.columns { if q.id == scen.without { is_col = true } }
+        if !is_col { missing.push("wall:${w.0}:${w.1}"); return missing }
+    }
+    if beam_by_id(s, scen.without) is .None {
+        let found = false
+        for q in s.columns { if q.id == scen.without { found = true } }
+        if !found {
+            if find_wall(c, s, scen.without) is .Some(w) { missing.push("wall:${w.0}:${w.1}"); return missing }
+            fail Invalid { message: "there is no beam, column or bearing wall \"${scen.without}\"" }
+        }
+    }
+    missing.push(scen.without.clone())
+    missing
+}
+
+/// The main calculation. `limit_steps` stops after that many failure steps.
+priv fn run_simulation(c: Compiled, s: Structure, plan: FootingPlan, scen: Scenario, limit_steps: u64, want_suggestion: bool) -> Simulation fails { Invalid } {
+    let setup = setup_of(c, s, scen.clone())?
+    let g = subsoil(c.house)
+    let missing = initial_missing(c, s, scen.clone(), setup)?
+    let init_paths = paths_at(c, s, plan, setup, missing, [], [], 1.0)
+    let slab_zero = Vec.filled(c.levels.len(), 0.0)
+    let st = SimState {
+        missing, failed_footings: [], failed_lintels: [], slab_recorded: slab_zero, damage_seen: [], damage: [],
+        steps: [], cached: init_paths, cached_valid: true, cached_factor: 1.0, memo: Memo { items: [] },
+    }
+    let first_factor = 0.0
+    let first_local = true
+    let current_factor = 1.0
+    let reason = "cap".clone()
+    let stop = false
+    while !stop && st.steps.len() < MAX_STEPS && st.steps.len() < limit_steps {
+        let e0 = eval_state(mut st, c, s, g, plan, setup, current_factor, false)
+        let h0 = hard_hits(c, s, e0, st.cached, st.slab_recorded, st.failed_footings)
+        let step_factor = current_factor
+        let make_step = h0.len() > 0
+        if !make_step {
+            if current_factor >= CAP - 0.0000001 { reason = "cap".clone(); stop = true; break }
+            let lo = current_factor
+            let hi = if lo <= 0.0 { 1.0 } else { lo * 2.0 }
+            if hi > CAP { hi = CAP }
+            let found = false
+            for _ in 0..20u64 {
+                let eh = eval_state(mut st, c, s, g, plan, setup, hi, false)
+                if hard_hits(c, s, eh, st.cached, st.slab_recorded, st.failed_footings).len() > 0 { found = true; break }
+                if hi >= CAP - 0.0000001 { break }
+                hi = (hi * 2.0).min(CAP)
+            }
+            if !found {
+                reason = "cap".clone(); stop = true
+                // Still record any damage reached at the cap.
+                let ef = eval_state(mut st, c, s, g, plan, setup, CAP, true)
+                record_damage(mut st, ef.damage, CAP, mut [])
+                break
+            }
+            let a = lo
+            let b = hi
+            for _ in 0..70u64 {
+                if b - a <= 0.00002 * b.max(1.0) { break }
+                let mid = (a + b) / 2.0
+                let em = eval_state(mut st, c, s, g, plan, setup, mid, false)
+                if hard_hits(c, s, em, st.cached, st.slab_recorded, st.failed_footings).len() > 0 { b = mid } else { a = mid }
+            }
+            step_factor = b
+            make_step = true
+        }
+        current_factor = step_factor
+        let primary: Option<Failed> = .None
+        let dragged: Vec<Failed> = []
+        let cascade: u64 = 0
+        while cascade < MAX_CASCADE {
+            cascade += 1
+            let ef = eval_state(mut st, c, s, g, plan, setup, step_factor, false)
+            let hh = hard_hits(c, s, ef, st.cached, st.slab_recorded, st.failed_footings)
+            if hh.len() == 0 { break }
+            let idx = pick_hit(hh)
+            let hit = hh[idx]
+            let failed = failed_of(hit)
+            let extras = apply_hit(c, s, plan, hit, mut st)
+            if primary is .None { primary = .Some(failed) } else { dragged.push(failed) }
+            for x in extras { dragged.push(x.clone()) }
+            if cascade == MAX_CASCADE { reason = "limit".clone() }
+        }
+        let final_eval = eval_state(mut st, c, s, g, plan, setup, step_factor, true)
+        let new_damage: Vec<Damage> = []
+        record_damage(mut st, final_eval.damage, step_factor, mut new_damage)
+        let .Some(fail) = primary else { break }
+        let bal = balance_of(st.cached)
+        let step = SimStep { factor: step_factor, failure: fail, dragged, strength: strength_list(final_eval), deflections: final_eval.deflections, damage: new_damage, balance: bal }
+        if st.steps.len() == 0 { first_factor = step_factor; first_local = step_is_local(c, step, st.cached) }
+        st.steps.push(step)
+        if no_floor_or_roof(st.cached) { reason = "collapse".clone(); stop = true; break }
+    }
+    if st.steps.len() >= MAX_STEPS && !stop { reason = "limit".clone() }
+    if st.steps.len() >= limit_steps && !stop { reason = "limit".clone() }
+
+    // Final state for the summary.
+    let final_factor = if st.steps.len() > 0 { st.steps[st.steps.len() - 1].factor } else { current_factor }
+    let efin = eval_state(mut st, c, s, g, plan, setup, final_factor, false)
+    let lost_end = slab_total(st.cached)
+    let deck_total = st.cached.deck_area
+    let local = first_local
+    let summary = make_summary(c, setup, st.steps, lost_end, deck_total, local)
+    let timeline: Vec<str> = []
+    for i in 0..st.steps.len() { timeline.push(timeline_line(st.steps[i])) }
+    let want: Option<Suggestion> = if want_suggestion && st.steps.len() > 0 { .Some(suggest_fix(c, s, plan, scen.clone(), st.steps[0])) } else { .None }
+    let assumed = setup.assumed.clone()
+    if reason == "limit" { assumed.push("The simulation stopped at its hard limit of ${MAX_STEPS} steps or iterations.".clone()) }
+    Simulation {
+        scenario: scen.kind.clone(), method: METHOD.clone(), summary, first_factor: if first_factor > 0.0 { first_factor } else { 0.0 },
+        floor_area_lost: lost_end, floor_area_total: deck_total, local,
+        dynamic_factor: if setup.kind == "lost" && !scen.without.is_empty() { DYNAMIC } else { 1.0 },
+        dynamic_source: if setup.kind == "lost" && !scen.without.is_empty() { DYNAMIC_SOURCE.clone() } else { "".clone() },
+        steps: st.steps, damage: st.damage, suggestion: want, timeline, assumed,
+        room: setup.room_name.clone(), without: scen.without.clone(),
+    }
+}
+
+priv fn record_damage(mut st: SimState, list: [Damage], factor: f64, mut into_step: Vec<Damage>) {
+    for d in list {
+        let key = "${d.kind}|${d.id}|${d.level}|${d.check}"
+        if !stacked(st.damage_seen, key.clone()) {
+            st.damage_seen.push(key)
+            let moved = Damage { factor, kind: d.kind.clone(), id: d.id.clone(), level: d.level.clone(), check: d.check.clone(), value: d.value, limit: d.limit, unit: d.unit.clone(), rule: d.rule.clone() }
+            into_step.push(moved.clone())
+            st.damage.push(moved)
+        }
+    }
+}
+
+priv fn step_is_local(c: Compiled, s: SimStep, t: Paths) -> bool {
+    let dragged_pieces: u64 = 0
+    for q in s.dragged {
+        if q.kind == "beam" || q.kind == "column" || q.kind == "wall" || q.kind == "lintel" || q.kind == "footing" { dragged_pieces += 1 }
+    }
+    let lost: f64 = 0.0
+    for p in t.slabs { lost += p.lost_area }
+    let limit = 0.15 * t.deck_area
+    dragged_pieces == 0 && (t.deck_area <= 0.0 || lost <= limit)
+}
+
+priv fn make_summary(c: Compiled, setup: Setup, steps: [SimStep], lost_end: f64, deck_total: f64, local: bool) -> str {
+    let lost_phrase = "${dec(lost_end)} of ${dec(deck_total)} m² of floor and roof area lost at the end; "
+    let local_phrase = if local { "the damage stays local." } else { "the damage spreads." }
+    let prefix = if setup.kind == "lost" && !setup.lost_text.is_empty() {
+        if steps.len() == 0 || steps[0].factor > 1.000001 {
+            "Lost ${setup.lost_text} is carried by another path at factor 1.00. "
+        } else { "Lost ${setup.lost_text}. " }
+    } else { "" }
+    if steps.len() == 0 {
+        return "${prefix}Nothing fails up to factor ${dec(CAP)}; the house holds. ${lost_phrase}${local_phrase}"
+    }
+    let f = steps[0].failure
+    let unit = if f.unit.is_empty() { "" } else { " ${f.unit}" }
+    "${prefix}First failure: ${f.kind} ${f.id} (${f.level}) at factor ${f3(steps[0].factor)} by ${f.check} (${dec(f.value)}${unit} against limit ${dec(f.limit)}${unit}, ${f.rule}). ${lost_phrase}${local_phrase}"
+}
+
+priv fn timeline_line(s: SimStep) -> str {
+    let line = "${f3(s.factor)}  ${s.failure.kind} ${s.failure.id} (${s.failure.level}) fails: ${s.failure.check} ${dec(s.failure.value)} against ${dec(s.failure.limit)} ${s.failure.unit} [${s.failure.rule}]"
+    if s.dragged.len() > 0 {
+        let names: Vec<str> = []
+        for q in s.dragged {
+            if q.area_m2 > 0.0 { names.push("${q.kind} ${dec(q.area_m2)} m²") } else { names.push("${q.kind} ${q.id}") }
+        }
+        line = "${line}; dragged: ${std.text.join(names, ", ")}"
+    }
+    if s.damage.len() > 0 {
+        let names: Vec<str> = []
+        for d in s.damage { names.push("${d.kind} ${d.id}: ${d.check}") }
+        line = "${line}; damage: ${std.text.join(names, ", ")}"
+    }
+    "${line}; balance ${dec(s.balance.applied)} = ${dec(s.balance.arrived)} + ${dec(s.balance.fallen)} kN"
+}
+
+/// A pure simulation of one scenario.
+pub fn simulate(c: Compiled, s: Structure, scen: Scenario) -> Simulation fails { Invalid } {
+    let t = trace(c, s, "")
+    let plan = plan_footings(c, s, t, subsoil(c.house))
+    run_simulation(c, s, plan, scen, MAX_STEPS, true)?
+}
+
+/// The factor of the first failure only, for checking a suggestion.
+priv fn first_factor_only(c: Compiled, s: Structure, plan: FootingPlan, scen: Scenario) -> (f64, bool) {
+    let setup = setup_of(c, s, scen.clone()) catch { _ => return (0.0, false) }
+    let missing = initial_missing(c, s, scen, setup) catch { _ => return (0.0, false) }
+    let g = subsoil(c.house)
+    let init_paths = paths_at(c, s, plan, setup, missing, [], [], 1.0)
+    let st = SimState {
+        missing, failed_footings: [], failed_lintels: [], slab_recorded: Vec.filled(c.levels.len(), 0.0),
+        damage_seen: [], damage: [], steps: [], cached: init_paths, cached_valid: true, cached_factor: 1.0, memo: Memo { items: [] },
+    }
+    let e0 = eval_state(mut st, c, s, g, plan, setup, 1.0, false)
+    if hard_hits(c, s, e0, st.cached, st.slab_recorded, st.failed_footings).len() > 0 { return (1.0, true) }
+    let hi = 2.0
+    let found = false
+    for _ in 0..20u64 {
+        let eh = eval_state(mut st, c, s, g, plan, setup, hi, false)
+        if hard_hits(c, s, eh, st.cached, st.slab_recorded, st.failed_footings).len() > 0 { found = true; break }
+        if hi >= CAP - 0.0000001 { break }
+        hi = (hi * 2.0).min(CAP)
+    }
+    if !found { return (CAP, false) }
+    let a = if hi == 2.0 { 1.0 } else { hi / 2.0 }
+    let lo = a
+    for _ in 0..70u64 {
+        if hi - lo <= 0.00002 * hi.max(1.0) { break }
+        let mid = (lo + hi) / 2.0
+        let em = eval_state(mut st, c, s, g, plan, setup, mid, false)
+        if hard_hits(c, s, em, st.cached, st.slab_recorded, st.failed_footings).len() > 0 { hi = mid } else { lo = mid }
+    }
+    (hi, true)
+}
+
+/// Changes one beam or column to another section of its family.
+priv fn change_section(s: Structure, kind: str, id: str, level: str, next: str) -> Option<Structure> {
+    let out = s.clone()
+    let found = false
+    if kind == "beam" {
+        for i in 0..out.beams.len() {
+            if out.beams[i].id == id && out.beams[i].level == level { out.beams[i].section = next.clone(); found = true; break }
+        }
+    } else if kind == "column" {
+        for i in 0..out.columns.len() {
+            if out.columns[i].id == id && out.columns[i].level == level { out.columns[i].section = next.clone(); found = true; break }
+        }
+    }
+    if found { .Some(out) } else { .None }
+}
+
+priv fn stuff_key(sec: Section) -> str {
+    match sec.stuff { .Steel => "steel", .Timber => "timber", .Concrete => "concrete" }.clone()
+}
+
+/// Price of a piece of the given material or section, if the house price table has a compatible unit.
+priv fn table_price(house: House, names: [str], quantity: str, added_weight: f64, length: f64, volume: f64, area: f64) -> Option<(f64, str)> {
+    for e in house.budget.price_table {
+        if !e.active { continue }
+        let match_name = false
+        for n in names { if e.material == n { match_name = true } }
+        if !match_name { continue }
+        if quantity == "m" && e.unit == "m" { return .Some((e.price * length, "m".clone())) }
+        if quantity == "kg" && e.unit == "kg" { return .Some((e.price * added_weight * 101.97, "kg".clone())) }
+        if quantity == "kN" && e.unit == "kN" { return .Some((e.price * added_weight, "kN".clone())) }
+        if quantity == "m³" && e.unit == "m³" { return .Some((e.price * volume, "m³".clone())) }
+        if quantity == "m²" && e.unit == "m²" { return .Some((e.price * area, "m²".clone())) }
+    }
+    .None
+}
+
+priv fn suggest_fix(c: Compiled, s: Structure, plan: FootingPlan, scen: Scenario, first: SimStep) -> Suggestion {
+    let f = first.failure
+    let orig = first.factor
+    let house = c.house
+    let best: Option<Suggestion> = .None
+    if f.kind == "beam" || f.kind == "column" {
+        let .Some(now_sec) = find_section_of(s, f.kind.clone(), f.id.clone(), f.level.clone()) else {
+            return Suggestion { fix: "none".clone(), cost: 0.0, basis: "weight".clone(), added_weight: 0.0, new_factor: orig, fails: true, note: "The failed piece has no section that can be changed.".clone() }
+        }
+        let .Some(sec) = section(now_sec.clone()) else {
+            return Suggestion { fix: "none".clone(), cost: 0.0, basis: "weight".clone(), added_weight: 0.0, new_factor: orig, fails: true, note: "The section is not known.".clone() }
+        }
+        let fam = family(now_sec.clone(), f.kind == "column")
+        let at: i64 = -1
+        for i in 0..fam.len() { if fam[i] == now_sec { at = i.to_i64() } }
+        if at < 0 { return Suggestion { fix: "none".clone(), cost: 0.0, basis: "weight".clone(), added_weight: 0.0, new_factor: orig, fails: true, note: "The section is not in its family.".clone() } }
+        let length = if f.kind == "beam" {
+            match beam_by_id(s, f.id.clone()) { .Some(b) => { let l = beam_line(b); l.hi - l.lo }, .None => 0.0 }
+        } else {
+            let lv = sim_level(c, f.level);
+            c.levels[lv].n.height + SLAB
+        }
+        let tried: u64 = 0
+        let j = at + 1
+        while j < fam.len().to_i64() && tried < 3 {
+            let next = fam[j.to_u64()]
+            if change_section(s, f.kind.clone(), f.id.clone(), f.level.clone(), next.clone()) is .Some(s2) {
+                if section(next.clone()) is .Some(sec2) {
+                    let add = (sec2.g - sec.g).max(0.0) * length
+                    let (cost, basis, note) = match table_price(house, [next.clone(), stuff_key(sec2)], "m", add, length, 0.0, 0.0) {
+                        .Some(p) if p.1 == "m" => (p.0, "price".clone(), "Ranked by price from the house price table.".clone()),
+                        _ => match table_price(house, [next.clone(), stuff_key(sec2)], "kg", add, length, 0.0, 0.0) {
+                            .Some(p) => (p.0, "price".clone(), "Ranked by price from the house price table.".clone()),
+                            .None => (add, "weight".clone(), "No price for this section in the house price table; ranked by added weight.".clone()),
+                        },
+                    }
+                    let p2 = plan_footings(c, s2, trace(c, s2, ""), subsoil(c.house))
+                    let (nf, ok) = first_factor_only(c, s2, p2, scen.clone())
+                    let cand = Suggestion { fix: "${f.kind} ${f.id} (${f.level}): ${next} instead of ${now_sec}".clone(), cost, basis, added_weight: add, new_factor: if ok { nf } else { CAP }, fails: ok, note }
+                    if better_suggestion(best, cand) { best = .Some(cand) }
+                }
+            }
+            tried += 1; j += 1
+        }
+    } else if f.kind == "footing" {
+        let num = f.id.replace("footing", "")
+        let idx = (std.num.parse_u64(num) ?? 0u64)
+        let item = if idx > 0 { idx - 1 } else { 999999 }
+        if item < plan.items.len() {
+            let f0 = plan.items[item]
+            let .Some(sec0) = section("RC 300x300") else { return empty_suggestion(orig) }
+            let _ = sec0
+            let tried: u64 = 0
+            for delta in [0.1f64, 0.2, 0.3, 0.4] {
+                if tried >= 3 { break }
+                let f1 = f0.clone()
+                f1.size = f0.size + delta
+                f1.w = f0.w + delta
+                f1.d = f0.d + delta
+                let old_area = if f0.kind == "strip" { f0.size * f0.size } else { f0.w * f0.d }
+                let new_area = if f0.kind == "strip" { f1.size * f1.size } else { f1.w * f1.d }
+                let vol = ((new_area - old_area) * f0.thick).max(0.0)
+                let add = vol * 25.0
+                let plan2 = plan.clone()
+                plan2.items[item] = f1.clone()
+                let (cost, basis, note) = match table_price(house, ["concrete", "footing"], "m³", add, 0.0, vol, new_area - old_area) {
+                    .Some(p) => (p.0, "price".clone(), "Ranked by price from the house price table.".clone()),
+                    .None => (add, "weight".clone(), "No price for concrete in the house price table; ranked by added weight.".clone()),
+                }
+                let (nf, ok) = first_factor_only(c, s, plan2, scen.clone())
+                let cand = Suggestion { fix: "footing ${f.id}: size ${dec(f0.size)} m to ${dec(f1.size)} m".clone(), cost, basis, added_weight: add, new_factor: if ok { nf } else { CAP }, fails: ok, note }
+                if better_suggestion(best, cand) { best = .Some(cand) }
+                tried += 1
+            }
+        }
+    } else if f.kind == "wall" {
+        if find_wall(c, s, f.id.clone()) is .Some(w) {
+            let lines = bearing_lines(c, s, w.0)
+            let facades = if s.facades { facade_lines(c, s, w.0).len() } else { 0 }
+            let len = if w.1 < lines.len() { lines[w.1].hi - lines[w.1].lo } else { 0.0 }
+            let height = c.levels[w.0].n.height
+            for delta in [0.02f64, 0.04] {
+                let s2 = s.clone()
+                if w.1 < facades {
+                    s2.leaf += delta
+                    let add = delta * 15.0 * len * height
+                    let (cost, basis, note) = match table_price(house, ["masonry", "brick"], "m²", add, 0.0, 0.0, len * height) {
+                        .Some(p) => (p.0, "price".clone(), "Ranked by price from the house price table.".clone()),
+                        .None => (add, "weight".clone(), "No price for the wall in the house price table; ranked by added weight.".clone()),
+                    }
+                    let p2 = plan_footings(c, s2, trace(c, s2, ""), subsoil(c.house))
+                    let (nf, ok) = first_factor_only(c, s2, p2, scen.clone())
+                    let cand = Suggestion { fix: "bearing wall ${f.id} (${f.level}): leaf ${dec(s.leaf)} m to ${dec(s2.leaf)} m".clone(), cost, basis, added_weight: add, new_factor: if ok { nf } else { CAP }, fails: ok, note }
+                    if better_suggestion(best, cand) { best = .Some(cand) }
+                } else {
+                    let own = w.1 - facades
+                    let seen: u64 = 0
+                    for i in 0..s2.walls.len() {
+                        if s2.walls[i].level != c.levels[w.0].n.id { continue }
+                        if seen == own {
+                            s2.walls[i].thickness += delta
+                            let add = delta * 15.0 * len * height
+                            let (cost, basis, note) = match table_price(house, ["masonry", "brick"], "m²", add, 0.0, 0.0, len * height) {
+                                .Some(p) => (p.0, "price".clone(), "Ranked by price from the house price table.".clone()),
+                                .None => (add, "weight".clone(), "No price for the wall in the house price table; ranked by added weight.".clone()),
+                            }
+                            let p2 = plan_footings(c, s2, trace(c, s2, ""), subsoil(c.house))
+                            let (nf, ok) = first_factor_only(c, s2, p2, scen.clone())
+                            let cand = Suggestion { fix: "bearing wall ${f.id} (${f.level}): ${dec(s2.walls[i].thickness - delta)} m to ${dec(s2.walls[i].thickness)} m thick".clone(), cost, basis, added_weight: add, new_factor: if ok { nf } else { CAP }, fails: ok, note }
+                            if better_suggestion(best, cand) { best = .Some(cand) }
+                            break
+                        }
+                        seen += 1
+                    }
+                }
+            }
+        }
+    }
+    best ?? empty_suggestion(orig)
+}
+
+priv fn empty_suggestion(orig: f64) -> Suggestion {
+    Suggestion { fix: "none".clone(), cost: 0.0, basis: "weight".clone(), added_weight: 0.0, new_factor: orig, fails: true, note: "No simple change of section or footing was tried for this piece.".clone() }
+}
+
+/// Keeps the cheaper candidate; among equals, the one that reaches a higher factor.
+priv fn better_suggestion(best: Option<Suggestion>, cand: Suggestion) -> bool {
+    match best {
+        .None => true,
+        .Some(b) => if cand.cost < b.cost - 0.000001 { true } else if (cand.cost - b.cost).abs() <= 0.000001 && cand.new_factor > b.new_factor { true } else { false },
+    }
+}
+
+priv fn find_section_of(s: Structure, kind: str, id: str, level: str) -> Option<str> {
+    if kind == "beam" {
+        for b in s.beams { if b.id == id && b.level == level { return .Some(b.section.clone()) } }
+    } else if kind == "column" {
+        for q in s.columns { if q.id == id && q.level == level { return .Some(q.section.clone()) } }
+    }
+    .None
+}
+
+/// Exaggeration of beam deflections in the structure picture. The drawn sag is the calculated
+/// deflection in meters times this factor, and the factor is written on the picture.
+pub const DEFLECTION_FACTOR: f64 = 20.0
+
+/// The structure picture at one step: strength of each remaining piece, fallen pieces,
+/// and beam deflections in mm.
+pub struct FrameState {
+    pub members: Vec<Member>,
+    pub fallen: Vec<Failed>,
+    pub deflections: Vec<BeamDeflection>,
+    pub exaggeration: f64,
+    pub label: str,
+}
+
+/// Builds the picture state after `step_index` (0 is the first step).
+pub fn frame_state(sim: Simulation, step_index: u64) -> Option<FrameState> {
+    if step_index >= sim.steps.len() { return .None }
+    let st = sim.steps[step_index]
+    let fallen: Vec<Failed> = []
+    for i in 0..=step_index {
+        let q = sim.steps[i]
+        fallen.push(q.failure.clone())
+        for d in q.dragged { fallen.push(d.clone()) }
+    }
+    let members: Vec<Member> = []
+    for p in st.strength {
+        members.push(Member { kind: p.kind.clone(), id: p.id.clone(), level: p.level.clone(), section: p.section.clone(), strength: p.used, used: p.used, governs: p.governs.clone(), checks: [], note: "".clone(), at: [0.0, 0.0] })
+    }
+    .Some(FrameState { members, fallen, deflections: st.deflections.clone(), exaggeration: DEFLECTION_FACTOR, label: "deflection x ${DEFLECTION_FACTOR.to_u64()}" })
+}
