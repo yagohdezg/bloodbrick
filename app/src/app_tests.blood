@@ -1788,3 +1788,53 @@ test "materials: an assembly carries the weight of the whole construction and it
         assert layer.weight < 0.32
     }
 }
+
+test "materials: a default changes and clears only its own field, in the house and in a level" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        s.pick = .None
+        s.mat_category = 1
+        s.mat_field = "floor"
+        s.mat_where = "house"
+        send(mut s, .MatApply("floor_oak"))
+        s.mat_where = "level"
+        send(mut s, .MatApply("porcelain_tile"))
+        s.mat_category = 0
+        s.mat_field = "facade"
+        send(mut s, .MatApply("facade_sate"))
+        // The level keeps its own floor, and does not take the one of the house.
+        let .Some(lm) = s.ws.house.levels[0].materials else { assert false; return }
+        assert lm.facade == "facade_sate" && lm.floor == "porcelain_tile"
+        let .Some(hm) = s.ws.house.materials else { assert false; return }
+        assert hm.floor == "floor_oak" && hm.facade == ""
+        // Default takes out that one and nothing else.
+        send(mut s, .MatApply(""))
+        let .Some(lm2) = s.ws.house.levels[0].materials else { assert false; return }
+        assert lm2.facade == "" && lm2.floor == "porcelain_tile" && !s.bad
+        s.mat_category = 1
+        s.mat_field = "floor"
+        s.mat_where = "house"
+        send(mut s, .MatApply(""))
+        assert (match s.ws.house.materials { .Some(m) => m.floor.clone(), .None => "" }) == ""
+    }
+}
+
+test "materials: a bearing wall counts as a use, and gets the replacement" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        send(mut s, .MatDuplicate("brick_14"))
+        let id = s.mat_open.clone()
+        s.apply([bloodbrick.Change { op: "set", type: "bearing_wall", id: "bw", data: "{\"level\":\"house\",\"a\":[4,1],\"b\":[4,3],\"material\":\"$id\"}" }], "Wall")
+        assert material_use_count(s.ws.house, id) == 1
+        let before = m_house(s)
+        send(mut s, .MatDeleteStart(id.clone()))
+        send(mut s, .MatDeleteReplace("brick_14"))
+        send(mut s, .MatDeleteConfirm)
+        let .Some(st) = s.ws.house.structure else { assert false; return }
+        assert st.walls[0].material == "brick_14" && !catalog_has(s.ws.house, id)
+        send(mut s, .Undo)
+        assert m_house(s) == before
+    }
+}

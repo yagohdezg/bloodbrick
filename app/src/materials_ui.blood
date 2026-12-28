@@ -3,16 +3,16 @@
 namespace bloodbrick_app
 
 /// Categories of the Materials tab, in the order of its choice rows.
-pub const MAT_CATEGORIES_UI: [str; 7] = ["Walls", "Floors", "Ceilings", "Roof", "Doors", "Windows and glass", "Furniture"]
+pub const MAT_CATEGORIES_UI: [str; 7] = ["Walls", "Floors", "Ceilings", "Roof", "Doors", "Windows", "Furniture"]
 
 /// Layout of the swatch grid, shared with the scheduler so it only draws what can be on the screen.
 pub const MAT_COLS: u64 = 2
-pub const MAT_CARD_H: f32 = 152.0
-pub const MAT_SWATCH_ASPECT: f32 = 1.6
+pub const MAT_CARD_H: f32 = 146.0
+pub const MAT_SWATCH_ASPECT: f32 = 2.0
 pub const MAT_GRID_GAP: f32 = 8.0
 pub const MAT_ROW_H: f32 = MAT_CARD_H + MAT_GRID_GAP
-pub const MAT_SWATCH_W: u64 = 192
-pub const MAT_SWATCH_H: u64 = 120
+pub const MAT_SWATCH_W: u64 = 320
+pub const MAT_SWATCH_H: u64 = 160
 
 /// One cached swatch image. The key changes when the colour or texture of the material changes.
 pub struct SwatchEntry {
@@ -238,24 +238,6 @@ pub fn house_materials_field(m: Option<bloodbrick.HouseMaterials>, field: str) -
     }
 }
 
-pub fn set_house_materials(m: bloodbrick.HouseMaterials, field: str, value: str) -> bloodbrick.HouseMaterials {
-    let x = m.clone()
-    match field {
-        "facade" => x.facade = value.clone(),
-        "partition" => x.partition = value.clone(),
-        "wall_finish" => x.wall_finish = value.clone(),
-        "floor" => x.floor = value.clone(),
-        "ceiling" => x.ceiling = value.clone(),
-        "roof" => x.roof = value.clone(),
-        "flat_roof" => x.flat_roof = value.clone(),
-        "window" => x.window = value.clone(),
-        "door" => x.door = value.clone(),
-        "terrace" => x.terrace = value.clone(),
-        _ => (),
-    }
-    x
-}
-
 /// Price of a material: an active price table row for it, otherwise its reference material price.
 pub fn material_price(house: bloodbrick.House, spec: bloodbrick.MaterialSpec) -> Option<MatPrice> {
     for e in house.budget.price_table {
@@ -276,6 +258,14 @@ pub fn material_price_label(house: bloodbrick.House, spec: bloodbrick.MaterialSp
         .Some(p) => "€${num_text(p.amount, 2)}/${p.unit}",
         .None => "No price".clone(),
     }
+}
+
+/// What a card says about the cost: its price, or at least the reference labor.
+pub fn material_card_cost(house: bloodbrick.House, spec: bloodbrick.MaterialSpec) -> str {
+    if material_price(house, spec) is .None && spec.ref_labor is .Some(x) && x > 0.0 {
+        return "Labor €${num_text(x, 0)}/${if spec.unit == "l" { "m²" } else { spec.unit.clone() }}"
+    }
+    material_price_label(house, spec)
 }
 
 pub fn material_price_entry(house: bloodbrick.House, id: str) -> Option<bloodbrick.PriceEntry> {
@@ -328,7 +318,7 @@ fn cap_word(s: str) -> str {
 }
 
 fn furniture_choices(t: str) -> Vec<MatChoice> {
-    let out: Vec<MatChoice> = [MatChoice { value: "whole".clone(), label: "Whole piece".clone() }].to_vec()
+    let out: Vec<MatChoice> = [MatChoice { value: "whole".clone(), label: "Whole".clone() }].to_vec()
     for p in bloodbrick.furniture_parts(t) {
         out.push(MatChoice { value: "part:$p".clone(), label: cap_word(p) })
     }
@@ -710,6 +700,11 @@ pub fn material_uses(house: bloodbrick.House, id: str) -> Vec<MaterialUse> {
             if f.material == id { push_use(mut out, n.id.clone(), "roof_plane", f.id.clone(), "material".clone(), "Roof ${f.id}", "Roof plane".clone(), true) }
         }
     }
+    if house.structure is .Some(st) {
+        for w in st.walls {
+            if w.material == id { push_use(mut out, w.level.clone(), "bearing_wall", w.id.clone(), "material".clone(), "Bearing wall ${w.id}", "Structure".clone(), false) }
+        }
+    }
     for t in house.terraces {
         if t.material == id { push_use(mut out, "".clone(), "terrace", t.id.clone(), "material".clone(), "Terrace ${t.id}", "Terrace".clone(), true) }
     }
@@ -790,9 +785,9 @@ pub fn apply_material(mut s: State, id: str) {
     }
     if t.kind == "house" || t.kind == "level" {
         if t.field.is_empty() { s.say("This category has no house default. Select an element in the plan.", false); return }
-        let hm = match s.ws.house.materials { .Some(x) => x.clone(), .None => bloodbrick.HouseMaterials {} }
-        let next = set_house_materials(hm, t.field.clone(), val.clone())
-        let data = "{\"materials\":${std.json.encode(next)}}"
+        if val.is_empty() && t.current.is_empty() { s.say("Nothing is chosen there.", false); return }
+        // Only this field: the other choices of the house or the level stay, and a null takes this one out.
+        let data = "{\"materials\":{\"${t.field}\":${if val.is_empty() { "null" } else { std.json.encode(val) }}}}"
         let change = if t.kind == "house" {
             bloodbrick.Change { op: "set".clone(), type: "house".clone(), data }
         } else {
@@ -1281,6 +1276,13 @@ fn replacement_changes(house: bloodbrick.House, old: str, new: str, mut out: Vec
                 f.material = new.clone()
                 out.push(bloodbrick.Change { op: "set".clone(), type: "roof_plane".clone(), level: n.id.clone(), id: f.id.clone(), data: std.json.encode(f) })
             }
+        }
+    }
+    if house.structure is .Some(st) {
+        for w0 in st.walls {
+            if w0.material != old { continue }
+            let data = "{\"material\":${std.json.encode(new)}}"
+            out.push(bloodbrick.Change { op: "set".clone(), type: "bearing_wall".clone(), id: w0.id.clone(), data })
         }
     }
     for t0 in house.terraces {
