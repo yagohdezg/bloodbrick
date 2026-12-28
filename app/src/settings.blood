@@ -1,0 +1,196 @@
+/// Persistent app settings and tool detection.
+namespace bloodbrick_app
+
+/// Which coding agent runs the house requests.
+@derive(Copy, Eq)
+pub enum AgentProvider { Claude, Codex, OpenCode }
+
+pub fn provider_id(p: AgentProvider) -> str {
+    match p {
+        .Claude => "claude",
+        .Codex => "codex",
+        .OpenCode => "opencode",
+    }
+}
+
+pub fn provider_label(p: AgentProvider) -> str {
+    match p {
+        .Claude => "Claude Code",
+        .Codex => "Codex",
+        .OpenCode => "OpenCode",
+    }
+}
+
+pub fn parse_provider(s: str) -> AgentProvider {
+    let v = std.text.lower(s.trim())
+    if v == "codex" { return .Codex }
+    if v == "opencode" || v == "open-code" || v == "open_code" { return .OpenCode }
+    .Claude
+}
+
+/// Settings saved in the user's config folder.
+@derive(std.Json)
+pub struct AppSettings {
+    pub provider: str = "claude"
+    pub model: str = ""
+    pub custom_binary: str = ""
+    pub walk_paste_send: bool = true
+    pub open_chat_on_ask: bool = true
+}
+
+/// Where the settings file lives on this operating system.
+pub fn settings_path() -> Option<str> needs { std.sys.Env } {
+    let os = std.os.target_os()
+    if os == 2u8 {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        if appdata.is_empty() { return .None }
+        let dir = std.path.join(appdata, "Bloodbrick")
+        return .Some(std.path.join(dir, "settings.json"))
+    }
+    if os == 1u8 {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return .None }
+        let support = std.path.join(std.path.join(home, "Library"), "Application Support")
+        let dir = std.path.join(support, "Bloodbrick")
+        return .Some(std.path.join(dir, "settings.json"))
+    }
+    if os == 0u8 {
+        let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        let base = if !xdg.is_empty() {
+            xdg
+        } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() { return .None }
+            std.path.join(home, ".config")
+        }
+        let dir = std.path.join(base, "bloodbrick")
+        return .Some(std.path.join(dir, "settings.json"))
+    }
+    .None
+}
+
+/// Loads the settings file, or returns the defaults when it is missing or invalid.
+pub fn load_settings() -> AppSettings needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = settings_path() else { return AppSettings {} }
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return AppSettings {} }
+    let text = std.sys.Fs.read_text(path) catch { _ => return AppSettings {} }
+    std.json.decode<AppSettings>(text) catch { _ => AppSettings {} }
+}
+
+/// Saves the settings file atomically, creating its folder when needed.
+pub fn save_settings(s: AppSettings) needs { std.sys.Fs, std.sys.Env } fails { bloodbrick.Invalid } {
+    let .Some(path) = settings_path() else {
+        fail bloodbrick.Invalid { message: "Cannot find the settings folder. Set APPDATA, XDG_CONFIG_HOME or HOME." }
+    }
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $dir" } }
+    let text = std.json.encode_pretty(s)
+    std.sys.Fs.write_atomic(path, text) catch { _ => fail bloodbrick.Invalid { message: "Cannot write $path" } }
+}
+
+/// Which command line tools are installed.
+@derive(Copy, Eq)
+pub struct ToolStatus { pub claude: bool, pub codex: bool, pub opencode: bool, pub hex: bool }
+
+priv fn tool_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn is_windows() -> bool { std.os.target_os() == 2u8 }
+
+priv fn search_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    let home = if is_windows() {
+        let h = std.sys.Env.var("USERPROFILE") ?? ""
+        if h.is_empty() { std.sys.Env.var("HOME") ?? "" } else { h }
+    } else {
+        let h = std.sys.Env.var("HOME") ?? ""
+        if h.is_empty() { std.sys.Env.var("USERPROFILE") ?? "" } else { h }
+    }
+    if !home.is_empty() {
+        dirs.push(std.path.join(std.path.join(home.clone(), ".local"), "bin"))
+        dirs.push(std.path.join(std.path.join(home.clone(), ".cargo"), "bin"))
+        dirs.push(std.path.join(std.path.join(home.clone(), ".opencode"), "bin"))
+        dirs.push(std.path.join(std.path.join(home, ".mix"), "escripts"))
+    }
+    if is_windows() {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        if !appdata.is_empty() { dirs.push(std.path.join(appdata, "npm")) }
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let path_var = if path_var.is_empty() { std.sys.Env.var("Path") ?? "" } else { path_var }
+    let sep = if is_windows() { ";" } else { ":" }
+    for part in path_var.split(sep) {
+        let d = part.trim()
+        if !d.is_empty() { dirs.push(d.clone()) }
+    }
+    if !is_windows() {
+        dirs.push("/usr/local/bin")
+        dirs.push("/opt/homebrew/bin")
+        dirs.push("/usr/bin")
+    }
+    dirs
+}
+
+priv fn tool_file_in_dir(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if is_windows() {
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            let p = std.path.join(dir.clone(), "${name}${ext}")
+            if tool_file_exists(p.clone()) { return .Some(p) }
+        }
+        let bare = std.path.join(dir, name.clone())
+        if tool_file_exists(bare.clone()) { return .Some(bare) }
+        .None
+    } else {
+        let p = std.path.join(dir, name.clone())
+        if tool_file_exists(p.clone()) { .Some(p) } else { .None }
+    }
+}
+
+/// Resolves `name` to the full path of the executable found in the profile folders,
+/// PATH or usual install locations. Detection and launch both use this resolver.
+pub fn resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs = search_dirs()
+    for dir in dirs {
+        if tool_file_in_dir(dir, name) is .Some(path) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// Whether `name` exists in PATH or one of the usual install folders.
+pub fn find_tool(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    resolve_tool(name) is .Some(_)
+}
+
+/// Detects the installed agent CLIs and `hex` without starting a subprocess.
+pub fn detect_tools() -> ToolStatus needs { std.sys.Fs, std.sys.Env } {
+    ToolStatus {
+        claude: find_tool("claude")
+        codex: find_tool("codex")
+        opencode: find_tool("opencode")
+        hex: find_tool("hex")
+    }
+}
+
+/// The Codex command: the resolved path when present, otherwise the bare name for PATH lookup.
+pub fn codex_command() -> str needs { std.sys.Fs, std.sys.Env } {
+    resolve_tool("codex") ?? "codex"
+}
+
+/// The OpenCode command: the resolved path when present, otherwise the bare name for PATH lookup.
+pub fn opencode_command() -> str needs { std.sys.Fs, std.sys.Env } {
+    resolve_tool("opencode") ?? "opencode"
+}
+
+/// Resolves the binary used for a provider, honoring a custom binary override.
+pub fn provider_command(p: AgentProvider, custom: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let chosen = custom.trim()
+    if !chosen.is_empty() { return chosen.clone() }
+    match p {
+        .Claude => claude_command(),
+        .Codex => codex_command(),
+        .OpenCode => opencode_command(),
+    }
+}

@@ -20,6 +20,49 @@ priv fn has_finding(s: State, code: str) -> bool {
 
 priv fn send(mut s: State, move msg: Msg) needs { std.sys.Fs } { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
 
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+/// Two saved houses in `/h`, with One open.
+priv fn two_houses() -> State needs { std.sys.Fs } fails { std.sys.IoError, bloodbrick.Invalid } {
+    std.sys.Fs.make_dir_all("/h")?
+    let base = open()?
+    let one = base.ws.house.clone()
+    one.name = "One"
+    write_house("/h/One.json", one)?
+    let two = base.ws.house.clone()
+    two.name = "Two"
+    write_house("/h/Two.json", two)?
+    let s = open()?
+    s.folder = "/h"
+    s.files = houses_in("/h")
+    s.enter(read_house("/h/One.json")?, "/h/One.json")
+    s.record_disk()
+    s
+}
+
+/// Does what the main loop does for a delete job.
+priv fn run_delete(mut s: State) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    let job = std.mem.replace(mut s.job, .None)
+    match move job {
+        .Some(.DeleteHouse(name)) => s.delete_saved_house(name)?,
+        _ => s.say("Expected a delete job.", true),
+    }
+}
+
+priv fn app_see(s: State, mut v: ui.View<Msg>) { draw(s, ui.ImageId.none(), mut v) }
+
+priv fn click_app(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, id: ui.Id) needs { ui.WindowHost, std.sys.Fs } {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let e = ui.engine.HostEvent { kind, mods: 0u32, a: ((r.x + r.w / 2.0) * 16.0).round().to_i32(), b: ((r.y + r.h / 2.0) * 16.0).round().to_i32(), t_ns: 0u64 }
+        let _ = sh.route_event_with(e, mut w, mut s, app_see, on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+    }
+}
+
 /// Presses at one place of the house, drags to another and lets go.
 priv fn drag(mut s: State, x0: f64, y0: f64, x1: f64, y1: f64) needs { std.sys.Fs } {
     let f = s.fit()
@@ -839,4 +882,188 @@ test "maximizing the window takes the command box to the bottom" {
             }
         }
     }
+}
+
+test "deleting a saved house asks first, and cancel or escape closes it" {
+    provide { std.sys.MemFs } {
+        let s = two_houses()?
+        send(mut s, .RequestDeleteHouse("Two.json".clone()))
+        assert s.confirm_delete == "Two.json" && s.job is .None
+        assert file_exists("/h/Two.json")
+        // Escape closes the inline confirmation.
+        send(mut s, .Clear)
+        assert s.confirm_delete == "" && s.job is .None
+        // Cancel closes it too.
+        send(mut s, .RequestDeleteHouse("Two.json".clone()))
+        send(mut s, .CancelDeleteHouse)
+        assert s.confirm_delete == "" && s.job is .None
+        // Unknown names and a busy app are ignored.
+        send(mut s, .RequestDeleteHouse("Missing.json".clone()))
+        assert s.confirm_delete == ""
+        s.busy = true
+        send(mut s, .RequestDeleteHouse("Two.json".clone()))
+        assert s.confirm_delete == ""
+        s.busy = false
+        // Opening another house closes the confirmation.
+        send(mut s, .RequestDeleteHouse("Two.json".clone()))
+        send(mut s, .Load(1))
+        assert s.confirm_delete == ""
+        if s.job is .Some(.Load(name)) { assert name == "Two.json" } else { assert false }
+        s.job = .None
+        // Confirm only asks for the delete; the file stays until the job runs.
+        send(mut s, .RequestDeleteHouse("Two.json".clone()))
+        send(mut s, .ConfirmDeleteHouse)
+        assert s.confirm_delete == ""
+        if s.job is .Some(.DeleteHouse(name)) { assert name == "Two.json" } else { assert false }
+        assert file_exists("/h/Two.json")
+    }
+}
+
+test "deleting another house leaves the open house and its unsaved edits alone" {
+    provide { std.sys.MemFs } {
+        let s = two_houses()?
+        drag(mut s, 0.7, 2.4, 0.7, 2.6)
+        assert s.dirty && s.open_file() == "One.json"
+        let edited = std.json.encode(s.ws.house)
+        let rev = s.rev
+        send(mut s, .RequestDeleteHouse("Two.json".clone()))
+        send(mut s, .ConfirmDeleteHouse)
+        run_delete(mut s)?
+        assert !s.bad && s.note.contains("Two.json")
+        assert !file_exists("/h/Two.json")
+        assert s.files.len() == 1 && s.files[0] == "One.json"
+        assert s.path == "/h/One.json" && s.open_file() == "One.json"
+        assert s.dirty && s.rev == rev && std.json.encode(s.ws.house) == edited
+    }
+}
+
+test "deleting the open house switches without making an unsaved copy" {
+    provide { std.sys.MemFs } {
+        let s = two_houses()?
+        drag(mut s, 0.7, 2.4, 0.7, 2.6)
+        assert s.dirty && s.open_file() == "One.json"
+        send(mut s, .RequestDeleteHouse("One.json".clone()))
+        send(mut s, .ConfirmDeleteHouse)
+        run_delete(mut s)?
+        assert !s.bad && s.note.contains("One.json")
+        assert !file_exists("/h/One.json")
+        assert s.files.len() == 1 && s.files[0] == "Two.json"
+        assert s.path == "/h/Two.json" && s.open_file() == "Two.json"
+        assert !s.dirty && s.ws.house.name == "Two"
+        // The end of run calls rescue: it must not recreate the deleted open house.
+        assert rescue(s) == ""
+        let left = houses_in("/h")
+        assert left.len() == 1 && left[0] == "Two.json"
+    }
+}
+
+test "deleting the last house falls back to the built-in Example" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let base = open()?
+        let only = base.ws.house.clone()
+        only.name = "Only"
+        write_house("/h/Only.json", only)?
+        let s = open()?
+        s.folder = "/h"
+        s.files = houses_in("/h")
+        s.enter(read_house("/h/Only.json")?, "/h/Only.json")
+        s.record_disk()
+        drag(mut s, 0.7, 2.4, 0.7, 2.6)
+        send(mut s, .RequestDeleteHouse("Only.json".clone()))
+        send(mut s, .ConfirmDeleteHouse)
+        run_delete(mut s)?
+        assert !s.bad && s.note.contains("Only.json")
+        assert !file_exists("/h/Only.json")
+        assert s.files.len() == 0 && s.path == ""
+        assert s.has_house() && s.ws.house.name == "Example house"
+        // The end of run calls rescue: it must not recreate the deleted house.
+        assert rescue(s) == ""
+        assert houses_in("/h").len() == 0
+    }
+}
+
+test "a house that cannot be deleted keeps the open house and its unsaved edits" {
+    provide { std.sys.MemFs } {
+        let s = two_houses()?
+        drag(mut s, 0.7, 2.4, 0.7, 2.6)
+        let edited = std.json.encode(s.ws.house)
+        let rev = s.rev
+        let _ = try std.sys.Fs.remove("/h/One.json")
+        assert !file_exists("/h/One.json")
+        send(mut s, .RequestDeleteHouse("One.json".clone()))
+        send(mut s, .ConfirmDeleteHouse)
+        run_delete(mut s)?
+        assert s.bad && s.note.contains("Cannot delete") && s.note.contains("One.json")
+        assert s.path == "/h/One.json" && s.open_file() == "One.json"
+        assert s.dirty && s.rev == rev && std.json.encode(s.ws.house) == edited
+        assert s.files.len() == 2 && s.files[0] == "One.json"
+    }
+}
+
+test "delete_house only accepts a plain house file name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        write_house("/h/Good.json", open()?.ws.house)?
+        let wrong: Vec<str> = [
+            "", "..", "../Good.json", "a/Good.json", "a\\Good.json", "/h/Good.json",
+            "/etc/passwd.json", "C:\\Good.json", "C:Good.json", ".hidden.json", "Good.txt", "a..b.json",
+        ]
+        for m in wrong {
+            let rejected = try { delete_house("/h", m)?; false } catch { bloodbrick.Invalid { .. } => true }
+            assert rejected
+        }
+        assert file_exists("/h/Good.json")
+        delete_house("/h", "Good.json")?
+        assert !file_exists("/h/Good.json")
+        let missing = try { delete_house("/h", "Good.json")?; false } catch { bloodbrick.Invalid { message } => message.contains("Cannot delete") && message.contains("Good.json") }
+        assert missing
+    }
+}
+
+test "clicking delete asks in the row without opening the house" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = two_houses()?
+        drag(mut s, 0.7, 2.4, 0.7, 2.6)
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let list = ui.key("page_stack").child("root").child("body").child("houses").child("list")
+        // Clicking delete on another house asks in its row, without opening it or touching the open house.
+        click_app(mut s, mut w, mut sh, list.child("file_1").child("delete"))
+        assert s.confirm_delete == "Two.json" && s.job is .None && s.dirty && s.open_file() == "One.json"
+        // Cancel closes the inline confirmation.
+        click_app(mut s, mut w, mut sh, list.child("file_1").child("acts").child("cancel"))
+        assert s.confirm_delete == "" && s.job is .None
+        // Confirming the open house with unsaved edits warns first.
+        click_app(mut s, mut w, mut sh, list.child("file_0").child("delete"))
+        assert s.confirm_delete == "One.json"
+        assert w.rect_of(list.child("file_0").child("warn")) is .Some(_)
+        click_app(mut s, mut w, mut sh, list.child("file_0").child("acts").child("confirm"))
+        if s.job is .Some(.DeleteHouse(name)) { assert name == "One.json" } else { assert false }
+        assert s.confirm_delete == ""
+    }
+}
+
+test "mcp arguments take flags in any position" {
+    let plain = parse_mcp_args(["mcp", "/houses"])
+    if plain is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "" && p.log_file == ""
+    } else { assert false }
+    let full = parse_mcp_args(["mcp", "--auto-save", "result.json", "--log", "mcp.log", "/houses"])
+    if full is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "result.json" && p.log_file == "mcp.log"
+    } else { assert false }
+    let shuffled = parse_mcp_args(["mcp", "/houses", "--log", "mcp.log", "--auto-save", "result.json"])
+    if shuffled is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "result.json" && p.log_file == "mcp.log"
+    } else { assert false }
+    let after = parse_mcp_args(["--auto-save", "result.json", "/houses"])
+    if after is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "result.json" && p.log_file == ""
+    } else { assert false }
+    assert parse_mcp_args(["mcp"]).is_none()
+    assert parse_mcp_args(["mcp", "/houses", "--log"]).is_none()
+    assert parse_mcp_args(["mcp", "/houses", "--nope"]).is_none()
+    assert parse_mcp_args(["mcp", "/one", "/two"]).is_none()
 }

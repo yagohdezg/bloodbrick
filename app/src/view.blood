@@ -1186,26 +1186,67 @@ priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
-/// One house of the list. `open` is the one on the screen.
-priv fn house_row(mut v: ui.View<Msg>, key: str, name: str, note: str, open: bool, dirty: bool, k: Look, load: Option<Msg>) {
+/// The quiet button that deletes a saved house, at the end of its row. It is a sign alone, so it is as wide as it is tall.
+priv fn delete_button(mut v: ui.View<Msg>, key: str, name: str, file: str, off: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: if off { .None } else { .Some(c(DANGER_SOFT)) }
+        radius: R_CONTROL
+        opacity: if off { 0.5 } else { 1.0 }
+    })
+    let tx = v.style(ui.Style { color: .Some(c(SOFT)), font: ui.Font.aligned(PT_BODY, ui.FACE_SEMIBOLD, .Center) })
+    v.row(key, ui.Box { w: .Fixed { pt: H_CONTROL_SM }, h: .Fixed { pt: H_CONTROL_SM }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.describe_click_label("Delete $name")
+        if off {
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.on_click(.RequestDeleteHouse(file.clone()))
+        }
+        v.text("x", "×", tx)
+    }
+}
+
+/// The inline confirmation in a saved house row, before the file is deleted.
+priv fn confirm_delete_row(mut v: ui.View<Msg>, key: str, name: str, warn: bool, busy: bool, k: Look) {
+    let st = note_st(mut v, BG_CARD, DANGER_EDGE)
+    v.col(key, ui.Box { h: .Hug, gap: SP_4, style: st }) { mut v =>
+        // The whole name, in as many lines as it needs: houses with similar names must not be mistaken here.
+        v.text_box("q", "Delete $name?", .Fill, .Hug, k.strong)
+        if warn { v.text_box("warn", "Unsaved changes will be lost.", .Fill, .Hug, k.red) }
+        v.row("acts", ui.Box { h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+            small_button(mut v, "confirm", "Delete", .Danger, busy, .ConfirmDeleteHouse)
+            small_button(mut v, "cancel", "Cancel", .Secondary, false, .CancelDeleteHouse)
+        }
+    }
+}
+
+/// One house of the list. `open` is the one on the screen. A non-empty `file` is its name in the folder.
+priv fn house_row(mut v: ui.View<Msg>, key: str, name: str, note: str, open: bool, dirty: bool, k: Look, load: Option<Msg>, file: str, busy: bool) {
+    let saved = !file.is_empty()
     let st = v.style(ui.Style {
         bg: .Some(if open { c(ACCENT_SOFT) } else { ui.Color.clear() })
-        hover_bg: if load is .Some(_) { .Some(if open { c(ACCENT_SOFT_HOVER) } else { c(BG_RAIL) }) } else { .None }
         radius: R_CONTROL
         clip_children: true
     })
+    let main_st = v.style(ui.Style {
+        hover_bg: if load is .Some(_) { .Some(if open { c(ACCENT_SOFT_HOVER) } else { c(BG_RAIL) }) } else { .None }
+    })
     v.row(key, ui.Box { h: .Hug, align: .Center, style: st }) { mut v =>
-        if load is .Some(m) { v.on_click(m.clone()) }
-        v.rect("bar", ui.Box { w: .Fixed { pt: STRIPE }, h: .Fill, style: v.style(ui.Style { bg: .Some(if open { c(ACCENT) } else { ui.Color.clear() }) }) })
-        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: SP_2, pad: ui.Insets { left: PAD_CARD - STRIPE, top: SP_8, right: SP_8, bottom: SP_8 } }) { mut v =>
-            v.text_box("name", elide(name, 24), .Fill, .Hug, if open { k.strong } else { k.ink })
-            if !note.is_empty() { v.text_box("note", note, .Fill, .Hug, k.small) }
-        }
-        if dirty {
-            v.row("unsaved", ui.Box { w: .Fixed { pt: DOT + PAD_CARD }, h: .Hug, align: .Center }) { mut v =>
-                v.rect("dot", ui.Box { w: .Fixed { pt: DOT }, h: .Fixed { pt: DOT }, style: v.style(ui.Style { bg: .Some(c(ACCENT)), corners: .Circle }) })
+        // The open area is separate from the delete button, so clicking delete never opens the house.
+        v.row("open", ui.Box { w: .Fill, h: .Hug, align: .Center, style: main_st }) { mut v =>
+            if load is .Some(m) { v.on_click(m.clone()) }
+            v.rect("bar", ui.Box { w: .Fixed { pt: STRIPE }, h: .Fill, style: v.style(ui.Style { bg: .Some(if open { c(ACCENT) } else { ui.Color.clear() }) }) })
+            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: SP_2, pad: ui.Insets { left: PAD_CARD - STRIPE, top: SP_8, right: SP_8, bottom: SP_8 } }) { mut v =>
+                v.text_box("name", elide(name, if saved { 18 } else { 24 }), .Fill, .Hug, if open { k.strong } else { k.ink })
+                if !note.is_empty() { v.text_box("note", note, .Fill, .Hug, k.small) }
+            }
+            if dirty {
+                v.row("unsaved", ui.Box { w: .Fixed { pt: DOT + PAD_CARD }, h: .Hug, align: .Center }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed { pt: DOT }, h: .Fixed { pt: DOT }, style: v.style(ui.Style { bg: .Some(c(ACCENT)), corners: .Circle }) })
+                }
             }
         }
+        if saved { delete_button(mut v, "delete", name, file, busy) }
     }
 }
 
@@ -1219,14 +1260,18 @@ priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
     v.scroll("list", ui.Box { h: .Fill, gap: SP_4 }) { mut v =>
         let listed = false
         for f in s.files { if f == now { listed = true } }
-        if !listed { house_row(mut v, "current", if !s.ws.house.name.is_empty() { s.ws.house.name.clone() } else { "Untitled house" }, if now.is_empty() { "Not saved yet" } else { now.clone() }, true, s.dirty, k, .None) }
+        if !listed { house_row(mut v, "current", if !s.ws.house.name.is_empty() { s.ws.house.name.clone() } else { "Untitled house" }, if now.is_empty() { "Not saved yet" } else { now.clone() }, true, s.dirty, k, .None, "", false) }
         for i in 0..s.files.len() {
             let f = s.files[i]
             let open = f == now
             let name = if f.ends_with(".json") { f[0..f.len() - 5].clone() } else { f.clone() }
-            // Reading the open house again would undo what has not been saved.
-            let load: Option<Msg> = if open && s.dirty { .None } else { .Some(.Load(i)) }
-            house_row(mut v, "file_$i", name, if open && s.dirty { "Unsaved changes" } else { "" }, open, open && s.dirty, k, load)
+            if s.confirm_delete == f {
+                confirm_delete_row(mut v, "file_$i", name, open && s.dirty, s.busy, k)
+            } else {
+                // Reading the open house again would undo what has not been saved.
+                let load: Option<Msg> = if open && s.dirty { .None } else { .Some(.Load(i)) }
+                house_row(mut v, "file_$i", name, if open && s.dirty { "Unsaved changes" } else { "" }, open, open && s.dirty, k, load, f.clone(), s.busy)
+            }
         }
         if s.files.len() == 0 { v.text_box("none", "The houses you save appear here.", .Fill, .Hug, k.small) }
     }

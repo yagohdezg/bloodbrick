@@ -29,13 +29,44 @@ priv fn options(a: [str]) -> Options {
     o
 }
 
+/// Options for the `mcp` subcommand.
+pub struct McpCliArgs { pub folder: str = "", pub auto_save: str = "", pub log_file: str = "" }
+
+/// Parses the `mcp` subcommand arguments, with or without the leading `mcp`.
+pub fn parse_mcp_args(a: [str]) -> Option<McpCliArgs> {
+    let o = McpCliArgs {}
+    let i: u64 = if a.len() > 0 && a[0] == "mcp" { 1 } else { 0 }
+    while i < a.len() {
+        match a[i] {
+            "--auto-save" => {
+                if i + 1 >= a.len() { return .None }
+                o.auto_save = a[i + 1].clone()
+                i += 2
+            }
+            "--log" => {
+                if i + 1 >= a.len() { return .None }
+                o.log_file = a[i + 1].clone()
+                i += 2
+            }
+            s => {
+                if s.starts_with("--") || !o.folder.is_empty() { return .None }
+                o.folder = s.clone()
+                i += 1
+            }
+        }
+    }
+    if o.folder.is_empty() { return .None }
+    .Some(o)
+}
+
 /// Everything the main loop may use besides the window.
 bundle Machine = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
 
 pub fn main() -> u8 needs { Machine } {
     let a = std.os.args()
-    if a.len() == 2 && a[0] == "mcp" {
-        try { bloodbrick.serve(a[1])? } catch { _ => return 1 }
+    if a.len() > 0 && a[0] == "mcp" {
+        let .Some(o) = parse_mcp_args(a) else { return 2 }
+        try { bloodbrick.serve_with_options(o.folder, bloodbrick.today_date(), o.auto_save, o.log_file)? } catch { _ => return 1 }
         return 0
     }
     provide { ui.WindowHost, GpuFfi, MouseFfi, WinFfi, std.tasks.PoolTasks } { run(options(a)) }
@@ -111,6 +142,7 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
                 s.csv_files = csvs_in(s.folder)
                 if !kept.is_empty() { s.say("Your unsaved changes were kept in $kept", false) }
             }
+            .DeleteHouse(name) => s.delete_saved_house(name)?,
             .Survey(name) => {
                 let text = std.sys.Fs.read_text(std.path.join(s.folder, name)) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $name as text" } }
                 s.lay(name, text)

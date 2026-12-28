@@ -79,7 +79,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk, DeleteHouse(str) }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -96,6 +96,9 @@ pub enum Msg {
     ReloadFromDisk
     Load(u64)
     Example
+    RequestDeleteHouse(str)
+    ConfirmDeleteHouse
+    CancelDeleteHouse
     Press { x: f32, y: f32 }
     PlanPan { x: f32, y: f32 }
     PlanWheel { x: f32, y: f32, dy: f32 }
@@ -209,6 +212,8 @@ pub struct State {
     pub chart: Chart = .Natural
     /// The list of houses on the left is open.
     pub left_open: bool = true
+    /// Name of the saved house whose inline delete confirmation is open, or "".
+    pub confirm_delete: str = ""
     /// It was closed because the window became narrow, and opens again with it.
     left_folded: bool = false
     /// Size of the window, in points.
@@ -977,8 +982,46 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.walk_talk_locked = .None
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
+    s.confirm_delete = ""
     if s.mode == .Walk { s.mode = .Exterior }
     s.say("", false)
+}
+
+priv fn listed_house(s: State, name: str) -> bool {
+    for f in s.files { if f == name { return true } }
+    false
+}
+
+/// Deletes a saved house and updates the window, or says why it could not.
+/// Without calling `rescue`, so deleting an open house never writes an unsaved copy back.
+pub fn State.delete_saved_house(mut s: State, name: str) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    if s.busy || !listed_house(s, name) {
+        s.confirm_delete = ""
+        s.say("That house is no longer in the folder.", true)
+        return
+    }
+    s.confirm_delete = ""
+    let open = s.open_file()
+    let deleted = try {
+        delete_house(s.folder, name)?
+        true
+    } catch { bloodbrick.Invalid { message } => { s.say(message, true); false } }
+    if !deleted { return }
+    s.files = houses_in(s.folder)
+    if name == open {
+        if s.files.len() > 0 {
+            let path = std.path.join(s.folder, s.files[0])
+            let next: Option<bloodbrick.Workspace> = try { .Some(read_house_on(path, s.today)?) } catch { _ => .None }
+            match move next {
+                .Some(w) => s.enter(move w, path),
+                .None => s.enter(parse_house_on(bloodbrick.EXAMPLE, s.today)?, ""),
+            }
+        } else {
+            s.enter(parse_house_on(bloodbrick.EXAMPLE, s.today)?, "")
+        }
+        s.record_disk()
+    }
+    s.say("Deleted $name", false)
 }
 
 /// The field id of the command box in `view.draw`, so Walk dictation can focus it.
@@ -1681,8 +1724,15 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ConnectClaudeDesktop => s.job = .Some(.ConnectClaude)
         .ClaudeLogin => s.job = .Some(.ClaudeLogin)
         .ReloadFromDisk => if !s.busy { s.job = .Some(.ReloadDisk) }
-        .Load(i) => if i < s.files.len() { s.job = .Some(.Load(s.files[i].clone())) }
-        .Example => s.job = .Some(.Example)
+        .Load(i) => if i < s.files.len() { s.confirm_delete = ""; s.job = .Some(.Load(s.files[i].clone())) }
+        .Example => { s.confirm_delete = ""; s.job = .Some(.Example) }
+        .RequestDeleteHouse(name) => if !s.busy && listed_house(s, name) { s.confirm_delete = name.clone() }
+        .ConfirmDeleteHouse => if !s.busy && !s.confirm_delete.is_empty() {
+            let name = s.confirm_delete.clone()
+            s.confirm_delete = ""
+            if listed_house(s, name) { s.job = .Some(.DeleteHouse(name)) } else { s.say("That house is no longer in the folder.", true) }
+        }
+        .CancelDeleteHouse => s.confirm_delete = ""
         .Press { x, y } => {
             s.from = Spot { x: x.to_f64(), y: y.to_f64() }
             s.to = s.from
@@ -1799,7 +1849,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Delete => if s.mode == .Plan && s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
         .Clear => {
             s.pick = .None
-            if s.mode == .Walk {
+            if !s.confirm_delete.is_empty() {
+                s.confirm_delete = ""
+            } else if s.mode == .Walk {
                 // The first Escape only frees the mouse.
                 if s.look || s.mouse_held { s.look = false }
                 else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }

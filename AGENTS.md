@@ -11,6 +11,7 @@ The window is drawn in `app/src/view.blood`, and its sizes, lines and colors are
 - Build with the shared pieces (`card`, `soft`, `note_st`, `tile`, `chip`, `pills`, `button`, `sign_button`, `field_st`, `section`) before writing a new style.
 - A strong line around white is pressed or typed in, a soft line only groups, and what is only read sits in a tile without a line. Whatever is pressed answers to the pointer with `hover_bg`.
 - One filled red button at most in each place: what the person came there to do.
+- A side panel is a column padded `PAD_PANEL` with `SP_8` between its cards: a title in `k.title` above the scroll, then `section` labels over groups of cards. A state or a count is a `chip`, a choice among a few is `pills`, and a text with its small buttons floating over the view or in a bar is `toolpill_st`.
 
 ## Issue & Subagent Workflow
 
