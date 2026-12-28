@@ -11,7 +11,7 @@ priv const TASK: str = """
     Finish with one or two short sentences in the language of the request, saying what changed. No Markdown, no file names, no tool names.
     """
 
-pub linear struct Agent { run: Run, folder: str }
+pub linear struct Agent { run: Run, folder: str, original_house: str, provider: AgentProvider, command_summary: str }
 
 @derive(std.Json)
 priv struct Server { command: str, args: Vec<str> }
@@ -20,8 +20,20 @@ priv struct Servers { bloodbrick: Server }
 @derive(std.Json)
 priv struct Config { mcpServers: Servers }
 
+/// One earlier exchange with the agent.
+pub struct ChatTurn { pub user: str, pub assistant: str, pub changed: bool }
+
 /// How it ended: what it said, and the new house if it changed it.
-pub struct Outcome { pub said: str, pub house: Option<str>, pub failed: bool }
+pub struct Outcome {
+    pub said: str
+    pub house: Option<str>
+    pub failed: bool
+    pub changed: bool = false
+    pub provider: str = "claude"
+    pub stderr: str = ""
+    pub tool_log: str = ""
+    pub command_summary: str = ""
+}
 
 /// Builds the prompt sent to the agent from Walk mode, including every pinned or locked
 /// reference with its id, kind, level, room, wall side, exact 3D point and height.
@@ -54,6 +66,138 @@ pub fn format_walk_prompt(user_text: str, pins: [WalkPin], has_image: bool) -> s
     s
 }
 
+/// Builds the prompt for the current request, including up to the last six prior turns
+/// so follow-ups such as "move it 20 cm left" have their context.
+pub fn format_conversation_prompt(context: str, history: [ChatTurn], request: str) -> str {
+    let s = "${context}\n"
+    if history.len() > 0 {
+        let start = if history.len() > 6u64 { history.len() - 6u64 } else { 0u64 }
+        s.push("\nConversation so far (oldest first). Use it to understand follow-ups:\n")
+        for i in start..history.len() {
+            let turn = history[i]
+            s.push("Person: ${turn.user}\n")
+            s.push("Assistant: ${turn.assistant}\n")
+            if turn.changed { s.push("(This turn changed the house.)\n") }
+        }
+    }
+    s.push("\nRequest: ${request}\n")
+    s
+}
+
+/// The JSON config Claude Code uses to reach Bloodbrick's MCP server.
+pub fn claude_tools_config(program: str, folder: str) -> str {
+    std.json.encode(Config { mcpServers: Servers { bloodbrick: Server { command: program.clone(), args: ["mcp", folder.clone()] } } })
+}
+
+/// Claude Code arguments (not including the program itself).
+pub fn claude_agent_args(model: str) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("-p")
+    args.push("--mcp-config")
+    args.push("tools.json")
+    args.push("--strict-mcp-config")
+    args.push("--tools")
+    args.push("")
+    args.push("--allowedTools")
+    args.push("mcp__bloodbrick__*")
+    args.push("--append-system-prompt-file")
+    args.push("task.txt")
+    args.push("--no-session-persistence")
+    args.push("--setting-sources")
+    args.push("")
+    args.push("--output-format=text")
+    let m = model.trim()
+    if !m.is_empty() {
+        args.push("--model")
+        args.push(m.clone())
+    }
+    args
+}
+
+/// Codex CLI arguments for `codex exec` with Bloodbrick's MCP server.
+pub fn codex_agent_args(program: str, folder: str, model: str) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("exec")
+    args.push("--skip-git-repo-check")
+    args.push("--sandbox")
+    args.push("read-only")
+    args.push("-c")
+    args.push("mcp_servers.bloodbrick.command=${std.json.encode(program)}")
+    args.push("-c")
+    args.push("mcp_servers.bloodbrick.args=[\"mcp\",${std.json.encode(folder)}]")
+    args.push("-c")
+    args.push("mcp_servers.bloodbrick.enabled=true")
+    args.push("-o")
+    args.push("reply.txt")
+    let m = model.trim()
+    if !m.is_empty() {
+        args.push("-m")
+        args.push(m.clone())
+    }
+    args.push("-")
+    args
+}
+
+/// OpenCode CLI arguments for `opencode run`.
+pub fn opencode_agent_args(model: str) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("run")
+    args.push("--standalone")
+    args.push("--archived")
+    args.push("--auto")
+    let m = model.trim()
+    if !m.is_empty() {
+        args.push("-m")
+        args.push(m.clone())
+    }
+    args
+}
+
+/// The `opencode.json` placed in the agent folder: Bloodbrick's MCP server only, all other tools off.
+pub fn opencode_agent_config(program: str, folder: str) -> str {
+    let text = "{\"mcp\":{\"bloodbrick\":{\"type\":\"local\",\"command\":[${std.json.encode(program)},\"mcp\",${std.json.encode(folder)}],\"enabled\":true}},\"tools\":{\"bash\":false,\"write\":false,\"edit\":false,\"read\":false,\"glob\":false,\"grep\":false,\"webfetch\":false}}"
+    std.json.format_pretty(text) catch { _ => text }
+}
+
+/// Combined system instructions and user prompt for providers that take one stdin stream.
+pub fn combined_instructions(instructions: str, prompt: str) -> str {
+    "${instructions}\n\n${prompt}"
+}
+
+/// Human-readable command line for the agent log.
+pub fn command_summary(program: str, args: [str]) -> str {
+    let s = program.clone()
+    for a in args {
+        s.push(" ")
+        if a.is_empty() {
+            s.push("\"\"")
+        } else if a.contains(" ") || a.contains("\"") {
+            s.push("\"")
+            s.push(a.replace("\"", "\\\""))
+            s.push("\"")
+        } else {
+            s.push(a)
+        }
+    }
+    s
+}
+
+pub fn provider_missing_message(p: AgentProvider) -> str {
+    match p {
+        .Claude => "Claude Code was not found. Install it and sign in, then ask again. Everything else works without it.",
+        .Codex => "Codex CLI was not found. Install it and sign in, then ask again. Everything else works without it.",
+        .OpenCode => "OpenCode CLI was not found. Install it and sign in, then ask again. Everything else works without it.",
+    }
+}
+
+/// Fallback change detection: the house file after the run, if it differs from the original.
+pub fn house_after_agent(original: str, current: Option<str>) -> Option<str> {
+    match current {
+        .Some(text) => if text != original && !text.trim().is_empty() { .Some(text.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
 /// The Claude command: the installer's copy in the person's profile when present, otherwise PATH.
 pub fn claude_command() -> str needs { std.sys.Fs, std.sys.Env } {
     let os = std.os.target_os()
@@ -77,9 +221,18 @@ pub fn claude_command() -> str needs { std.sys.Fs, std.sys.Env } {
 /// `program` is this same app, which is also the MCP server. `walk_png`, when present, is the
 /// annotated first-person screenshot the agent can inspect with `view: "walk_shot"`.
 pub fn Agent.start(ws: bloodbrick.Workspace, level: str, pick: str, request: str, program: str, walk_png: Option<Vec<u8>>) -> Agent needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+    let history: [ChatTurn] = []
+    Agent.start_with(ws, level, pick, request, program, walk_png, AppSettings {}, history)?
+}
+
+/// Starts any of the supported agent providers on a copy of the house.
+pub fn Agent.start_with(ws: bloodbrick.Workspace, level: str, pick: str, request: str, program: str, walk_png: Option<Vec<u8>>, settings: AppSettings, history: [ChatTurn]) -> Agent needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { bloodbrick.Invalid } {
+    let provider = parse_provider(settings.provider.clone())
     let folder = std.path.join(std.path.join(std.sys.cache_dir() ?? ".", "bloodbrick"), "agent")
     std.sys.Fs.make_dir_all(folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create $folder" } }
-    write_house(std.path.join(folder, "house.json"), ws.house)?
+    let house_path = std.path.join(folder, "house.json")
+    write_house(house_path, ws.house)?
+    let original_house = std.sys.Fs.read_text(house_path) catch { _ => "" }
     let shot = std.path.join(folder, "walk.png")
     if walk_png is .Some(bytes) {
         std.sys.Fs.write(shot, bytes) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
@@ -88,28 +241,68 @@ pub fn Agent.start(ws: bloodbrick.Workspace, level: str, pick: str, request: str
     }
     let result = std.path.join(folder, "result.json")
     let _ = try std.sys.Fs.remove(result)
-    let config = std.json.encode(Config { mcpServers: Servers { bloodbrick: Server { command: program.clone(), args: ["mcp", folder.clone()] } } })
-    std.sys.write_text(std.path.join(folder, "tools.json"), config) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
-    std.sys.write_text(std.path.join(folder, "task.txt"), TASK) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
-    let cmd = std.sys.command(claude_command())
-    cmd.cwd = folder.clone()
-    let args: [str; 14] = ["-p", "--mcp-config", "tools.json", "--strict-mcp-config", "--tools", "", "--allowedTools", "mcp__bloodbrick__*", "--append-system-prompt-file", "task.txt", "--no-session-persistence", "--setting-sources", "", "--output-format=text"]
-    for a in args { std.sys.arg(mut cmd, a) }
+    let _ = try std.sys.Fs.remove(std.path.join(folder, "reply.txt"))
+    let _ = try std.sys.Fs.remove(std.path.join(folder, "mcp.log"))
     let selected = if pick.is_empty() { "Nothing is selected." } else { "\"$pick\" is selected." }
     let context = "The person is looking at level \"$level\". $selected"
-    // The request goes through standard input, so nothing in it can be taken for an option.
-    let run = Run.start(cmd, "$context\n\nRequest: $request\n", "Claude Code was not found. Install it and sign in, then ask again. Everything else works without it.")?
-    Agent { run, folder }
+    let prompt = format_conversation_prompt(context, history, request)
+    let args: Vec<str> = match provider {
+        .Claude => {
+            let config = claude_tools_config(program, folder)
+            std.sys.write_text(std.path.join(folder, "tools.json"), config) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+            std.sys.write_text(std.path.join(folder, "task.txt"), TASK) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+            claude_agent_args(settings.model.clone())
+        },
+        .Codex => codex_agent_args(program, folder, settings.model.clone()),
+        .OpenCode => {
+            let config = opencode_agent_config(program, folder)
+            std.sys.write_text(std.path.join(folder, "opencode.json"), config) catch { _ => fail bloodbrick.Invalid { message: "Cannot write in $folder" } }
+            opencode_agent_args(settings.model.clone())
+        },
+    }
+    let input = if provider == .Claude { prompt } else { combined_instructions(TASK, prompt) }
+    let binary = provider_command(provider, settings.custom_binary.clone())
+    let summary = command_summary(binary, args)
+    let cmd = std.sys.command(binary.clone())
+    cmd.cwd = folder.clone()
+    for a in args { std.sys.arg(mut cmd, a) }
+    // The request goes through standard input, so nothing in it can be taken as an option.
+    let run = Run.start(cmd, input, provider_missing_message(provider))?
+    Agent { run, folder, original_house, provider, command_summary: summary }
 }
 
 pub fn Agent.done(mut a: Agent) -> bool { a.run.done() }
 
 pub fn Agent.finish(move a: Agent) -> Outcome needs { std.sys.Fs, std.sys.Process } {
-    let Agent { run, folder } = move a
+    let Agent { run, folder, original_house, provider, command_summary } = move a
     let (ok, said) = run.finish()
-    if !ok { return Outcome { said: if said.is_empty() { "The agent stopped without an answer." } else { said }, house: .None, failed: true } }
-    let house: Option<str> = try std.sys.Fs.read_text(std.path.join(folder, "result.json"))
-    Outcome { said, house, failed: false }
+    let tool_log = std.sys.Fs.read_text(std.path.join(folder, "mcp.log")) catch { _ => "" }
+    let provider_name = provider_id(provider)
+    if !ok {
+        let message = if said.is_empty() { "The agent stopped without an answer." } else { said.clone() }
+        return Outcome { said: message, house: .None, failed: true, changed: false, provider: provider_name, stderr: said, tool_log, command_summary }
+    }
+    let final_said = said
+    if provider == .Codex {
+        let reply_path = std.path.join(folder, "reply.txt")
+        if std.sys.Fs.exists(reply_path) catch { _ => false } {
+            let reply_text = std.sys.Fs.read_text(reply_path) catch { _ => "" }
+            let trimmed = reply_text.trim()
+            if !trimmed.is_empty() { final_said = trimmed.clone() }
+        }
+    }
+    let result_text = std.sys.Fs.read_text(std.path.join(folder, "result.json")) catch { _ => "" }
+    let house_path = std.path.join(folder, "house.json")
+    let current: Option<str> = if std.sys.Fs.exists(house_path) catch { _ => false } {
+        .Some(std.sys.Fs.read_text(house_path) catch { _ => "" })
+    } else { .None }
+    let house: Option<str> = if !result_text.trim().is_empty() {
+        .Some(result_text)
+    } else {
+        house_after_agent(original_house, current)
+    }
+    let changed = house is .Some(_)
+    Outcome { said: final_said, house, failed: false, changed, provider: provider_name, stderr: "", tool_log, command_summary }
 }
 
 pub fn Agent.stop(move a: Agent) needs { std.sys.Process } {
