@@ -87,6 +87,7 @@ priv struct Shadow {
     wsx: f32, wsy: f32, wsz: f32,
     ou: f32, ov: f32,
     lim: f32,
+    texel: f32,
 }
 
 @derive(Copy)
@@ -96,8 +97,9 @@ priv fn shadow(ts: [RTri], center: V3, radius: f64) -> Shadow {
     let s = SUN.unit()
     let u = v3(0.0, 0.0, 1.0).cross(s).unit()
     let v = s.cross(u)
-    let n: u64 = 384
+    let n: u64 = 640
     let sc = (n.to_f64() / (radius * 2.0)).to_f32()
+    let texel = (radius * 2.0 / n.to_f64()).to_f32()
     let usx = (u.x * sc.to_f64()).to_f32()
     let usy = (u.y * sc.to_f64()).to_f32()
     let usz = (u.z * sc.to_f64()).to_f32()
@@ -117,6 +119,7 @@ priv fn shadow(ts: [RTri], center: V3, radius: f64) -> Shadow {
         n, z: Vec.filled(n * n, -1000000.0f32),
         usx, usy, usz, vsx, vsy, vsz, wsx, wsy, wsz, ou, ov,
         lim: n.to_f32() - 2.0,
+        texel,
     }
     let blim = n.to_f32() - 1.0
     for t in ts {
@@ -164,19 +167,19 @@ priv fn Shadow.project(k: Shadow, x: f32, y: f32, z: f32) -> SP {
 
 /// From 0 (shadow) to 1 (sun), one sample: fast mode.
 @inline(always)
-priv fn Shadow.light_fast(k: Shadow, px: f32, py: f32, pz: f32) -> f32 {
+priv fn Shadow.light_fast(k: Shadow, px: f32, py: f32, pz: f32, bias: f32) -> f32 {
     let q = k.project(px, py, pz)
     if q.x < 1.0 || q.y < 1.0 || q.x > k.lim || q.y > k.lim { return 1.0 }
-    let z = q.z + 0.04
+    let z = q.z + bias
     let i = q.y.to_u64() * k.n + q.x.to_u64()
     if z >= k.z[i] { 1.0 } else { 0.0 }
 }
 
 /// From 0 (shadow) to 1 (sun), averaging four samples.
-priv fn Shadow.light(k: Shadow, px: f32, py: f32, pz: f32) -> f32 {
+priv fn Shadow.light(k: Shadow, px: f32, py: f32, pz: f32, bias: f32) -> f32 {
     let q = k.project(px, py, pz)
     if q.x < 1.5 || q.y < 1.5 || q.x > k.lim || q.y > k.lim { return 1.0 }
-    let z = q.z + 0.04
+    let z = q.z + bias
     let s: f32 = 0.0
     let ps: [(f32, f32); 4] = [(-0.7, -0.3), (0.3, -0.7), (0.7, 0.3), (-0.3, 0.7)]
     for d in ps {
@@ -212,6 +215,19 @@ priv struct RTri {
 priv fn rt_a(t: RTri) -> V3 { v3(t.ax.to_f64(), t.ay.to_f64(), t.az.to_f64()) }
 priv fn rt_b(t: RTri) -> V3 { v3(t.bx.to_f64(), t.by.to_f64(), t.bz.to_f64()) }
 priv fn rt_c(t: RTri) -> V3 { v3(t.cx.to_f64(), t.cy.to_f64(), t.cz.to_f64()) }
+
+/// Sun visibility at a surface point: skips the lookup for surfaces facing away from the sun and
+/// offsets the lookup along the surface normal (slope scaled) so grazing walls do not self-shadow.
+@inline(always)
+priv fn Shadow.sun_at(k: Shadow, t: RTri, px: f32, py: f32, pz: f32, fast_shadow: bool) -> f32 {
+    let slope = (1.0 - t.ndl).max(0.0)
+    let n_off = (k.texel * (0.65 + 1.2 * slope)).max(0.03).min(0.22)
+    let sx = px + t.nx * n_off
+    let sy = py + t.ny * n_off
+    let sz = pz + t.nz * n_off
+    let bias = 0.04 + 0.06 * slope
+    if fast_shadow { k.light_fast(sx, sy, sz, bias) } else { k.light(sx, sy, sz, bias) }
+}
 
 priv fn pattern_code(p: str) -> u8 {
     if p == "tile" { 4 } else if p == "wallpaper" { 3 } else if p == "wood" { 5 } else if p == "brick" { 6 } else if p == "stone" { 7 } else if p == "paint" { 1 } else if p == "plaster" { 2 } else { 0 }
@@ -609,11 +625,11 @@ priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
             let v = wa * t.va + bu * t.vb + bv * t.vc
             let light = if view.interior { t.amb_in } else { t.amb_out }
             let l2 = light
-            if t.ndl > 0.0 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
-                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
-                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
-                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+            if t.ndl > 0.03 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx
+                let py = wa * t.ay + bu * t.by + bv * t.cy
+                let pz = wa * t.az + bu * t.bz + bv * t.cz
+                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
                 l2 = light + strength * t.ndl * shadowed
             }
             let pf = pattern_factor(t.pat, u, v)
@@ -629,11 +645,11 @@ priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
             let v = wa * t.va + bu * t.vb + bv * t.vc
             let light = if view.interior { t.amb_in } else { t.amb_out }
             let l2 = light
-            if t.ndl > 0.0 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
-                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
-                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
-                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+            if t.ndl > 0.03 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx
+                let py = wa * t.ay + bu * t.by + bv * t.cy
+                let pz = wa * t.az + bu * t.bz + bv * t.cz
+                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
                 l2 = light + strength * t.ndl * shadowed
             }
             let pf = pattern_factor(t.pat, u, v)
@@ -679,11 +695,11 @@ priv fn shade_band(st: Stage, view: View, fast_shadow: bool, start_pixel: u64, m
             let v = wa * t.va + bu * t.vb + bv * t.vc
             let light = if view.interior { t.amb_in } else { t.amb_out }
             l2 = light
-            if t.ndl > 0.0 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
-                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
-                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
-                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+            if t.ndl > 0.03 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx
+                let py = wa * t.ay + bu * t.by + bv * t.cy
+                let pz = wa * t.az + bu * t.bz + bv * t.cz
+                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
                 l2 = light + strength * t.ndl * shadowed
             }
             pf = pattern_factor(t.pat, u, v)
@@ -698,11 +714,11 @@ priv fn shade_band(st: Stage, view: View, fast_shadow: bool, start_pixel: u64, m
             let v = wa * t.va + bu * t.vb + bv * t.vc
             let light = if view.interior { t.amb_in } else { t.amb_out }
             l2 = light
-            if t.ndl > 0.0 {
-                let px = wa * t.ax + bu * t.bx + bv * t.cx + t.nx * 0.02
-                let py = wa * t.ay + bu * t.by + bv * t.cy + t.ny * 0.02
-                let pz = wa * t.az + bu * t.bz + bv * t.cz + t.nz * 0.02
-                let shadowed = if fast_shadow { st.sun.light_fast(px, py, pz) } else { st.sun.light(px, py, pz) }
+            if t.ndl > 0.03 {
+                let px = wa * t.ax + bu * t.bx + bv * t.cx
+                let py = wa * t.ay + bu * t.by + bv * t.cy
+                let pz = wa * t.az + bu * t.bz + bv * t.cz
+                let shadowed = st.sun.sun_at(t, px, py, pz, fast_shadow)
                 l2 = light + strength * t.ndl * shadowed
             }
             pf = pattern_factor(t.pat, u, v)
@@ -933,22 +949,33 @@ pub fn render_tagged(m: TaggedMesh, cam: Camera, w: u64, h: u64) -> image.Image 
     s.paint(cam, w, h, 2)
 }
 
-/// Renders the scene. `w` and `h` in pixels; `ss` samples per side of each pixel, 1 for speed and 2 for quality.
-pub fn Stage.paint(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image {
+priv fn orbit_view(cam: Camera, w: u64, h: u64, ss: u64) -> View {
     let W = w * ss
     let H = h * ss
     let f = cam.target.minus(cam.eye).unit()
     let rr = f.cross(v3(0.0, 0.0, 1.0)).unit()
     let upv = rr.cross(f)
     let focal = H.to_f64() / 2.0 / (cam.field * std.f64.PI / 360.0).tan()
-    let view = View {
+    View {
         ex: cam.eye.x.to_f32(), ey: cam.eye.y.to_f32(), ez: cam.eye.z.to_f32(),
         rx: rr.x.to_f32(), ry: rr.y.to_f32(), rz: rr.z.to_f32(),
         ux: upv.x.to_f32(), uy: upv.y.to_f32(), uz: upv.z.to_f32(),
         fx: f.x.to_f32(), fy: f.y.to_f32(), fz: f.z.to_f32(),
         focal: focal.to_f32(), near: 0.06, halfw: (W.to_f64() * 0.5).to_f32(), halfh: (H.to_f64() * 0.5).to_f32(), interior: cam.interior,
     }
+}
+
+/// Renders the scene. `w` and `h` in pixels; `ss` samples per side of each pixel, 1 for speed and 2 for quality.
+pub fn Stage.paint(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image {
+    let view = orbit_view(cam, w, h, ss)
     render_view(mut st, view, false, 0)
+    finish_image(st, w, h, ss)
+}
+
+/// Parallel version of `Stage.paint`: shading is split across CPU cores, output is identical.
+pub fn Stage.paint_par(mut st: Stage, cam: Camera, w: u64, h: u64, ss: u64) -> image.Image needs { std.tasks.Tasks } {
+    let view = orbit_view(cam, w, h, ss)
+    render_view_par(mut st, view, false, 0)
     finish_image(st, w, h, ss)
 }
 

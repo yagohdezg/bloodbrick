@@ -1,0 +1,91 @@
+namespace bloodbrick_app
+
+priv fn perf_open() -> State fails { bloodbrick.Invalid } {
+    State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Walk, area: Spot { x: 320.0, y: 200.0 } }
+}
+
+test "perf: walk shot cache skips idle ticks and redraws on change" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let s = perf_open()?
+        s.enter_walk()
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert !p.update_par(mut s, mut sh, 1.0)
+
+        // Moving redraws once, then idles again.
+        if s.walker is .Some(w) {
+            let n = w.clone()
+            n.x += 0.25
+            s.walker = .Some(n)
+        }
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert !p.update_par(mut s, mut sh, 1.0)
+
+        // Turning redraws.
+        if s.walker is .Some(w) {
+            let n = w.clone()
+            n.yaw += 0.2
+            s.walker = .Some(n)
+        }
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert !p.update_par(mut s, mut sh, 1.0)
+
+        // Changing eye height redraws.
+        if s.walker is .Some(w) {
+            let n = w.clone()
+            n.eye_height += 0.1
+            s.walker = .Some(n)
+        }
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert !p.update_par(mut s, mut sh, 1.0)
+
+        // Opening a door redraws.
+        let has_door = match s.walker { .Some(w) => w.doors.len() > 0, .None => false }
+        assert has_door
+        if s.walker is .Some(w) {
+            let n = w.clone()
+            let d = n.doors[0]
+            d.open = 0.5
+            n.doors[0] = d
+            s.walker = .Some(n)
+        }
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert !p.update_par(mut s, mut sh, 1.0)
+    }
+}
+
+test "perf: input bursts coalesce Drag and WalkLook" {
+    let q: Vec<Msg> = [
+        .Press { x: 1.0, y: 2.0 },
+        .Drag { x: 3.0, y: 4.0 },
+        .Drag { x: 5.0, y: 6.0 },
+        .Drag { x: 7.0, y: 8.0 },
+        .Release,
+        .WalkLook { dx: 1.0, dy: 2.0 },
+        .WalkLook { dx: 3.0, dy: 4.0 },
+        .WalkLook { dx: -1.0, dy: 0.5 },
+        .Zoom(1.0),
+    ]
+    let out = coalesce_queue(q)
+    assert out.len() == 5
+    match out[1] {
+        .Drag { x, y } => assert x == 7.0 && y == 8.0,
+        _ => assert false,
+    }
+    match out[3] {
+        .WalkLook { dx, dy } => assert (dx - 3.0).abs() < 0.0001 && (dy - 6.5).abs() < 0.0001,
+        _ => assert false,
+    }
+    // Non-contiguous events are kept in order.
+    let q2: Vec<Msg> = [
+        .Drag { x: 1.0, y: 1.0 },
+        .Zoom(1.0),
+        .Drag { x: 2.0, y: 2.0 },
+        .WalkLook { dx: 1.0, dy: 1.0 },
+        .Press { x: 0.0, y: 0.0 },
+        .WalkLook { dx: 2.0, dy: 2.0 },
+    ]
+    let out2 = coalesce_queue(q2)
+    assert out2.len() == 6
+}

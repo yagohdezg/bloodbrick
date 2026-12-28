@@ -1,0 +1,89 @@
+namespace bloodbrick
+
+priv fn perf_example_compiled() -> Compiled fails { std.json.Bad } {
+    compile(std.json.decode<House>(EXAMPLE)?)
+}
+
+priv fn perf_same(a: image.Image, b: image.Image) -> bool {
+    if a.w != b.w || a.h != b.h || a.pixels.len() != b.pixels.len() { return false }
+    for i in 0..a.pixels.len() { if a.pixels[i] != b.pixels[i] { return false } }
+    true
+}
+
+test "perf: parallel orbit paint matches sequential pixel for pixel" {
+    let c = perf_example_compiled()?
+    let tm = tagged_mesh(c, Scene {})
+    let stage = Stage.from_tagged(tm)
+    let cam = orbit_camera(c, .None, -35.0, 32.0, 240.0 / 160.0)
+    let a = stage.paint(cam, 240, 160, 2)
+    let b = provide { std.tasks.PoolTasks } { stage.paint_par(cam, 240, 160, 2) }
+    assert perf_same(a, b)
+}
+
+test "perf: walk frame benchmark on example house" {
+    let c = perf_example_compiled()?
+    let tm = tagged_mesh(c, Scene {})
+    let stage = Stage.from_tagged(tm)
+    let cam = WalkCamera { eye: v3(0.8, 4.0, 1.7), yaw: 0.0, pitch: 0.0 }
+    provide { std.tasks.PoolTasks } {
+        let frames: u64 = 4u64
+        let _ = stage.paint_walk_par(cam, 800, 500, 0)
+        let t0 = std.perf.now_ns()
+        for f in 0..frames { let _ = stage.paint_walk_par(cam, 800, 500, 0) }
+        let t1 = std.perf.now_ns()
+        let ms800 = (t1 - t0).to_f64() / 1_000_000.0 / frames.to_f64()
+        let fps800 = 1000.0 / ms800
+        let _ = stage.paint_walk_par(cam, 960, 600, 0)
+        let t2 = std.perf.now_ns()
+        for f in 0..frames { let _ = stage.paint_walk_par(cam, 960, 600, 0) }
+        let t3 = std.perf.now_ns()
+        let ms960 = (t3 - t2).to_f64() / 1_000_000.0 / frames.to_f64()
+        let fps960 = 1000.0 / ms960
+        dbg(ms800)
+        dbg(fps800)
+        dbg(ms960)
+        dbg(fps960)
+        assert ms800 > 0.0 && ms960 > 0.0 && fps800 > 0.0 && fps960 > 0.0
+    }
+}
+
+priv fn perf_wall_tris() -> Vec<Tri> {
+    let mat = Material.Accent.index()
+    let tris: Vec<Tri> = []
+    // A large flat wall at y = 0 facing -y, toward both the camera and the sun.
+    tris.push(Tri { a: v3(-20.0, 0.0, -10.0), b: v3(20.0, 0.0, -10.0), c: v3(-20.0, 0.0, 15.0), m: .Accent, mat })
+    tris.push(Tri { a: v3(20.0, 0.0, -10.0), b: v3(20.0, 0.0, 15.0), c: v3(-20.0, 0.0, 15.0), m: .Accent, mat })
+    tris
+}
+
+test "perf: flat sunlit wall has no jagged self-shadow banding" {
+    let stage = Stage.new(perf_wall_tris())
+    let cam = Camera { eye: v3(0.0, -8.0, 2.0), target: v3(0.0, 0.0, 2.0), field: 32.0 }
+    let img = stage.paint(cam, 240, 140, 1)
+    let r0 = img.pixels[0]
+    let g0 = img.pixels[1]
+    let b0 = img.pixels[2]
+    assert r0 > 0 && g0 > 0 && b0 > 0
+    let dark: u64 = 0
+    for y in 4..136u64 {
+        for x in 4..236u64 {
+            let q = (y * 240 + x) * 4
+            if img.pixels[q] != r0 || img.pixels[q + 1] != g0 || img.pixels[q + 2] != b0 { dark += 1 }
+        }
+    }
+    assert dark == 0
+
+    let wcam = WalkCamera { eye: v3(0.0, -8.0, 2.0), yaw: 0.0, pitch: 0.0 }
+    let wimg = stage.paint_walk(wcam, 240, 140, 0)
+    let wr0 = wimg.pixels[0]
+    let wg0 = wimg.pixels[1]
+    let wb0 = wimg.pixels[2]
+    let wdark: u64 = 0
+    for y in 4..136u64 {
+        for x in 4..236u64 {
+            let q = (y * 240 + x) * 4
+            if wimg.pixels[q] != wr0 || wimg.pixels[q + 1] != wg0 || wimg.pixels[q + 2] != wb0 { wdark += 1 }
+        }
+    }
+    assert wdark == 0
+}

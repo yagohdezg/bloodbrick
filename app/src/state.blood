@@ -498,6 +498,16 @@ pub fn State.walk_moving(s: State) -> bool {
     k.forward || k.back || k.left || k.right || k.dragging_look
 }
 
+/// True while any door leaf in walk mode is still opening or closing.
+pub fn State.walk_animating(s: State) -> bool {
+    if s.walker is .Some(w) {
+        for d in w.doors {
+            if d.open > 0.0 && d.open < 1.0 { return true }
+        }
+    }
+    false
+}
+
 /// Advances walking physics and door animation. `dt` in seconds.
 pub fn State.walk_tick(mut s: State, dt: f64, now: u64) {
     if s.mode != .Walk { return }
@@ -1073,6 +1083,49 @@ priv fn set_material(mut s: State, id: str, field: str, value: str) {
     } else {
         s.say("There is no room or opening \"$id\".", true)
     }
+}
+
+/// Folds high-rate input bursts before dispatch: a contiguous run of `Drag` keeps only the last
+/// position, and a contiguous run of `WalkLook` deltas is summed into one look.
+pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    let n = q.len()
+    let i: u64 = 0
+    while i < n {
+        match q[i] {
+            .Drag { x, y } => {
+                let j = i + 1
+                let lx = x
+                let ly = y
+                while j < n {
+                    match q[j] {
+                        .Drag { x: qx, y: qy } => { lx = qx; ly = qy; j += 1 }
+                        _ => break,
+                    }
+                }
+                out.push(.Drag { x: lx, y: ly })
+                i = j
+            }
+            .WalkLook { dx, dy } => {
+                let j = i + 1
+                let sdx = dx
+                let sdy = dy
+                while j < n {
+                    match q[j] {
+                        .WalkLook { dx: qdx, dy: qdy } => { sdx += qdx; sdy += qdy; j += 1 }
+                        _ => break,
+                    }
+                }
+                out.push(.WalkLook { dx: sdx, dy: sdy })
+                i = j
+            }
+            _ => {
+                out.push(q[i].clone())
+                i += 1
+            }
+        }
+    }
+    out
 }
 
 @inline(never)
