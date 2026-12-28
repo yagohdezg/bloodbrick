@@ -1515,6 +1515,20 @@ test "materials: search finds by name and id in any category" {
     assert has_tile
     send(mut s, .MatCategory(3))
     assert s.mat_category == 3 && s.mat_field == ""
+    // A single material on a whole facade, roof or partition only changes look and price; weight needs layers.
+    s.pick = .None
+    s.mat_where = "house".clone()
+    s.mat_category = 0
+    s.mat_field = "facade".clone()
+    assert bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
+    s.mat_field = "partition".clone()
+    assert bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
+    s.mat_category = 3
+    s.mat_field = "roof".clone()
+    assert bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
+    s.mat_category = 1
+    s.mat_field = "floor".clone()
+    assert !bloodbrick_app.target_weight_needs_assembly(bloodbrick_app.material_target(s))
     }
 }
 
@@ -1737,5 +1751,40 @@ test "materials: duplicate and the page controls work from the headless window" 
         w.invalidate()
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
         assert w.rect_of(page.child("delete_card")) is .Some(_)
+    }
+}
+
+
+test "materials: an assembly carries the weight of the whole construction and its source" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.tab = .Materials
+        send(mut s, .MatDuplicate("partition".clone()))
+        let id = s.mat_open.clone()
+        assert id == "partition_copy"
+        let a = m_custom_asm(s, id.clone())?
+        let a_w = match a.weight { .Some(x) => x, .None => -1.0 }
+        assert a.layers.len() == 2 && (a_w - 0.32).abs() < 0.0001 && !a.weight_source.is_empty()
+        let w = bloodbrick_app.assembly_total(s.ws.house, id.clone())
+        assert (w.weight - 0.32).abs() < 0.0001
+
+        let before = m_house(s)
+        send(mut s, .MatEdit { id: id.clone(), field: "assembly_weight".clone(), value: "0.45".clone() })
+        let w1 = match m_custom_asm(s, id.clone())?.weight { .Some(x) => x, .None => -1.0 }
+        assert (w1 - 0.45).abs() < 0.0001
+        assert (bloodbrick_app.assembly_total(s.ws.house, id.clone()).weight - 0.45).abs() < 0.0001
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        send(mut s, .MatEdit { id: id.clone(), field: "assembly_weight_source".clone(), value: "Test EPD".clone() })
+        assert m_custom_asm(s, id.clone())?.weight_source == "Test EPD"
+        send(mut s, .Undo)
+        assert m_house(s) == before
+
+        // Blank removes the whole-construction weight and the layers weigh again.
+        send(mut s, .MatEdit { id: id.clone(), field: "assembly_weight".clone(), value: "".clone() })
+        assert m_custom_asm(s, id.clone())?.weight is .None
+        let layer = bloodbrick_app.assembly_total(s.ws.house, id.clone())
+        assert layer.weight < 0.32
     }
 }

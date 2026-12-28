@@ -550,6 +550,13 @@ pub fn material_target(s: State) -> MatTarget {
     default_target(s)
 }
 
+/// True when the target is a whole construction whose weight needs an assembly, not one material.
+pub fn target_weight_needs_assembly(t: MatTarget) -> bool {
+    if t.kind == "roof_plane" { return true }
+    if t.kind != "house" && t.kind != "level" { return false }
+    t.field == "facade" || t.field == "partition" || t.field == "roof" || t.field == "flat_roof"
+}
+
 // ---------------------------------------------------------------------------
 // Swatches
 
@@ -1032,15 +1039,36 @@ pub fn edit_material_field(mut s: State, id: str, field: str, value: str) {
             if t.is_empty() { put_draft(mut s, id.clone(), field, value); return }
             let a = a0.clone()
             a.name = t
-            let change = bloodbrick.Change { op: "set".clone(), type: "assembly".clone(), id: id.clone(), data: std.json.encode(a) }
+            let changes = replace_entry("assembly".clone(), id.clone(), std.json.encode(a))
             let before = s.rev
-            s.apply([change], "Renamed ${a.id}")
+            s.apply(changes, "Renamed ${a.id}")
             if s.rev > before { drop_draft(mut s, id, field) } else { put_draft(mut s, id, field, value) }
             return
         }
         if field == "price" {
             let unit = if a0.applies_to == "door" { "pcs".clone() } else { "m²".clone() }
             edit_custom_price(mut s, id.clone(), value, unit, if a0.name.is_empty() { id.clone() } else { a0.name.clone() }, .None, 0.21)
+            return
+        }
+        if field == "assembly_weight" || field == "assembly_weight_source" {
+            let a = a0.clone()
+            if field == "assembly_weight_source" {
+                a.weight_source = value.clone()
+            } else {
+                let raw = value.trim().clone()
+                if raw.is_empty() {
+                    a.weight = .None
+                } else {
+                    match parse_amount(raw) {
+                        .Some(x) => if x <= 0.0 || x > 100.0 { put_draft(mut s, id.clone(), field, value); return } else { a.weight = .Some(x) },
+                        .None => { put_draft(mut s, id.clone(), field, value); return },
+                    }
+                }
+            }
+            let before = s.rev
+            let changes = replace_entry("assembly".clone(), id.clone(), std.json.encode(a))
+            s.apply(changes, "Changed $field of $id")
+            if s.rev > before { drop_draft(mut s, id, field) } else { put_draft(mut s, id, field, value) }
             return
         }
         s.say("An assembly's looks come from its layers. Duplicate to make a material.", false)
@@ -1101,19 +1129,28 @@ pub fn edit_material_field(mut s: State, id: str, field: str, value: str) {
         _ => { s.say("Unknown material field \"$field\".", true); return },
     }
     if bad { put_draft(mut s, id.clone(), field, value); return }
-    let change = bloodbrick.Change { op: "set".clone(), type: "material".clone(), id: id.clone(), data: std.json.encode(m) }
+    let changes = replace_entry("material".clone(), id.clone(), std.json.encode(m))
     let before = s.rev
-    s.apply([change], "Changed ${field} of ${material_display_name(house, id)}")
+    s.apply(changes, "Changed ${field} of ${material_display_name(house, id)}")
     if s.rev > before { drop_draft(mut s, id, field) } else { put_draft(mut s, id, field, value) }
 }
 
 // ---------------------------------------------------------------------------
 // Assemblies: layers
 
+/// Replaces a custom catalog entry in one undo step. Removing and setting writes the whole entry,
+/// so fields left empty are really gone instead of kept by the merge.
+fn replace_entry(kind: str, id: str, data: str) -> Vec<bloodbrick.Change> {
+    [
+        bloodbrick.Change { op: "remove".clone(), type: kind.clone(), id: id.clone() },
+        bloodbrick.Change { op: "set".clone(), type: kind.clone(), id: id.clone(), data: data.clone() },
+    ].to_vec()
+}
+
 fn custom_assembly_change(mut s: State, id: str, a: bloodbrick.Assembly, what: str) -> bool {
     let before = s.rev
-    let change = bloodbrick.Change { op: "set".clone(), type: "assembly".clone(), id: id.clone(), data: std.json.encode(a) }
-    s.apply([change], what)
+    let changes = replace_entry("assembly".clone(), id.clone(), std.json.encode(a))
+    s.apply(changes, what)
     s.rev > before
 }
 
