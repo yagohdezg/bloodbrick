@@ -4,8 +4,25 @@ namespace bloodbrick_app
 @derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices, Walk }
 /// What the ground view shows.
 @derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
-@derive(Copy, Eq) pub enum Tab { Details, Problems, Price }
+@derive(Copy, Eq) pub enum Tab { Details, Problems, Price, Solar }
 @derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
+
+/// Width of the list of houses on the left, and how wide the window has to be to open it by itself.
+pub const LEFT_SIDE: f32 = 228.0
+pub const NARROW: f32 = 960.0
+/// Hours the sun can be moved to.
+pub const FIRST_HOUR: f64 = 6.0
+pub const LAST_HOUR: f64 = 21.0
+
+/// Places to start from: name, latitude, longitude, height and hours from UTC.
+pub struct City { pub name: str, pub lat: f64, pub lon: f64, pub elevation_m: f64, pub tz_offset: f64 }
+pub const CITIES: [City; 4] = [
+    City { name: "Madrid", lat: 40.42, lon: -3.7, elevation_m: 667.0, tz_offset: 1.0 },
+    City { name: "Barcelona", lat: 41.39, lon: 2.17, elevation_m: 12.0, tz_offset: 1.0 },
+    City { name: "Seville", lat: 37.39, lon: -5.98, elevation_m: 7.0, tz_offset: 1.0 },
+    City { name: "Bilbao", lat: 43.26, lon: -2.93, elevation_m: 19.0, tz_offset: 1.0 },
+]
+
 /// A walk-mode key or action.
 @derive(Copy, Eq) pub enum WalkKey { Forward, Back, Left, Right, Shift, Interact, Pin }
 
@@ -73,7 +90,7 @@ pub enum Msg {
     Undo
     Redo
     Save
-    Houses
+    ToggleLeft
     Load(u64)
     Example
     Press { x: f32, y: f32 }
@@ -121,6 +138,18 @@ pub enum Msg {
     SetOpeningMaterial { id: str, value: str }
     SetMaterial { id: str, field: str, value: str }
     SetSelectedMaterial { field: str, value: str }
+    /// Sun and place: the light of the 3D views and what the roofs can produce.
+    SunLive(bool)
+    SunDay(u64)
+    SunHour(f64)
+    City(u64)
+    EditLocation { field: str, value: str }
+    /// What is around the plot. `kind` is `street` or `neighbor`.
+    AddStreet(Where)
+    AddNeighbor(Where)
+    OpenSite(str)
+    EditSite { kind: str, id: str, field: str, value: str }
+    RemoveSite { kind: str, id: str }
     /// Walk mode: keys, mouse look, pins and Hex dictation.
     WalkKey { key: WalkKey, down: bool }
     WalkLook { dx: f64, dy: f64 }
@@ -175,7 +204,12 @@ pub struct State {
     /// Which dropdown menu is open.
     pub menu: str = ""
     pub chart: Chart = .Natural
-    pub choosing: bool = false
+    /// The list of houses on the left is open.
+    pub left_open: bool = true
+    /// It was closed because the window became narrow, and opens again with it.
+    left_folded: bool = false
+    /// Size of the window, in points.
+    pub window: Spot = Spot { x: 1280.0, y: 800.0 }
     pub dirty: bool = false
     pub mode: Mode = .Exterior
     pub discipline: bloodbrick.Discipline = .House
@@ -245,6 +279,15 @@ pub struct State {
     held_before: WalkHeld = WalkHeld {}
     /// The graphics card draws the 3D under the interface, which leaves a hole for it.
     pub native: bool = false
+    /// The 3D is lit by the sun of the place, day and hour below, instead of the fixed light of the studio.
+    pub sun_active: bool = false
+    pub sun_day: u64 = 172
+    pub sun_hour: f64 = 12.0
+    /// What the roofs receive, and the version of the house it was worked out for.
+    pub solar_report: Option<bloodbrick.SolarReport> = .None
+    pub solar_rev: u64 = 0
+    /// Street or neighbor open in the panel, as `site_key` names it.
+    pub site_open: str = ""
     /// A newer GitHub release, whether it is downloading, and whether the person dismissed it.
     pub update_available: Option<ReleaseInfo> = .None
     pub updating: bool = false
@@ -257,6 +300,65 @@ pub struct Fit { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub s: bloodbri
 
 /// The image is a plan, not a 3D view.
 pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Prices || (s.mode == .Frame && s.flat) }
+
+/// Width taken by the list of houses.
+pub fn State.left_width(s: State) -> f32 { if s.left_open { LEFT_SIDE } else { 0.0 } }
+
+/// Fits the drawing area to a window of `w` × `h` points, between the two side panels.
+pub fn State.resize(mut s: State, w: f32, h: f32) {
+    let was = s.window.x.to_f32() < NARROW
+    let narrow = w < NARROW
+    if narrow && !was && s.left_open {
+        s.left_open = false
+        s.left_folded = true
+    } else if !narrow && was && s.left_folded {
+        s.left_open = true
+        s.left_folded = false
+    }
+    s.window = Spot { x: w.to_f64(), y: h.to_f64() }
+    let subbar: f32 = if s.show_discipline() { SUBBAR } else { 0.0 }
+    s.area = Spot { x: (w - s.left_width() - SIDE).to_f64().max(200.0), y: (h - TOP - BOTTOM - subbar).to_f64().max(200.0) }
+}
+
+/// Name in the folder of the open house, or "" if it has not been saved.
+pub fn State.open_file(s: State) -> str {
+    let parts = std.text.split(s.path.replace("\\", "/"), "/")
+    if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "" }
+}
+
+/// The panel on the right is the one with the tabs.
+pub fn State.shows_tabs(s: State) -> bool {
+    s.mode == .Plot || (s.show_discipline() && s.discipline == .House)
+}
+
+/// Where the sun is, for the place of the house and the chosen day and hour.
+pub fn State.sun_pos(s: State) -> bloodbrick.SunPos { bloodbrick.sun_position(bloodbrick.house_location(s.ws.house), s.sun_day, s.sun_hour) }
+
+/// The chosen sun also lights what is on the screen.
+pub fn State.sun_shows(s: State) -> bool { s.sun_active && (s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk) }
+
+/// Direction towards the sun that lights the 3D, or all zeros for the light of the studio.
+pub fn State.sun_dir(s: State) -> bloodbrick.V3 { if s.sun_shows() { s.sun_pos().dir } else { bloodbrick.v3(0.0, 0.0, 0.0) } }
+
+/// Works out what the roofs receive, if it is on the screen and the house has changed. It does not depend on the chosen day.
+pub fn State.sync_solar(mut s: State) {
+    if s.tab != .Solar || !s.shows_tabs() || !s.has_house() { return }
+    if s.solar_report is .Some(_) && s.solar_rev == s.rev { return }
+    s.solar_report = .Some(bloodbrick.solar_report(s.ws.c))
+    s.solar_rev = s.rev
+}
+
+/// What the drawing of the plot covers, as `site_plan` in src/site_plan.blood.
+pub fn site_bounds(h: bloodbrick.House) -> bloodbrick.Rect {
+    let g = bloodbrick.plot_bounds(h.plot).grow(1.6)
+    let .Some(q) = h.context else { return g }
+    for e in q.streets {
+        let reach = e.width / 2.0 + e.sidewalk
+        for p in e.path { if p.len() >= 2 { g = bloodbrick.rect(g.x0.min(p[0] - reach), g.y0.min(p[1] - reach), g.x1.max(p[0] + reach), g.y1.max(p[1] + reach)) } }
+    }
+    for nb in q.neighbors { for p in bloodbrick.neighbor_outline(nb) { g = bloodbrick.rect(g.x0.min(p[0]), g.y0.min(p[1]), g.x1.max(p[0]), g.y1.max(p[1])) } }
+    g
+}
 
 /// Recomputes findings when the state's date differs from the one the workspace was opened with.
 pub fn State.sync_today(mut s: State) {
@@ -635,7 +737,16 @@ pub fn State.lay(mut s: State, file: str, text: str) {
 pub fn State.fit(s: State) -> Fit {
     // The maps of the ground are centered in the whole area when they are drawn.
     if s.mode == .Ground { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
-    let g = if s.mode == .Plot { bloodbrick.plot_bounds(s.ws.house.plot).grow(1.6) } else { bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings) }
+    if s.mode == .Plot {
+        let g = site_bounds(s.ws.house)
+        // `site_plan` never makes it taller than 1.4 times its width.
+        let tall = (g.depth() / g.width()).min(1.4)
+        let w = s.area.x.min(s.area.y / tall).max(50.0).floor()
+        let k = (w / g.width()).min(w * 1.4 / g.depth())
+        let h = (g.depth() * k).ceil()
+        return Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h) / 2.0).max(0.0).floor(), w, h, s: bloodbrick.Scale { x: g.x0 - (w / k - g.width()) / 2.0, y: g.y1, k } }
+    }
+    let g = bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings)
     // The sheet of the plan takes the whole area, so that nothing is cut in the middle of it when it is zoomed.
     if s.mode == .Plan { g = bloodbrick.sheet_bounds(g, s.area.x, s.area.y) }
     let w = (if s.mode == .Plan { s.area.x } else { s.area.x.min(s.area.y * g.width() / g.depth()) }).max(50.0).floor()
@@ -788,8 +899,8 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
-    s.choosing = false
     s.review = false
+    s.site_open = ""
     s.rev += 1
     s.opened = s.rev
     s.live = 1.0
@@ -826,6 +937,7 @@ pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) {
     s.sync_today()
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(new)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     if r is .Some(q) {
+        drop_place_drafts(mut s)
         s.changed(q, "The agent changed the house")
         s.reply = said.clone()
         s.review = true
@@ -989,6 +1101,198 @@ priv fn edit_price_field(mut s: State, id: str, field: str, value: str) {
         }
         .None => put_draft(mut s, id, field, value),
     }
+}
+
+// Drafts of the place and of what is around the plot have ids that no price can have.
+pub const PLACE: str = "@location"
+/// Identifies a street or a neighbor in the drafts and in `State.site_open`.
+pub fn site_key(kind: str, id: str) -> str { "@$kind:$id" }
+
+priv fn drop_place_drafts(mut s: State) {
+    let kept: Vec<Draft> = []
+    for d in s.drafts { if !d.id.starts_with("@") { kept.push(d.clone()) } }
+    s.drafts = kept
+}
+
+/// A number as it is shown in a field: up to `digits` decimals, without zeros at the end.
+pub fn num_text(x: f64, digits: u64) -> str {
+    let raw = std.text.fmt_f64_fixed(x, digits)
+    if !raw.contains(".") { return raw }
+    let b: [u8] = raw
+    let end = b.len()
+    while end > 1 && b[end - 1] == '0' { end -= 1 }
+    if end > 1 && b[end - 1] == '.' { end -= 1 }
+    std.text.from_utf8_slice(b[0..end]) catch { _ => raw }
+}
+
+/// Applies what is being typed in a field. The text stays as a draft while it is not valid, and also while it is written
+/// in another way than the field would show, as "40.0" on the way to "40.05". `shown` is how the field would show it.
+priv fn apply_typed(mut s: State, move c: bloodbrick.Change, what: str, key: str, field: str, typed: str, shown: str) {
+    s.ws.today = s.today
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.edit([c])?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) {
+        s.review = false
+        s.changed(q, what)
+        if typed == shown { drop_draft(mut s, key, field); return }
+    }
+    put_draft(mut s, key, field, typed)
+}
+
+priv fn typed_number(text: str) -> Option<f64> {
+    let n = parse_amount(text)
+    if n is .Some(x) && !std.f64.is_finite(x) { return .None }
+    n
+}
+
+priv fn place_change(l: bloodbrick.Location) -> bloodbrick.Change {
+    bloodbrick.Change { op: "set", type: "house", data: "{\"location\":${std.json.encode(l)}}" }
+}
+
+priv fn edit_location(mut s: State, field: str, value: str) {
+    let .Some(x) = typed_number(value) else { put_draft(mut s, PLACE, field, value); return }
+    let l = bloodbrick.house_location(s.ws.house)
+    match field {
+        "lat" => l.lat = x,
+        "lon" => l.lon = x,
+        "elevation_m" => l.elevation_m = x,
+        "north_deg" => l.north_deg = x,
+        "tz_offset" => l.tz_offset = x,
+        _ => return,
+    }
+    apply_typed(mut s, place_change(l), "Changed the location", PLACE, field, value, num_text(x, 4))
+}
+
+/// The city the house is in, if it is one of `CITIES`.
+pub fn State.city(s: State) -> Option<u64> {
+    let l = bloodbrick.house_location(s.ws.house)
+    for i in 0..CITIES.len() { if (CITIES[i].lat - l.lat).abs() < 0.0001 && (CITIES[i].lon - l.lon).abs() < 0.0001 { return .Some(i) } }
+    .None
+}
+
+priv fn go_to_city(mut s: State, i: u64) {
+    if i >= CITIES.len() { return }
+    let q = CITIES[i]
+    let l = bloodbrick.house_location(s.ws.house)
+    l.lat = q.lat
+    l.lon = q.lon
+    l.elevation_m = q.elevation_m
+    l.tz_offset = q.tz_offset
+    drop_drafts(mut s, PLACE)
+    s.apply([place_change(l)], "The house is in ${q.name}")
+}
+
+pub fn side_name(w: Where) -> str { match w { .N => "North", .S => "South", .E => "East", .W => "West" } }
+
+priv fn context_of(s: State) -> bloodbrick.SiteContext { match s.ws.house.context { .Some(q) => q.clone(), .None => bloodbrick.SiteContext {} } }
+
+/// How far from the edge `w` of the plot there is room for a building: past the setback, and past any street along that edge.
+priv fn free_beyond(s: State, g: bloodbrick.Rect, w: Where) -> f64 {
+    let gap = s.ws.house.rules.setback.max(1.0)
+    for e in context_of(s).streets {
+        let near: f64 = bloodbrick.UNBOUNDED
+        let far: f64 = 0.0
+        for p in e.path {
+            if p.len() < 2 { continue }
+            let d = match w { .N => p[1] - g.y1, .S => g.y0 - p[1], .E => p[0] - g.x1, .W => g.x0 - p[0] }
+            near = near.min(d)
+            far = far.max(d)
+        }
+        if near >= 0.0 && far > 0.0 { gap = gap.max(far + e.width / 2.0 + e.sidewalk + 1.0) }
+    }
+    gap
+}
+
+/// A street along one edge of the plot, a little longer than it.
+priv fn add_street(mut s: State, w: Where) {
+    let g = bloodbrick.plot_bounds(s.ws.house.plot)
+    let e = bloodbrick.Street { name: "${side_name(w)} street" }
+    let off = e.width / 2.0 + e.sidewalk
+    let more = 6.0
+    e.path = match w {
+        .S => [[g.x0 - more, g.y0 - off], [g.x1 + more, g.y0 - off]],
+        .N => [[g.x0 - more, g.y1 + off], [g.x1 + more, g.y1 + off]],
+        .E => [[g.x1 + off, g.y0 - more], [g.x1 + off, g.y1 + more]],
+        .W => [[g.x0 - off, g.y0 - more], [g.x0 - off, g.y1 + more]],
+    }
+    for q in context_of(s).streets {
+        if q.path == e.path {
+            s.site_open = site_key("street", q.id)
+            s.say("There is already a street on that side.", false)
+            return
+        }
+    }
+    let before = context_of(s).streets.len()
+    s.apply([bloodbrick.Change { op: "set", type: "street", data: std.json.encode(e) }], "Added a street")
+    let v = context_of(s).streets
+    if v.len() > before { s.site_open = site_key("street", v[v.len() - 1].id) }
+}
+
+/// A building of two floors in front of the middle of one edge of the plot.
+priv fn add_neighbor(mut s: State, w: Where) {
+    let g = bloodbrick.plot_bounds(s.ws.house.plot)
+    let gap = free_beyond(s, g, w)
+    let deep = 9.0
+    let long = (if w == .N || w == .S { g.width() } else { g.depth() }).min(14.0) / 2.0
+    let (cx, cy) = (g.cx(), g.cy())
+    let r = match w {
+        .N => bloodbrick.rect(cx - long, g.y1 + gap, cx + long, g.y1 + gap + deep),
+        .S => bloodbrick.rect(cx - long, g.y0 - gap - deep, cx + long, g.y0 - gap),
+        .E => bloodbrick.rect(g.x1 + gap, cy - long, g.x1 + gap + deep, cy + long),
+        .W => bloodbrick.rect(g.x0 - gap - deep, cy - long, g.x0 - gap, cy + long),
+    }
+    for q in context_of(s).neighbors {
+        if q.r == .Some(r) {
+            s.site_open = site_key("neighbor", q.id)
+            s.say("There is already a building there. Move it to add another one.", false)
+            return
+        }
+    }
+    let before = context_of(s).neighbors.len()
+    s.apply([bloodbrick.Change { op: "set", type: "neighbor", data: std.json.encode(bloodbrick.NeighborBuilding { name: side_name(w), r: .Some(r) }) }], "Added a building")
+    let v = context_of(s).neighbors
+    if v.len() > before { s.site_open = site_key("neighbor", v[v.len() - 1].id) }
+}
+
+/// The new value of one field of a street or a neighbor, as `data` of a change. `.None` if it is not a valid one yet.
+priv fn site_patch(s: State, kind: str, id: str, field: str, value: str) -> Option<str> {
+    if field == "name" { return .Some("{\"name\":${std.json.encode(value)}}") }
+    if field == "roof" {
+        // A pitched roof without a ridge would be flat, and a flat one with a ridge would count as taller than it is.
+        let ridge = 0.0
+        for q in context_of(s).neighbors { if q.id == id { ridge = q.ridge_height } }
+        let next = if value == "flat" { 0.0 } else if ridge > 0.0 { ridge } else { 2.0 }
+        return .Some("{\"roof\":${std.json.encode(value)},\"ridge_height\":$next}")
+    }
+    let .Some(x) = typed_number(value) else { return .None }
+    match field {
+        "x0" | "y0" | "x1" | "y1" => {
+            for q in context_of(s).neighbors {
+                if q.id == id && q.r is .Some(old) {
+                    let r = old
+                    match field { "x0" => r.x0 = x, "y0" => r.y0 = x, "x1" => r.x1 = x, _ => r.y1 = x }
+                    return .Some("{\"r\":${std.json.encode(r)}}")
+                }
+            }
+            .None
+        }
+        "width" | "sidewalk" | "curb" | "height" | "ridge_height" => .Some("{\"$field\":$x}"),
+        _ => .None,
+    }
+}
+
+priv fn edit_site(mut s: State, kind: str, id: str, field: str, value: str) {
+    let key = site_key(kind, id)
+    let .Some(data) = site_patch(s, kind, id, field, value) else { put_draft(mut s, key, field, value); return }
+    let shown = if field == "name" || field == "roof" { value.clone() } else if typed_number(value) is .Some(x) { num_text(x, 2) } else { value.clone() }
+    if field == "roof" { drop_draft(mut s, key, "ridge_height") }
+    apply_typed(mut s, bloodbrick.Change { op: "set", type: kind.clone(), id: id.clone(), data }, "Changed the $kind", key, field, value, shown)
+}
+
+priv fn remove_site(mut s: State, kind: str, id: str) {
+    let key = site_key(kind, id)
+    drop_drafts(mut s, key)
+    if s.site_open == key { s.site_open = "" }
+    s.apply([bloodbrick.Change { op: "remove", type: kind.clone(), id: id.clone() }], "Removed the $kind")
 }
 
 priv fn add_price(mut s: State) {
@@ -1172,7 +1476,7 @@ pub fn moves_camera(m: Msg) -> bool {
 }
 
 /// Folds high-rate input bursts before dispatch: a contiguous run of `Drag` keeps only the last
-/// position, and a contiguous run of `WalkLook` deltas is summed into one look.
+/// position, the same for the day and the hour of the sun, and a contiguous run of `WalkLook` deltas is summed into one look.
 pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
     let out: Vec<Msg> = []
     let n = q.len()
@@ -1204,6 +1508,16 @@ pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
                 }
                 out.push(.WalkLook { dx: sdx, dy: sdy })
                 i = j
+            }
+            .SunHour(_) => {
+                while i + 1 < n && q[i + 1] is .SunHour(_) { i += 1 }
+                out.push(q[i].clone())
+                i += 1
+            }
+            .SunDay(_) => {
+                while i + 1 < n && q[i + 1] is .SunDay(_) { i += 1 }
+                out.push(q[i].clone())
+                i += 1
             }
             _ => {
                 out.push(q[i].clone())
@@ -1256,7 +1570,11 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .Save => s.job = .Some(.Save)
-        .Houses => s.choosing = !s.choosing
+        .ToggleLeft => {
+            s.left_open = !s.left_open
+            s.left_folded = false
+            s.resize(s.window.x.to_f32(), s.window.y.to_f32())
+        }
         .Load(i) => if i < s.files.len() { s.job = .Some(.Load(s.files[i].clone())) }
         .Example => s.job = .Some(.Example)
         .Press { x, y } => {
@@ -1368,7 +1686,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Delete => if s.mode == .Plan && s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
         .Clear => {
             s.pick = .None
-            s.choosing = false
             if s.mode == .Walk {
                 // The first Escape only frees the mouse.
                 if s.look || s.mouse_held { s.look = false }
@@ -1462,6 +1779,17 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .Discipline(d) => s.discipline = d
+        .SunLive(on) => s.sun_active = on
+        .SunDay(d) => s.sun_day = std.num.min(std.num.max(d, 1u64), 365u64)
+        // In steps of 5 minutes.
+        .SunHour(h) => if std.f64.is_finite(h) { s.sun_hour = (h.clamp(FIRST_HOUR, LAST_HOUR) * 12.0).round() / 12.0 }
+        .City(i) => go_to_city(mut s, i)
+        .EditLocation { field, value } => edit_location(mut s, field, value)
+        .AddStreet(w) => add_street(mut s, w)
+        .AddNeighbor(w) => add_neighbor(mut s, w)
+        .OpenSite(key) => s.site_open = if s.site_open == key { "" } else { key }
+        .EditSite { kind, id, field, value } => edit_site(mut s, kind, id, field, value)
+        .RemoveSite { kind, id } => remove_site(mut s, kind, id)
         .InstallUpdate => if !s.updating {
             if s.update_available is .Some(rel) {
                 if std.os.target_os() == 2u8 && !rel.exe_url.is_empty() {

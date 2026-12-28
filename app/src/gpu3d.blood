@@ -6,6 +6,7 @@ pub extern service GpuFfi {
     fn open() -> i32 = "bb_gpu_open"
     fn mesh(slot: i32, @ptr tris: [f32], @ptr tags: [u32], count: u64) -> i32 = "bb_gpu_mesh"
     fn frame(@ptr cam: [f32], highlight: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
+    fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn hide() = "bb_gpu_hide"
     fn close() = "bb_gpu_close"
 }
@@ -37,7 +38,7 @@ pub struct Gpu3d {
     pub shown: bool = false
     scene: Option<SceneKey> = .None
     doors: Option<(u64, u64)> = .None
-    /// The last frame, to not draw it again: camera and rectangle, and highlighted tag.
+    /// The last frame, to not draw it again: camera, rectangle and sun, and highlighted tag.
     last: Vec<f32> = []
     tag: u32 = 0
     hud_tag: u32 = 0
@@ -162,11 +163,13 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
         return .Off
     }
     if tag != g.tag || !same_floats(shot, g.last_camera()) { g.hud_stale = true }
-    let top = (TOP + if s.show_discipline() { SUBBAR } else { 0.0 }).to_f64()
+    let (x, y, w, h) = view_rect(s)
+    let sun = s.sun_dir()
     let cam = shot.clone()
-    for x in [top * scale, s.area.x * scale, s.area.y * scale] { shot.push(x.to_f32()) }
+    for q in [x * scale, y * scale, w * scale, h * scale, sun.x, sun.y, sun.z] { shot.push(q.to_f32()) }
     if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
-    match GpuFfi.frame(cam, tag, 0.0, top * scale, s.area.x * scale, s.area.y * scale) {
+    GpuFfi.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
+    match GpuFfi.frame(cam, tag, x * scale, y * scale, w * scale, h * scale) {
         1 => {
             g.last = shot
             g.tag = tag
@@ -247,8 +250,14 @@ pub fn mouse_tick(mut s: State, now: u64, scale: f64) -> bool needs { MouseFfi }
     fresh
 }
 
+/// The hole of the 3D view, in points of the window: its corner, width and height.
+pub fn view_rect(s: State) -> (f64, f64, f64, f64) {
+    let top = (TOP + if s.show_discipline() { SUBBAR } else { 0.0 }).to_f64()
+    (s.left_width().to_f64(), top, s.area.x, s.area.y)
+}
+
 /// Middle of the 3D view, in points of the window.
 pub fn view_center(s: State) -> (f64, f64) {
-    let top = (TOP + if s.show_discipline() { SUBBAR } else { 0.0 }).to_f64()
-    (s.area.x / 2.0, top + s.area.y / 2.0)
+    let (x, y, w, h) = view_rect(s)
+    (x + w / 2.0, y + h / 2.0)
 }

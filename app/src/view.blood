@@ -37,6 +37,8 @@ priv const WARN_EDGE: u32 = 0xeeddb6
 priv const DANGER: u32 = 0xb3261e
 priv const DANGER_SOFT: u32 = 0xfcebe9
 priv const DANGER_EDGE: u32 = 0xf0c9c5
+priv const SUN_SOFT: u32 = 0xfdf3d9
+priv const SUN_EDGE: u32 = 0xecd9a4
 
 priv const T: ui.tokens.Theme = .Light
 
@@ -267,6 +269,20 @@ priv fn elide(text: str, most: u64) -> str {
     out
 }
 
+/// The same, keeping the end, which is what tells folders apart.
+priv fn elide_start(text: str, most: u64) -> str {
+    let total: u64 = 0
+    for _ in text.chars() { total += 1 }
+    if total <= most { return text.clone() }
+    let out = "…"
+    let n: u64 = 0
+    for ch in text.chars() {
+        if n + most > total { out.push(std.text.from_scalar(ch)) }
+        n += 1
+    }
+    out
+}
+
 priv fn stat_tile(mut v: ui.View<Msg>, key: str, value: str, label: str, k: Look) {
     let st = v.style(ui.Style {
         bg: .Some(c(BG_SOFT))
@@ -304,11 +320,19 @@ pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(c(BG_CHROME)), pad: ui.Insets.all(14.0) })
     let askbar = v.style(ui.Style { bg: .Some(c(BG_CARD)), pad: ui.Insets.xy(16.0, 10.0) })
     let wide = s.area.x.to_f32()
+    let left = s.left_width()
+    let rail = v.style(ui.Style { bg: .Some(c(BG_CHROME)), pad: ui.Insets.all(12.0) })
     keys(mut v, s)
     v.stack("page_stack", ui.Box.fill()) { mut v =>
         v.col("root", ui.Box { h: .Fill, style: page }) { mut v =>
-            v.row("top", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, style: bar }) { mut v => hairline(mut v, 0.0, TOP - 1.0, wide + SIDE, 1.0); top(mut v, s, k) }
+            v.row("top", ui.Box { h: .Fixed { pt: TOP }, gap: 8.0, align: .Center, style: bar }) { mut v => hairline(mut v, 0.0, TOP - 1.0, left + wide + SIDE, 1.0); top(mut v, s, k) }
             v.row("body", ui.Box { h: .Fill }) { mut v =>
+                if left > 0.0 {
+                    v.col("houses", ui.Box { w: .Fixed { pt: left }, h: .Fill, gap: 8.0, style: rail }) { mut v =>
+                        hairline(mut v, left - 1.0, 0.0, 1.0, s.window.y.to_f32() - TOP)
+                        houses(mut v, s, k)
+                    }
+                }
                 v.col("left", ui.Box { h: .Fill }) { mut v =>
                     if s.show_discipline() { v.row("discbar", ui.Box { h: .Fixed { pt: SUBBAR }, gap: 10.0, align: .Center, style: sub }) { mut v => hairline(mut v, 0.0, SUBBAR - 1.0, wide, 1.0); discipline_bar(mut v, s, k) } }
                     if s.mode == .Prices { prices_page(mut v, s, k) } else { stage(mut v, s, p, k) }
@@ -316,8 +340,7 @@ pub fn draw(s: State, p: ui.ImageId, mut v: ui.View<Msg>) {
                 }
                 v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 10.0, style: side }) { mut v =>
                     hairline(mut v, 0.0, 0.0, 1.0, s.area.y.to_f32() + SUBBAR + BOTTOM)
-                    if s.choosing { houses(mut v, s, k) }
-                    else if s.mode == .Walk { walk_panel(mut v, s, k) }
+                    if s.mode == .Walk { walk_panel(mut v, s, k) }
                     else if s.mode == .Frame { structure(mut v, s, k) }
                     else if s.mode == .Ground { ground(mut v, s, k) }
                     else if s.mode == .Prices { prices_side(mut v, s, k) }
@@ -335,7 +358,8 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
     v.key(ui.KeyIn.Char { ch: 'y' }, ui.Mods { cmd: true }, .Redo)
     v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
-    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Houses)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .ToggleLeft)
+    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleLeft)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
     if s.mode == .Walk {
         let dictate: [ui.KeyIn; 4] = [ui.KeyIn.Char { ch: 't' }, ui.KeyIn.Char { ch: 'T' }, ui.KeyIn.Char { ch: 'v' }, ui.KeyIn.Char { ch: 'V' }]
@@ -353,8 +377,29 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// Opens and closes the list of houses: a window with its left side marked.
+priv fn left_toggle(mut v: ui.View<Msg>, open: bool) {
+    let st = v.style(ui.Style { bg: .Some(if open { c(BG_RAIL) } else { ui.Color.clear() }), hover_bg: .Some(c(0xe4e0d7)), radius: 6.0 })
+    v.stack("left_toggle", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 28.0 }, style: st }) { mut v =>
+        v.on_click(.ToggleLeft)
+        v.describe_click_label("Houses")
+        v.describe_switch(open)
+        v.canvas_static("icon", ui.Size { w: 30.0, h: 28.0 }) { mut q =>
+            let ink = ui.canvas.StrokeStyle { width: 1.5, ink: c(SOFT), caps: ui.CAP_ROUND }
+            let ps: [(f32, f32); 4] = [(7.0, 8.0), (23.0, 8.0), (23.0, 20.0), (7.0, 20.0)]
+            for i in 0..4 {
+                let a = ps[i]
+                let b = ps[(i + 1) % 4]
+                q.line(ui.canvas.Pt.new(a.0, a.1), ui.canvas.Pt.new(b.0, b.1), ink)
+            }
+            q.line(ui.canvas.Pt.new(12.5, 8.0), ui.canvas.Pt.new(12.5, 20.0), ink)
+        }
+    }
+}
+
 priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
     let name = if !s.ws.house.name.is_empty() { s.ws.house.name.clone() } else if !s.path.is_empty() { std.path.normalize(std.path.relative(s.folder, s.path)) } else { "Untitled house" }
+    left_toggle(mut v, s.left_open)
     v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         let tile = v.style(ui.Style { bg: .Some(c(ACCENT)), radius: 6.0 })
         v.stack("mark", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, style: tile }) { mut v =>
@@ -365,7 +410,6 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
         v.text("name", elide(name, 22), k.ink)
         if s.dirty { v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(c(ACCENT)), radius: 3.0 }) }) }
     }
-    small_button(mut v, "houses", "Houses", .Secondary, false, .Houses)
     let save_kind: ui.kit.ButtonKind = if s.dirty { .Primary } else { .Secondary }
     small_button(mut v, "save", "Save", save_kind, !s.dirty, .Save)
     v.row("history", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
@@ -387,19 +431,46 @@ priv fn level_picker(mut v: ui.View<Msg>, s: State, most: f32) {
     }
 }
 
+/// What does not fit is left out: first the labels, and then the note.
 priv fn discipline_bar(mut v: ui.View<Msg>, s: State, k: Look) {
-    v.text("dlabel", "DISCIPLINE", k.eyebrow)
+    let roomy = s.area.x >= 860.0
+    let wide: f32 = if roomy { 400.0 } else { 336.0 }
+    let room = s.area.x.to_f32() - 32.0 - wide
+    if roomy {
+        v.text("dlabel", "DISCIPLINE", k.eyebrow)
+        room -= 82.0
+    }
     let at: u64 = match s.discipline { .House => 0, .Plumbing => 1, .Electricity => 2, .Coordination => 3 }
-    pills_h(mut v, "discipline", ["House", "Plumbing", "Electricity", "Coordination"], at, 400.0, 32.0, |i| {
+    pills_h(mut v, "discipline", ["House", "Plumbing", "Electricity", "Coordination"], at, wide, 32.0, |i| {
         .Discipline(match i { 0 => .House, 1 => .Plumbing, 2 => .Electricity, _ => .Coordination })
     })
+    if s.sun_shows() { room -= SUN_PILL + 10.0 }
     // The level goes here and not in the top bar, which the modes fill.
-    if s.mode != .Exterior && s.ws.house.levels.len() > 1 {
-        v.space()
-        v.text("llabel", "LEVEL", k.eyebrow)
-        level_picker(mut v, s, 300.0)
-    } else if s.discipline != .House {
+    let levels = s.mode != .Exterior && s.ws.house.levels.len() > 1
+    if !levels && s.discipline != .House && room > 280.0 {
         v.text_box("dnote", if s.ws.house.systems is .None { "No systems in this house yet" } else { "MEP overlay · click a finding to switch discipline" }, .Fill, .Hug, k.small)
+    } else { v.space() }
+    if s.sun_shows() { sun_pill(mut v, s, k) }
+    if levels {
+        if roomy {
+            v.text("llabel", "LEVEL", k.eyebrow)
+            room -= 48.0
+        }
+        level_picker(mut v, s, (room - 12.0).min(300.0))
+    }
+}
+
+/// Width of `sun_pill`.
+priv const SUN_PILL: f32 = 156.0
+
+/// The day and the hour of the sun, to move it while looking at the shadows.
+priv fn sun_pill(mut v: ui.View<Msg>, s: State, k: Look) {
+    let st = v.style(ui.Style { bg: .Some(c(SUN_SOFT)), border_w: 1.0, border: .Some(c(SUN_EDGE)), radius: 8.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let tx = v.style(ui.Style { color: .Some(c(INK)), font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center) })
+    v.row("sun_pill", ui.Box { w: .Fixed { pt: SUN_PILL }, h: .Fixed { pt: 30.0 }, gap: 0.0, align: .Center, style: st }) { mut v =>
+        small_button(mut v, "earlier", "−", .Ghost, s.sun_hour <= FIRST_HOUR, .SunHour(s.sun_hour - 0.5))
+        v.text_box("when", "${day_text(s.sun_day)} · ${hour_text(s.sun_hour)}", .Fill, .Hug, tx)
+        small_button(mut v, "later", "+", .Ghost, s.sun_hour >= LAST_HOUR, .SunHour(s.sun_hour + 0.5))
     }
 }
 
@@ -687,6 +758,10 @@ priv fn hud(mut v: ui.View<Msg>, s: State, k: Look) {
                     v.text("pins", pins, dim)
                 })
             }
+            if s.sun_shows() {
+                v.space()
+                sun_pill(mut v, s, k)
+            }
         }
         v.row("hud_bottom", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .End }) { mut v =>
             v.row("hint_pill", ui.Box { style: glass, w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
@@ -957,34 +1032,54 @@ priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
-priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
-    v.text("h", "Houses", k.title)
-    v.text_box("where", if s.folder.is_empty() { "In the working folder" } else { s.folder.clone() }, .Fill, .Hug, k.small)
-    v.scroll("list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-        for i in 0..s.files.len() {
-            let st = v.style(ui.Style {
-                bg: .Some(c(BG_CARD))
-                hover_bg: .Some(c(BG_SOFT))
-                border_w: 1.0
-                border: .Some(c(BORDER))
-                radius: 8.0
-                pad: ui.Insets.xy(10.0, 8.0)
-            })
-            v.row("file_$i", ui.Box { style: st, align: .Center }) { mut v =>
-                v.on_click(.Load(i))
-                v.text_box("f", s.files[i], .Fill, .Hug, k.ink)
-            }
+/// One house of the list. `open` is the one on the screen.
+priv fn house_row(mut v: ui.View<Msg>, key: str, name: str, note: str, open: bool, dirty: bool, k: Look, load: Option<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if open { c(ACCENT_SOFT) } else { ui.Color.clear() })
+        hover_bg: if load is .Some(_) { .Some(if open { c(0xf8e6e1) } else { c(BG_RAIL) }) } else { .None }
+        radius: 7.0
+        clip_children: true
+    })
+    v.row(key, ui.Box { h: .Hug, align: .Center, style: st }) { mut v =>
+        if load is .Some(m) { v.on_click(m.clone()) }
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(if open { c(ACCENT) } else { ui.Color.clear() }) }) })
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets.xy(9.0, 7.0) }) { mut v =>
+            v.text_box("name", elide(name, 24), .Fill, .Hug, if open { k.strong } else { k.ink })
+            if !note.is_empty() { v.text_box("note", note, .Fill, .Hug, k.small) }
         }
-        if s.files.len() == 0 {
-            let st = card_st(mut v, 14.0)
-            v.col("none", ui.Box { style: st, gap: 4.0 }) { mut v =>
-                v.text("cap", "No houses saved yet", k.strong)
-                v.text_box("how", "Start from the example below, or save the one that is open.", .Fill, .Hug, k.soft)
+        if dirty {
+            v.row("unsaved", ui.Box { w: .Fixed { pt: 18.0 }, h: .Hug, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(c(ACCENT)), radius: 3.5 }) })
             }
         }
     }
-    wide_button(mut v, "example", "New house from the example", .Secondary, false, .Example)
-    wide_button(mut v, "back", "Back", .Ghost, false, .Houses)
+}
+
+/// The list of houses of the folder.
+priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
+    let now = s.open_file()
+    v.col("head", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+        v.text("h", "Houses", k.title)
+        v.text_box("where", if s.folder.is_empty() || s.folder == "." { "In the working folder" } else { elide_start(s.folder, 32) }, .Fill, .Hug, k.faint)
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+        let listed = false
+        for f in s.files { if f == now { listed = true } }
+        if !listed { house_row(mut v, "current", if !s.ws.house.name.is_empty() { s.ws.house.name.clone() } else { "Untitled house" }, if now.is_empty() { "Not saved yet" } else { now.clone() }, true, s.dirty, k, .None) }
+        for i in 0..s.files.len() {
+            let f = s.files[i]
+            let open = f == now
+            let name = if f.ends_with(".json") { f[0..f.len() - 5].clone() } else { f.clone() }
+            // Reading the open house again would undo what has not been saved.
+            let load: Option<Msg> = if open && s.dirty { .None } else { .Some(.Load(i)) }
+            house_row(mut v, "file_$i", name, if open && s.dirty { "Unsaved changes" } else { "" }, open, open && s.dirty, k, load)
+        }
+        if s.files.len() == 0 { v.text_box("none", "The houses you save appear here.", .Fill, .Hug, k.small) }
+    }
+    v.row("actions", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        wide_button(mut v, "example", "+ Example", .Secondary, false, .Example)
+        wide_button(mut v, "save", "Save", if s.dirty { .Primary } else { .Secondary }, !s.dirty, .Save)
+    }
 }
 
 priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
@@ -1023,10 +1118,10 @@ priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
             stat_tile(mut v, "usable", "${bloodbrick.dec(m.usable)} m²", "Usable", k)
         }
     }
-    let at: u64 = match s.tab { .Details => 0, .Problems => 1, .Price => 2 }
-    pills(mut v, "tabs", ["Details", "Problems", "Price"], at, SIDE - 28.0, |i| .Open(match i { 0 => .Details, 1 => .Problems, _ => .Price }))
+    let at: u64 = match s.tab { .Details => 0, .Problems => 1, .Price => 2, .Solar => 3 }
+    pills(mut v, "tabs", ["Details", "Problems", "Price", "Solar"], at, SIDE - 28.0, |i| .Open(match i { 0 => .Details, 1 => .Problems, 2 => .Price, _ => .Solar }))
     v.scroll("page", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-        match s.tab { .Details => details(mut v, s, k), .Problems => problems(mut v, s, k), .Price => price(mut v, s, k) }
+        match s.tab { .Details => details(mut v, s, k), .Problems => problems(mut v, s, k), .Price => price(mut v, s, k), .Solar => solar(mut v, s, k) }
     }
 }
 
@@ -1046,11 +1141,12 @@ priv fn step(mut v: ui.View<Msg>, key: str, text: str, k: Look, move less: Msg, 
 }
 
 priv fn details(mut v: ui.View<Msg>, s: State, k: Look) {
+    if s.mode == .Plot { return plot_details(mut v, s, k) }
     let .Some(p) = s.pick else {
         let st = card_st(mut v, 14.0)
         v.col("empty", ui.Box { gap: 6.0, style: st }) { mut v =>
             v.text("cap", "SELECT AN ELEMENT", k.eyebrow)
-            v.text_box("help", if s.mode == .Plan { "Click a room, a door, a window or a piece of furniture. Drag furniture and openings to move them, and the edges of a selected room to move its walls." } else if s.mode == .Plot { "The distances to the limits of the plot are on the drawing. Open the plan to choose a room, an opening or a piece of furniture." } else { "Drag to turn the house and use the wheel to get closer. Open the plan to change it." }, .Fill, .Hug, k.soft)
+            v.text_box("help", if s.mode == .Plan { "Click a room, a door, a window or a piece of furniture. Drag furniture and openings to move them, and the edges of a selected room to move its walls." } else { "Drag to turn the house and use the wheel to get closer. Open the plan to change it." }, .Fill, .Hug, k.soft)
         }
         return
     }
@@ -1442,15 +1538,6 @@ priv fn has_str(xs: [str], x: str) -> bool {
     false
 }
 
-priv fn num_text(x: f64, digits: u64) -> str {
-    let raw = std.text.fmt_f64_fixed(x, digits)
-    let b: [u8] = raw
-    let end = b.len()
-    while end > 1 && b[end - 1] == '0' { end -= 1 }
-    if end > 1 && b[end - 1] == '.' { end -= 1 }
-    std.text.from_utf8_slice(b[0..end]) catch { _ => raw }
-}
-
 priv fn pct_text(rate: f64) -> str { num_text(rate * 100.0, 2) }
 
 priv fn finding_rank(s: State, material: str) -> u64 {
@@ -1528,6 +1615,8 @@ priv fn prices_page(mut v: ui.View<Msg>, s: State, k: Look) {
         if finding_rank(s, e.material) == 2 { conflicts += 1 }
         if e.covers == "material" && bloodbrick.price_reference_labor(s.ws.house, e.material) is .None { insufficient += 1 }
     }
+    // Between the two side panels of a small window the columns are narrower, and two choices take turns in one button.
+    let tight = s.area.x < 860.0
     let page_bar = v.style(ui.Style { bg: .Some(c(BG_CHROME)) })
     let head_st = v.style(ui.Style { bg: .Some(c(BG_CARD)), pad: ui.Insets.xy(16.0, 0.0) })
     v.col("prices_page", ui.Box { h: .Fill, style: page_bar }) { mut v =>
@@ -1535,9 +1624,10 @@ priv fn prices_page(mut v: ui.View<Msg>, s: State, k: Look) {
             hairline(mut v, 0.0, 53.0, s.area.x.to_f32(), 1.0)
             v.text("title", "Price table", k.title)
             v.text_box("count", "${entries.len()} row${if entries.len() == 1 { "" } else { "s" }}", .Fill, .Hug, k.soft)
-            if stale_n > 0 { chip(mut v, "stale", "$stale_n stale", WARN_SOFT, WARN) }
-            if insufficient > 0 { chip(mut v, "inc", "$insufficient incomplete", WARN_SOFT, WARN) }
-            if conflicts > 0 { chip(mut v, "conf", "$conflicts conflicting", DANGER_SOFT, DANGER) }
+            // When there is no room, the panel on the right says it.
+            if stale_n > 0 && !tight { chip(mut v, "stale", "$stale_n stale", WARN_SOFT, WARN) }
+            if insufficient > 0 && !tight { chip(mut v, "inc", "$insufficient incomplete", WARN_SOFT, WARN) }
+            if conflicts > 0 && !tight { chip(mut v, "conf", "$conflicts conflicting", DANGER_SOFT, DANGER) }
             if entries.len() > 0 { button(mut v, "add", "+ Add price", .Primary, false, .AddPrice) }
             button(mut v, "export", "Export CSV", .Secondary, entries.len() == 0, .ExportCsv)
         }
@@ -1553,26 +1643,27 @@ priv fn prices_page(mut v: ui.View<Msg>, s: State, k: Look) {
             return
         }
         v.scroll("prices_scroll", ui.Box { h: .Fill, gap: 4.0, style: pad }) { mut v =>
-            v.grid("price_grid", ui.Box { h: .Hug, gap: 3.0 }, [
-                ui.GridTrack.Fr { n: 1.4 },
-                ui.GridTrack.Fixed { pt: 50.0 },
-                ui.GridTrack.Fixed { pt: 72.0 },
-                ui.GridTrack.Fixed { pt: 146.0 },
-                ui.GridTrack.Fixed { pt: 54.0 },
-                ui.GridTrack.Fixed { pt: 40.0 },
-                ui.GridTrack.Fr { n: 0.9 },
-                ui.GridTrack.Fixed { pt: 88.0 },
-                ui.GridTrack.Fixed { pt: 92.0 },
-                ui.GridTrack.Fixed { pt: 32.0 },
-                ui.GridTrack.Fixed { pt: 34.0 },
+            let widths: [f32; 9] = if tight { [38.0, 56.0, 72.0, 40.0, 32.0, 88.0, 56.0, 28.0, 32.0] } else { [50.0, 72.0, 146.0, 54.0, 40.0, 88.0, 92.0, 32.0, 34.0] }
+            v.grid("price_grid", ui.Box { h: .Hug, gap: if tight { 2.0 } else { 3.0 } }, [
+                ui.GridTrack.Fr { n: if tight { 1.7 } else { 1.4 } },
+                ui.GridTrack.Fixed { pt: widths[0] },
+                ui.GridTrack.Fixed { pt: widths[1] },
+                ui.GridTrack.Fixed { pt: widths[2] },
+                ui.GridTrack.Fixed { pt: widths[3] },
+                ui.GridTrack.Fixed { pt: widths[4] },
+                ui.GridTrack.Fr { n: if tight { 1.0 } else { 0.9 } },
+                ui.GridTrack.Fixed { pt: widths[5] },
+                ui.GridTrack.Fixed { pt: widths[6] },
+                ui.GridTrack.Fixed { pt: widths[7] },
+                ui.GridTrack.Fixed { pt: widths[8] },
             ]) { mut v =>
                 let cell: u64 = 0
-                let heads: [str; 11] = ["Material", "Unit", "Price €", "Covers", "VAT %", "Incl", "Supplier", "Date", "Source", "On", ""]
+                let heads: [str; 11] = ["Material", "Unit", "Price €", "Covers", if tight { "VAT" } else { "VAT %" }, "Incl", "Supplier", "Date", "Source", "On", ""]
                 let head_cell = v.style(ui.Style {})
                 let head_tx = v.style(ui.Style { color: .Some(c(SOFT)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD) })
                 for h in heads {
                     let ci = cell
-                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: head_cell }, |mut v| {
+                    v.row_ix(ci, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(if tight { 3.0 } else { 5.0 }, 0.0), style: head_cell }, |mut v| {
                         v.text("h", h, head_tx)
                     })
                     cell += 1
@@ -1619,7 +1710,8 @@ priv fn prices_page(mut v: ui.View<Msg>, s: State, k: Look) {
                     let pid = id.clone()
                     let sel: u64 = if e.covers == "installed" { 0 } else { 1 }
                     v.row_ix(ci, ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, pad: ui.Insets.xy(3.0, 0.0), style: cell_st }, |mut v| {
-                        pills_h(mut v, "covers", ["Installed", "Material"], sel, 140.0, 28.0, |j| .EditPriceField { id: pid.clone(), field: "covers", value: if j == 0 { "installed".clone() } else { "material".clone() } })
+                        if tight { small_button(mut v, "covers", if sel == 0 { "Installed" } else { "Material" }, .Secondary, false, .EditPriceField { id: pid.clone(), field: "covers", value: if sel == 0 { "material" } else { "installed" } }) }
+                        else { pills_h(mut v, "covers", ["Installed", "Material"], sel, 140.0, 28.0, |j| .EditPriceField { id: pid.clone(), field: "covers", value: if j == 0 { "installed".clone() } else { "material".clone() } }) }
                     })
                     cell += 1
                     // VAT %
@@ -1659,7 +1751,8 @@ priv fn prices_page(mut v: ui.View<Msg>, s: State, k: Look) {
                     let pid = id.clone()
                     let sel: u64 = if e.source == "reference" { 1 } else { 0 }
                     v.row_ix(ci, ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, pad: ui.Insets.xy(3.0, 0.0), style: cell_st }, |mut v| {
-                        pills_h(mut v, "source", ["Ours", "Ref"], sel, 84.0, 28.0, |j| .EditPriceField { id: pid.clone(), field: "source", value: if j == 0 { "ours".clone() } else { "reference".clone() } })
+                        if tight { small_button(mut v, "source", if sel == 0 { "Ours" } else { "Ref" }, .Secondary, false, .EditPriceField { id: pid.clone(), field: "source", value: if sel == 0 { "reference" } else { "ours" } }) }
+                        else { pills_h(mut v, "source", ["Ours", "Ref"], sel, 84.0, 28.0, |j| .EditPriceField { id: pid.clone(), field: "source", value: if j == 0 { "ours".clone() } else { "reference".clone() } }) }
                     })
                     cell += 1
                     // Active
@@ -1908,5 +2001,243 @@ priv fn material_picker(mut v: ui.View<Msg>, s: State, k: Look, key: str, label:
             if opening { .SetOpeningMaterial { id: pid.clone(), value: vals[i].clone() } }
             else { .SetRoomMaterial { id: pid.clone(), field: fld.clone(), value: vals[i].clone() } }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sun, solar panels and what is around the plot
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A field with its label over it, for the narrow cards of the panel.
+priv fn small_field(mut v: ui.View<Msg>, key: str, label: str, value: str, k: Look, send: |move str| -> Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(7.0, 5.0)
+        radius: 6.0
+        bg: .Some(c(BG_CARD))
+        border_w: 1.0
+        border: .Some(c(BORDER_STRONG))
+        color: .Some(c(INK))
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("l", label, k.small)
+        v.field("f", label, value, ui.FieldSpec { h: .Fixed { pt: 28.0 }, font: .Some(ui.Font.sized(12.0, ui.FACE_REGULAR)), style: st }, send)
+    }
+}
+
+/// `ui.kit.slider` in the colors of the studio.
+priv fn slider(mut v: ui.View<Msg>, key: str, label: str, value: f32, spec: ui.kit.SliderSpec, send: |f32| -> Msg) {
+    let thumb: f32 = 16.0
+    let ratio = ui.kit.slider_ratio(value, spec)
+    let travel = spec.width - thumb
+    let x = travel * ratio
+    v.stack(key, ui.Box { w: .Fixed { pt: spec.width }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), color: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("action", label, .Fill, .Fill, hit, send(ui.kit.slider_step_by(value, 1, spec)))
+        v.describe_range(value, spec.min, spec.max, true, true)
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel { return .None }
+            let span = ev.rect.w - thumb
+            let next = ui.kit.slider_from_ratio(if span > 0.0 { (ev.x - ev.rect.x - thumb * 0.5) / span } else { 0.0 }, spec)
+            if next == value { .None } else { .Some(send(next)) }
+        })
+        v.on_key(.Left, ui.Mods {}, send(ui.kit.slider_step_by(value, -1, spec)))
+        v.on_key(.Right, ui.Mods {}, send(ui.kit.slider_step_by(value, 1, spec)))
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { corners: .Capsule, bg: .Some(c(BORDER_STRONG)), clip_children: true }) }) { mut v =>
+                    v.col("fill", ui.Box { w: .Fixed { pt: x + thumb * 0.5 }, h: .Fill, style: v.style(ui.Style { corners: .Capsule, bg: .Some(c(ACCENT)) }) }, |mut _v| {})
+                }
+            }
+            v.row("thumb_row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: travel - x, bottom: 0.0 } }) { mut v =>
+                v.col("thumb", ui.Box { w: .Fixed { pt: thumb }, h: .Fixed { pt: thumb }, style: v.style(ui.Style { corners: .Circle, bg: .Some(c(BG_CARD)), border_w: 1.5, border: .Some(c(ACCENT)), focus_for: owner }) }, |mut _v| {})
+            }
+        }
+    }
+}
+
+/// `172` as `21 Jun`, in a year of 365 days.
+pub fn day_text(day: u64) -> str {
+    let lengths: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let d = std.num.max(day, 1u64)
+    for i in 0..12u64 {
+        if d <= lengths[i] { return "$d ${names[i]}" }
+        d -= lengths[i]
+    }
+    "31 Dec"
+}
+
+/// `14.5` as `14:30`.
+pub fn hour_text(hour: f64) -> str {
+    let m = (hour * 60.0).round().to_u64()
+    let rest = m % 60
+    "${m / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// The point of the compass nearest to an azimuth.
+priv fn compass(azimuth: f64) -> str {
+    let names: [str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    names[(azimuth / 45.0).round().to_u64() % 8].clone()
+}
+
+priv fn degrees(x: f64) -> str { "${num_text(x, 1)}°" }
+
+/// The first day of each season in the north, as days of the year.
+priv const SEASONS: [u64; 4] = [355, 80, 172, 264]
+
+/// What a field of the location shows: what is being typed, or its value.
+priv fn State.place_text(s: State, field: str, x: f64) -> str { s.draft_of(PLACE, field) ?? num_text(x, 4) }
+
+priv fn solar(mut v: ui.View<Msg>, s: State, k: Look) {
+    let l = bloodbrick.house_location(s.ws.house)
+    let inner = SIDE - 28.0 - 22.0
+    section(mut v, "place_h", "LOCATION", k)
+    v.col("place", ui.Box { gap: 8.0, style: card_st(mut v, 11.0) }) { mut v =>
+        pills_h(mut v, "cities", ["Madrid", "Barcelona", "Seville", "Bilbao"], s.city() ?? 99, inner, 30.0, |i| .City(i))
+        v.row("at", ui.Box { gap: 8.0 }) { mut v =>
+            small_field(mut v, "lat", "Latitude °", s.place_text("lat", l.lat), k, |move t| .EditLocation { field: "lat", value: move t })
+            small_field(mut v, "lon", "Longitude °", s.place_text("lon", l.lon), k, |move t| .EditLocation { field: "lon", value: move t })
+        }
+        v.row("more", ui.Box { gap: 8.0 }) { mut v =>
+            small_field(mut v, "elev", "Elevation m", s.place_text("elevation_m", l.elevation_m), k, |move t| .EditLocation { field: "elevation_m", value: move t })
+            small_field(mut v, "north", "North °", s.place_text("north_deg", l.north_deg), k, |move t| .EditLocation { field: "north_deg", value: move t })
+            small_field(mut v, "tz", "UTC + h", s.place_text("tz_offset", l.tz_offset), k, |move t| .EditLocation { field: "tz_offset", value: move t })
+        }
+        if s.ws.house.location is .None { v.text_box("guess", "Nobody has said where the house is: Madrid is only a guess.", .Fill, .Hug, k.small) }
+    }
+    section(mut v, "sun_h", "SUN", k)
+    v.col("sun", ui.Box { gap: 8.0, style: card_st(mut v, 11.0) }) { mut v =>
+        let sun = s.sun_pos()
+        check(mut v, "live", "Live 3D sun", s.sun_active, k, .SunLive(!s.sun_active))
+        let season: u64 = 99
+        for i in 0..4u64 { if SEASONS[i] == s.sun_day { season = i } }
+        pills_h(mut v, "seasons", ["Winter", "Spring", "Summer", "Autumn"], season, inner, 30.0, |i| .SunDay(SEASONS[i]))
+        step(mut v, "day", "Day · ${day_text(s.sun_day)}", k, .SunDay(s.sun_day - 1), .SunDay(s.sun_day + 1))
+        slider(mut v, "day_slider", "Day of the year", s.sun_day.to_f32(), ui.kit.SliderSpec { min: 1.0, max: 365.0, step: 1.0, width: inner }, |x| .SunDay(x.round().to_u64()))
+        step(mut v, "hour", "Hour · ${hour_text(s.sun_hour)}", k, .SunHour(s.sun_hour - 0.5), .SunHour(s.sun_hour + 0.5))
+        slider(mut v, "hour_slider", "Hour", s.sun_hour.to_f32(), ui.kit.SliderSpec { min: FIRST_HOUR.to_f32(), max: LAST_HOUR.to_f32(), step: 0.25, width: inner }, |x| .SunHour(x.to_f64()))
+        let hours: [f64; 4] = [9.0, 12.0, 15.0, 18.0]
+        let quick: u64 = 99
+        for i in 0..4u64 { if hours[i] == s.sun_hour { quick = i } }
+        pills_h(mut v, "hours", ["9 h", "12 h", "15 h", "18 h"], quick, inner, 30.0, |i| .SunHour(hours[i]))
+        let sky = bloodbrick.clear_sky_irradiance(s.sun_day, sun.elevation_deg, l.elevation_m)
+        v.row("now", ui.Box { gap: 6.0 }) { mut v =>
+            stat_tile(mut v, "elevation", degrees(sun.elevation_deg), "Elevation", k)
+            stat_tile(mut v, "azimuth", "${degrees(sun.azimuth_deg)} ${compass(sun.azimuth_deg)}", "Azimuth", k)
+            stat_tile(mut v, "ghi", "${thousands(sky.ghi_wm2)} W/m²", "Clear sky", k)
+        }
+        v.text_box("clock", if s.sun_active { "Winter clock time, without the extra hour of summer." } else { "The 3D has the fixed light of the studio. Turn on the live sun to see these shadows." }, .Fill, .Hug, k.small)
+    }
+    section(mut v, "pv_h", "SOLAR PANELS ON THE ROOF", k)
+    let .Some(q) = s.solar_report else {
+        v.text_box("pv_none", "There is no roof to put solar panels on yet.", .Fill, .Hug, k.soft)
+        return
+    }
+    v.row("pv_sum", ui.Box { gap: 8.0 }) { mut v =>
+        stat_tile(mut v, "kwp", "${num_text(q.total_pv_kwp, 2)} kWp", "Total power", k)
+        stat_tile(mut v, "kwh", "${thousands(q.total_pv_kwh_year)} kWh", "Each year", k)
+    }
+    for i in 0..q.roofs.len() {
+        let f = q.roofs[i]
+        v.col("roof_$i", ui.Box { gap: 2.0, style: card_st(mut v, 10.0) }) { mut v =>
+            v.text_box("id", if f.id.is_empty() { "Flat roof" } else { "Roof ${f.id}" }, .Fill, .Hug, k.strong)
+            v.text_box("slope", if f.tilt_deg < 1.0 { "Flat · ${num_text(f.area_m2, 1)} m²" } else { "Tilt ${degrees(f.tilt_deg)} · azimuth ${degrees(f.azimuth_deg)} ${compass(f.azimuth_deg)} · ${num_text(f.area_m2, 1)} m²" }, .Fill, .Hug, k.small)
+            pair(mut v, "peak", "Peak, summer / winter", "${thousands(f.peak_wm2_summer)} / ${thousands(f.peak_wm2_winter)} W/m²", k)
+            pair(mut v, "year", "Sun in a year", "${thousands(f.kwh_m2_year)} kWh/m²", k)
+            pair(mut v, "shade", "Lost to shadows", "${num_text(f.shaded_loss_pct, 1)}%", k)
+            pair(mut v, "pv", "Panels", "${num_text(f.pv_kwp, 2)} kWp · ${thousands(f.pv_kwh_year)} kWh/year", k)
+        }
+    }
+    v.text_box("pv_note", "With panels on 75% of each roof and a clear sky every day, so a real year gives less. The shadows are those of the house and its neighbors.", .Fill, .Hug, k.small)
+}
+
+priv fn side_buttons(mut v: ui.View<Msg>, key: str, add: |Where| -> Msg) {
+    let sides: [Where; 4] = [.S, .N, .E, .W]
+    v.row(key, ui.Box { gap: 6.0 }) { mut v =>
+        for w in sides { mk_button(mut v, side_name(w), "+ ${side_name(w)}", .Secondary, false, true, .Sm, add(w)) }
+    }
+}
+
+/// The line of a street or a neighbor that opens its fields, with the button to remove it.
+priv fn site_head(mut v: ui.View<Msg>, kind: str, id: str, name: str, about: str, open: bool, k: Look) {
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.on_click(.OpenSite(site_key(kind, id)))
+            v.text_box("name", if name.is_empty() { id } else { name }, .Fill, .Hug, k.strong)
+            v.text_box("about", about, .Fill, .Hug, k.small)
+        }
+        small_button(mut v, "edit", if open { "Close" } else { "Edit" }, .Ghost, false, .OpenSite(site_key(kind, id)))
+        small_button(mut v, "delete", "×", .Danger, false, .RemoveSite { kind: kind.clone(), id: id.clone() })
+    }
+}
+
+/// A field of a street or a neighbor.
+priv fn site_field(mut v: ui.View<Msg>, s: State, kind: str, id: str, field: str, label: str, value: str, k: Look) {
+    let (kd, i, f) = (kind.clone(), id.clone(), field.clone())
+    small_field(mut v, field, label, s.draft_of(site_key(kind, id), field) ?? value.clone(), k, |move t| .EditSite { kind: kd.clone(), id: i.clone(), field: f.clone(), value: move t })
+}
+
+/// The plot, and the streets and buildings around it.
+priv fn plot_details(mut v: ui.View<Msg>, s: State, k: Look) {
+    let g = bloodbrick.plot_bounds(s.ws.house.plot)
+    v.col("plot", ui.Box { gap: 2.0, style: card_st(mut v, 11.0) }) { mut v =>
+        pair(mut v, "size", "Plot", "${num_text(g.width(), 2)} × ${num_text(g.depth(), 2)} m", k)
+        pair(mut v, "setback", "Setback", "${num_text(s.ws.house.rules.setback, 2)} m", k)
+        v.text_box("help", "The distances to its limits are on the drawing. What is around it is seen in 3D and shades the roofs.", .Fill, .Hug, k.small)
+    }
+    let q = match s.ws.house.context { .Some(x) => x.clone(), .None => bloodbrick.SiteContext {} }
+    section(mut v, "streets_h", "STREETS", k)
+    v.col("streets", ui.Box { gap: 9.0, style: card_st(mut v, 11.0) }) { mut v =>
+        for i in 0..q.streets.len() {
+            let e = q.streets[i]
+            let open = s.site_open == site_key("street", e.id)
+            v.col("street_${e.id}", ui.Box { gap: 6.0 }) { mut v =>
+                site_head(mut v, "street", e.id, e.name, "${num_text(e.width, 2)} m wide · sidewalks ${num_text(e.sidewalk, 2)} m", open, k)
+                if open {
+                    site_field(mut v, s, "street", e.id, "name", "Name", e.name, k)
+                    v.row("sizes", ui.Box { gap: 6.0 }) { mut v =>
+                        site_field(mut v, s, "street", e.id, "width", "Width m", num_text(e.width, 2), k)
+                        site_field(mut v, s, "street", e.id, "sidewalk", "Sidewalk m", num_text(e.sidewalk, 2), k)
+                        site_field(mut v, s, "street", e.id, "curb", "Curb m", num_text(e.curb, 2), k)
+                    }
+                }
+            }
+        }
+        v.text_box("add_l", if q.streets.len() == 0 { "Add a street along one side of the plot:" } else { "Add another along:" }, .Fill, .Hug, k.small)
+        side_buttons(mut v, "add", |w| .AddStreet(w))
+    }
+    section(mut v, "neighbors_h", "BUILDINGS NEXT DOOR", k)
+    v.col("neighbors", ui.Box { gap: 9.0, style: card_st(mut v, 11.0) }) { mut v =>
+        for i in 0..q.neighbors.len() {
+            let e = q.neighbors[i]
+            let open = s.site_open == site_key("neighbor", e.id)
+            v.col("neighbor_${e.id}", ui.Box { gap: 6.0 }) { mut v =>
+                site_head(mut v, "neighbor", e.id, e.name, "${num_text(e.height, 2)} m high · ${if e.roof == "flat" { "flat roof" } else { "${e.roof} roof + ${num_text(e.ridge_height, 2)} m" }}", open, k)
+                if open {
+                    site_field(mut v, s, "neighbor", e.id, "name", "Name", e.name, k)
+                    if e.r is .Some(b) && e.outline.len() < 3 {
+                        v.row("box", ui.Box { gap: 6.0 }) { mut v =>
+                            site_field(mut v, s, "neighbor", e.id, "x0", "x0", num_text(b.x0, 2), k)
+                            site_field(mut v, s, "neighbor", e.id, "y0", "y0", num_text(b.y0, 2), k)
+                            site_field(mut v, s, "neighbor", e.id, "x1", "x1", num_text(b.x1, 2), k)
+                            site_field(mut v, s, "neighbor", e.id, "y1", "y1", num_text(b.y1, 2), k)
+                        }
+                    } else { v.text_box("shape", "Its outline has ${e.outline.len()} corners. Ask the agent to change it.", .Fill, .Hug, k.small) }
+                    let roofs: [str; 3] = ["flat", "gable", "hip"]
+                    let at: u64 = match e.roof { "gable" => 1, "hip" => 2, _ => 0 }
+                    let id = e.id.clone()
+                    pills_h(mut v, "roof", ["Flat", "Gable", "Hip"], at, SIDE - 28.0 - 22.0, 30.0, |j| .EditSite { kind: "neighbor", id: id.clone(), field: "roof", value: roofs[j].clone() })
+                    v.row("heights", ui.Box { gap: 6.0 }) { mut v =>
+                        site_field(mut v, s, "neighbor", e.id, "height", "Height m", num_text(e.height, 2), k)
+                        if e.roof != "flat" { site_field(mut v, s, "neighbor", e.id, "ridge_height", "Ridge above it m", num_text(e.ridge_height, 2), k) }
+                    }
+                }
+            }
+        }
+        v.text_box("add_l", if q.neighbors.len() == 0 { "Add a building beyond one side of the plot:" } else { "Add another beyond:" }, .Fill, .Hug, k.small)
+        side_buttons(mut v, "add", |w| .AddNeighbor(w))
     }
 }

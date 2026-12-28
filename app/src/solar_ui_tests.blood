@@ -1,0 +1,297 @@
+/// The list of houses on the left, the sun of the 3D views, the solar panels and what is around the plot.
+namespace bloodbrick_app
+
+priv fn studio_window() -> State fails { bloodbrick.Invalid } {
+    let s = State { ws: parse_house(bloodbrick.EXAMPLE)? }
+    s.resize(1280.0, 800.0)
+    s
+}
+
+priv fn alike(a: bloodbrick.V3, b: bloodbrick.V3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+priv fn near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by }
+
+priv fn click(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, id: ui.Id) needs { ui.WindowHost, std.sys.Fs } {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, see)
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let e = ui.engine.HostEvent { kind, mods: 0u32, a: ((r.x + r.w / 2.0) * 16.0).round().to_i32(), b: ((r.y + r.h / 2.0) * 16.0).round().to_i32(), t_ns: 0u64 }
+        let _ = sh.route_event_with(e, mut w, mut s, see, on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, see)
+    }
+}
+
+priv fn root() -> ui.Id { ui.key("page_stack").child("root") }
+
+test "houses: the 3D view and its center make room for the list, in every mode" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = studio_window()?
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let modes: [Mode; 8] = [.Exterior, .Cutaway, .Plan, .Plot, .Frame, .Ground, .Prices, .Walk]
+        for m in modes {
+            send(mut s, .Show(m))
+            for open in [true, false] {
+                if s.left_open != open { send(mut s, .ToggleLeft) }
+                s.resize(1280.0, 800.0)
+                let left = if open { 228.0 } else { 0.0 }
+                let top = if s.show_discipline() { 104.0 } else { 60.0 }
+                assert s.area.x == 1280.0 - 360.0 - left && s.area.y == 800.0 - top - 92.0
+                let (x, y, vw, vh) = view_rect(s)
+                assert x == left && y == top && vw == s.area.x && vh == s.area.y
+                let (cx, cy) = view_center(s)
+                assert cx == left + vw / 2.0 && cy == top + vh / 2.0
+                // The interface leaves its hole exactly there.
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, see)
+                let middle = root().child("body").child("left").child(if m == .Prices { "prices_page" } else { "stage" })
+                let .Some(r) = w.rect_of(middle) else { assert false; return }
+                assert near(r.x.to_f64(), x, 0.1) && near(r.y.to_f64(), y, 0.1) && near(r.w.to_f64(), vw, 0.1) && near(r.h.to_f64(), vh, 0.1)
+                let .Some(side) = w.rect_of(root().child("body").child("side")) else { assert false; return }
+                assert near(side.x.to_f64(), 920.0, 0.1) && near(side.w.to_f64(), 360.0, 0.1)
+            }
+        }
+    }
+}
+
+test "houses: the list folds in a narrow window and comes back, unless the person decides" {
+    provide { std.sys.MemFs } {
+        let s = studio_window()?
+        s.resize(940.0, 700.0)
+        assert !s.left_open && s.area.x == 580.0
+        s.resize(1280.0, 800.0)
+        assert s.left_open && s.area.x == 692.0
+        // Opened by hand in a narrow window, it stays.
+        s.resize(940.0, 700.0)
+        send(mut s, .ToggleLeft)
+        s.resize(930.0, 700.0)
+        assert s.left_open && s.area.x == 342.0
+        // Closed by hand, it does not open by itself.
+        s.resize(1280.0, 800.0)
+        send(mut s, .ToggleLeft)
+        s.resize(940.0, 700.0)
+        s.resize(1280.0, 800.0)
+        assert !s.left_open && s.area.x == 920.0
+    }
+}
+
+test "houses: a click on the list opens a house, and one on the icon closes the list" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = studio_window()?
+        s.folder = "homes"
+        s.path = "homes/one.json"
+        s.files = ["one.json", "two.json"]
+        assert s.open_file() == "one.json"
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let list = root().child("body").child("houses").child("list")
+        // With changes that are not saved, a click on the open house does not throw them away.
+        s.dirty = true
+        click(mut s, mut w, mut sh, list.child("file_0"))
+        assert s.job is .None
+        click(mut s, mut w, mut sh, list.child("file_1"))
+        assert s.job is .Some(.Load(name)) && name == "two.json"
+        click(mut s, mut w, mut sh, root().child("top").child("left_toggle"))
+        assert !s.left_open && view_rect(s).0 == 0.0
+    }
+}
+
+test "location: cities and fields change the house, and can be undone" {
+    provide { std.sys.MemFs } {
+        let s = studio_window()?
+        assert s.ws.house.location is .None
+        send(mut s, .City(2))
+        let .Some(a) = s.ws.house.location else { assert false; return }
+        assert a.lat == 37.39 && a.lon == -5.98 && s.city() == .Some(2) && s.dirty
+        send(mut s, .EditLocation { field: "north_deg", value: "15" })
+        // On the way to 37.05 the text is not lost.
+        send(mut s, .EditLocation { field: "lat", value: "37." })
+        assert s.draft_of(PLACE, "lat") == .Some("37.") && bloodbrick.house_location(s.ws.house).lat == 37.39
+        send(mut s, .EditLocation { field: "lat", value: "37.0" })
+        assert s.draft_of(PLACE, "lat") == .Some("37.0") && bloodbrick.house_location(s.ws.house).lat == 37.0
+        send(mut s, .EditLocation { field: "lat", value: "37.05" })
+        assert s.draft_of(PLACE, "lat") is .None && bloodbrick.house_location(s.ws.house).lat == 37.05
+        // Out of range: it says why, and the house stays.
+        send(mut s, .EditLocation { field: "lat", value: "137" })
+        assert s.bad && s.draft_of(PLACE, "lat") == .Some("137") && bloodbrick.house_location(s.ws.house).lat == 37.05
+        for bad in ["", "-", "nan", "inf"] {
+            send(mut s, .EditLocation { field: "lon", value: bad.clone() })
+            assert bloodbrick.house_location(s.ws.house).lon == -5.98
+        }
+        // Another city keeps where the north is.
+        send(mut s, .City(3))
+        assert s.drafts.len() == 0 && bloodbrick.house_location(s.ws.house).north_deg == 15.0
+        send(mut s, .Undo)
+        assert bloodbrick.house_location(s.ws.house).lat == 37.05
+        for _ in 0..4 { send(mut s, .Undo) }
+        assert s.ws.house.location is .None
+        send(mut s, .Redo)
+        assert s.city() == .Some(2)
+        // It is part of the file.
+        let again = std.json.decode<bloodbrick.House>(std.json.encode(s.ws.house)) catch { _ => { assert false; return } }
+        assert again.location is .Some(b) && b.lat == 37.39
+    }
+}
+
+test "sun: it follows the day and the hour, and only lights the 3D when it is on" {
+    provide { std.sys.MemFs } {
+        let s = studio_window()?
+        send(mut s, .City(0))
+        assert alike(s.sun_dir(), bloodbrick.v3(0.0, 0.0, 0.0))
+        send(mut s, .SunLive(true))
+        send(mut s, .SunHour(13.25))
+        // Around solar noon in Madrid: 73 degrees high in summer and 26 in winter, towards the south.
+        let summer = s.sun_pos()
+        assert near(summer.elevation_deg, 73.0, 0.5) && near(summer.azimuth_deg, 180.0, 6.0)
+        assert alike(s.sun_dir(), summer.dir) && summer.dir.y < 0.0
+        send(mut s, .SunDay(355))
+        assert near(s.sun_pos().elevation_deg, 26.1, 0.5)
+        send(mut s, .SunHour(9.0))
+        assert s.sun_dir().x > 0.0
+        send(mut s, .SunHour(17.0))
+        assert s.sun_dir().x < 0.0
+        // Neither the drawings nor the structure have sun.
+        for m in [Mode.Plan, .Frame, .Plot] {
+            send(mut s, .Show(m))
+            assert !s.sun_shows() && alike(s.sun_dir(), bloodbrick.v3(0.0, 0.0, 0.0))
+        }
+        send(mut s, .SunDay(0))
+        send(mut s, .SunHour(3.0))
+        assert s.sun_day == 1 && s.sun_hour == FIRST_HOUR
+        send(mut s, .SunDay(900))
+        send(mut s, .SunHour(std.f64.NAN))
+        send(mut s, .SunHour(30.0))
+        assert s.sun_day == 365 && s.sun_hour == LAST_HOUR
+        assert day_text(1) == "1 Jan" && day_text(172) == "21 Jun" && day_text(355) == "21 Dec" && day_text(365) == "31 Dec"
+        assert hour_text(9.0) == "9:00" && hour_text(14.5) == "14:30" && hour_text(6.0 + 1.0 / 12.0) == "6:05"
+        // A drag on a slider only leaves its last position.
+        let q = coalesce_queue([Msg.SunHour(9.0), .SunHour(9.25), .SunHour(9.5), .SunDay(3), .SunDay(4), .Undo])
+        assert q.len() == 3 && q[0] is .SunHour(h) && h == 9.5 && q[1] is .SunDay(d) && d == 4
+    }
+}
+
+test "sun: the picture is drawn again with it, and at night without it but still in sight" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = studio_window()?
+        s.area = Spot { x: 200.0, y: 200.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 1.0) && !p.update(mut s, mut sh, 1.0)
+        send(mut s, .SunLive(true))
+        assert p.update(mut s, mut sh, 1.0)
+        send(mut s, .SunHour(16.0))
+        assert p.update(mut s, mut sh, 1.0)
+        send(mut s, .SunLive(false))
+        assert p.update(mut s, mut sh, 1.0)
+        let studio = bloodbrick.v3(0.0, 0.0, 0.0)
+        assert alike(sun_light(studio), studio) && alike(sun_tone(studio), bloodbrick.v3(1.0, 1.0, 1.0))
+        let high = bloodbrick.v3(0.0, -0.6, 0.8)
+        assert alike(sun_light(high), high) && alike(sun_tone(high), bloodbrick.v3(1.0, 1.0, 1.0))
+        let set = bloodbrick.v3(-0.9, 0.1, -0.4)
+        assert sun_light(set).z < 0.0
+        let t = sun_tone(set)
+        assert near(t.x, 0.5, 0.001) && t.z > t.y && t.y > t.x
+    }
+}
+
+test "solar: what the roofs receive is worked out when it is seen, and a building next door takes some" {
+    provide { std.sys.MemFs } {
+        let s = studio_window()?
+        s.sync_solar()
+        assert s.solar_report is .None
+        send(mut s, .Open(.Solar))
+        s.sync_solar()
+        let .Some(free) = s.solar_report.clone() else { assert false; return }
+        assert free.roofs.len() == 2 && free.total_pv_kwp > 5.0 && free.total_pv_kwh_year > 5000.0
+        assert free.total_pv_kwh_year == bloodbrick.solar_report(s.ws.c).total_pv_kwh_year
+        let rev = s.solar_rev
+        send(mut s, .SunDay(20))
+        s.sync_solar()
+        assert s.solar_rev == rev
+        send(mut s, .AddNeighbor(.S))
+        let id = around(s).neighbors[0].id.clone()
+        send(mut s, .EditSite { kind: "neighbor", id, field: "height", value: "25" })
+        s.sync_solar()
+        let .Some(shaded) = s.solar_report.clone() else { assert false; return }
+        assert s.solar_rev == s.rev && s.rev > rev
+        assert shaded.total_pv_kwh_year < free.total_pv_kwh_year * 0.95 && shaded.roofs[0].shaded_loss_pct > free.roofs[0].shaded_loss_pct
+    }
+}
+
+priv fn around(s: State) -> bloodbrick.SiteContext { match s.ws.house.context { .Some(q) => q.clone(), .None => bloodbrick.SiteContext {} } }
+
+test "plot: streets go along the side that is chosen, and can be changed, removed and undone" {
+    provide { std.sys.MemFs } {
+        let s = studio_window()?
+        send(mut s, .Show(.Plot))
+        send(mut s, .AddStreet(.S))
+        let q = around(s)
+        assert q.streets.len() == 1 && q.streets[0].path == [[-6.0, -4.5], [28.0, -4.5]] && s.site_open == site_key("street", q.streets[0].id)
+        // Twice on the same side is a mistake.
+        send(mut s, .AddStreet(.S))
+        assert around(s).streets.len() == 1
+        for w in [Where.N, .E, .W] { send(mut s, .AddStreet(w)) }
+        assert around(s).streets.len() == 4 && around(s).streets[1].path[0][1] == 23.0 && around(s).streets[2].path[0][0] == 26.5
+        let id = q.streets[0].id.clone()
+        send(mut s, .EditSite { kind: "street", id: id.clone(), field: "width", value: "8.5" })
+        send(mut s, .EditSite { kind: "street", id: id.clone(), field: "name", value: "Calle Mayor" })
+        assert around(s).streets[0].width == 8.5 && around(s).streets[0].name == "Calle Mayor"
+        send(mut s, .EditSite { kind: "street", id: id.clone(), field: "name", value: "" })
+        assert around(s).streets[0].name == ""
+        send(mut s, .Undo)
+        send(mut s, .EditSite { kind: "street", id: id.clone(), field: "width", value: "0" })
+        assert s.bad && around(s).streets[0].width == 8.5 && s.draft_of(site_key("street", id), "width") == .Some("0")
+        send(mut s, .RemoveSite { kind: "street", id: id.clone() })
+        assert around(s).streets.len() == 3 && s.drafts.len() == 0
+        send(mut s, .Undo)
+        assert around(s).streets.len() == 4 && around(s).streets[0].name == "Calle Mayor"
+        send(mut s, .Redo)
+        assert around(s).streets.len() == 3
+    }
+}
+
+test "plot: buildings go beyond the setback and the street, and their roof is a real one" {
+    provide { std.sys.MemFs } {
+        let s = studio_window()?
+        send(mut s, .Show(.Plot))
+        send(mut s, .AddNeighbor(.E))
+        let e = around(s).neighbors[0].clone()
+        assert e.r == .Some(bloodbrick.rect(25.0, 2.25, 34.0, 16.25)) && s.site_open == site_key("neighbor", e.id)
+        send(mut s, .AddStreet(.S))
+        send(mut s, .AddNeighbor(.S))
+        assert around(s).neighbors[1].r is .Some(r) && r.y1 == -10.0
+        let id = e.id.clone()
+        send(mut s, .EditSite { kind: "neighbor", id: id.clone(), field: "roof", value: "gable" })
+        assert around(s).neighbors[0].roof == "gable" && around(s).neighbors[0].ridge_height == 2.0
+        send(mut s, .EditSite { kind: "neighbor", id: id.clone(), field: "x1", value: "40" })
+        send(mut s, .EditSite { kind: "neighbor", id: id.clone(), field: "height", value: "7.2" })
+        assert around(s).neighbors[0].r is .Some(q) && q.x1 == 40.0 && q.x0 == 25.0 && around(s).neighbors[0].height == 7.2
+        // Inside out: it stays as it was.
+        send(mut s, .EditSite { kind: "neighbor", id: id.clone(), field: "x1", value: "4" })
+        assert s.bad && around(s).neighbors[0].r is .Some(q) && q.x1 == 40.0
+        send(mut s, .EditSite { kind: "neighbor", id: id.clone(), field: "roof", value: "flat" })
+        assert around(s).neighbors[0].ridge_height == 0.0
+        let n = around(s).neighbors.len()
+        send(mut s, .RemoveSite { kind: "neighbor", id: id.clone() })
+        assert around(s).neighbors.len() == n - 1
+        send(mut s, .Undo)
+        assert around(s).neighbors.len() == n
+        // They are in the 3D too.
+        let tags: u64 = 0
+        for t in scene_mesh(s).tags { if t.room == "neighbor" { tags += 1 } }
+        assert tags == n * 2
+    }
+}
+
+test "plot: the drawing keeps its proportions with streets and buildings around it" {
+    provide { std.sys.MemFs } {
+        let s = studio_window()?
+        send(mut s, .Show(.Plot))
+        let steps: [Msg; 4] = [.Nop, .AddStreet(.S), .AddNeighbor(.S), .AddNeighbor(.W)]
+        for m in steps {
+            send(mut s, m.clone())
+            let f = s.fit()
+            let i = bloodbrick.site_plan(s.ws.c, f.w.to_u64())
+            assert near(i.h.to_f64(), f.h, 1.5) && f.w <= s.area.x && f.h <= s.area.y + 1.0
+        }
+    }
+}
