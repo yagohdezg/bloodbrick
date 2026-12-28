@@ -167,10 +167,18 @@ pub fn plan_discipline_ids(c: Compiled, k: u64, findings: [Finding], ids: bool, 
     paint_plan(c, k, findings, ids, width, [], false, d)
 }
 
-/// Plan in a discipline view, zoomed and panned in house coordinates.
+/// The bounds `g`, with more paper on two sides to have the proportions of a sheet of `w` by `h`.
+pub fn sheet_bounds(g: Rect, w: f64, h: f64) -> Rect {
+    if w <= 0.0 || h <= 0.0 { return g }
+    let dx = ((g.depth() * w / h - g.width()) / 2.0).max(0.0)
+    let dy = ((g.width() * h / w - g.depth()) / 2.0).max(0.0)
+    rect(g.x0 - dx, g.y0 - dy, g.x1 + dx, g.y1 + dy)
+}
+
+/// Plan in a discipline view, zoomed and panned in house coordinates. It fills a sheet of `w` by `h`,
+/// or as high as the house needs when `h` is 0.
 pub fn plan_view(c: Compiled, k: u64, findings: [Finding], d: Discipline, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
-    let _ = h
-    paint_plan_view(c, k, findings, true, w, [], false, d, zoom, pan_x, pan_y)
+    paint_plan_view(c, k, findings, true, w, h, [], false, d, zoom, pan_x, pan_y)
 }
 
 /// The view scale of a plan at a given zoom and pan, in the units of `w` and `h`.
@@ -191,12 +199,13 @@ pub fn plan_view_scale(g: Rect, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f6
 }
 
 priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, members: [Member], frame: bool, d: Discipline) -> image.Image {
-    paint_plan_view(c, k, findings, ids, width, members, frame, d, 1.0, 0.0, 0.0)
+    paint_plan_view(c, k, findings, ids, width, 0, members, frame, d, 1.0, 0.0, 0.0)
 }
 
-priv fn paint_plan_view(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, members: [Member], frame: bool, d: Discipline, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
+priv fn paint_plan_view(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, height: u64, members: [Member], frame: bool, d: Discipline, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
     let n = c.levels[k]
-    let g = plan_bounds(c, k, findings)
+    let tight = plan_bounds(c, k, findings)
+    let g = sheet_bounds(tight, width.to_f64(), height.to_f64())
     let ss: u64 = 2
     let w = width * ss
     let (e0, hbase) = plan_scale(g, w)
@@ -205,7 +214,8 @@ priv fn paint_plan_view(c: Compiled, k: u64, findings: [Finding], ids: bool, wid
     let e = if z == 1.0 && pan_x == 0.0 && pan_y == 0.0 { e0 } else { plan_view_scale(g, w, hbase, z, pan_x, pan_y) }
     let scale = e.k
     let l = Canvas.new(w, h2, PAPER)
-    let u = (w.to_f64() / 1200.0) * z.sqrt()
+    // Lines and letters keep their size on the house, however much paper there is around it.
+    let u = (w.to_f64() / 1200.0) * (tight.width() / g.width()) * z.sqrt()
     let mep = d != .House
     let drafting = !mep && !frame
 
@@ -983,7 +993,8 @@ priv fn usable_area(n: BuiltLevel) -> f64 {
 priv fn draw_schedule_full(mut l: Canvas, n: BuiltLevel, u: f64, box: Rect, dot: f64) {
     l.fill_rect(box.x0, box.y0, box.x1, box.y1, PAPER, 1.0)
     l.frame(box.x0, box.y0, box.x1, box.y1, u * 0.95, v3(58.0, 64.0, 72.0))
-    let full = dot * 0.5 >= 0.75
+    // Whole names only in the wide box of `schedule_metrics`: the narrow one is never over 100 dots wide.
+    let full = box.width() >= 100.0 * dot
     let lh = 10.4 * dot
     let div = 3.0 * dot
     let xl = box.x0 + 3.0 * dot
@@ -1008,7 +1019,7 @@ priv fn draw_schedule_full(mut l: Canvas, n: BuiltLevel, u: f64, box: Rect, dot:
     l.line(xl, dy2, xr, dy2, u * 0.75, v3(128.0, 136.0, 146.0))
     let ty = rows_y + names.len().to_f64() * lh + div
     let l0 = if full { "TOTAL UTIL" } else { "UTIL" }
-    let l1 = if full { "TOTAL CONST." } else { "CONSTR." }
+    let l1 = if full { "TOTAL CONST" } else { "CONSTR." }
     l.text(xl, ty, dot, l0, INK)
     l.text(xr - text_width(dec(usable_area(n)), dot), ty, dot, dec(usable_area(n)), INK)
     l.text(xl, ty + lh, dot, l1, INK)
