@@ -721,6 +721,15 @@ priv fn discipline_bar(mut v: ui.View<Msg>, s: State, k: Look) {
 /// Width of `sun_pill`.
 priv const SUN_PILL: f32 = 150.0
 
+/// Realistic or Drawing, floating at the top of the live 3D views.
+priv fn look_picker(mut v: ui.View<Msg>, s: State, k: Look) {
+    let st = toolpill_st(mut v, BG_CARD, BORDER_STRONG, false)
+    let at: u64 = if s.render_look == .Realistic { 0 } else { 1 }
+    v.row("look_picker", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center, style: st }) { mut v =>
+        pills_h(mut v, "look_choice", ["Realistic", "Drawing"], at, SUN_PILL, H_CONTROL_SM, |i| .Look(if i == 0 { .Realistic } else { .Drawing }))
+    }
+}
+
 /// The day and the hour of the sun, to move it while looking at the shadows.
 priv fn sun_pill(mut v: ui.View<Msg>, s: State, k: Look) {
     let st = toolpill_st(mut v, SUN_SOFT, SUN_EDGE, false)
@@ -974,6 +983,12 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
         if walking && !s.photo.active {
             v.canvas_static("reticle", ui.Size { w, h }) { mut c => reticle(mut c, w, h) }
             hud(mut v, s, k)
+        }
+        let live3d = s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk
+        if live3d && s.has_house() && s.discipline == .House && !s.photo.active {
+            v.col("look_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(PAD_PANEL), justify: .Start, align: .Center }) { mut v =>
+                look_picker(mut v, s, k)
+            }
         }
         if s.photo.active { photo_overlay(mut v, s, k) }
         else if s.mode == .Exterior && s.has_house() { photo_entry(mut v, s, k) }
@@ -1920,6 +1935,13 @@ priv fn source_bar(mut v: ui.View<Msg>, key: str, rows: Vec<(str, f64)>, total: 
     }
 }
 
+/// `column3` says what it is. A wall and the ground do not.
+priv fn link_name(l: bloodbrick.PieceLink) -> str {
+    if l.kind == "ground" { return "the ground" }
+    if l.kind == "slab" { return "the slab" }
+    if l.id.starts_with(l.kind) { l.id.clone() } else { "${l.kind} ${l.id}" }
+}
+
 priv fn load_piece(mut v: ui.View<Msg>, key: str, p: bloodbrick.PieceLoad, width: f32, k: Look) {
     let rows = load_by_source(p)
     v.col(key, ui.Box { gap: SP_8, w: .Fill, h: .Hug }) { mut v =>
@@ -1938,12 +1960,12 @@ priv fn load_piece(mut v: ui.View<Msg>, key: str, p: bloodbrick.PieceLoad, width
         }
         if p.rests_on.len() > 0 {
             for l in p.rests_on {
-                v.text_box("rest_${l.kind}_${l.id}", "Rests on ${l.kind} ${l.id}: ${bloodbrick.dec(l.load)} kN", .Fill, .Hug, k.small)
+                v.text_box("rest_${l.kind}_${l.id}", "Rests on ${link_name(l)}: ${bloodbrick.dec(l.load)} kN", .Fill, .Hug, k.small)
             }
         }
         if p.holds_up.len() > 0 {
             for l in p.holds_up {
-                v.text_box("holds_${l.kind}_${l.id}", "Holds up ${l.kind} ${l.id}: ${bloodbrick.dec(l.load)} kN", .Fill, .Hug, k.small)
+                v.text_box("holds_${l.kind}_${l.id}", "Holds up ${link_name(l)}: ${bloodbrick.dec(l.load)} kN", .Fill, .Hug, k.small)
             }
         }
         if p.kind != "footing" && p.footings.len() > 0 {
@@ -1998,6 +2020,15 @@ priv fn weight_card(mut v: ui.View<Msg>, s: State, k: Look) {
                 v.rect("dot", ui.Box { w: .Fixed { pt: DOT }, h: .Fixed { pt: DOT }, style: dot })
                 v.text_box("s", w.0.clone(), .Fill, .Hug, k.small)
                 v.text("v", "${bloodbrick.dec(w.1)} kN", k.num)
+            }
+        }
+        let heavy = b.by_material.clone()
+        heavy.sort_by { x, y => if x.load > y.load { Ordering.Less } else if x.load < y.load { Ordering.Greater } else { Ordering.Equal } }
+        v.text("by_material", "BY MATERIAL", k.eyebrow)
+        for w in heavy {
+            v.row("mat_${w.name}", ui.Box { gap: SP_4, align: .Center }) { mut v =>
+                v.text_box("s", material_label(s.ws.house, w.name), .Fill, .Hug, k.small)
+                v.text("v", "${bloodbrick.dec(w.load)} kN", k.num)
             }
         }
         if !b.ok {
@@ -2840,6 +2871,10 @@ priv fn plot_details(mut v: ui.View<Msg>, s: State, k: Look) {
         pair(mut v, "size", "Plot", "${num_text(g.width(), 2)} × ${num_text(g.depth(), 2)} m", k)
         pair(mut v, "setback", "Setback", "${num_text(s.ws.house.rules.setback, 2)} m", k)
         v.text_box("help", "The distances to its limits are on the drawing. What is around it is seen in 3D and shades the roofs.", .Fill, .Hug, k.small)
+    }
+    v.col("garden_card", ui.Box { gap: SP_4, style: card(mut v) }) { mut v =>
+        v.text("cap", "GARDEN", k.eyebrow)
+        wide_button(mut v, "add_garden", "Add a garden", .Secondary, !s.has_house(), .AddGarden)
     }
     let q = match s.ws.house.context { .Some(x) => x.clone(), .None => bloodbrick.SiteContext {} }
     section(mut v, "streets_h", "STREETS", k)

@@ -96,6 +96,7 @@ pub enum Msg {
     ReloadFromDisk
     Load(u64)
     Example
+    AddGarden
     RequestDeleteHouse(str)
     ConfirmDeleteHouse
     CancelDeleteHouse
@@ -173,6 +174,7 @@ pub enum Msg {
     WalkMaterials(bool)
     /// Sun and place: the light of the 3D views and what the roofs can produce.
     SunLive(bool)
+    Look(bloodbrick.RenderLook)
     SunDay(u64)
     SunHour(f64)
     City(u64)
@@ -368,6 +370,10 @@ pub struct State {
     pub sun_active: bool = false
     pub sun_day: u64 = 172
     pub sun_hour: f64 = 12.0
+    /// Live 3D look chosen by the person and saved in the settings file.
+    pub render_look: bloodbrick.RenderLook = .Realistic
+    /// Set when the look changes, so the main loop writes the settings file.
+    pub look_changed: bool = false
     /// What the roofs receive, and the version of the house it was worked out for.
     pub solar_report: Option<bloodbrick.SolarReport> = .None
     pub solar_rev: u64 = 0
@@ -434,6 +440,13 @@ pub fn State.sun_shows(s: State) -> bool { s.sun_active && (s.mode == .Exterior 
 
 /// Direction towards the sun that lights the 3D, or all zeros for the light of the studio.
 pub fn State.sun_dir(s: State) -> bloodbrick.V3 { if s.sun_shows() { s.sun_pos().dir } else { bloodbrick.v3(0.0, 0.0, 0.0) } }
+
+/// The look of the 3D view: the person's choice in the live views, always the drawing look for
+/// the structure, installations and drawings.
+pub fn State.view_look(s: State) -> bloodbrick.RenderLook {
+    let live = s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk
+    if live && s.discipline == .House { s.render_look } else { .Drawing }
+}
 
 /// Works out what the roofs receive, if it is on the screen and the house has changed. It does not depend on the chosen day.
 pub fn State.sync_solar(mut s: State) {
@@ -648,6 +661,8 @@ pub fn surface_kind_name(k: bloodbrick.SurfaceKind) -> str {
         .Terrain => "terrain",
         .Railing => "railing",
         .Door => "door",
+        .Plant => "plant",
+        .Fence => "fence",
         .None => "none",
     }
 }
@@ -667,6 +682,8 @@ pub fn surface_label(t: bloodbrick.SurfaceTag) -> str {
         .Terrace => "Terrace ${t.id}",
         .Terrain => "Terrain",
         .Railing => "Railing ${t.id}",
+        .Plant => "Plant ${t.id}",
+        .Fence => "Fence ${t.id}",
         .None => t.name.clone(),
     }
 }
@@ -1876,6 +1893,189 @@ pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
     out
 }
 
+priv fn plot_seg_dist(a: (f64, f64), b: (f64, f64), x: f64, y: f64) -> f64 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let l2 = dx * dx + dy * dy
+    let t = if l2 > 0.0000001 { (((x - a.0) * dx + (y - a.1) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+    let ex = x - a.0 - dx * t
+    let ey = y - a.1 - dy * t
+    (ex * ex + ey * ey).sqrt()
+}
+
+priv fn nearest_boundary(plot: bloodbrick.Plot, x: f64, y: f64) -> (f64, f64) {
+    let best = (x, y)
+    let bd = 1.0e30
+    let n = plot.outline.len()
+    for i in 0..n {
+        let a = plot.outline[i]
+        let b = plot.outline[(i + 1) % n]
+        if a.len() < 2 || b.len() < 2 { continue }
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0000001 { (((x - a[0]) * dx + (y - a[1]) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+        let px = a[0] + dx * t
+        let py = a[1] + dy * t
+        let d = ((x - px) * (x - px) + (y - py) * (y - py)).sqrt()
+        if d < bd { best = (px, py); bd = d }
+    }
+    best
+}
+
+priv fn add_garden(mut s: State) {
+    if !s.has_house() { s.say("There is no house yet.", true); return }
+    let plot = s.ws.house.plot.clone()
+    let c = s.ws.c.clone()
+    let changes: Vec<bloodbrick.Change> = []
+    if s.ws.house.boundary is .None {
+        let start = s.ws.house.start.clone()
+        let gates: Vec<bloodbrick.Gate> = []
+        if start.len() >= 2 {
+            let near = nearest_boundary(plot, start[0], start[1])
+            gates.push(bloodbrick.Gate { at: [near.0, near.1], width: 1.4 })
+        }
+        let b = bloodbrick.Boundary { style: "hedge".clone(), height: 1.5, gates }
+        changes.push(bloodbrick.Change { op: "set".clone(), type: "boundary".clone(), data: std.json.encode(b) })
+    }
+    // Keep clear of the house, its openings, cars, paths and existing plants.
+    let excl: Vec<bloodbrick.Rect> = []
+    for n in s.ws.house.levels {
+        for k in n.outline {
+            let r = k.r
+            let ps: [(f64, f64); 4] = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
+            let lo_x: f64 = 1.0e30
+            let lo_y: f64 = 1.0e30
+            let hi_x: f64 = -1.0e30
+            let hi_y: f64 = -1.0e30
+            for q in ps {
+                let p = c.frame.to_plot(q.0, q.1)
+                lo_x = lo_x.min(p.x)
+                hi_x = hi_x.max(p.x)
+                lo_y = lo_y.min(p.y)
+                hi_y = hi_y.max(p.y)
+            }
+            excl.push(bloodbrick.rect(lo_x - 1.8, lo_y - 1.8, hi_x + 1.8, hi_y + 1.8))
+        }
+        for m in n.furniture {
+            if m.t == "car" || bloodbrick.is_outdoor_furniture(m.t) {
+                let r = m.r()
+                let p = c.frame.to_plot(r.cx(), r.cy())
+                let rad = r.width().max(r.depth()) * 0.5 + 1.6
+                excl.push(bloodbrick.rect(p.x - rad, p.y - rad, p.x + rad, p.y + rad))
+            }
+        }
+    }
+    for n in c.levels {
+        for h in n.openings {
+            if !bloodbrick.opens_outside(n.n, h) { continue }
+            let p = c.frame.to_plot(h.ex, h.ey)
+            let rad = 2.2 + h.width * 0.5
+            excl.push(bloodbrick.rect(p.x - rad, p.y - rad, p.x + rad, p.y + rad))
+        }
+    }
+    for p in s.ws.house.ground_patches {
+        if p.kind != "paving" { continue }
+        if p.r is .Some(r) { excl.push(bloodbrick.rect(r.x0 - 1.0, r.y0 - 1.0, r.x1 + 1.0, r.y1 + 1.0)) }
+        else if p.center.len() == 2 && p.radius is .Some(rad) {
+            excl.push(bloodbrick.rect(p.center[0] - rad - 1.0, p.center[1] - rad - 1.0, p.center[0] + rad + 1.0, p.center[1] + rad + 1.0))
+        } else if p.points.len() >= 3 {
+            let lo_x: f64 = 1.0e30
+            let lo_y: f64 = 1.0e30
+            let hi_x: f64 = -1.0e30
+            let hi_y: f64 = -1.0e30
+            for v in p.points {
+                if v.len() >= 2 {
+                    lo_x = lo_x.min(v[0])
+                    hi_x = hi_x.max(v[0])
+                    lo_y = lo_y.min(v[1])
+                    hi_y = hi_y.max(v[1])
+                }
+            }
+            if lo_x < hi_x { excl.push(bloodbrick.rect(lo_x - 1.0, lo_y - 1.0, hi_x + 1.0, hi_y + 1.0)) }
+        }
+    }
+    let g = bloodbrick.plot_bounds(plot)
+    let cand: Vec<(f64, f64)> = []
+    let x = g.x0
+    while x <= g.x1 {
+        let y = g.y0
+        while y <= g.y1 {
+            let ok_plot = bloodbrick.in_plot(plot, x, y) && bloodbrick.boundary_distance(plot, x, y) >= 1.5
+            let blocked = false
+            if ok_plot {
+                for r in excl { if r.inside(x, y, 0.0) { blocked = true } }
+                if s.ws.house.start.len() >= 2 {
+                    let dx = x - s.ws.house.start[0]
+                    let dy = y - s.ws.house.start[1]
+                    if (dx * dx + dy * dy).sqrt() < 2.2 { blocked = true }
+                }
+                for path in s.ws.house.paths {
+                    if path.points.len() < 2 { continue }
+                    for i in 0..path.points.len() - 1 {
+                        let a = path.points[i]
+                        let b = path.points[i + 1]
+                        if a.len() < 2 || b.len() < 2 { continue }
+                        if plot_seg_dist((a[0], a[1]), (b[0], b[1]), x, y) < path.width * 0.5 + 1.8 { blocked = true }
+                    }
+                }
+                for p in s.ws.house.plants {
+                    let dx = x - p.x
+                    let dy = y - p.y
+                    if (dx * dx + dy * dy).sqrt() < p.width * 0.5 + 1.8 { blocked = true }
+                }
+            }
+            if ok_plot && !blocked { cand.push((x, y)) }
+            y += 1.0
+        }
+        x += 1.0
+    }
+    let chosen: Vec<(f64, f64)> = []
+    if cand.len() > 0 {
+        let site = s.ws.house.site.clone()
+        let pick: u64 = 0
+        while pick < 4u64 && chosen.len() < cand.len() {
+            let best_i: u64 = 0
+            let best_d: f64 = -1.0
+            for i in 0..cand.len() {
+                let q = cand[i]
+                let mut_d: f64 = 0.0
+                if chosen.len() == 0 {
+                    let dx = q.0 - site.x
+                    let dy = q.1 - site.y
+                    mut_d = (dx * dx + dy * dy).sqrt()
+                } else {
+                    let mut_min: f64 = 1.0e30
+                    for p in chosen {
+                        let dx = q.0 - p.0
+                        let dy = q.1 - p.1
+                        mut_min = mut_min.min((dx * dx + dy * dy).sqrt())
+                    }
+                    mut_d = mut_min
+                }
+                if chosen.len() > 0 && mut_d < 2.6 { continue }
+                if mut_d > best_d {
+                    best_d = mut_d
+                    best_i = i
+                }
+            }
+            if best_d < 0.0 { break }
+            chosen.push(cand[best_i])
+            pick += 1u64
+        }
+    }
+    let hs: [f64; 4] = [4.2, 4.8, 5.0, 3.8]
+    let ws: [f64; 4] = [2.6, 3.0, 2.9, 2.4]
+    for i in 0..chosen.len() {
+        let q = chosen[i]
+        let kind = if i == 1u64 { "olive".clone() } else { "tree".clone() }
+        let plant = bloodbrick.Plant { kind, x: q.0, y: q.1, height: hs[i], width: ws[i] }
+        changes.push(bloodbrick.Change { op: "set".clone(), type: "plant".clone(), data: std.json.encode(plant) })
+    }
+    if changes.len() == 0 { s.say("There is no space for a garden.", true); return }
+    s.apply(changes, "Added a garden")
+}
+
 @inline(never)
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
     s.sync_today()
@@ -1940,6 +2140,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ReloadFromDisk => if !s.busy { s.job = .Some(.ReloadDisk) }
         .Load(i) => if i < s.files.len() { s.confirm_delete = ""; s.job = .Some(.Load(s.files[i].clone())) }
         .Example => { s.confirm_delete = ""; s.job = .Some(.Example) }
+        .AddGarden => add_garden(mut s)
         .RequestDeleteHouse(name) => if !s.busy && listed_house(s, name) { s.confirm_delete = name.clone() }
         .ConfirmDeleteHouse => if !s.busy && !s.confirm_delete.is_empty() {
             let name = s.confirm_delete.clone()
@@ -2211,6 +2412,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Discipline(d) => s.discipline = d
         .SunLive(on) => s.sun_active = on
+        .Look(l) => if s.render_look != l {
+            s.render_look = l
+            s.look_changed = true
+        }
         .SunDay(d) => s.sun_day = std.num.min(std.num.max(d, 1u64), 365u64)
         // In steps of 5 minutes.
         .SunHour(h) => if std.f64.is_finite(h) { s.sun_hour = (h.clamp(FIRST_HOUR, LAST_HOUR) * 12.0).round() / 12.0 }

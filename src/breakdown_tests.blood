@@ -260,3 +260,48 @@ test "breakdown: taking a source out lowers every piece by what the breakdown sa
     assert b_near(ba.total - bb.total, ba.ground_total - bb.ground_total)
 }
 
+
+priv fn b_part(b: LoadBreakdown, name: str) -> f64 {
+    for q in b.by_material { if q.name == name { return q.load } }
+    0.0
+}
+
+test "breakdown: each material has its own weight, also with several in one level" {
+    let h = std.json.decode<House>(TOWER)?
+    let .Some(old) = h.structure else { assert false; return }
+    h.structure = .Some(Structure { loads: "materials".clone(), ..old })
+    h.materials_catalog.push(t_mat("tile_a", "floor", 0.8))
+    h.materials_catalog.push(t_mat("oak_b", "floor", 0.5))
+    // Upstairs, one room of 25.11 m² has tile and the other, of the same size, oak.
+    h.levels[1].rooms[0].floor = "tile_a".clone()
+    h.levels[1].rooms[1].floor = "oak_b".clone()
+    let c = compile(h)
+    let .Some(s) = c.house.structure else { assert false; return }
+    let b = house_breakdown(c, s)
+    assert b.ok
+    let sum = 0.0
+    for q in b.by_material { sum += q.load }
+    assert b_near(sum, b.total)
+    assert b_near(b_part(b, "tile_a"), 25.11 * 0.8) && b_near(b_part(b, "oak_b"), 25.11 * 0.5)
+}
+
+test "breakdown: what a piece rests on takes all it carries, and no piece holds more than its load" {
+    for material in ["steel", "concrete"] {
+        for text in [EXAMPLE, TOWER] {
+            let h = std.json.decode<House>(text)?
+            h.structure = .None
+            let c = compile(h)
+            let s = propose(c, Structure {}, material)?
+            let b = house_breakdown(c, s)
+            assert b.ok
+            for p in b.pieces {
+                let down = 0.0
+                for q in p.rests_on { down += q.load }
+                let up = 0.0
+                for q in p.holds_up { up += q.load }
+                if p.kind != "lintel" { assert (down - p.total).abs() < 0.01 }
+                if p.kind != "footing" { assert up < p.total + 0.01 }
+            }
+        }
+    }
+}

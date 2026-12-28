@@ -78,17 +78,26 @@ priv struct LoadSum {
     pub notes: Vec<str>,
 }
 
+/// kN of one material, or of the flat number of a kind of load.
+@derive(std.Json)
+pub struct WeightPart { pub name: str, pub load: f64 }
+
+/// kN noted so far with the same words. `material`: the note starts with the id of a material.
+priv struct NotedPart { pub kind: str, pub material: bool, pub note: str, pub total: f64 }
+
 /// Weighs each material or assembly once per trace and keeps the summary and fallback notes.
 priv struct LoadCtx {
     pub cache: Vec<CachedWeight>
     pub summary: Vec<LoadSum>
+    pub parts: Vec<NotedPart>
     pub assumed: Vec<str>,
 }
 
-priv struct Picked { pub weight: f64, pub source: str, pub note: str }
+/// `mix`: kN/m² of each material, when there are several.
+priv struct Picked { pub weight: f64, pub source: str, pub note: str, pub mix: Vec<WeightPart> = [] }
 
 /// A single source at one level, for tracing a breakdown beside the normal path. An empty source is the normal path.
-priv struct Only { pub source: str, pub level: u64 }
+priv struct Only { pub source: str, pub level: u64, pub links: bool = false }
 
 /// The sources that a piece of the structure can carry, in the order shown everywhere.
 pub const LOAD_SOURCES: [str; 11] = [
@@ -111,6 +120,8 @@ priv fn is_materials(s: Structure) -> bool { s.loads == "materials" }
 
 priv fn note_load(mut ctx: LoadCtx, kind: str, weight: f64, source: str, note: str, area: f64) {
     if area <= 0.0 { return }
+    // Several finishes come in one note: `material_floor` notes each on its own.
+    if kind != "wall finishes" { note_part(mut ctx, kind, source == "material", note, weight * area) }
     for i in 0..ctx.summary.len() {
         if ctx.summary[i].kind == kind {
             ctx.summary[i].total += weight * area
@@ -125,6 +136,24 @@ priv fn note_load(mut ctx: LoadCtx, kind: str, weight: f64, source: str, note: s
     let s = LoadSum { kind: kind.clone(), total: weight * area, area, material: source == "material", hand: source == "by hand", assumed: source == "assumed", notes: [] }
     if !note.is_empty() { s.notes.push(note.clone()) }
     ctx.summary.push(s)
+}
+
+priv fn note_part(mut ctx: LoadCtx, kind: str, material: bool, note: str, load: f64) {
+    if load == 0.0 { return }
+    for i in 0..ctx.parts.len() {
+        if ctx.parts[i].material == material && ctx.parts[i].kind == kind && ctx.parts[i].note == note { ctx.parts[i].total += load; return }
+    }
+    ctx.parts.push(NotedPart { kind: kind.clone(), material, note: note.clone(), total: load })
+}
+
+/// What each material weighs in the whole house. A flat number has no material and keeps the name of its load.
+priv fn weigh_materials(parts: [NotedPart]) -> Vec<WeightPart> {
+    let out: Vec<WeightPart> = []
+    for q in parts {
+        let name = if q.material { std.text.split(std.text.split(q.note, ";")[0], ":")[0].clone() } else { "${q.kind}, flat number" }
+        add_weight(mut out, name, q.total)
+    }
+    out
 }
 
 priv fn say_assumed(mut ctx: LoadCtx, text: str) {
@@ -174,6 +203,7 @@ priv fn wall_finish_equivalent(c: Compiled, k: u64, mut ctx: LoadCtx) -> Picked 
     let floor_area = area_union(c.levels[k].footings)
     let total: f64 = 0.0
     let names: Vec<str> = []
+    let mix: Vec<WeightPart> = []
     if floor_area > 0.0 {
         for f in finish_areas(c, k) {
             let w = weighed(c, mut ctx, f.0)
@@ -182,10 +212,11 @@ priv fn wall_finish_equivalent(c: Compiled, k: u64, mut ctx: LoadCtx) -> Picked 
                 continue
             }
             total += w.weight * f.1 / floor_area
+            add_weight(mut mix, f.0, w.weight * f.1 / floor_area)
             names.push("${f.0}: ${dec(f.1)} m²")
         }
     }
-    Picked { weight: total, source: "material", note: std.text.join(names, ", ") }
+    Picked { weight: total, source: "material", note: std.text.join(names, ", "), mix }
 }
 
 priv fn summarize(s: [LoadSum]) -> Vec<LoadSource> {
@@ -263,7 +294,21 @@ pub fn Line.spot(l: Line, c: f64) -> (f64, f64) { if l.x { (l.pos, c) } else { (
 
 /// A load on its way down.
 @derive(Copy)
-pub struct Load { pub x: f64, pub y: f64, pub v: [f64; 4], pub column: bool }
+pub struct Load { pub x: f64, pub y: f64, pub v: [f64; 4], pub column: bool, pub from: Part = Part {} }
+
+pub const PART_COLUMN: u8 = 0
+pub const PART_WALL: u8 = 1
+pub const PART_BEAM: u8 = 2
+pub const PART_SLAB: u8 = 3
+pub const PART_NONE: u8 = 4
+
+/// A part of the structure: the `i`th of its kind in a level. A wall is a line of `bearing_lines`.
+@derive(Copy)
+pub struct Part { pub kind: u8 = 4, pub level: u64 = 0, pub i: u64 = 0 }
+
+/// kN that pass from one part to the one that holds it.
+@derive(Copy)
+pub struct Handed { pub from: Part, pub to: Part, pub load: f64 }
 
 /// A piece of slab or roof and what weighs on each square meter.
 @derive(Copy)
@@ -307,6 +352,10 @@ pub struct Paths {
     pub arrived_turn: (f64, f64)
     /// Each kind of permanent load and where its weight came from.
     pub load_sources: Vec<LoadSource>
+    /// kN of each material put on by floors, roofs and walls. The structure itself, use and snow are not here.
+    pub materials: Vec<WeightPart>
+    /// What each part hands to the next one, only from `trace_links`.
+    pub handed: Vec<Handed>
     /// Load assumptions made while weighing materials, such as a fallback to a flat number.
     pub assumed_loads: Vec<str>
 }
@@ -339,7 +388,7 @@ pub fn level_under(c: Compiled, x: f64, y: f64, z: f64) -> Option<u64> {
 
 /// Everything the ceiling of level `k` carries: the floors above it and its own roof.
 pub fn decks(c: Compiled, s: Structure, k: u64) -> Vec<Deck> {
-    let ctx = LoadCtx { cache: [], summary: [], assumed: [] }
+    let ctx = LoadCtx { cache: [], summary: [], parts: [], assumed: [] }
     decks_with(c, s, k, mut ctx, Only { source: "", level: 0 })
 }
 
@@ -489,7 +538,10 @@ priv fn material_floor(c: Compiled, s: Structure, down: u64, up: u64, r: Rect, u
             v.push(Deck { r: below.0, v: four(s.slab, finish + part.weight + walls.weight, use_load, 0.0) })
             note_load(mut ctx, "slab", s.slab, "by hand", "flat number", area)
             note_load(mut ctx, "partitions", part.weight, part.source, part.note, area)
-            if walls.weight > 0.0 { note_load(mut ctx, "wall finishes", walls.weight, walls.source, walls.note, area) }
+            if walls.weight > 0.0 {
+                note_load(mut ctx, "wall finishes", walls.weight, walls.source, walls.note, area)
+                for m in walls.mix { note_part(mut ctx, "wall finishes", true, m.name, m.load * area) }
+            }
         }
     }
 }
@@ -1060,13 +1112,22 @@ pub fn trace_source(c: Compiled, s: Structure, without: str, source: str, level:
     trace_with(c, s, without, Only { source: source.clone(), level })
 }
 
+/// The normal path of the loads, writing down as well what each part hands to the one that holds it.
+pub fn trace_links(c: Compiled, s: Structure) -> Paths {
+    trace_with(c, s, "", Only { source: "", level: 0, links: true })
+}
+
+priv fn hand(mut out: Paths, only: Only, from: Part, to: Part, v: [f64; 4]) {
+    if only.links && from.kind != PART_NONE { out.handed.push(Handed { from, to, load: sum4(v) }) }
+}
+
 priv fn trace_with(c: Compiled, s: Structure, without: str, only: Only) -> Paths {
     let out = Paths {
         beams: [], columns: [], walls: [], lintels: [], slabs: [], ground: [], broken: [],
         applied: four(0.0, 0.0, 0.0, 0.0), turn: (0.0, 0.0), arrived: four(0.0, 0.0, 0.0, 0.0), arrived_turn: (0.0, 0.0),
-        load_sources: [], assumed_loads: [],
+        load_sources: [], materials: [], handed: [], assumed_loads: [],
     }
-    let ctx = LoadCtx { cache: [], summary: [], assumed: [] }
+    let ctx = LoadCtx { cache: [], summary: [], parts: [], assumed: [] }
     let order: Vec<u64> = []
     for i in 0..c.levels.len() { order.push(i) }
     order.sort_by { a, b => if c.levels[a].n.z > c.levels[b].n.z { Ordering.Less } else if c.levels[a].n.z < c.levels[b].n.z { Ordering.Greater } else { Ordering.Equal } }
@@ -1075,6 +1136,7 @@ priv fn trace_with(c: Compiled, s: Structure, without: str, only: Only) -> Paths
     for k in order { floor_path(c, s, k, without, only, mut coming, mut out, mut ctx) }
     out.assumed_loads = ctx.assumed.clone()
     out.load_sources = summarize(ctx.summary)
+    if !filtering(only) { out.materials = weigh_materials(ctx.parts) }
     for g in out.ground {
         out.arrived = plus4(out.arrived, g.v, 1.0)
         let t = g.v[0] + g.v[1] + g.v[2] + g.v[3]
@@ -1110,7 +1172,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
     for b in s.beams { if b.level == n.n.id && b.id != without { bs.push(BeamPath { id: b.id.clone(), level: k, line: beam_line(b), section: b.section.clone(), supports: [], loads: [] }) } }
     let cs: Vec<ColumnPath> = []
     for q in s.columns { if q.level == n.n.id && q.id != without { cs.push(ColumnPath { id: q.id.clone(), level: k, x: q.at[0], y: q.at[1], section: q.section.clone(), height: n.n.height, n: four(0.0, 0.0, 0.0, 0.0) }) } }
-    let on_wall: Vec<(u64, f64, [f64; 4])> = []
+    let on_wall: Vec<(u64, f64, [f64; 4], Part)> = []
 
     // What comes from above lands on a column, a beam, a wall or, if there is nothing else, the slab.
     let on_slab: Vec<Load> = []
@@ -1120,6 +1182,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
             if !done && (cs[i].x - l.x).abs() < 0.25 && (cs[i].y - l.y).abs() < 0.25 && (l.column || (cs[i].x - l.x).abs() + (cs[i].y - l.y).abs() < 0.05) {
                 cs[i].n = plus4(cs[i].n, l.v, 1.0)
                 slide(mut out, l.v, cs[i].x - l.x, cs[i].y - l.y)
+                hand(mut out, only, l.from, Part { kind: PART_COLUMN, level: k, i }, l.v)
                 done = true
             }
         }
@@ -1127,6 +1190,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
             let q = bs[i].line
             if !done && q.off(l.x, l.y) < 0.21 && q.covers(q.along(l.x, l.y), 0.01) {
                 bs[i].loads.push(Held { s: (q.along(l.x, l.y) - q.lo).max(0.0).min(q.hi - q.lo), v: l.v })
+                hand(mut out, only, l.from, Part { kind: PART_BEAM, level: k, i }, l.v)
                 let on = q.spot(q.along(l.x, l.y).max(q.lo).min(q.hi))
                 slide(mut out, l.v, on.0 - l.x, on.1 - l.y)
                 done = true
@@ -1135,7 +1199,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
         for i in 0..walls.len() {
             let q = walls[i]
             if !done && q.off(l.x, l.y) < 0.21 && q.covers(q.along(l.x, l.y), 0.01) {
-                on_wall.push((i, q.along(l.x, l.y), l.v))
+                on_wall.push((i, q.along(l.x, l.y), l.v, l.from))
                 let on = q.spot(q.along(l.x, l.y))
                 slide(mut out, l.v, on.0 - l.x, on.1 - l.y)
                 done = true
@@ -1143,6 +1207,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
         }
         if !done {
             on_slab.push(l)
+            hand(mut out, only, l.from, Part { kind: PART_SLAB, level: k, i: 0 }, l.v)
             if l.column { out.broken.push(("column_on_slab", k, "", l.x, l.y)) }
         }
     }
@@ -1162,7 +1227,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
         out.turn = (out.turn.0 + p.slip.0, out.turn.1 + p.slip.1)
         out.slabs.push(p)
         for h in best.0 {
-            if h.sup < walls.len() { on_wall.push((h.sup, h.c, h.v)) } else {
+            if h.sup < walls.len() { on_wall.push((h.sup, h.c, h.v, Part {})) } else {
                 let i = h.sup - walls.len()
                 // Strips over the thickness of the wall at its end go to the end of the beam.
                 let q = bs[i].line
@@ -1219,7 +1284,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
             let v = four(0.0, weigh * solid * step, 0.0, 0.0)
             let spot = w.spot(q)
             put(mut out, spot.0, spot.1, v)
-            on_wall.push((i, q, v))
+            on_wall.push((i, q, v, Part {}))
             if !filtering(only) { note_load(mut ctx, wall_source, weigh, src, note, solid * step) }
         }
     }
@@ -1270,11 +1335,14 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
                 if !taken && w.off(cs[j].x, cs[j].y) < 0.21 && (w.along(cs[j].x, cs[j].y) - q.0).abs() < 0.26 {
                     cs[j].n = plus4(cs[j].n, q.1, 1.0)
                     slide(mut out, q.1, cs[j].x - spot.0, cs[j].y - spot.1)
+                    hand(mut out, only, p.3, Part { kind: PART_COLUMN, level: k, i: j }, q.1)
                     taken = true
                 }
             }
             if taken { continue }
-            drop_down(c, Load { x: spot.0, y: spot.1, v: q.1, column: false }, n.n.z, only, mut coming, mut out)
+            let wall = Part { kind: PART_WALL, level: k, i: p.0 }
+            hand(mut out, only, p.3, wall, q.1)
+            drop_down(c, Load { x: spot.0, y: spot.1, v: q.1, column: false, from: wall }, n.n.z, only, mut coming, mut out)
             let b = (q.0 - w.lo).floor().to_i64()
             let found = false
             for m in 0..bins.len() {
@@ -1303,11 +1371,12 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, only: Only, 
     }
     for l in above { if l.loads.len() > 0 { out.lintels.push(l.clone()) } }
 
-    for q in cs {
+    for i in 0..cs.len() {
+        let q = cs[i]
         let g = if only_allows(only, "own weight", k) { match section(q.section) { .Some(x) => x.g * height, .None => 0.0 } } else { 0.0 }
         let v = plus4(q.n, four(g, 0.0, 0.0, 0.0), 1.0)
         put(mut out, q.x, q.y, four(g, 0.0, 0.0, 0.0))
-        drop_down(c, Load { x: q.x, y: q.y, v, column: true }, n.n.z, only, mut coming, mut out)
+        drop_down(c, Load { x: q.x, y: q.y, v, column: true, from: Part { kind: PART_COLUMN, level: k, i } }, n.n.z, only, mut coming, mut out)
         let e = q.clone()
         e.n = v
         out.columns.push(e)
@@ -1332,7 +1401,7 @@ priv fn over(w: Line, h: BuiltOpening, q: f64) -> bool {
 priv struct Rest { s: f64, kind: u8, id: u64, c: f64 }
 
 /// Finds what holds each beam and passes its reactions on. Beams resting on other beams go first.
-priv fn solve_beams(k: u64, walls: [Line], mut bs: Vec<BeamPath>, mut cs: Vec<ColumnPath>, mut on_wall: Vec<(u64, f64, [f64; 4])>, mut out: Paths, only: Only) {
+priv fn solve_beams(k: u64, walls: [Line], mut bs: Vec<BeamPath>, mut cs: Vec<ColumnPath>, mut on_wall: Vec<(u64, f64, [f64; 4], Part)>, mut out: Paths, only: Only) {
     // For each support of each beam: its place, and the column, wall or beam that gives it.
     let rests: Vec<Vec<Rest>> = []
     for i in 0..bs.len() {
@@ -1385,7 +1454,7 @@ priv fn rest(mut v: Vec<Rest>, s: f64, kind: u8, id: u64, c: f64) {
     v.push(Rest { s, kind, id, c })
 }
 
-priv fn pass_on(k: u64, i: u64, walls: [Line], rests: [Rest], mut bs: Vec<BeamPath>, mut cs: Vec<ColumnPath>, mut on_wall: Vec<(u64, f64, [f64; 4])>, mut out: Paths, only: Only) {
+priv fn pass_on(k: u64, i: u64, walls: [Line], rests: [Rest], mut bs: Vec<BeamPath>, mut cs: Vec<ColumnPath>, mut on_wall: Vec<(u64, f64, [f64; 4], Part)>, mut out: Paths, only: Only) {
     let l = bs[i].line
     let length = l.hi - l.lo
     let g = if only_allows(only, "own weight", k) { match section(bs[i].section) { .Some(x) => x.g, .None => 0.0 } } else { 0.0 }
@@ -1410,9 +1479,11 @@ priv fn pass_on(k: u64, i: u64, walls: [Line], rests: [Rest], mut bs: Vec<BeamPa
         let on = l.spot(r.s)
         let real = match r.kind { 0 => (cs[r.id].x, cs[r.id].y), 1 => walls[r.id].spot(r.c), _ => bs[r.id].line.spot(r.c) }
         slide(mut out, give[j], real.0 - on.0, real.1 - on.1)
+        let me = Part { kind: PART_BEAM, level: k, i }
+        if r.kind != PART_WALL { hand(mut out, only, me, Part { kind: r.kind, level: k, i: r.id }, give[j]) }
         match r.kind {
             0 => cs[r.id].n = plus4(cs[r.id].n, give[j], 1.0),
-            1 => on_wall.push((r.id, r.c, give[j])),
+            1 => on_wall.push((r.id, r.c, give[j], me)),
             _ => bs[r.id].loads.push(Held { s: r.c - bs[r.id].line.lo, v: give[j] }),
         }
     }

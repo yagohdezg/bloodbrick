@@ -1,0 +1,320 @@
+/// Garden ground: grass inside the exact plot outline, gravel patches and paths.
+namespace bloodbrick
+
+/// True when the house has garden fields that ask for the detailed ground.
+pub fn has_garden_ground(h: House) -> bool {
+    h.plants.len() > 0 || h.paths.len() > 0 || h.ground_patches.len() > 0 || h.boundary is .Some(_) || h.railings.len() > 0 || !h.railing_style.is_empty() || h.outdoor.len() > 0
+}
+
+priv fn clip_axis(poly: Vec<(f64, f64)>, axis: u64, bound: f64, greater: bool) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if poly.len() == 0 { return out }
+    let n = poly.len()
+    let i: u64 = 0
+    while i < n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        let av = if axis == 0 { a.0 } else { a.1 }
+        let bv = if axis == 0 { b.0 } else { b.1 }
+        let ain = if greater { av >= bound - 0.0000001 } else { av <= bound + 0.0000001 }
+        let bin = if greater { bv >= bound - 0.0000001 } else { bv <= bound + 0.0000001 }
+        if ain { out.push(a) }
+        if ain != bin {
+            let den = bv - av
+            let t = if den.abs() > 0.0000000001 { ((bound - av) / den).clamp(0.0, 1.0) } else { 0.5 }
+            let q = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            out.push(q)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Clips a house-axes polygon to an axis-aligned rectangle.
+pub fn clip_polygon(poly: Vec<(f64, f64)>, r: Rect) -> Vec<(f64, f64)> {
+    let p1 = clip_axis(poly, 0u64, r.x0, true)
+    let p2 = clip_axis(p1, 0u64, r.x1, false)
+    let p3 = clip_axis(p2, 1u64, r.y0, true)
+    clip_axis(p3, 1u64, r.y1, false)
+}
+
+priv fn poly_ccw(pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    if pts.len() < 3 { return pts.clone() }
+    let a2 = 0.0
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        a2 += a.0 * b.1 - b.0 * a.1
+    }
+    if a2 >= 0.0 { return pts.clone() }
+    let out: Vec<(f64, f64)> = []
+    let i = pts.len()
+    while i > 0 {
+        let k = i - 1
+        out.push(pts[k])
+        i -= 1
+    }
+    out
+}
+
+priv fn p_in_tri(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    let d1 = (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    let d2 = (c.0 - b.0) * (p.1 - b.1) - (c.1 - b.1) * (p.0 - b.0)
+    let d3 = (a.0 - c.0) * (p.1 - c.1) - (a.1 - c.1) * (p.0 - c.0)
+    d1 >= -0.000000001 && d2 >= -0.000000001 && d3 >= -0.000000001
+}
+
+/// Triangulates a simple counter-clockwise polygon by ear clipping.
+pub fn ear_clip(poly: [(f64, f64)]) -> Vec<(u64, u64, u64)> {
+    let tris: Vec<(u64, u64, u64)> = []
+    let n0 = poly.len()
+    if n0 < 3 { return tris }
+    let cur: Vec<u64> = []
+    for i in 0..n0 { cur.push(i) }
+    let guard: u64 = 0
+    while cur.len() > 3 && guard < 4000 {
+        let n = cur.len()
+        let found = false
+        let k: u64 = 0
+        while k < n && !found {
+            let i0 = cur[(k + n - 1) % n]
+            let i1 = cur[k]
+            let i2 = cur[(k + 1) % n]
+            let a = poly[i0]
+            let b = poly[i1]
+            let c = poly[i2]
+            let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+            if cross > 0.000000001 {
+                let has = false
+                for j in 0..n {
+                    let ij = cur[j]
+                    if ij == i0 || ij == i1 || ij == i2 { continue }
+                    if p_in_tri(poly[ij], a, b, c) { has = true; break }
+                }
+                if !has {
+                    tris.push((i0, i1, i2))
+                    let next: Vec<u64> = []
+                    for t in 0..n { if t != k { next.push(cur[t]) } }
+                    cur = next
+                    found = true
+                }
+            }
+            k += 1
+        }
+        if !found { break }
+    }
+    if cur.len() == 3 {
+        let a = poly[cur[0]]
+        let b = poly[cur[1]]
+        let c = poly[cur[2]]
+        let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+        if cross.abs() > 0.000000001 { tris.push((cur[0], cur[1], cur[2])) }
+    } else if cur.len() > 3 {
+        for t in 1..cur.len() - 1 { tris.push((cur[0], cur[t], cur[t + 1])) }
+    }
+    tris
+}
+
+priv fn ground_tri(mut d: Draft, a: V3, b: V3, c: V3, slot: u16, m: Material) {
+    d.t.push(raw_tri_grain(a, b, c, m, slot, d.tag, 0.0, v3(0.0, 1.0, 0.0)))
+}
+
+priv fn ground_quad(mut d: Draft, a: V3, b: V3, c: V3, e: V3, slot: u16, m: Material) {
+    ground_tri(mut d, a, b, c, slot, m)
+    ground_tri(mut d, a, c, e, slot, m)
+}
+
+/// Height of the ground for a layer that lies on it, flattened where a view opened at a level cuts it.
+priv fn ground_z(c: Compiled, cut: f64, x: f64, y: f64, lift: f64) -> f64 {
+    c.ground_at_house(x, y).min(cut) + lift
+}
+
+/// Lays a polygon, in house axes, over the ground: cut by the cells of its grid, so that it follows every slope.
+priv fn lay_poly(mut d: Draft, c: Compiled, gx: [f64], gy: [f64], poly: Vec<(f64, f64)>, slot: u16, lift: f64) {
+    if poly.len() < 3 { return }
+    let b = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    for q in poly { b = rect(b.x0.min(q.0), b.y0.min(q.1), b.x1.max(q.0), b.y1.max(q.1)) }
+    let cut = d.cut
+    for j in 1..gy.len() {
+        if gy[j] <= b.y0 || gy[j - 1] >= b.y1 { continue }
+        for i in 1..gx.len() {
+            if gx[i] <= b.x0 || gx[i - 1] >= b.x1 { continue }
+            let cell = rect(gx[i - 1], gy[j - 1], gx[i], gy[j])
+            if in_any(c.bearing, cell.cx(), cell.cy()) { continue }
+            let pts = clip_polygon(poly.clone(), cell)
+            if pts.len() < 3 { continue }
+            for t in ear_clip(pts) {
+                let p = pts[t.0]
+                let q = pts[t.1]
+                let r = pts[t.2]
+                ground_tri(mut d, v3(p.0, p.1, ground_z(c, cut, p.0, p.1, lift)), v3(q.0, q.1, ground_z(c, cut, q.0, q.1, lift)), v3(r.0, r.1, ground_z(c, cut, r.0, r.1, lift)), slot, .Soil)
+            }
+        }
+    }
+}
+
+/// Outline of a patch in house axes, counter-clockwise.
+priv fn patch_outline(c: Compiled, p: GroundPatch) -> Vec<(f64, f64)> {
+    let plot: Vec<(f64, f64)> = []
+    if p.r is .Some(r) {
+        for q in [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)] { plot.push(q) }
+    } else if p.center.len() == 2 && p.radius is .Some(rr) {
+        for k in 0..32 {
+            let a = k.to_f64() / 32.0 * 2.0 * std.f64.PI
+            plot.push((p.center[0] + a.cos() * rr, p.center[1] + a.sin() * rr))
+        }
+    } else {
+        for v in p.points { if v.len() >= 2 { plot.push((v[0], v[1])) } }
+    }
+    let out: Vec<(f64, f64)> = []
+    for q in plot {
+        let h = c.frame.to_house(q.0, q.1)
+        out.push((h.x, h.y))
+    }
+    poly_ccw(out)
+}
+
+priv fn patch_slot(mut d: Draft, p: GroundPatch) -> u16 {
+    let (def_color, tex) = match p.kind {
+        "grass" => (v3(118.0, 140.0, 84.0), "grass".clone()),
+        "gravel" => (v3(172.0, 163.0, 145.0), "gravel".clone()),
+        "paving" => (v3(198.0, 190.0, 174.0), "paving".clone()),
+        "earth" => (v3(151.0, 132.0, 107.0), "gravel".clone()),
+        "sand" => (v3(208.0, 195.0, 162.0), "gravel".clone()),
+        "bark" => (v3(124.0, 96.0, 68.0), "wood_outdoor".clone()),
+        _ => (v3(172.0, 163.0, 145.0), "gravel".clone()),
+    }
+    let color = if !p.color.is_empty() && is_valid_hex_color(p.color) { hex_color(p.color) } else { def_color }
+    let key = "__ground_patch_${p.kind}_${color.x.to_i64()}_${color.y.to_i64()}_${color.z.to_i64()}"
+    d.palette.add_color(key, color, 0.95, tex)
+}
+
+priv fn plot_poly_house(c: Compiled) -> Vec<(f64, f64)> {
+    let v = plot_ccw(c.house.plot)
+    let out: Vec<(f64, f64)> = []
+    for q in v {
+        let h = c.frame.to_house(q.0, q.1)
+        out.push((h.x, h.y))
+    }
+    out
+}
+
+/// Draws the detailed garden ground: existing terrain grid paved, exact plot grass, patches and paths.
+pub fn detailed_terrain_3d(mut d: Draft, c: Compiled) {
+    // Base grid as pavement, so the grass outline can be cut exactly along the plot.
+    let g0 = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    for v in c.house.plot.outline {
+        let p = c.frame.to_house(v[0], v[1])
+        g0 = rect(g0.x0.min(p.x), g0.y0.min(p.y), g0.x1.max(p.x), g0.y1.max(p.y))
+    }
+    let g = g0.grow(2.5)
+    let step = (g.width().max(g.depth()) / 80.0).max(0.5)
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let x = g.x0
+    while x < g.x1 + step { xs.push(x); x += step }
+    let y = g.y0
+    while y < g.y1 + step { ys.push(y); y += step }
+    for r in c.bearing {
+        xs.push(r.x0)
+        xs.push(r.x1)
+        ys.push(r.y0)
+        ys.push(r.y1)
+    }
+    let gx = cuts(move xs)
+    let gy = cuts(move ys)
+    let street = Material.Street.index()
+    for j in 1..gy.len() {
+        for i in 1..gx.len() {
+            let mx = (gx[i - 1] + gx[i]) / 2.0
+            let my = (gy[j - 1] + gy[j]) / 2.0
+            if in_any(c.bearing, mx, my) { continue }
+            let a = v3(gx[i - 1], gy[j - 1], c.ground_at_house(gx[i - 1], gy[j - 1]).min(d.cut))
+            let b = v3(gx[i], gy[j - 1], c.ground_at_house(gx[i], gy[j - 1]).min(d.cut))
+            let e = v3(gx[i], gy[j], c.ground_at_house(gx[i], gy[j]).min(d.cut))
+            let f = v3(gx[i - 1], gy[j], c.ground_at_house(gx[i - 1], gy[j]).min(d.cut))
+            ground_quad(mut d, a, b, e, f, street, .Street)
+        }
+    }
+    let cut = d.cut
+    // Grass variants for subtle variation across the plot.
+    let g0s = d.palette.add_color("__grass_0", v3(120.0, 143.0, 84.0), 0.95, "grass")
+    let g1s = d.palette.add_color("__grass_1", v3(129.0, 151.0, 88.0), 0.95, "grass")
+    let g2s = d.palette.add_color("__grass_2", v3(111.0, 134.0, 79.0), 0.95, "grass")
+    let plot_poly = plot_poly_house(c)
+    for j in 1..gy.len() {
+        for i in 1..gx.len() {
+            let cell = rect(gx[i - 1], gy[j - 1], gx[i], gy[j])
+            let mx = cell.cx()
+            let my = cell.cy()
+            if in_any(c.bearing, mx, my) { continue }
+            let clipped = clip_polygon(plot_poly.clone(), cell)
+            if clipped.len() < 3 { continue }
+            let used: Vec<(f64, f64)> = []
+            for q in clipped { used.push((q.0, q.1)) }
+            let pts = used
+            let tris = ear_clip(pts)
+            let hash = ((mx * 0.37 + my * 0.61).sin() * 0.5 + 0.5)
+            let var = (hash * 3.0).floor().to_i64()
+            let slot = if var <= 0 { g0s } else if var == 1 { g1s } else { g2s }
+            for t in tris {
+                let a = pts[t.0]
+                let b = pts[t.1]
+                let e = pts[t.2]
+                ground_tri(mut d, v3(a.0, a.1, ground_z(c, cut, a.0, a.1, 0.004)), v3(b.0, b.1, ground_z(c, cut, b.0, b.1, 0.004)), v3(e.0, e.1, ground_z(c, cut, e.0, e.1, 0.004)), slot, .Soil)
+            }
+        }
+    }
+    // Patches of gravel, earth, sand and the like.
+    for p in c.house.ground_patches {
+        let slot = patch_slot(mut d, p)
+        lay_poly(mut d, c, gx, gy, patch_outline(c, p), slot, 0.009)
+    }
+    // Garden paths follow the ground as ribbons.
+    for p in c.house.paths {
+        if p.points.len() < 2 { continue }
+        let slot = if !p.material.is_empty() {
+            let idx = d.palette.add_material(c.house, p.material)
+            if idx != 0 { idx } else { d.palette.add_color("__path_default", v3(190.0, 176.0, 150.0), 0.95, "gravel") }
+        } else if p.kind == "paving" {
+            d.palette.add_color("__path_paving", v3(202.0, 195.0, 182.0), 0.9, "paving")
+        } else {
+            d.palette.add_color("__path_gravel", v3(190.0, 176.0, 150.0), 0.95, "gravel")
+        }
+        let half = p.width * 0.5
+        let lift = 0.012
+        for si in 0..p.points.len() - 1 {
+            let a = p.points[si]
+            let b = p.points[si + 1]
+            if a.len() < 2 || b.len() < 2 { continue }
+            let dx = b[0] - a[0]
+            let dy = b[1] - a[1]
+            let len = (dx * dx + dy * dy).sqrt()
+            if len < 0.01 { continue }
+            let nx = -dy / len * half
+            let ny = dx / len * half
+            let n = (len / 0.65).ceil().max(1.0).to_u64()
+            let k: u64 = 0
+            while k < n {
+                let t0 = k.to_f64() / n.to_f64()
+                let t1 = (k + 1).to_f64() / n.to_f64()
+                let c0 = (a[0] + dx * t0, a[1] + dy * t0)
+                let c1 = (a[0] + dx * t1, a[1] + dy * t1)
+                let l0 = (c0.0 - nx, c0.1 - ny)
+                let r0 = (c0.0 + nx, c0.1 + ny)
+                let l1 = (c1.0 - nx, c1.1 - ny)
+                let r1 = (c1.0 + nx, c1.1 + ny)
+                let h_l0 = c.frame.to_house(l0.0, l0.1)
+                let h_r0 = c.frame.to_house(r0.0, r0.1)
+                let h_l1 = c.frame.to_house(l1.0, l1.1)
+                let h_r1 = c.frame.to_house(r1.0, r1.1)
+                let p0 = v3(h_l0.x, h_l0.y, ground_z(c, cut, h_l0.x, h_l0.y, lift))
+                let p1 = v3(h_r0.x, h_r0.y, ground_z(c, cut, h_r0.x, h_r0.y, lift))
+                let p2 = v3(h_r1.x, h_r1.y, ground_z(c, cut, h_r1.x, h_r1.y, lift))
+                let p3 = v3(h_l1.x, h_l1.y, ground_z(c, cut, h_l1.x, h_l1.y, lift))
+                ground_quad(mut d, p0, p3, p2, p1, slot, .Soil)
+                k += 1
+            }
+        }
+    }
+}
