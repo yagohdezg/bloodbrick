@@ -16,7 +16,7 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
   const none = await use('check'); assert.ok(none.isError); assert.match(none.content[0].text, /create/)
   // A survey opens the bare plot; a house can be put on it and dug.
   const field = []; for (let x = 0; x <= 30; x += 3) for (let y = 0; y <= 24; y += 3) field.push([440000 + x, 4470000 + y, 650 + x * 0.1].join(';'))
@@ -51,6 +51,9 @@ try {
     r = await use('view', { ...a, width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
     assert.equal(Buffer.from(r.content[0].data, 'base64').subarray(1, 4).toString(), 'PNG')
   }
+  r = await use('solar'); assert.ok(!r.isError, r.content?.[0]?.text); assert.ok(r.structuredContent.total_pv_kwp > 0 && r.structuredContent.roofs.length >= 2); assert.ok(r.structuredContent.roofs.every(x => x.kwh_m2_year > 0 && x.monthly_kwh_m2_day.length === 12 && x.shaded_loss_pct >= 0))
+  r = await use('solar', { day: 172 }); assert.ok(!r.isError); assert.equal(r.structuredContent.day_curve.length, 24); assert.ok(r.structuredContent.day_curve.some(x => x.ghi_wm2 > 500 && x.roofs.every(y => typeof y.poa_wm2 === 'number')))
+  r = await use('view', { view: 'exterior', day: 172, hour: 9, width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
   assert.ok((await use('save', { file: '../outside.json' })).isError)
   assert.ok(!(await use('save', { file: 'house.json' })).isError)
   assert.ok(!(await use('export', { file: 'house.glb' })).isError)

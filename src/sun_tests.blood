@@ -1,0 +1,205 @@
+/// Astronomy, clear-sky irradiance, roof PV, shading and dynamic sun tests.
+namespace bloodbrick
+
+priv fn sun_madrid() -> Location {
+    Location { lat: 40.4168, lon: -3.7038, elevation_m: 0.0, north_deg: 0.0, tz_offset: 1.0 }
+}
+
+priv fn sun_example_house() -> House fails { std.json.Bad } {
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.location = .Some(sun_madrid())
+    h
+}
+
+priv fn sun_roof(r: SolarReport, id: str) -> Option<RoofSolar> {
+    for x in r.roofs { if x.id == id { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn sun_validate(text: str) -> Vec<str> fails { std.json.Bad } {
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.location = .Some(std.json.decode<Location>(text)?)
+    validate(h)
+}
+
+test "Madrid solar geometry: solstices, equinox and midnight" {
+    let loc = sun_madrid()
+    let june = sun_position(loc, 172, 13.25)
+    assert june.above_horizon
+    assert (june.elevation_deg - 73.0).abs() < 1.5
+    assert (june.azimuth_deg - 180.0).abs() < 2.0
+    assert (june.dir.dot(june.dir) - 1.0).abs() < 0.000001
+    let dec = sun_position(loc, 355, 13.25)
+    assert dec.above_horizon
+    assert (dec.elevation_deg - 26.0).abs() < 1.5
+    assert (dec.azimuth_deg - 180.0).abs() < 2.0
+    let mar = sun_position(loc, 80, 13.25)
+    assert mar.above_horizon
+    assert (mar.elevation_deg - 49.5).abs() < 1.5
+    // Sunrise in the east, sunset in the west at the equinox.
+    let h: f64 = 0.0
+    let was_up = false
+    let first_rise = false
+    let seen_set = false
+    while h <= 24.0 {
+        let p = sun_position(loc, 80, h)
+        if !was_up && p.above_horizon && !first_rise {
+            first_rise = true
+            assert (p.azimuth_deg - 90.0).abs() < 10.0
+        }
+        if was_up && !p.above_horizon {
+            seen_set = true
+            assert (p.azimuth_deg - 270.0).abs() < 10.0
+        }
+        was_up = p.above_horizon
+        h += 0.05
+    }
+    assert first_rise && seen_set
+    // Midnight is below the horizon and clear-sky irradiance is zero.
+    let night = sun_position(loc, 172, 0.0)
+    assert !night.above_horizon
+    let irr = clear_sky_irradiance(172, night.elevation_deg, 0.0)
+    assert irr.ghi_wm2 == 0.0 && irr.dni_wm2 == 0.0 && irr.dhi_wm2 == 0.0
+    // north_deg rotates true North clockwise from house +Y.
+    let rot = Location { lat: 40.4168, lon: -3.7038, elevation_m: 0.0, north_deg: 90.0, tz_offset: 1.0 }
+    let pr = sun_position(rot, 172, 13.25)
+    assert pr.dir.x < -0.2 && pr.dir.y.abs() < 0.05 && pr.dir.z > 0.9
+    assert (pr.azimuth_deg - 180.0).abs() < 2.0
+}
+
+test "clear-sky irradiance sanity for Madrid summer and winter" {
+    let june = clear_sky_irradiance(172, 73.03, 0.0)
+    assert june.ghi_wm2 >= 850.0 && june.ghi_wm2 <= 1100.0
+    assert june.dni_wm2 > 0.0 && june.dhi_wm2 > 0.0
+    let dec = clear_sky_irradiance(355, 26.16, 0.0)
+    assert dec.ghi_wm2 >= 350.0 && dec.ghi_wm2 <= 550.0
+    let rad = 73.03 * std.f64.PI / 180.0
+    assert (june.ghi_wm2 - (june.dni_wm2 * rad.sin() + june.dhi_wm2)).abs() < 0.01
+    let rad2 = 26.16 * std.f64.PI / 180.0
+    assert (dec.ghi_wm2 - (dec.dni_wm2 * rad2.sin() + dec.dhi_wm2)).abs() < 0.01
+    // Higher elevation slightly increases clear-sky GHI.
+    let high = clear_sky_irradiance(172, 73.03, 2000.0)
+    assert high.ghi_wm2 > june.ghi_wm2
+}
+
+test "south-facing 30 degree roof beats north-facing roof" {
+    let h = sun_example_house()?
+    // Example roof planes are split at y = 4.25; make each pitched 30 degrees.
+    h.levels[0].roof_planes[0].p = [4.0, 0.0, 0.577350269]
+    h.levels[0].roof_planes[1].p = [6.454166143, 0.0, -0.577350269]
+    let c = compile(h)
+    let rep = solar_report(c)
+    let .Some(south) = sun_roof(rep, "south") else { assert false; return }
+    let .Some(north) = sun_roof(rep, "north") else { assert false; return }
+    assert (south.tilt_deg - 30.0).abs() < 0.5
+    assert (south.azimuth_deg - 180.0).abs() < 1.0
+    assert (north.tilt_deg - 30.0).abs() < 0.5
+    assert north.azimuth_deg < 1.0 || north.azimuth_deg > 359.0
+    assert south.kwh_m2_year > north.kwh_m2_year * 1.1
+    assert south.monthly_kwh_m2_day.len() == 12 && north.monthly_kwh_m2_day.len() == 12
+    assert south.pv_kwp > 0.0 && south.pv_kwh_year > 0.0 && rep.total_pv_kwp > south.pv_kwp
+}
+
+test "a tall neighbor to the south casts shading loss and cuts PV yield" {
+    let base = sun_example_house()?
+    let c0 = compile(base)
+    let r0 = solar_report(c0)
+    let .Some(south0) = sun_roof(r0, "south") else { assert false; return }
+    base.context = .Some(std.json.decode<SiteContext>(r#"
+      {"neighbors": [{"id": "south_tower", "r": [2, -2, 20, 2], "z": 0, "height": 15, "roof": "flat"}]}
+    "#)?)
+    let c1 = compile(base)
+    let r1 = solar_report(c1)
+    let .Some(south1) = sun_roof(r1, "south") else { assert false; return }
+    assert r1.total_pv_kwh_year < r0.total_pv_kwh_year * 0.95
+    assert south1.shaded_loss_pct > south0.shaded_loss_pct + 10.0
+    assert south1.pv_kwh_year < south0.pv_kwh_year * 0.9
+}
+
+test "dynamic sun direction changes rendered shadows between morning and afternoon" {
+    let h = sun_example_house()?
+    let c = compile(h)
+    let tm = tagged_mesh(c, Scene {})
+    let stage = Stage.from_tagged(tm)
+    let cam = orbit_camera(c, .None, -35.0, 32.0, 200.0 / 130.0)
+    stage.set_sun(sun_position(sun_madrid(), 172, 9.0).dir)
+    let am = stage.paint(cam, 200, 130, 1)
+    stage.set_sun(sun_position(sun_madrid(), 172, 16.0).dir)
+    let pm = stage.paint(cam, 200, 130, 1)
+    assert am.w == 200 && am.h == 130 && am.pixels.len() == pm.pixels.len()
+    let diff: u64 = 0
+    for i in 0..(am.pixels.len() / 4) {
+        let q = i * 4
+        if am.pixels[q] != pm.pixels[q] || am.pixels[q + 1] != pm.pixels[q + 1] || am.pixels[q + 2] != pm.pixels[q + 2] { diff += 1 }
+    }
+    assert diff > 500
+    // Below the horizon turns lighting ambient-only and still renders.
+    stage.set_sun(v3(0.0, 0.0, -1.0))
+    let night = stage.paint(cam, 200, 130, 1)
+    assert night.w == 200 && night.pixels.len() == am.pixels.len()
+    let ndiff: u64 = 0
+    for i in 0..(night.pixels.len() / 4) {
+        let q = i * 4
+        if night.pixels[q] != am.pixels[q] || night.pixels[q + 1] != am.pixels[q + 1] || night.pixels[q + 2] != am.pixels[q + 2] { ndiff += 1 }
+    }
+    assert ndiff > 100
+}
+
+test "example house has no location and location JSON round-trips" {
+    let h = std.json.decode<House>(EXAMPLE)?
+    assert h.location is .None
+    let enc = std.json.encode(h)
+    assert !enc.contains("location")
+    assert std.json.encode(std.json.decode<House>(enc)?) == enc
+    h.location = .Some(Location { lat: 40.4168, lon: -3.7038, elevation_m: 667.0, north_deg: 30.0, tz_offset: 1.0 })
+    let enc2 = std.json.encode(h)
+    assert enc2.contains("\"location\"") && enc2.contains("\"elevation_m\"")
+    let back = std.json.decode<House>(enc2)?
+    assert back.location is .Some(_)
+    if back.location is .Some(l) {
+        assert (l.lat - 40.4168).abs() < 0.00001 && (l.elevation_m - 667.0).abs() < 0.00001 && (l.north_deg - 30.0).abs() < 0.00001
+    }
+}
+
+test "location validation rejects out-of-range coordinates and offsets" {
+    assert sun_validate(r#"{"lat": 40.42, "lon": -3.7}"#)?.len() == 0
+    assert sun_validate(r#"{"lat": 91, "lon": 0}"#)?.len() > 0
+    assert sun_validate(r#"{"lat": 0, "lon": -181}"#)?.len() > 0
+    assert sun_validate(r#"{"lat": 0, "lon": 0, "elevation_m": 9001}"#)?.len() > 0
+    assert sun_validate(r#"{"lat": 0, "lon": 0, "tz_offset": 15}"#)?.len() > 0
+    assert sun_validate(r#"{"lat": 0, "lon": 0, "north_deg": 361}"#)?.len() > 0
+}
+
+test "solar day profile and day curve give 24 hourly values per roof" {
+    let c = compile(sun_example_house()?)
+    let curve = solar_day_profile(c, 172)
+    assert curve.len() == 24
+    assert curve[0].hour == 0.0 && curve[0].ghi_wm2 == 0.0 && !curve[0].above_horizon
+    assert curve[0].roofs.len() >= 2
+    let peak_ghi = 0.0
+    for x in curve {
+        assert x.roofs.len() >= 2
+        if x.ghi_wm2 > peak_ghi { peak_ghi = x.ghi_wm2 }
+        for r in x.roofs {
+            assert r.poa_wm2 >= 0.0
+            if !x.above_horizon { assert r.poa_wm2 == 0.0 }
+        }
+    }
+    assert peak_ghi > 850.0 && peak_ghi <= 1100.0
+    let rep = solar_report_for_day(c, 172)
+    assert rep.day_curve is .Some(_)
+    if rep.day_curve is .Some(v) { assert v.len() == 24 }
+    let days = solar_day(c, 172)
+    assert days.len() == rep.roofs.len()
+    assert days[0].peak_wm2 > 0.0 && days[0].kwh_m2_day > 0.0 && days[0].sun_hours > 13.0
+}
+
+test "solar report is fast" {
+    let c = compile(sun_example_house()?)
+    let t0 = std.perf.now_ns()
+    let r = solar_report(c)
+    let t1 = std.perf.now_ns()
+    let ms = (t1 - t0).to_f64() / 1_000_000.0
+    dbg(ms)
+    assert r.total_pv_kwh_year > 0.0 && ms < 100.0
+}

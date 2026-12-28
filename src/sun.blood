@@ -1,0 +1,699 @@
+/// Geolocation, astronomical sun position, clear-sky irradiance and solar PV on roofs.
+namespace bloodbrick
+
+/// Geographic location, elevation and orientation of the house.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Location {
+    /// Latitude in degrees, north positive: -90 to 90.
+    pub lat: f64
+    /// Longitude in degrees, east positive: -180 to 180.
+    pub lon: f64
+    /// Height above sea level in meters: -500 to 9000. Affects air mass and clear-sky transmittance.
+    pub elevation_m: f64 = 0.0
+    /// Clockwise rotation of true North from house +Y, in degrees: -360 to 360.
+    /// 0 means house +Y is true North and house +X is true East.
+    pub north_deg: f64 = 0.0
+    /// Standard timezone offset in hours from UTC: -12 to 14.
+    pub tz_offset: f64 = 1.0
+}
+
+/// Sun position for an instant. Azimuth is clockwise from true North (0 N, 90 E, 180 S, 270 W).
+@derive(Copy)
+pub struct SunPos {
+    pub elevation_deg: f64,
+    pub azimuth_deg: f64,
+    /// Unit vector in house axes pointing from the house towards the sun.
+    pub dir: V3,
+    pub above_horizon: bool,
+}
+
+/// Instantaneous clear-sky irradiance on a horizontal surface and on the plane normal to the sun.
+@derive(Copy)
+pub struct Irradiance {
+    pub ghi_wm2: f64,
+    pub dni_wm2: f64,
+    pub dhi_wm2: f64,
+}
+
+/// Daylight summary for one roof on one day of the year.
+@derive(std.Json)
+pub struct DaySolar {
+    pub day: u64,
+    pub peak_wm2: f64,
+    pub kwh_m2_day: f64,
+    pub sun_hours: f64,
+    pub shaded_loss_pct: f64,
+}
+
+/// Annual and monthly solar resource and PV potential of one roof surface.
+@derive(std.Json)
+pub struct RoofSolar {
+    pub id: str,
+    pub level: str,
+    pub area_m2: f64,
+    pub tilt_deg: f64,
+    pub azimuth_deg: f64,
+    pub peak_wm2_summer: f64,
+    pub peak_wm2_winter: f64,
+    pub kwh_m2_year: f64,
+    pub shaded_loss_pct: f64,
+    /// PV capacity with 75% usable roof area at 210 W/m² (0.21 kW/m²).
+    pub pv_kwp: f64,
+    /// Annual PV energy with a 0.80 performance ratio.
+    pub pv_kwh_year: f64,
+    /// Representative day of each month, January to December.
+    pub monthly_kwh_m2_day: Vec<f64>,
+}
+
+/// Irradiance on each roof at one hour of the day.
+@derive(std.Json)
+pub struct RoofHourSolar {
+    pub id: str,
+    pub level: str,
+    pub poa_wm2: f64,
+}
+
+/// Hourly sun and roof irradiance for a day of the year.
+@derive(std.Json)
+pub struct HourlySolar {
+    pub hour: f64,
+    pub sun_elevation_deg: f64,
+    pub sun_azimuth_deg: f64,
+    pub above_horizon: bool,
+    pub ghi_wm2: f64,
+    pub dni_wm2: f64,
+    pub dhi_wm2: f64,
+    pub roofs: Vec<RoofHourSolar>,
+}
+
+/// Solar resource, shading and PV estimate for the whole house.
+@derive(std.Json)
+pub struct SolarReport {
+    pub location: Location,
+    pub roofs: Vec<RoofSolar>,
+    pub total_pv_kwp: f64,
+    pub total_pv_kwh_year: f64,
+    @std.Json(omit_empty)
+    pub day_curve: Option<Vec<HourlySolar>> = .None,
+}
+
+priv const ALBEDO: f64 = 0.20
+priv const PV_USABLE_AREA: f64 = 0.75
+priv const PV_W_PER_M2: f64 = 210.0
+priv const PV_PR: f64 = 0.80
+priv const LINKE_TURBIDITY: f64 = 3.0
+
+/// Representative days recommended by Klein (mid-month) in a non-leap year.
+priv const REP_DAYS: [u64; 12] = [17, 47, 75, 105, 135, 162, 198, 228, 258, 288, 318, 344]
+priv const MONTH_DAYS: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+pub fn default_location() -> Location {
+    Location { lat: 40.42, lon: -3.70, elevation_m: 0.0, north_deg: 0.0, tz_offset: 1.0 }
+}
+
+/// The house location, or Madrid (40.42 N, 3.70 W) when none was given.
+pub fn house_location(h: House) -> Location {
+    if h.location is .Some(l) { l.clone() } else { default_location() }
+}
+
+priv fn clamp_day(day_of_year: u64) -> u64 {
+    if day_of_year < 1 { 1 } else if day_of_year > 365 { 365 } else { day_of_year }
+}
+
+priv fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+/// NOAA/Spencer solar position: equation of time, declination, hour angle, elevation and azimuth.
+pub fn sun_position(loc: Location, day_of_year: u64, local_hour: f64) -> SunPos {
+    let day = clamp_day(day_of_year)
+    let hour = local_hour.max(0.0).min(24.0)
+    let pi = std.f64.PI
+    let gamma = 2.0 * pi / 365.0 * (day.to_f64() - 1.0 + (hour - 12.0) / 24.0)
+    let c1 = gamma.cos()
+    let s1 = gamma.sin()
+    let c2 = (2.0 * gamma).cos()
+    let s2 = (2.0 * gamma).sin()
+    let c3 = (3.0 * gamma).cos()
+    let s3 = (3.0 * gamma).sin()
+    let eot = 229.18 * (0.000075 + 0.001868 * c1 - 0.032077 * s1 - 0.014615 * c2 - 0.040849 * s2)
+    let decl = 0.006918 - 0.399912 * c1 + 0.070257 * s1 - 0.006758 * c2 + 0.000907 * s2 - 0.002697 * c3 + 0.00148 * s3
+    let true_solar_min = hour * 60.0 + eot + 4.0 * loc.lon - 60.0 * loc.tz_offset
+    let ha = (true_solar_min / 4.0 - 180.0) * pi / 180.0
+    let lat = loc.lat * pi / 180.0
+    let cos_z = (lat.sin() * decl.sin() + lat.cos() * decl.cos() * ha.cos()).max(-1.0).min(1.0)
+    let zenith = cos_z.acos()
+    let elevation_deg = 90.0 - zenith * 180.0 / pi
+    let az_rad = std.f64.atan2(ha.sin(), ha.cos() * lat.sin() - decl.tan() * lat.cos()) + pi
+    let azimuth_deg = az_rad * 180.0 / pi
+    while azimuth_deg < 0.0 { azimuth_deg += 360.0 }
+    while azimuth_deg >= 360.0 { azimuth_deg -= 360.0 }
+    let alt = elevation_deg * pi / 180.0
+    let az = azimuth_deg * pi / 180.0
+    let east = alt.cos() * az.sin()
+    let north = alt.cos() * az.cos()
+    let theta = loc.north_deg * pi / 180.0
+    let dx = east * theta.cos() + north * theta.sin()
+    let dy = -east * theta.sin() + north * theta.cos()
+    let dir = v3(dx, dy, alt.sin()).unit()
+    SunPos { elevation_deg, azimuth_deg, dir, above_horizon: elevation_deg > 0.0 }
+}
+
+/// Ineichen-Perez clear-sky GHI with Meinel direct beam and Kasten-Young pressure-corrected air mass.
+pub fn clear_sky_irradiance(day_of_year: u64, elevation_deg: f64, altitude_m: f64) -> Irradiance {
+    let day = clamp_day(day_of_year)
+    let alt_deg = elevation_deg.max(0.0).min(90.0)
+    if alt_deg <= 0.0 {
+        return Irradiance { ghi_wm2: 0.0, dni_wm2: 0.0, dhi_wm2: 0.0 }
+    }
+    let pi = std.f64.PI
+    let alt = alt_deg * pi / 180.0
+    let s = alt.sin()
+    let h = altitude_m.max(-500.0).min(9000.0)
+    let i0 = 1361.0 * (1.0 + 0.033 * (2.0 * pi * day.to_f64() / 365.0).cos())
+    let am0 = 1.0 / (s + 0.50572 * std.f64.pow(alt_deg + 6.07995, -1.6364))
+    let am = am0 * (-h / 8434.5).exp()
+    let cg1 = 5.09e-5 * h + 0.868
+    let cg2 = 3.92e-5 * h + 0.0387
+    let fh1 = (-h / 8000.0).exp()
+    let fh2 = (-h / 1250.0).exp()
+    let ghi = cg1 * i0 * s * (-cg2 * am * (fh1 + fh2 * (LINKE_TURBIDITY - 1.0))).exp() * (0.01 * std.f64.pow(am, 1.8)).exp()
+    let dni = i0 * std.f64.pow(0.7, std.f64.pow(am, 0.678))
+    let dhi = ghi - dni * s
+    if dhi < 0.0 {
+        dhi = 0.0
+        if s > 0.000001 { dni = ghi / s } else { dni = 0.0 }
+    }
+    let total = (dni * s + dhi).max(0.0)
+    Irradiance { ghi_wm2: total, dni_wm2: dni.max(0.0), dhi_wm2: dhi.max(0.0) }
+}
+
+priv struct RoofGroup {
+    id: str,
+    level: str,
+    area: f64,
+    nsum: V3,
+    tris: Vec<Tri>,
+}
+
+priv struct RoofSurface {
+    id: str,
+    level: str,
+    area: f64,
+    normal: V3,
+    tilt_deg: f64,
+    azimuth_deg: f64,
+    samples: Vec<V3>,
+}
+
+@derive(Copy)
+priv struct STri {
+    a: V3,
+    e1: V3,
+    e2: V3,
+    zmax: f64,
+}
+
+/// Uniform 2D occlusion grid over opaque mesh triangles for fast sun-ray tests.
+priv struct ShadowIndex {
+    tris: Vec<STri>,
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    inv_cell: f64,
+    nx: u64,
+    ny: u64,
+    offsets: Vec<u64>,
+    items: Vec<u64>,
+    zmax: f64,
+}
+
+priv fn ray_hits_tri(t: STri, o: V3, d: V3, max_d: f64) -> bool {
+    let pvec = d.cross(t.e2)
+    let det = t.e1.dot(pvec)
+    if det.abs() < 0.000000000001 { return false }
+    let inv = 1.0 / det
+    let tvec = o.minus(t.a)
+    let u = tvec.dot(pvec) * inv
+    if u < -0.0000001 || u > 1.0000001 { return false }
+    let qvec = tvec.cross(t.e1)
+    let v = d.dot(qvec) * inv
+    if v < -0.0000001 || u + v > 1.0000001 { return false }
+    let dist = t.e2.dot(qvec) * inv
+    dist > 0.0005 && dist < max_d
+}
+
+/// True when an opaque triangle blocks the ray from `o` towards `d` before it leaves the scene.
+priv fn ShadowIndex.shadowed(idx: ShadowIndex, o: V3, d: V3) -> bool {
+    if idx.tris.len() == 0 { return false }
+    let tmax = if d.z > 0.000001 { (idx.zmax - o.z) / d.z } else { 500.0 }
+    if tmax <= 0.0 { return false }
+    let fx = (o.x - idx.x0) * idx.inv_cell
+    let fy = (o.y - idx.y0) * idx.inv_cell
+    if fx < 0.0 || fy < 0.0 { return false }
+    let ix = fx.floor().to_i64()
+    let iy = fy.floor().to_i64()
+    let nx = idx.nx.to_i64()
+    let ny = idx.ny.to_i64()
+    if ix >= nx || iy >= ny { return false }
+    let step_x: i64 = 0
+    let step_y: i64 = 0
+    let tmax_x = 1000000.0
+    let tmax_y = 1000000.0
+    let tdelta_x = 1000000.0
+    let tdelta_y = 1000000.0
+    if d.x > 0.000000001 {
+        step_x = 1
+        tmax_x = (idx.x0 + (ix + 1).to_f64() * idx.cell - o.x) / d.x
+        tdelta_x = idx.cell / d.x
+    } else if d.x < -0.000000001 {
+        step_x = -1
+        tmax_x = (o.x - (idx.x0 + ix.to_f64() * idx.cell)) / (-d.x)
+        tdelta_x = idx.cell / (-d.x)
+    }
+    if d.y > 0.000000001 {
+        step_y = 1
+        tmax_y = (idx.y0 + (iy + 1).to_f64() * idx.cell - o.y) / d.y
+        tdelta_y = idx.cell / d.y
+    } else if d.y < -0.000000001 {
+        step_y = -1
+        tmax_y = (o.y - (idx.y0 + iy.to_f64() * idx.cell)) / (-d.y)
+        tdelta_y = idx.cell / (-d.y)
+    }
+    loop {
+        let cell = iy.to_u64() * idx.nx + ix.to_u64()
+        let s = idx.offsets[cell]
+        let e = idx.offsets[cell + 1]
+        for k in s..e {
+            let ti = idx.items[k]
+            let tri = idx.tris[ti]
+            if tri.zmax <= o.z { continue }
+            if ray_hits_tri(tri, o, d, tmax + 0.001) { return true }
+        }
+        if step_x == 0 && step_y == 0 { break }
+        let next_t = tmax_x.min(tmax_y)
+        if next_t > tmax { break }
+        if tmax_x < tmax_y {
+            ix += step_x
+            tmax_x += tdelta_x
+        } else {
+            iy += step_y
+            tmax_y += tdelta_y
+        }
+        if ix < 0 || iy < 0 || ix >= nx || iy >= ny { break }
+    }
+    false
+}
+
+priv fn build_shadow_index(m: TaggedMesh) -> ShadowIndex {
+    let tris: Vec<STri> = []
+    let xmin: f64 = UNBOUNDED
+    let ymin: f64 = UNBOUNDED
+    let xmax: f64 = -UNBOUNDED
+    let ymax: f64 = -UNBOUNDED
+    let zmax: f64 = -UNBOUNDED
+    for ti in 0..m.tris.len() {
+        let tr = m.tris[ti]
+        let mi = tr.mat.to_u64()
+        if mi >= m.palette.shades.len() { continue }
+        if m.palette.shades[mi].opacity < 0.999 { continue }
+        let a = tr.a
+        let e1 = tr.b.minus(a)
+        let e2 = tr.c.minus(a)
+        let b = tr.b
+        let c = tr.c
+        tris.push(STri { a, e1, e2, zmax: a.z.max(b.z).max(c.z) })
+        xmin = xmin.min(a.x.min(b.x).min(c.x))
+        xmax = xmax.max(a.x.max(b.x).max(c.x))
+        ymin = ymin.min(a.y.min(b.y).min(c.y))
+        ymax = ymax.max(a.y.max(b.y).max(c.y))
+        zmax = zmax.max(a.z.max(b.z).max(c.z))
+    }
+    let cell: f64 = 1.75
+    let pad: f64 = 1.0
+    let x0 = xmin - pad
+    let y0 = ymin - pad
+    let nx = (((xmax + pad - x0) / cell).ceil()).max(1.0).to_u64()
+    let ny = (((ymax + pad - y0) / cell).ceil()).max(1.0).to_u64()
+    let ncell = nx * ny
+    let inv = 1.0 / cell
+    let counts: Vec<u64> = Vec.filled(ncell, 0u64)
+    if tris.len() > 0 {
+        for i in 0..tris.len() {
+            let t = tris[i]
+            let p0 = t.a
+            let p1 = t.a.plus(t.e1)
+            let p2 = t.a.plus(t.e2)
+            let minx = p0.x.min(p1.x).min(p2.x)
+            let maxx = p0.x.max(p1.x).max(p2.x)
+            let miny = p0.y.min(p1.y).min(p2.y)
+            let maxy = p0.y.max(p1.y).max(p2.y)
+            let ix0 = (((minx - x0) * inv).floor().max(0.0)).min((nx - 1).to_f64()).to_u64()
+            let ix1 = (((maxx - x0) * inv).floor().max(0.0)).min((nx - 1).to_f64()).to_u64()
+            let iy0 = (((miny - y0) * inv).floor().max(0.0)).min((ny - 1).to_f64()).to_u64()
+            let iy1 = (((maxy - y0) * inv).floor().max(0.0)).min((ny - 1).to_f64()).to_u64()
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 { counts[iy * nx + ix] += 1 }
+            }
+        }
+    }
+    let offsets: Vec<u64> = []
+    let acc: u64 = 0
+    offsets.push(0)
+    for i in 0..ncell {
+        acc += counts[i]
+        offsets.push(acc)
+    }
+    let items: Vec<u64> = Vec.filled(acc, 0u64)
+    let cursor: Vec<u64> = Vec.filled(ncell, 0u64)
+    if tris.len() > 0 {
+        for i in 0..tris.len() {
+            let t = tris[i]
+            let p0 = t.a
+            let p1 = t.a.plus(t.e1)
+            let p2 = t.a.plus(t.e2)
+            let minx = p0.x.min(p1.x).min(p2.x)
+            let maxx = p0.x.max(p1.x).max(p2.x)
+            let miny = p0.y.min(p1.y).min(p2.y)
+            let maxy = p0.y.max(p1.y).max(p2.y)
+            let ix0 = (((minx - x0) * inv).floor().max(0.0)).min((nx - 1).to_f64()).to_u64()
+            let ix1 = (((maxx - x0) * inv).floor().max(0.0)).min((nx - 1).to_f64()).to_u64()
+            let iy0 = (((miny - y0) * inv).floor().max(0.0)).min((ny - 1).to_f64()).to_u64()
+            let iy1 = (((maxy - y0) * inv).floor().max(0.0)).min((ny - 1).to_f64()).to_u64()
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 {
+                    let cell_id = iy * nx + ix
+                    let pos = offsets[cell_id] + cursor[cell_id]
+                    items[pos] = i
+                    cursor[cell_id] += 1
+                }
+            }
+        }
+    }
+    ShadowIndex { tris, x0, y0, cell, inv_cell: inv, nx, ny, offsets, items, zmax }
+}
+
+priv struct SolarScene {
+    idx: ShadowIndex,
+    roofs: Vec<RoofSurface>,
+}
+
+/// Point on the part of a roof plane above (x, y), by testing the upward triangles in plan.
+priv fn roof_point_at(tris: [Tri], x: f64, y: f64) -> Option<V3> {
+    for t in tris {
+        let den = (t.b.y - t.c.y) * (t.a.x - t.c.x) + (t.c.x - t.b.x) * (t.a.y - t.c.y)
+        if den.abs() < 0.0000000001 { continue }
+        let u = ((t.b.y - t.c.y) * (x - t.c.x) + (t.c.x - t.b.x) * (y - t.c.y)) / den
+        let v = ((t.c.y - t.a.y) * (x - t.c.x) + (t.a.x - t.c.x) * (y - t.c.y)) / den
+        let w = 1.0 - u - v
+        if u >= -0.000001 && v >= -0.000001 && w >= -0.000001 {
+            return .Some(v3(x, y, u * t.a.z + v * t.b.z + w * t.c.z))
+        }
+    }
+    .None
+}
+
+/// Sample points distributed over a roof's plan bounding rectangle, lifted 5 cm along its normal.
+priv fn roof_samples(g: RoofGroup, normal: V3) -> Vec<V3> {
+    let out: Vec<V3> = []
+    if g.tris.len() == 0 { return out }
+    let x0 = g.tris[0].a.x.min(g.tris[0].b.x).min(g.tris[0].c.x)
+    let x1 = g.tris[0].a.x.max(g.tris[0].b.x).max(g.tris[0].c.x)
+    let y0 = g.tris[0].a.y.min(g.tris[0].b.y).min(g.tris[0].c.y)
+    let y1 = g.tris[0].a.y.max(g.tris[0].b.y).max(g.tris[0].c.y)
+    for t in g.tris {
+        x0 = x0.min(t.a.x.min(t.b.x).min(t.c.x))
+        x1 = x1.max(t.a.x.max(t.b.x).max(t.c.x))
+        y0 = y0.min(t.a.y.min(t.b.y).min(t.c.y))
+        y1 = y1.max(t.a.y.max(t.b.y).max(t.c.y))
+    }
+    let n: u64 = 3
+    for j in 0..n {
+        for i in 0..n {
+            let fx = (i.to_f64() + 0.5) / n.to_f64()
+            let fy = (j.to_f64() + 0.5) / n.to_f64()
+            let x = x0 + (x1 - x0) * fx
+            let y = y0 + (y1 - y0) * fy
+            if roof_point_at(g.tris, x, y) is .Some(p) {
+                out.push(p.plus(normal.times(0.05)))
+            }
+        }
+    }
+    if out.len() == 0 {
+        let t = g.tris[0]
+        let c = t.a.plus(t.b).plus(t.c).times(1.0 / 3.0)
+        out.push(c.plus(normal.times(0.05)))
+    }
+    out
+}
+
+/// Groups upward-facing roof triangles from the mesh by their provenance tag.
+/// This automatically includes every visible roof plane and unroofed flat-roof area.
+priv fn extract_roofs(m: TaggedMesh, north_deg: f64) -> Vec<RoofSurface> {
+    let groups: Vec<RoofGroup> = []
+    for ti in 0..m.tris.len() {
+        let t = m.tris[ti]
+        let tid = t.tag.to_u64()
+        if tid >= m.tags.len() { continue }
+        let tg = m.tags[tid]
+        if tg.kind != .Roof || tg.room == "neighbor" || tg.level.is_empty() { continue }
+        let cr = t.b.minus(t.a).cross(t.c.minus(t.a))
+        let len = cr.dot(cr).sqrt()
+        if len < 0.000001 { continue }
+        let n = cr.times(1.0 / len)
+        if n.z <= 0.001 { continue }
+        let area = len / 2.0
+        let gi = groups.len()
+        for j in 0..groups.len() {
+            if groups[j].level == tg.level && groups[j].id == tg.id { gi = j; break }
+        }
+        if gi == groups.len() {
+            groups.push(RoofGroup { id: tg.id.clone(), level: tg.level.clone(), area: 0.0, nsum: v3(0.0, 0.0, 0.0), tris: [] })
+        }
+        groups[gi].area += area
+        groups[gi].nsum = groups[gi].nsum.plus(cr)
+        groups[gi].tris.push(t)
+    }
+    let surfaces: Vec<RoofSurface> = []
+    let pi = std.f64.PI
+    for g in groups {
+        if g.area < 0.01 { continue }
+        let normal = g.nsum.unit()
+        let tilt_deg = normal.z.max(-1.0).min(1.0).acos() * 180.0 / pi
+        let azimuth_deg = 180.0
+        let east = normal.x * (north_deg * pi / 180.0).cos() - normal.y * (north_deg * pi / 180.0).sin()
+        let north = normal.x * (north_deg * pi / 180.0).sin() + normal.y * (north_deg * pi / 180.0).cos()
+        if (east * east + north * north).sqrt() > 0.0001 {
+            azimuth_deg = std.f64.atan2(east, north) * 180.0 / pi
+            while azimuth_deg < 0.0 { azimuth_deg += 360.0 }
+            while azimuth_deg >= 360.0 { azimuth_deg -= 360.0 }
+        }
+        let samples = roof_samples(g, normal)
+        surfaces.push(RoofSurface { id: g.id.clone(), level: g.level.clone(), area: g.area, normal, tilt_deg, azimuth_deg, samples })
+    }
+    surfaces
+}
+
+priv fn solar_scene(c: Compiled) -> SolarScene {
+    let loc = house_location(c.house)
+    let m = tagged_mesh(c, Scene { terrain: true, furniture: false })
+    let roofs = extract_roofs(m, loc.north_deg)
+    let idx = build_shadow_index(m)
+    SolarScene { idx, roofs }
+}
+
+/// Fraction of roof sample points with an unobstructed ray towards the sun.
+priv fn shade_fraction(idx: ShadowIndex, roof: RoofSurface, dir: V3) -> f64 {
+    let n = roof.samples.len()
+    if n == 0 { return 1.0 }
+    let lit: u64 = 0
+    for p in roof.samples {
+        if !idx.shadowed(p, dir) { lit += 1 }
+    }
+    lit.to_f64() / n.to_f64()
+}
+
+/// Plane-of-array irradiance: beam with sampled shading plus isotropic diffuse and ground reflection.
+priv fn poa_wm2(idx: ShadowIndex, roof: RoofSurface, pos: SunPos, irr: Irradiance) -> f64 {
+    if !pos.above_horizon || irr.ghi_wm2 <= 0.0 { return 0.0 }
+    let cos_inc = roof.normal.dot(pos.dir).max(0.0)
+    let shade: f64 = 1.0
+    if cos_inc > 0.000001 && irr.dni_wm2 > 0.0 {
+        shade = shade_fraction(idx, roof, pos.dir)
+    }
+    let tilt_cos = roof.normal.z
+    let poa = irr.dni_wm2 * cos_inc * shade + irr.dhi_wm2 * (1.0 + tilt_cos) / 2.0 + irr.ghi_wm2 * ALBEDO * (1.0 - tilt_cos) / 2.0
+    poa.max(0.0)
+}
+
+priv struct DayStats {
+    peak_wm2: f64,
+    kwh_m2_day: f64,
+    beam_shaded: f64,
+    beam_clear: f64,
+}
+
+/// Integrates one roof over a day with midpoint steps, casting shadows only while the beam hits it.
+priv fn eval_roof_day(idx: ShadowIndex, loc: Location, roof: RoofSurface, day_of_year: u64, step_h: f64) -> DayStats {
+    let day = clamp_day(day_of_year)
+    let steps = (24.0 / step_h).round().to_u64()
+    let peak_wm2: f64 = 0.0
+    let kwh: f64 = 0.0
+    let beam_shaded: f64 = 0.0
+    let beam_clear: f64 = 0.0
+    for k in 0..steps {
+        let hour = (k.to_f64() + 0.5) * step_h
+        let pos = sun_position(loc, day, hour)
+        if !pos.above_horizon { continue }
+        let irr = clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
+        if irr.ghi_wm2 <= 0.0 { continue }
+        let cos_inc = roof.normal.dot(pos.dir).max(0.0)
+        let shade: f64 = 1.0
+        if cos_inc > 0.000001 && irr.dni_wm2 > 0.0 {
+            shade = shade_fraction(idx, roof, pos.dir)
+        }
+        let tilt_cos = roof.normal.z
+        let poa = irr.dni_wm2 * cos_inc * shade + irr.dhi_wm2 * (1.0 + tilt_cos) / 2.0 + irr.ghi_wm2 * ALBEDO * (1.0 - tilt_cos) / 2.0
+        if poa > peak_wm2 { peak_wm2 = poa }
+        kwh += poa * step_h / 1000.0
+        let beam = irr.dni_wm2 * cos_inc * step_h
+        beam_clear += beam
+        beam_shaded += beam * shade
+    }
+    DayStats { peak_wm2, kwh_m2_day: kwh, beam_shaded, beam_clear }
+}
+
+priv fn daylight_hours(loc: Location, day_of_year: u64) -> f64 {
+    let day = clamp_day(day_of_year)
+    let step = 0.5
+    let lit: u64 = 0
+    for k in 0..48u64 {
+        let hour = (k.to_f64() + 0.5) * step
+        let pos = sun_position(loc, day, hour)
+        if pos.above_horizon { lit += 1 }
+    }
+    lit.to_f64() * step
+}
+
+priv fn day_profile_scene(sc: SolarScene, c: Compiled, loc: Location, day_of_year: u64) -> Vec<HourlySolar> {
+    let day = clamp_day(day_of_year)
+    let out: Vec<HourlySolar> = []
+    for h in 0..24u64 {
+        let hour = h.to_f64()
+        let pos = sun_position(loc, day, hour)
+        let irr = if pos.above_horizon {
+            clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
+        } else {
+            Irradiance { ghi_wm2: 0.0, dni_wm2: 0.0, dhi_wm2: 0.0 }
+        }
+        let roof_hours: Vec<RoofHourSolar> = []
+        for i in 0..sc.roofs.len() {
+            let poa = poa_wm2(sc.idx, sc.roofs[i], pos, irr)
+            roof_hours.push(RoofHourSolar { id: sc.roofs[i].id.clone(), level: sc.roofs[i].level.clone(), poa_wm2: round1(poa) })
+        }
+        out.push(HourlySolar {
+            hour,
+            sun_elevation_deg: round1(pos.elevation_deg),
+            sun_azimuth_deg: round1(pos.azimuth_deg),
+            above_horizon: pos.above_horizon,
+            ghi_wm2: round1(irr.ghi_wm2),
+            dni_wm2: round1(irr.dni_wm2),
+            dhi_wm2: round1(irr.dhi_wm2),
+            roofs: roof_hours,
+        })
+    }
+    out
+}
+
+/// Hourly plane-of-array irradiance (W/m²) for every roof on a day of the year, 0 to 23 h.
+pub fn solar_day_profile(c: Compiled, day_of_year: u64) -> Vec<HourlySolar> {
+    let loc = house_location(c.house)
+    let sc = solar_scene(c)
+    day_profile_scene(sc, c, loc, day_of_year)
+}
+
+/// Daily summary for each roof, in the same order as `solar_report`.
+pub fn solar_day(c: Compiled, day_of_year: u64) -> Vec<DaySolar> {
+    let loc = house_location(c.house)
+    let sc = solar_scene(c)
+    let day = clamp_day(day_of_year)
+    let hours = daylight_hours(loc, day)
+    let out: Vec<DaySolar> = []
+    for i in 0..sc.roofs.len() {
+        let st = eval_roof_day(sc.idx, loc, sc.roofs[i], day, 0.5)
+        let loss = if st.beam_clear > 0.000001 { ((1.0 - st.beam_shaded / st.beam_clear) * 100.0).max(0.0).min(100.0) } else { 0.0 }
+        out.push(DaySolar {
+            day,
+            peak_wm2: round1(st.peak_wm2),
+            kwh_m2_day: cm(st.kwh_m2_day),
+            sun_hours: round1(hours),
+            shaded_loss_pct: round1(loss),
+        })
+    }
+    out
+}
+
+pub fn solar_report(c: Compiled) -> SolarReport {
+    report_core(c, .None)
+}
+
+/// Report with an hourly curve for `day_of_year` included.
+pub fn solar_report_for_day(c: Compiled, day_of_year: u64) -> SolarReport {
+    report_core(c, .Some(clamp_day(day_of_year)))
+}
+
+priv fn report_core(c: Compiled, curve_day: Option<u64>) -> SolarReport {
+    let loc = house_location(c.house)
+    let sc = solar_scene(c)
+    let roofs_out: Vec<RoofSolar> = []
+    let total_kwp: f64 = 0.0
+    let total_kwh: f64 = 0.0
+    for i in 0..sc.roofs.len() {
+        let monthly: Vec<f64> = []
+        let annual: f64 = 0.0
+        let beam_clear_year: f64 = 0.0
+        let beam_shaded_year: f64 = 0.0
+        for m in 0..12u64 {
+            let st = eval_roof_day(sc.idx, loc, sc.roofs[i], REP_DAYS[m], 1.0)
+            monthly.push(cm(st.kwh_m2_day))
+            let w = MONTH_DAYS[m].to_f64()
+            annual += st.kwh_m2_day * w
+            beam_clear_year += st.beam_clear * w
+            beam_shaded_year += st.beam_shaded * w
+        }
+        let summer = eval_roof_day(sc.idx, loc, sc.roofs[i], 172, 1.0)
+        let winter = eval_roof_day(sc.idx, loc, sc.roofs[i], 355, 1.0)
+        let loss = if beam_clear_year > 0.000001 {
+            ((1.0 - beam_shaded_year / beam_clear_year) * 100.0).max(0.0).min(100.0)
+        } else { 0.0 }
+        let area = sc.roofs[i].area
+        let pv_kwp = area * PV_USABLE_AREA * PV_W_PER_M2 / 1000.0
+        let pv_kwh = annual * pv_kwp * PV_PR
+        total_kwp += pv_kwp
+        total_kwh += pv_kwh
+        roofs_out.push(RoofSolar {
+            id: sc.roofs[i].id.clone(),
+            level: sc.roofs[i].level.clone(),
+            area_m2: cm(area),
+            tilt_deg: round1(sc.roofs[i].tilt_deg),
+            azimuth_deg: round1(sc.roofs[i].azimuth_deg),
+            peak_wm2_summer: round1(summer.peak_wm2),
+            peak_wm2_winter: round1(winter.peak_wm2),
+            kwh_m2_year: cm(annual),
+            shaded_loss_pct: round1(loss),
+            pv_kwp: cm(pv_kwp),
+            pv_kwh_year: cm(pv_kwh),
+            monthly_kwh_m2_day: monthly,
+        })
+    }
+    let day_curve: Option<Vec<HourlySolar>> = match curve_day {
+        .Some(d) => .Some(day_profile_scene(sc, c, loc, d)),
+        .None => .None,
+    }
+    SolarReport {
+        location: loc,
+        roofs: roofs_out,
+        total_pv_kwp: cm(total_kwp),
+        total_pv_kwh_year: cm(total_kwh),
+        day_curve,
+    }
+}

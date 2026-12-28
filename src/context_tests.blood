@@ -1,0 +1,264 @@
+/// Surrounding context: streets, neighboring buildings, validation, editing and geometry.
+namespace bloodbrick
+
+priv fn ctx_house() -> House fails { std.json.Bad } { std.json.decode<House>(EXAMPLE)? }
+
+priv fn ctx_open() -> Workspace fails { Invalid, std.json.Bad } { Workspace.open(ctx_house()?)? }
+
+priv fn ctx_batch(mut t: Workspace, changes: str) -> Summary fails { Invalid, std.json.Bad } {
+    t.edit(std.json.decode<Vec<Change>>(changes)?)?
+}
+
+priv fn ctx_has(xs: [str], part: str) -> bool {
+    for x in xs { if x.contains(part) { return true } }
+    false
+}
+
+priv fn ctx_validate(text: str) -> Vec<str> fails { std.json.Bad } {
+    let h = ctx_house()?
+    h.context = .Some(std.json.decode<SiteContext>(text)?)
+    validate(h)
+}
+
+priv fn ctx_range(m: TaggedMesh, id: str) -> (f64, f64, u64) {
+    let lo = UNBOUNDED
+    let hi = -UNBOUNDED
+    let n: u64 = 0
+    for t in m.tris {
+        let tg = m.tags[t.tag]
+        if tg.room != "neighbor" || tg.id != id { continue }
+        n += 1
+        let ps: [V3; 3] = [t.a, t.b, t.c]
+        for p in ps {
+            lo = lo.min(p.z)
+            hi = hi.max(p.z)
+        }
+    }
+    (lo, hi, n)
+}
+
+test "context is absent on the example house and changes no JSON" {
+    let h = ctx_house()?
+    assert h.context is .None
+    let encoded = std.json.encode(h)
+    assert !encoded.contains("context")
+    let t = Workspace.open(h)?
+    let after = std.json.encode(t.house)
+    assert !after.contains("context")
+    assert std.json.encode(std.json.decode<House>(after)?) == after
+}
+
+test "context JSON round-trips and auto-numbers streets and neighbors" {
+    let h = ctx_house()?
+    h.context = .Some(std.json.decode<SiteContext>(r#"{
+      "streets": [
+        {"name": "Main", "path": [[0, -3], [20, -3]], "width": 7, "sidewalk": 2, "curb": 0.15},
+        {"name": "Side", "path": [[-3, 0, -0.5], [-3, 20, 1.5]]}
+      ],
+      "neighbors": [
+        {"name": "A", "r": [25, 0, 31, 8], "height": 6.5},
+        {"name": "B", "outline": [[-10, 0], [-4, 0], [-4, 6], [-7, 8], [-10, 6]], "height": 5, "roof": "gable", "ridge_height": 1.5}
+      ]
+    }"#)?)
+    number(mut h)
+    let s = match h.context { .Some(q) => q.clone(), .None => SiteContext {} }
+    assert s.streets.len() == 2 && s.streets[0].id == "st1" && s.streets[1].id == "st2"
+    assert s.neighbors.len() == 2 && s.neighbors[0].id == "nb1" && s.neighbors[1].id == "nb2"
+    assert s.streets[0].width == 7.0 && s.streets[1].path[0].len() == 3
+    let enc = std.json.encode(h)
+    let back = std.json.decode<House>(enc)?
+    assert std.json.encode(back) == enc
+    let c = compile(back)
+    assert c.house.context is .Some(_)
+}
+
+test "context validation catches bad streets and neighbors" {
+    let ok = r#"{"streets":[{"id":"st1","path":[[0,0],[5,0]],"width":6,"sidewalk":1.2,"curb":0.1}],
+        "neighbors":[{"id":"nb1","r":[10,0,15,5],"height":6,"roof":"flat"}]}"#
+    assert ctx_validate(ok)?.len() == 0
+    assert ctx_has(ctx_validate(r#"{"streets":[{"path":[[0,0]]}]}"#)?, "at least 2 points")
+    assert ctx_has(ctx_validate(r#"{"streets":[{"path":[[0,0,0,0],[5,0]]}]}"#)?, "each point")
+    assert ctx_has(ctx_validate(r#"{"streets":[{"path":[[0,0],[5,0]],"width":0}]}"#)?, "width must be greater than zero")
+    assert ctx_has(ctx_validate(r#"{"streets":[{"path":[[0,0],[5,0]],"width":-2}]}"#)?, "width must be greater than zero")
+    assert ctx_has(ctx_validate(r#"{"streets":[{"path":[[0,0],[5,0]],"sidewalk":-0.1}]}"#)?, "sidewalk cannot be negative")
+    assert ctx_has(ctx_validate(r#"{"streets":[{"path":[[0,0],[5,0]],"curb":-0.1}]}"#)?, "curb cannot be negative")
+    assert ctx_has(ctx_validate(r#"{"streets":[{"id":"st1","path":[[0,0],[5,0]]},{"id":"st1","path":[[0,1],[5,1]]}]}"#)?, "repeated id")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{}]}"#)?, "needs `r` or `outline`")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{"outline":[[0,0],[1,0]]}]}"#)?, "needs `r` or `outline`")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{"outline":[[0,0],[1,0,0],[1,1]]}]}"#)?, "each vertex")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{"r":[0,0,0,2]}]}"#)?, "rectangle must be")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{"r":[0,0,2,2],"height":0}]}"#)?, "height must be greater than zero")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{"r":[0,0,2,2],"height":6,"roof":"dome"}]}"#)?, "unknown roof")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{"r":[0,0,2,2],"height":6,"ridge_height":-1}]}"#)?, "ridge_height cannot be negative")
+    assert ctx_has(ctx_validate(r#"{"neighbors":[{"id":"nb1","r":[0,0,2,2]},{"id":"nb1","r":[3,0,5,2]}]}"#)?, "repeated id")
+}
+
+test "edit adds, changes and removes streets and neighbors with undo and redo" {
+    let t = ctx_open()?
+    assert t.house.context is .None
+    let before = std.json.encode(t.house)
+    let r = ctx_batch(mut t, r#"[
+      {"op":"set","type":"street","data":{"name":"Main St","path":[[0,-3],[22,-3]],"width":7,"sidewalk":2}},
+      {"op":"set","type":"neighbor","data":{"name":"East","r":[28,2,38,12],"height":6.5,"roof":"gable","ridge_height":1.5}}
+    ]"#)?
+    assert r.errors == 0
+    let c1 = match t.house.context { .Some(q) => q.clone(), .None => SiteContext {} }
+    assert c1.streets.len() == 1 && c1.streets[0].id == "st1" && c1.streets[0].name == "Main St"
+    assert c1.neighbors.len() == 1 && c1.neighbors[0].id == "nb1" && c1.neighbors[0].roof == "gable"
+    let r2 = ctx_batch(mut t, r#"[
+      {"op":"set","type":"neighbor","id":"nb1","data":{"height":7.5}},
+      {"op":"set","type":"neighbor","data":{"name":"North","outline":[[-10,22],[-2,22],[-2,28],[-6,30],[-10,28]],"height":5,"roof":"hip","ridge_height":1}}
+    ]"#)?
+    assert r2.errors == 0
+    let c2 = match t.house.context { .Some(q) => q.clone(), .None => SiteContext {} }
+    assert c2.neighbors.len() == 2 && c2.neighbors[0].height == 7.5 && c2.neighbors[1].id == "nb2" && c2.neighbors[1].roof == "hip"
+    let r3 = ctx_batch(mut t, r#"[{"op":"remove","type":"street","id":"st1"}]"#)?
+    assert r3.errors == 0
+    let c3 = match t.house.context { .Some(q) => q.clone(), .None => SiteContext {} }
+    assert c3.streets.len() == 0 && c3.neighbors.len() == 2
+    let failed: Option<Summary> = try ctx_batch(mut t, r#"[{"op":"remove","type":"neighbor","id":"nope"}]"#)
+    assert failed is .None
+    let u = t.undo()?
+    assert u.errors == 0
+    let cu = match t.house.context { .Some(q) => q.clone(), .None => SiteContext {} }
+    assert cu.streets.len() == 1 && cu.neighbors.len() == 2
+    let rr = t.redo()?
+    assert rr.errors == 0
+    let cr = match t.house.context { .Some(q) => q.clone(), .None => SiteContext {} }
+    assert cr.streets.len() == 0
+    let _ = t.undo()?
+    let _ = t.undo()?
+    let _ = t.undo()?
+    assert std.json.encode(t.house) == before && t.house.context is .None
+}
+
+test "a sloped street follows the terrain along its path" {
+    let h = ctx_house()?
+    h.plot.terrain.z = 0.0
+    h.plot.terrain.dx = 0.08
+    h.plot.terrain.dy = 0.0
+    h.context = .Some(std.json.decode<SiteContext>(r#"{
+      "streets": [{"id": "st1", "name": "Hill", "path": [[0, -3], [20, -3]], "width": 6, "sidewalk": 1.5, "curb": 0.12}]
+    }"#)?)
+    let c = compile(h)
+    let m = tagged_mesh(c, Scene {})
+    let street_tris: u64 = 0
+    let road_verts: u64 = 0
+    let sidewalk_verts: u64 = 0
+    let minx = UNBOUNDED
+    let maxx = -UNBOUNDED
+    let low_x_z: f64 = 0.0
+    let high_x_z: f64 = 0.0
+    let mid_ok = false
+    for t in m.tris {
+        let tg = m.tags[t.tag]
+        if tg.kind != .Terrain || tg.room != "street" { continue }
+        street_tris += 1
+        let ps: [V3; 3] = [t.a, t.b, t.c]
+        for p in ps {
+            // The example site is at (5, 5) without rotation: plot x = house x + 5.
+            let ground = 0.08 * (p.x + 5.0)
+            let lift = p.z - ground
+            let fits = (lift - 0.03).abs() < 0.0001 || (lift - 0.042).abs() < 0.0001 || (lift - 0.15).abs() < 0.0001 || lift.abs() < 0.0001
+            assert fits
+            if (lift - 0.03).abs() < 0.0001 {
+                road_verts += 1
+                if p.x < minx {
+                    minx = p.x
+                    low_x_z = p.z
+                }
+                if p.x > maxx {
+                    maxx = p.x
+                    high_x_z = p.z
+                }
+                if (p.x - 5.0).abs() < 2.0 { mid_ok = true }
+            }
+            if (lift - 0.15).abs() < 0.0001 { sidewalk_verts += 1 }
+        }
+    }
+    assert street_tris > 20 && road_verts > 20 && sidewalk_verts > 15
+    assert mid_ok
+    assert maxx - minx > 19.0
+    assert (high_x_z - low_x_z - 0.08 * (maxx - minx)).abs() < 0.01
+}
+
+test "neighbor buildings emit walls and roofs at expected heights" {
+    let h = ctx_house()?
+    h.plot.terrain.z = 0.0
+    h.plot.terrain.dx = 0.0
+    h.plot.terrain.dy = 0.0
+    h.context = .Some(std.json.decode<SiteContext>(r#"{
+      "neighbors": [
+        {"id":"flat","name":"A","r":[30,0,34,3],"z":0,"height":6,"roof":"flat"},
+        {"id":"gable","name":"B","r":[40,0,44,3],"z":0,"height":5,"roof":"gable","ridge_height":2},
+        {"id":"hip","name":"C","r":[50,0,54,4],"z":0,"height":4,"roof":"hip","ridge_height":1.5},
+        {"id":"poly","name":"D","outline":[[60,0],[66,0],[66,3],[63,5],[60,3]],"z":0,"height":5,"roof":"flat"}
+      ]
+    }"#)?)
+    let c = compile(h)
+    let m = tagged_mesh(c, Scene {})
+    let (flo, fhi, fcount) = ctx_range(m, "flat")
+    assert fcount > 0 && (flo - 0.0).abs() < 0.001 && (fhi - 6.0).abs() < 0.001
+    let (glo, ghi, gn) = ctx_range(m, "gable")
+    assert gn > 0 && (glo - 0.0).abs() < 0.001 && (ghi - 7.0).abs() < 0.001
+    let (hlo, hhi, hn) = ctx_range(m, "hip")
+    assert hn > 0 && (hlo - 0.0).abs() < 0.001 && (hhi - 5.5).abs() < 0.001
+    let (plo, phi, pn) = ctx_range(m, "poly")
+    assert pn > 0 && (plo - 0.0).abs() < 0.001 && (phi - 5.0).abs() < 0.001
+    // Neighbors are tagged as walls and roofs, and are omitted when terrain is hidden.
+    let wall_tris: u64 = 0
+    let roof_tris: u64 = 0
+    for t in m.tris {
+        let tg = m.tags[t.tag]
+        if tg.room != "neighbor" { continue }
+        if tg.kind == .Wall { wall_tris += 1 }
+        if tg.kind == .Roof { roof_tris += 1 }
+    }
+    assert wall_tris > 20 && roof_tris > 10
+    let off = tagged_mesh(c, Scene { terrain: false })
+    for t in off.tris {
+        let tg = off.tags[t.tag]
+        assert tg.room != "neighbor" && tg.room != "street"
+    }
+    let tris: Vec<Tri> = []
+    let pal = Palette.default()
+    let tags: Vec<SurfaceTag> = []
+    context_mesh(c, mut tris, mut pal, mut tags)
+    assert tris.len() > 0 && tags.len() >= 8
+}
+
+test "a neighbor without z sits on the lowest terrain under its footprint" {
+    let h = ctx_house()?
+    h.plot.terrain.z = 0.0
+    h.plot.terrain.dx = 0.1
+    h.plot.terrain.dy = 0.0
+    h.context = .Some(std.json.decode<SiteContext>(r#"{
+      "neighbors": [{"id":"snap","r":[20,2,24,6],"height":6,"roof":"flat"}]
+    }"#)?)
+    let c = compile(h)
+    let m = tagged_mesh(c, Scene {})
+    let (lo, hi, n) = ctx_range(m, "snap")
+    assert n > 0 && (lo - 2.0).abs() < 0.001 && (hi - 8.0).abs() < 0.001
+}
+
+test "site plan draws streets and neighbors without panics" {
+    let h = ctx_house()?
+    h.plot.terrain.dx = 0.05
+    h.context = .Some(std.json.decode<SiteContext>(r#"{
+      "streets": [{"id":"st1","name":"Main St","path":[[-5,8],[27,8]],"width":6,"sidewalk":1.5,"curb":0.12}],
+      "neighbors": [
+        {"id":"nb1","name":"N","r":[-12,2,-3,10],"height":6.5,"roof":"gable","ridge_height":1.5},
+        {"id":"nb2","name":"E","outline":[[25,12],[32,12],[32,17],[28,20],[25,17]],"height":5,"roof":"hip","ridge_height":1}
+      ]
+    }"#)?)
+    let c = compile(h)
+    let img = site_plan(c, 500)
+    assert img.w == 500 && img.h > 100
+    assert img.pixels.len() == img.w.to_u64() * img.h.to_u64() * 4
+    let seen: Set<u64> = Set.new()
+    for i in 0..(img.pixels.len() / 4) {
+        let key = img.pixels[i * 4].to_u64() * 65536 + img.pixels[i * 4 + 1].to_u64() * 256 + img.pixels[i * 4 + 2].to_u64()
+        let _ = seen.insert(key)
+    }
+    assert seen.len() > 20
+}
