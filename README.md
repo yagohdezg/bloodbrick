@@ -30,6 +30,36 @@ scripts/linux/run.sh scripts/linux/package.sh    # build/bloodbrick-linux.tar.gz
 scripts/linux/run.sh scripts/linux/shot.sh house.json "--show plan=plan"   # screenshot in build/plan.png
 ```
 
+### NixOS
+
+The flake builds the app and the command line from source, for `x86_64-linux`:
+
+```sh
+nix run github:yagohdezg/bloodbrick                 # the app, without installing it
+nix profile install github:yagohdezg/bloodbrick     # bloodbrick-app, bloodbrick and the entry in the menu
+```
+
+Or in the flake of the system:
+
+```nix
+{
+  inputs.bloodbrick.url = "github:yagohdezg/bloodbrick";
+
+  outputs = { nixpkgs, bloodbrick, ... }: {
+    nixosConfigurations.laptop = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        { environment.systemPackages = [ bloodbrick.packages.x86_64-linux.default ]; }
+      ];
+    };
+  };
+}
+```
+
+`nix flake update bloodbrick` brings the newest version. To work on it, `nix develop` has everything that `scripts/blood` needs, also to build and test the window without the container.
+
+The versions come from `scripts/blood` and `package.lock`. After changing `package.lock`, `nix build` fails and says the new hash: put it in `nix/blood.nix`.
+
 ## Using it from an agent
 
 It is an MCP server over standard input and output. The folder is the only one it reads from and writes to.
