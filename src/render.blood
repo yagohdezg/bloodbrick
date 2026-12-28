@@ -93,7 +93,7 @@ priv struct Shadow {
 @derive(Copy)
 priv struct SP { x: f32, y: f32, z: f32 }
 
-priv fn shadow(ts: [RTri], center: V3, radius: f64, sun: V3) -> Shadow {
+priv fn shadow(ts: [RTri], center: V3, radius: f64, sun: V3, tex: TextureSet) -> Shadow {
     let s = sun.unit()
     let u = v3(0.0, 0.0, 1.0).cross(s).unit()
     let v = s.cross(u)
@@ -144,6 +144,14 @@ priv fn shadow(ts: [RTri], center: V3, radius: f64, sun: V3) -> Shadow {
                 let w1 = ((c.x - px) * (a.y - py) - (c.y - py) * (a.x - px)) * inv
                 let w2 = 1.0 - w0 - w1
                 if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    if t.tex != 0u16 {
+                        let ti = t.tex.to_u64()
+                        if ti < tex.slots.len() && tex.slots[ti].present && tex.slots[ti].alpha_cut {
+                            let u = w0 * t.ua + w1 * t.ub + w2 * t.uc
+                            let v = w0 * t.va + w1 * t.vb + w2 * t.vc
+                            if sample_fast_level(tex.slots[ti], u.to_f64(), v.to_f64(), 0.0).a < 0.5 { x += 1.0; continue }
+                        }
+                    }
                     let z = w0 * a.z + w1 * b.z + w2 * c.z
                     let i = y.to_u64() * n + x.to_u64()
                     if z > k.z[i] { k.z[i] = z }
@@ -331,7 +339,7 @@ priv fn load_used_textures(used: [bool]) -> TextureSet {
     ts
 }
 
-priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3) -> Shadow {
+priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3, tex: TextureSet) -> Shadow {
     let lo = v3(UNBOUNDED, UNBOUNDED, UNBOUNDED)
     let hi = v3(-UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
     for t in ts {
@@ -343,7 +351,7 @@ priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3) -> Shadow {
     }
     let center = lo.plus(hi).times(0.5)
     let diag = hi.minus(lo)
-    shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0), sun)
+    shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0), sun, tex)
 }
 
 priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
@@ -360,8 +368,8 @@ priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
         if textured && id != 0 { used[id.to_u64()] = true }
         rt.push(make_rtri(t, sh, ceiling, sun_dir))
     }
-    let sun = shadow_for(rt, palette, sun_dir)
     let tex = load_used_textures(used.view_of())
+    let sun = shadow_for(rt, palette, sun_dir, tex)
     Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex }
 }
 
@@ -383,8 +391,8 @@ pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
         if id != 0 { used[id.to_u64()] = true }
         rt.push(make_rtri(t, sh, ceiling, sun_dir))
     }
-    let sun = shadow_for(rt, palette, sun_dir)
     let tex = load_used_textures(used.view_of())
+    let sun = shadow_for(rt, palette, sun_dir, tex)
     Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex }
 }
 
@@ -407,7 +415,7 @@ pub fn Stage.set_sun(mut st: Stage, dir: V3) {
     for i in 0..st.tris.len() { st.tris[i].ndl = rt_ndl(st.tris[i], st.sun_dir) }
     for i in 0..st.extra.len() { st.extra[i].ndl = rt_ndl(st.extra[i], st.sun_dir) }
     let sh_dir = if st.sun_dir.z <= 0.0 { v3(0.0, 0.0, 1.0) } else { st.sun_dir }
-    st.sun = shadow_for(st.tris, st.palette.clone(), sh_dir)
+    st.sun = shadow_for(st.tris, st.palette.clone(), sh_dir, st.tex)
 }
 
 /// A copy-returning form of `set_sun`.
@@ -506,7 +514,8 @@ priv fn project_clip(v: View, t: RTri) -> ([ProjVert; 4], u64) {
 }
 
 @inline(always)
-priv fn raster_opaque(mut buf: RenderBuffers, p0: ProjVert, p1: ProjVert, p2: ProjVert, id: u32) {
+priv fn raster_opaque(mut buf: RenderBuffers, p0: ProjVert, p1: ProjVert, p2: ProjVert, id: u32, t: RTri, tex: TextureSet) {
+    let cut = t.tex != 0u16 && t.tex.to_u64() < tex.slots.len() && tex.slots[t.tex.to_u64()].present && tex.slots[t.tex.to_u64()].alpha_cut
     let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
     if area.abs() < 0.000001 { return }
     let x0 = p0.x.min(p1.x).min(p2.x).floor().max(0.0)
@@ -565,10 +574,19 @@ priv fn raster_opaque(mut buf: RenderBuffers, p0: ProjVert, p1: ProjVert, p2: Pr
                         let invz = 1.0 / mut_pz
                         let ob = (w0 * iz0 * p0.b1 + w1 * iz1 * p1.b1 + w2 * iz2 * p2.b1) * invz
                         let oc = (w0 * iz0 * p0.b2 + w1 * iz1 * p1.b2 + w2 * iz2 * p2.b2) * invz
-                        buf.z[i] = mut_pz
-                        buf.tri_id[i] = id
-                        buf.bu[i] = ob
-                        buf.bv[i] = oc
+                        let mut_keep = true
+                        if cut {
+                            let tx = tex.slots[t.tex.to_u64()]
+                            let u = (1.0 - ob - oc) * t.ua + ob * t.ub + oc * t.uc
+                            let v = (1.0 - ob - oc) * t.va + ob * t.vb + oc * t.vc
+                            if sample_fast_level(tx, u.to_f64(), v.to_f64(), 0.0).a < 0.5 { mut_keep = false }
+                        }
+                        if mut_keep {
+                            buf.z[i] = mut_pz
+                            buf.tri_id[i] = id
+                            buf.bu[i] = ob
+                            buf.bv[i] = oc
+                        }
                     }
                     mut_w0 += d0
                     mut_w1 += d1
@@ -581,7 +599,7 @@ priv fn raster_opaque(mut buf: RenderBuffers, p0: ProjVert, p1: ProjVert, p2: Pr
     }
 }
 
-priv fn draw_opaque(mut buf: RenderBuffers, view: View, t: RTri, id: u32) {
+priv fn draw_opaque(mut buf: RenderBuffers, view: View, t: RTri, id: u32, tex: TextureSet) {
     // Bounding sphere against the view frustum.
     let dcx = t.mx - view.ex
     let dcy = t.my - view.ey
@@ -605,13 +623,13 @@ priv fn draw_opaque(mut buf: RenderBuffers, view: View, t: RTri, id: u32) {
         let p0 = project_xyz(view, t.ax, t.ay, t.az, 1.0, 0.0, 0.0)
         let p1 = project_xyz(view, t.bx, t.by, t.bz, 0.0, 1.0, 0.0)
         let p2 = project_xyz(view, t.cx, t.cy, t.cz, 0.0, 0.0, 1.0)
-        raster_opaque(mut buf, p0, p1, p2, id)
+        raster_opaque(mut buf, p0, p1, p2, id, t, tex)
         return
     }
     let (poly, cnt) = project_clip(view, t)
     if cnt < 3 { return }
     for i in 1..cnt - 1 {
-        raster_opaque(mut buf, poly[0], poly[i], poly[i + 1], id)
+        raster_opaque(mut buf, poly[0], poly[i], poly[i + 1], id, t, tex)
     }
 }
 
@@ -780,7 +798,6 @@ priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
         let sb = 1.0f64
         let ndl_use = t.ndl
         let da = 0.0f32
-        let cutout = false
         if t.tex != 0u16 && t.tex.to_u64() < st.tex.slots.len() && st.tex.slots[t.tex.to_u64()].present {
             let hit = tex_hit(st, view, t, u.to_f64(), v.to_f64(), i, w, fast_shadow)
             sr = hit.r
@@ -789,16 +806,8 @@ priv fn shade_pass(mut st: Stage, view: View, fast_shadow: bool) {
             ndl_use = hit.ndl.to_f32()
             da = hit.da.to_f32()
             pf = 1.0f32
-            if st.tex.slots[t.tex.to_u64()].alpha_cut && hit.a < 0.5 { cutout = true }
         }
-        if cutout {
-            let y = (i / w).to_f64()
-            let tt = if h > 1 { y / (h - 1).to_f64() } else { 0.0 }
-            st.buf.rgba[base] = (206.0 + 34.0 * tt).round().to_u8()
-            st.buf.rgba[base + 1] = (221.0 + 20.0 * tt).round().to_u8()
-            st.buf.rgba[base + 2] = (234.0 + 6.0 * tt).round().to_u8()
-            continue
-        }
+
         let light = (if view.interior { t.amb_in } else { t.amb_out }) + da
         let l2 = light
         if ndl_use > 0.03 {
@@ -848,7 +857,6 @@ priv fn shade_band(st: Stage, view: View, fast_shadow: bool, start_pixel: u64, m
         let sb = 1.0f64
         let ndl_use = t.ndl
         let da = 0.0f32
-        let cutout = false
         if t.tex != 0u16 && t.tex.to_u64() < st.tex.slots.len() && st.tex.slots[t.tex.to_u64()].present {
             let hit = tex_hit(st, view, t, u.to_f64(), v.to_f64(), i, w, fast_shadow)
             sr = hit.r
@@ -857,16 +865,8 @@ priv fn shade_band(st: Stage, view: View, fast_shadow: bool, start_pixel: u64, m
             ndl_use = hit.ndl.to_f32()
             da = hit.da.to_f32()
             pf = 1.0f32
-            if st.tex.slots[t.tex.to_u64()].alpha_cut && hit.a < 0.5 { cutout = true }
         }
-        if cutout {
-            let y = (i / w).to_f64()
-            let tt = if h > 1 { y / (h - 1).to_f64() } else { 0.0 }
-            band[base] = (206.0 + 34.0 * tt).round().to_u8()
-            band[base + 1] = (221.0 + 20.0 * tt).round().to_u8()
-            band[base + 2] = (234.0 + 6.0 * tt).round().to_u8()
-            continue
-        }
+
         let light = (if view.interior { t.amb_in } else { t.amb_out }) + da
         let l2 = light
         if ndl_use > 0.03 {
@@ -1072,11 +1072,11 @@ priv fn raster_view(mut st: Stage, view: View) {
     let n = st.tris.len()
     for k in 0..n {
         let t = st.tris[k]
-        if t.opacity >= 0.999 { draw_opaque(mut st.buf, view, t, (k + 1).to_u32()) }
+        if t.opacity >= 0.999 { draw_opaque(mut st.buf, view, t, (k + 1).to_u32(), st.tex) }
     }
     for k in 0..st.extra.len() {
         let t = st.extra[k]
-        if t.opacity >= 0.999 { draw_opaque(mut st.buf, view, t, (n + k + 1).to_u32()) }
+        if t.opacity >= 0.999 { draw_opaque(mut st.buf, view, t, (n + k + 1).to_u32(), st.tex) }
     }
 }
 
