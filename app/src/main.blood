@@ -2,7 +2,7 @@
 namespace bloodbrick_app
 
 /// Command line options: a file to open, and for tests and screenshots which view and selection to start with.
-struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", hear: str = "", shot: str = "", discipline: str = "" }
+struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", hear: str = "", shot: str = "", discipline: str = "", headless: bool = false }
 
 priv fn options(a: [str]) -> Options {
     let o = Options {}
@@ -18,7 +18,8 @@ priv fn options(a: [str]) -> Options {
             "--hear" => { o.hear = next; i += 1 }
             "--ask" => { o.ask = next; i += 1 }
             // Read by the window library.
-            "--headless-render" | "--frames" => i += 1
+            "--headless-render" => { o.headless = true; i += 1 }
+            "--frames" => i += 1
             _ => if !a[i].starts_with("--") { o.file = a[i].clone() }
         }
         i += 1
@@ -67,7 +68,7 @@ priv fn start(o: Options) -> State needs { Machine } fails { bloodbrick.Invalid 
 }
 
 /// Does what the last action asked for. `agent` is the one working, if any.
-priv fn work(mut s: State, mut agent: Option<Agent>, mut voice: Option<Voice>, mut p: Picture) needs { Machine, MicFfi } {
+priv fn work(mut s: State, mut agent: Option<Agent>, mut voice: Option<Voice>, mut updater: Option<Updater>, mut p: Picture) needs { Machine, MicFfi } {
     let job = std.mem.replace(mut s.job, .None)
     let .Some(j) = move job else { return }
     let r = try {
@@ -176,6 +177,25 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut voice: Option<Voice>, m
                 s.busy = false
                 s.say("Stopped. The house has not changed.", false)
             }
+            .Update => {
+                let .Some(rel) = s.update_available.clone() else {
+                    s.updating = false
+                    fail bloodbrick.Invalid { message: "No update is available." }
+                }
+                let version = rel.version.clone()
+                if rel.exe_url.is_empty() {
+                    s.updating = false
+                    s.say(if rel.html_url.is_empty() { "There is a new version available. Try again later." } else { "Update v$version available at ${rel.html_url}" }, false)
+                } else {
+                    let started: Option<Updater> = try {
+                        .Some(Updater.install(move rel, own_path()?)?)
+                    } catch { bloodbrick.Invalid { message } => { s.updating = false; s.say(message, true); .None } }
+                    if move started is .Some(u) {
+                        if std.mem.replace(mut updater, .Some(move u)) is .Some(old) { old.stop() }
+                        s.say("Downloading Bloodbrick v$version...", false)
+                    }
+                }
+            }
         }
         ""
     } catch { bloodbrick.Invalid { message } => message }
@@ -228,6 +248,38 @@ priv fn hear(mut s: State, mut voice: Option<Voice>) needs { Machine, MicFfi } {
     } catch { bloodbrick.Invalid { message } => { s.walk_auto_send = false; s.say(message, true) } }
 }
 
+/// Polls the background updater. Returns true when a new copy started and this one should exit.
+priv fn update_tick(mut s: State, mut updater: Option<Updater>) -> bool needs { Machine } {
+    let .Some(u) = std.mem.replace(mut updater, .None) else { return false }
+    let event = u.poll(s.path)
+    match move event {
+        .Wait => {
+            if std.mem.replace(mut updater, .Some(move u)) is .Some(old) { old.stop() }
+            false
+        },
+        .Found(rel) => {
+            u.stop()
+            s.update_available = .Some(rel)
+            false
+        },
+        .Done => {
+            u.stop()
+            false
+        },
+        .Failed(message) => {
+            u.stop()
+            s.updating = false
+            s.say(message, true)
+            false
+        },
+        .Restart => {
+            u.stop()
+            s.updating = false
+            true
+        },
+    }
+}
+
 struct App {
     s: State
     id: ui.ImageId = ui.ImageId.none()
@@ -256,6 +308,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
         return 2
     }
     defer sh.close()
+    cleanup_old_exe()
     let w = ui.Scene.new<Msg>(1280.0, 800.0)
     let p = Picture {}
     let gpu = Gpu3d {}
@@ -263,10 +316,21 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
     let text = ui.OutlineText {}
     let agent: Option<Agent> = .None
     let voice: Option<Voice> = .None
+    let updater: Option<Updater> = .None
     let turns: u64 = 0
     let app = App { s: s0 }
     // Screenshots are always drawn by the processor, so that they are the same everywhere.
     let live = o.shot.is_empty()
+    if live && !o.headless {
+        let started: Option<Updater> = try Updater.check()
+        if move started is .Some(u) {
+            let old = std.mem.replace(mut updater, .Some(move u))
+            match move old {
+                .Some(other) => other.stop(),
+                .None => (),
+            }
+        }
+    }
     app.s.mouse_look = live && MouseFfi.available() == 1
     app.s.look = app.s.mouse_look && app.s.mode == .Walk
     let last_ns = std.perf.now_ns()
@@ -279,7 +343,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
         } catch { bloodbrick.Invalid { message } => app.s.say(message, true) }
     }
     loop {
-        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.ear, app.s.mouse_held)
+        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.ear, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed)
         let now = std.perf.now_ns()
         let dt = (now - last_ns).to_f64() / 1_000_000_000.0
         last_ns = now
@@ -288,9 +352,10 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
         let ui_scale = sh.ui_scale().to_f64()
         if mouse_tick(mut app.s, now, ui_scale) { focus_view(app.s, sh) }
         if app.s.mode == .Walk { app.s.walk_tick(dt, now) }
-        work(mut app.s, mut agent, mut voice, mut p)
+        work(mut app.s, mut agent, mut voice, mut updater, mut p)
         collect(mut app.s, mut agent)
         hear(mut app.s, mut voice)
+        if update_tick(mut app.s, mut updater) { break }
         let size = w.vp()
         let subbar: f32 = if app.s.show_discipline() { SUBBAR } else { 0.0 }
         app.s.area = Spot { x: (size.w - SIDE).to_f64().max(200.0), y: (size.h - TOP - BOTTOM - subbar).to_f64().max(200.0) }
@@ -301,7 +366,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
         if !native && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
         app.id = p.id
         let id = app.id
-        if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.ear || before.4 != app.s.mouse_held { w.invalidate() }
+        if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.ear || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw(q, id, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
         if !native { gpu.hide() }
@@ -321,6 +386,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
         } else if app.s.mode == .Walk {
             if app.s.walk_moving() || app.s.walk_animating() { if native { 2 } else { 8 } } else if active { 16 } else if native && gpu.hud_waits() { 30 } else { 250 }
         } else if active || (!native && p.rough) { 16 } else { 250 }
+        if updater is .Some(_) && wait > 50 { wait = 50 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
         if pending > 0 {
@@ -340,5 +406,6 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, Mo
     if live { let _ = rescue(app.s) }
     if move agent is .Some(a) { a.stop() }
     if move voice is .Some(v) { v.stop() }
+    if move updater is .Some(u) { u.stop() }
     0
 }
