@@ -15,7 +15,16 @@ pub struct Column { pub id: str = "", pub level: str, pub at: Vec<f64>, pub sect
 /// An inner masonry wall that carries load, from the floor to the ceiling of `level`.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-pub struct BearingWall { pub id: str = "", pub level: str, pub a: Vec<f64>, pub b: Vec<f64>, pub thickness: f64 = 0.14 }
+pub struct BearingWall {
+    pub id: str = ""
+    pub level: str
+    pub a: Vec<f64>
+    pub b: Vec<f64>
+    pub thickness: f64 = 0.14
+    /// Material or assembly of the wall. Empty: the flat masonry formula is used.
+    @std.Json(omit_empty)
+    pub material: str = ""
+}
 
 /// Loads in kN/m² of floor or of roof seen from above. Defaults from DB SE-AE, annex C.
 @derive(std.Json)
@@ -29,6 +38,9 @@ pub struct Structure {
     pub facades: bool = true
     /// Thickness of the leaf of the exterior wall that carries load.
     pub leaf: f64 = 0.14
+    /// `""` or `"manual"`: the flat numbers below. `"materials"`: weigh the layers of the house.
+    @std.Json(omit_empty)
+    pub loads: str = ""
     pub slab: f64 = 4.0
     pub finish: f64 = 1.0
     pub partitions: f64 = 1.0
@@ -49,6 +61,149 @@ pub struct Structure {
 
 /// Own weight of the structure, other permanent weight, use, and snow or roof maintenance.
 pub const CASES: [str; 4] = ["structure", "finishes", "use", "snow"]
+
+/// One kind of permanent load, its weight per square meter and where it comes from.
+@derive(std.Json)
+pub struct LoadSource { pub kind: str, pub weight: f64, pub source: str, pub note: str = "" }
+
+priv struct CachedWeight { pub id: str, pub w: AssemblyWeight }
+
+priv struct LoadSum {
+    pub kind: str
+    pub total: f64
+    pub area: f64
+    pub material: bool
+    pub hand: bool
+    pub assumed: bool
+    pub notes: Vec<str>,
+}
+
+/// Weighs each material or assembly once per trace and keeps the summary and fallback notes.
+priv struct LoadCtx {
+    pub cache: Vec<CachedWeight>
+    pub summary: Vec<LoadSum>
+    pub assumed: Vec<str>,
+}
+
+priv struct Picked { pub weight: f64, pub source: str, pub note: str }
+
+priv fn is_materials(s: Structure) -> bool { s.loads == "materials" }
+
+priv fn note_load(mut ctx: LoadCtx, kind: str, weight: f64, source: str, note: str, area: f64) {
+    if area <= 0.0 { return }
+    for i in 0..ctx.summary.len() {
+        if ctx.summary[i].kind == kind {
+            ctx.summary[i].total += weight * area
+            ctx.summary[i].area += area
+            if source == "material" { ctx.summary[i].material = true }
+            else if source == "assumed" { ctx.summary[i].assumed = true }
+            else { ctx.summary[i].hand = true }
+            if !note.is_empty() && !ctx.summary[i].notes.contains(note) { ctx.summary[i].notes.push(note.clone()) }
+            return
+        }
+    }
+    let s = LoadSum { kind: kind.clone(), total: weight * area, area, material: source == "material", hand: source == "by hand", assumed: source == "assumed", notes: [] }
+    if !note.is_empty() { s.notes.push(note.clone()) }
+    ctx.summary.push(s)
+}
+
+priv fn say_assumed(mut ctx: LoadCtx, text: str) {
+    if !ctx.assumed.contains(text) { ctx.assumed.push(text.clone()) }
+}
+
+priv fn weighed(c: Compiled, mut ctx: LoadCtx, id: str) -> AssemblyWeight {
+    for i in 0..ctx.cache.len() {
+        if ctx.cache[i].id == id { return ctx.cache[i].w.clone() }
+    }
+    let w = assembly_weight(c.house, id)
+    ctx.cache.push(CachedWeight { id: id.clone(), w: w.clone() })
+    w
+}
+
+/// Picks the weight of a material or assembly, or the flat number when it is missing or incomplete.
+priv fn pick_weight(c: Compiled, mut ctx: LoadCtx, id: str, flat: f64, what: str) -> Picked {
+    if id.is_empty() {
+        return Picked { weight: flat, source: "by hand", note: "no material chosen; flat number used".clone() }
+    }
+    let w = weighed(c, mut ctx, id)
+    if w.unknown.len() == 0 {
+        return Picked { weight: w.weight, source: "material", note: id.clone() }
+    }
+    let unk = std.text.join(w.unknown, ", ")
+    say_assumed(mut ctx, "$what: material $id is incomplete or unknown ($unk); the flat number ${dec(flat)} kN/m² is used.")
+    Picked { weight: flat, source: "assumed", note: "$id unknown ($unk); flat number used".clone() }
+}
+
+/// True for something built of layers. A single material is only its finish or one of its leaves.
+priv fn has_layers(house: House, id: str) -> bool {
+    if find_assembly(house, id) is .Some(_) { return true }
+    if find_material(house, id) is .Some(m) { return m.kind == "assembly" }
+    false
+}
+
+/// The same for a whole facade, roof or bearing wall. A single material does not say what is behind it, so it never weighs less than the flat number.
+priv fn pick_whole(c: Compiled, mut ctx: LoadCtx, id: str, flat: f64, what: str) -> Picked {
+    let p = pick_weight(c, mut ctx, id, flat, what)
+    if p.source != "material" || p.weight >= flat || has_layers(c.house, id) { return p }
+    say_assumed(mut ctx, "$what: $id is a single material, not a whole construction; the flat number ${dec(flat)} kN/m² is used. Choose an assembly with all its layers.")
+    Picked { weight: flat, source: "assumed", note: "$id is only one layer; flat number used".clone() }
+}
+
+/// Finishes of the inner walls of level `k`, such as tile or stone, spread over its floor like the partitions.
+priv fn wall_finish_equivalent(c: Compiled, k: u64, mut ctx: LoadCtx) -> Picked {
+    let floor_area = area_union(c.levels[k].footings)
+    let total: f64 = 0.0
+    let names: Vec<str> = []
+    if floor_area > 0.0 {
+        for f in finish_areas(c, k) {
+            let w = weighed(c, mut ctx, f.0)
+            if w.unknown.len() > 0 {
+                say_assumed(mut ctx, "Wall finish ${f.0} in level ${c.levels[k].n.id} has no known weight and is not counted.")
+                continue
+            }
+            total += w.weight * f.1 / floor_area
+            names.push("${f.0}: ${dec(f.1)} m²")
+        }
+    }
+    Picked { weight: total, source: "material", note: std.text.join(names, ", ") }
+}
+
+priv fn summarize(s: [LoadSum]) -> Vec<LoadSource> {
+    let out: Vec<LoadSource> = []
+    for q in s {
+        let source = if q.assumed { "assumed" } else if q.hand { "by hand" } else { "material" }
+        out.push(LoadSource { kind: q.kind.clone(), weight: if q.area > 0.0 { q.total / q.area } else { 0.0 }, source: source.clone(), note: std.text.join(q.notes, "; ") })
+    }
+    out
+}
+
+/// Material or assembly chosen in the house or in one level for a field of HouseMaterials.
+priv fn house_material(house: House, level: Level, field: str) -> str {
+    if level.materials is .Some(m) {
+        let q = match field {
+            "facade" => m.facade.clone(),
+            "partition" => m.partition.clone(),
+            "roof" => m.roof.clone(),
+            "flat_roof" => m.flat_roof.clone(),
+            "floor" => m.floor.clone(),
+            "ceiling" => m.ceiling.clone(),
+            _ => "",
+        }
+        if !q.is_empty() { return q }
+    }
+    if house.materials is .Some(m) {
+        return match field {
+            "facade" => m.facade.clone(),
+            "partition" => m.partition.clone(),
+            "roof" => m.roof.clone(),
+            "flat_roof" => m.flat_roof.clone(),
+            "floor" => m.floor.clone(),
+            "ceiling" => m.ceiling.clone(),
+            _ => "",
+        }
+    }
+    ""
+}
 
 pub fn four(a: f64, b: f64, c: f64, d: f64) -> [f64; 4] { [a, b, c, d] }
 priv fn plus4(a: [f64; 4], b: [f64; 4], k: f64) -> [f64; 4] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k, a[3] + b[3] * k] }
@@ -130,6 +285,10 @@ pub struct Paths {
     pub turn: (f64, f64)
     pub arrived: [f64; 4]
     pub arrived_turn: (f64, f64)
+    /// Each kind of permanent load and where its weight came from.
+    pub load_sources: Vec<LoadSource>
+    /// Load assumptions made while weighing materials, such as a fallback to a flat number.
+    pub assumed_loads: Vec<str>
 }
 
 pub fn meet(a: Rect, b: Rect) -> Option<Rect> {
@@ -160,6 +319,13 @@ pub fn level_under(c: Compiled, x: f64, y: f64, z: f64) -> Option<u64> {
 
 /// Everything the ceiling of level `k` carries: the floors above it and its own roof.
 pub fn decks(c: Compiled, s: Structure, k: u64) -> Vec<Deck> {
+    let ctx = LoadCtx { cache: [], summary: [], assumed: [] }
+    decks_with(c, s, k, mut ctx)
+}
+
+/// The same, sharing the weights already resolved in this trace.
+priv fn decks_with(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> Vec<Deck> {
+    if is_materials(s) { return decks_materials(c, s, k, mut ctx) }
     let v: Vec<Deck> = []
     let n = c.levels[k]
     let covered: Vec<Rect> = []
@@ -176,8 +342,18 @@ pub fn decks(c: Compiled, s: Structure, k: u64) -> Vec<Deck> {
         for r in subtract(u.footings, n.footings) {
             if level_under(c, r.cx(), r.cy(), u.n.z) is .None && u.n.z - c.ground_at_house(r.cx(), r.cy()) > 2.0 { mine.push(r) }
         }
-        for r in subtract(mine, stairs) { v.push(Deck { r, v: four(s.slab, s.finish + s.partitions, 2.0, 0.0) }) }
-        for r in pieces(mine, stairs) { v.push(Deck { r, v: four(s.slab, s.finish + s.partitions, 3.0, 0.0) }) }
+        for r in subtract(mine, stairs) {
+            v.push(Deck { r, v: four(s.slab, s.finish + s.partitions, 2.0, 0.0) })
+            note_load(mut ctx, "slab", s.slab, "by hand", "flat number", r.area())
+            note_load(mut ctx, "floor finish", s.finish, "by hand", "flat finish (floor and ceiling)", r.area())
+            note_load(mut ctx, "partitions", s.partitions, "by hand", "flat number", r.area())
+        }
+        for r in pieces(mine, stairs) {
+            v.push(Deck { r, v: four(s.slab, s.finish + s.partitions, 3.0, 0.0) })
+            note_load(mut ctx, "slab", s.slab, "by hand", "flat number", r.area())
+            note_load(mut ctx, "floor finish", s.finish, "by hand", "flat finish (floor and ceiling)", r.area())
+            note_load(mut ctx, "partitions", s.partitions, "by hand", "flat number", r.area())
+        }
     }
     let snow = ground_snow(s)
     let planes: Vec<Rect> = []
@@ -189,11 +365,256 @@ pub fn decks(c: Compiled, s: Structure, k: u64) -> Vec<Deck> {
             let shape = if deg <= 30.0 { 1.0 } else { ((60.0 - deg) / 30.0).max(0.0) }
             let upkeep = if deg <= 20.0 { 1.0 } else { ((40.0 - deg) / 20.0).max(0.0) }
             v.push(Deck { r, v: four(s.slab, s.roof, 0.0, (snow * shape).max(upkeep)) })
+            note_load(mut ctx, "slab", s.slab, "by hand", "flat number", r.area())
+            note_load(mut ctx, "pitched roof", s.roof, "by hand", "flat number", r.area())
         }
         planes.push(f.r)
     }
-    for r in subtract(subtract(n.footings, planes), covered) { v.push(Deck { r, v: four(s.slab, s.flat_roof, 0.0, snow.max(1.0)) }) }
+    for r in subtract(subtract(n.footings, planes), covered) {
+        v.push(Deck { r, v: four(s.slab, s.flat_roof, 0.0, snow.max(1.0)) })
+        note_load(mut ctx, "slab", s.slab, "by hand", "flat number", r.area())
+        note_load(mut ctx, "flat roof", s.flat_roof, "by hand", "flat number", r.area())
+    }
     v
+}
+
+/// Splits a rectangle by the rooms of a level, keeping which room each piece lies in.
+priv fn split_rooms(c: Compiled, k: u64, r: Rect) -> Vec<(Rect, Option<u64>)> {
+    let out: Vec<(Rect, Option<u64>)> = []
+    let rooms = c.levels[k].n.rooms
+    let all: Vec<Rect> = []
+    for e in rooms { for q in e.r.rs { all.push(q) } }
+    for q in subtract([r], all) { out.push((q, .None)) }
+    for i in 0..rooms.len() {
+        for q in pieces([r], rooms[i].r.rs) { out.push((q, .Some(i))) }
+    }
+    out
+}
+
+/// Floor and ceiling finishes of one piece of floor, with the flat finish where none is chosen.
+priv fn finish_weight(c: Compiled, s: Structure, up: u64, down: u64, up_room: Option<u64>, down_room: Option<u64>, area: f64, mut ctx: LoadCtx) -> f64 {
+    let has_up = up_room is .Some(_)
+    let has_down = down_room is .Some(_)
+    let fid = match up_room {
+        .Some(i) => resolve_floor_material(c.house, c.levels[up].n, c.levels[up].n.rooms[i]),
+        .None => "",
+    }
+    let cid = match down_room {
+        .Some(i) => resolve_ceiling_material(c.house, c.levels[down].n, c.levels[down].n.rooms[i]),
+        .None => "",
+    }
+    let floor_chosen = !fid.is_empty()
+    let ceil_chosen = !cid.is_empty()
+    if !floor_chosen && !ceil_chosen {
+        // Under the walls there is no room to ask: the flat number stays, on a line of its own.
+        let kind = if has_up || has_down { "floor finish" } else { "floor under the walls" }
+        note_load(mut ctx, kind, s.finish, "by hand", "no floor or ceiling material chosen; flat finish used", area)
+        return s.finish
+    }
+    let up_name = c.levels[up].n.id
+    let down_name = c.levels[down].n.id
+    let total: f64 = 0.0
+    if floor_chosen {
+        let fp = pick_weight(c, mut ctx, fid, s.finish, "Floor finish in level $up_name")
+        note_load(mut ctx, "floor finish", fp.weight, fp.source, fp.note, area)
+        total += fp.weight
+    }
+    if ceil_chosen {
+        let cp = pick_weight(c, mut ctx, cid, s.finish, "Ceiling in level $down_name")
+        note_load(mut ctx, "ceiling", cp.weight, cp.source, cp.note, area)
+        total += cp.weight
+    }
+    // The flat number stands for the floor and the ceiling together: what is not chosen fills it up.
+    let open = (has_up && !floor_chosen) || (has_down && !ceil_chosen)
+    if open && total < s.finish {
+        note_load(mut ctx, if floor_chosen { "ceiling" } else { "floor finish" }, s.finish - total, "by hand", "not chosen; up to the flat finish of floor and ceiling", area)
+        total = s.finish
+    }
+    total
+}
+
+/// One piece of a floor above, split by the rooms above and below, with real finishes and partitions.
+priv fn material_floor(c: Compiled, s: Structure, down: u64, up: u64, r: Rect, use_load: f64, part: Picked, walls: Picked, mut ctx: LoadCtx, mut v: Vec<Deck>) {
+    for above in split_rooms(c, up, r) {
+        for below in split_rooms(c, down, above.0) {
+            let area = below.0.area()
+            let finish = finish_weight(c, s, up, down, above.1, below.1, area, mut ctx)
+            v.push(Deck { r: below.0, v: four(s.slab, finish + part.weight + walls.weight, use_load, 0.0) })
+            note_load(mut ctx, "slab", s.slab, "by hand", "flat number", area)
+            note_load(mut ctx, "partitions", part.weight, part.source, part.note, area)
+            if walls.weight > 0.0 { note_load(mut ctx, "wall finishes", walls.weight, walls.source, walls.note, area) }
+        }
+    }
+}
+
+/// Ceiling of level `k` with the loads weighed from the materials of the house.
+priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> Vec<Deck> {
+    let v: Vec<Deck> = []
+    let n = c.levels[k]
+    let covered: Vec<Rect> = []
+    for i in 0..c.levels.len() {
+        let u = c.levels[i]
+        let gap = u.n.z - n.n.z - n.n.height
+        if i == k || gap < -0.3 || gap > 1.0 { continue }
+        let stairs: Vec<Rect> = []
+        for e in u.n.rooms { if e.void || e.use == "stair" { for r in e.r.rs { stairs.push(r) } } }
+        for r in u.footings { covered.push(r) }
+        let mine: Vec<Rect> = pieces(u.footings, n.footings)
+        for r in subtract(u.footings, n.footings) {
+            if level_under(c, r.cx(), r.cy(), u.n.z) is .None && u.n.z - c.ground_at_house(r.cx(), r.cy()) > 2.0 { mine.push(r) }
+        }
+        if mine.len() == 0 { continue }
+        let part = partition_equivalent(c, s, i, mut ctx)
+        let lining = wall_finish_equivalent(c, i, mut ctx)
+        for r in subtract(mine, stairs) { material_floor(c, s, k, i, r, 2.0, part, lining, mut ctx, mut v) }
+        for r in pieces(mine, stairs) { material_floor(c, s, k, i, r, 3.0, part, lining, mut ctx, mut v) }
+    }
+    let snow = ground_snow(s)
+    let planes: Vec<Rect> = []
+    for f in n.n.roof_planes {
+        if f.hidden { continue }
+        let parts = subtract(subtract([f.r], planes), covered)
+        if parts.len() > 0 {
+            let id = resolve_roof_material(c.house, n.n, f)
+            let slope = (1.0 + f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt()
+            let what = "Pitched roof ${f.id} in level ${n.n.id}"
+            let picked = pick_whole(c, mut ctx, id, s.roof, what)
+            let w = if picked.source == "material" { picked.weight * slope } else { picked.weight }
+            for r in parts {
+                let deg = (f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt().atan() * 180.0 / std.f64.PI
+                let shape = if deg <= 30.0 { 1.0 } else { ((60.0 - deg) / 30.0).max(0.0) }
+                let upkeep = if deg <= 20.0 { 1.0 } else { ((40.0 - deg) / 20.0).max(0.0) }
+                v.push(Deck { r, v: four(s.slab, w, 0.0, (snow * shape).max(upkeep)) })
+                let area = r.area()
+                note_load(mut ctx, "slab", s.slab, "by hand", "flat number", area)
+                let note = if picked.source == "material" { "${picked.note}; slope factor ${dec(slope)}" } else { picked.note }
+                note_load(mut ctx, "pitched roof", w, picked.source, note, area)
+            }
+        }
+        planes.push(f.r)
+    }
+    let bare = subtract(subtract(n.footings, planes), covered)
+    if bare.len() > 0 {
+        let flat_id = resolve_flat_roof_material(c.house, n.n)
+        let flat = pick_whole(c, mut ctx, flat_id, s.flat_roof, "Flat roof in level ${n.n.id}")
+        for r in bare {
+            v.push(Deck { r, v: four(s.slab, flat.weight, 0.0, snow.max(1.0)) })
+            let area = r.area()
+            note_load(mut ctx, "slab", s.slab, "by hand", "flat number", area)
+            note_load(mut ctx, "flat roof", flat.weight, flat.source, flat.note, area)
+        }
+    }
+    v
+}
+
+priv fn cell_outside(c: Compiled, k: u64, i: i64, j: i64) -> bool {
+    let n = c.levels[k]
+    let nx = n.nx()
+    let ny = n.ny()
+    if i < 0 || j < 0 || i >= nx.to_i64() || j >= ny.to_i64() { return true }
+    if n.cells[j.to_u64() * nx + i.to_u64()].kind is .Outside { true } else { false }
+}
+
+priv fn cell_room(c: Compiled, k: u64, i: i64, j: i64) -> Option<u64> {
+    let n = c.levels[k]
+    let nx = n.nx()
+    let ny = n.ny()
+    if i < 0 || j < 0 || i >= nx.to_i64() || j >= ny.to_i64() { return .None }
+    match n.cells[j.to_u64() * nx + i.to_u64()].kind {
+        .Inside(r) => .Some(r),
+        _ => .None,
+    }
+}
+
+priv fn over_bearing(s: Structure, level: str, x: f64, y: f64) -> bool {
+    for w in s.walls {
+        if w.level != level { continue }
+        if (w.a[0] - w.b[0]).abs() < 0.001 {
+            let lo = w.a[1].min(w.b[1])
+            let hi = w.a[1].max(w.b[1])
+            if (x - w.a[0]).abs() < 0.2 && y > lo - 0.01 && y < hi + 0.01 { return true }
+        } else {
+            let lo = w.a[0].min(w.b[0])
+            let hi = w.a[0].max(w.b[0])
+            if (y - w.a[1]).abs() < 0.2 && x > lo - 0.01 && x < hi + 0.01 { return true }
+        }
+    }
+    false
+}
+
+/// Elevation area of the interior partitions of level `k`, with openings deducted, without the bearing walls.
+pub fn partition_area(c: Compiled, s: Structure, k: u64) -> f64 {
+    let n = c.levels[k]
+    let nx = n.nx()
+    let ny = n.ny()
+    let total: f64 = 0.0
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = j * nx + i
+            if !(n.cells[idx].kind is .Wall) { continue }
+            let gi = i.to_i64()
+            let gj = j.to_i64()
+            if cell_outside(c, k, gi - 1, gj) || cell_outside(c, k, gi + 1, gj) || cell_outside(c, k, gi, gj - 1) || cell_outside(c, k, gi, gj + 1) { continue }
+            let cell = n.cells[idx].r
+            if over_bearing(s, n.n.id, cell.cx(), cell.cy()) { continue }
+            let north = cell_room(c, k, gi, gj + 1)
+            let south = cell_room(c, k, gi, gj - 1)
+            let east = cell_room(c, k, gi + 1, gj)
+            let west = cell_room(c, k, gi - 1, gj)
+            let along_x = north.is_some() && south.is_some()
+            let along_y = east.is_some() && west.is_some()
+            let touches_x = north.is_some() || south.is_some()
+            let touches_y = east.is_some() || west.is_some()
+            let length = if along_x && !along_y { cell.width() }
+                else if along_y && !along_x { cell.depth() }
+                else if along_x && along_y { cell.width().max(cell.depth()) }
+                else if touches_x && !touches_y { cell.width() }
+                else if touches_y && !touches_x { cell.depth() }
+                else if touches_x && touches_y { cell.width().max(cell.depth()) }
+                else { 0.0 }
+            if length <= 0.0 { continue }
+            let top = ceiling(n.n, cell.cx(), cell.cy(), cell.cx(), cell.cy())
+            let solid_h: f64 = 0.0
+            for q in n.cells[idx].solids {
+                let hi = q.b.min(top)
+                let lo = q.a.max(n.n.z)
+                if hi > lo { solid_h += hi - lo }
+            }
+            total += length * solid_h
+        }
+    }
+    total
+}
+
+/// Equivalent uniform partition load of level `idx`, as DB SE-AE 2.1 allows for ordinary partitions.
+priv fn partition_equivalent(c: Compiled, s: Structure, idx: u64, mut ctx: LoadCtx) -> Picked {
+    let n = c.levels[idx]
+    let id = house_material(c.house, n.n, "partition")
+    if id.is_empty() {
+        return Picked { weight: s.partitions, source: "by hand", note: "no partition material chosen; flat number used".clone() }
+    }
+    let w = weighed(c, mut ctx, id)
+    if w.unknown.len() > 0 {
+        let unk = std.text.join(w.unknown, ", ")
+        say_assumed(mut ctx, "Partitions in level ${n.n.id}: material $id is incomplete or unknown ($unk); the flat number ${s.partitions} kN/m² is used.")
+        return Picked { weight: s.partitions, source: "assumed", note: "$id unknown ($unk); flat number used".clone() }
+    }
+    if !has_layers(c.house, id) {
+        say_assumed(mut ctx, "Partitions in level ${n.n.id}: $id is a single material, not a whole partition; the flat number ${dec(s.partitions)} kN/m² is used. Choose an assembly with all its layers.")
+        return Picked { weight: s.partitions, source: "assumed", note: "$id is only one layer; flat number used".clone() }
+    }
+    let wall = partition_area(c, s, idx)
+    let floor_area = area_union(n.footings)
+    if wall <= 0.0 || floor_area <= 0.0 {
+        return Picked { weight: 0.0, source: "material", note: "no interior partitions".clone() }
+    }
+    let eq = w.weight * wall / floor_area
+    let note = if w.weight <= 1.2 {
+        "$id: ${(wall * 100.0).round() / 100.0} m² of wall over ${(floor_area * 100.0).round() / 100.0} m² of floor (DB SE-AE 2.1)".clone()
+    } else {
+        "$id: heavy partition, excess above 1.2 kN/m² spread over the floor (DB SE-AE 2.1)".clone()
+    }
+    Picked { weight: eq, source: "material", note }
 }
 
 /// Center lines of the exterior walls of level `k`, whether they carry load or not.
@@ -348,9 +769,15 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
                         beside.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } }
                         for t in lever(beside, c) {
                             if t.1 == 0.0 { continue }
+                            let weight = wide * bit * t.1 * (parts[q].2[0] + parts[q].2[1] + parts[q].2[2] + parts[q].2[3])
                             // Past the end of the wall, the load goes to its end.
-                            let shift = (at.max(sups[t.0].lo).min(sups[t.0].hi) - at) * wide * bit * t.1 * (parts[q].2[0] + parts[q].2[1] + parts[q].2[2] + parts[q].2[3])
+                            let shift = (at.max(sups[t.0].lo).min(sups[t.0].hi) - at) * weight
                             path.slip = if along_x { (path.slip.0 + shift, path.slip.1) } else { (path.slip.0, path.slip.1 + shift) }
+                            // With one wall beside the strip, the load moves all the way to it.
+                            if beside.len() == 1 {
+                                let across = (sups[t.0].pos - c) * weight
+                                path.slip = if along_x { (path.slip.0, path.slip.1 + across) } else { (path.slip.0 + across, path.slip.1) }
+                            }
                             hits.push(Hit { sup: t.0, c: at.max(sups[t.0].lo).min(sups[t.0].hi), v: plus4(four(0.0, 0.0, 0.0, 0.0), parts[q].2, wide * bit * t.1) })
                         }
                     }
@@ -384,21 +811,41 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
             }
             for t in here { on = on.max(sups[t.1].lo - 0.16).min(sups[t.1].hi + 0.16) }
             let got: Vec<[f64; 4]> = Vec.filled(sups.len(), four(0.0, 0.0, 0.0, 0.0))
+            let along_slip: f64 = 0.0
             for q in k..e {
                 let stops: Vec<f64> = [parts[q].0, parts[q].1]
                 for t in here { if t.0 > parts[q].0 && t.0 < parts[q].1 { stops.push(t.0) } }
                 let xs = cuts(move stops)
                 for j in 1..xs.len() {
-                    let share = lever(here, (xs[j] + xs[j - 1]) / 2.0)
-                    for t in share { got[t.0] = plus4(got[t.0], parts[q].2, wide * (xs[j] - xs[j - 1]) * t.1) }
+                    let mid_seg = (xs[j] + xs[j - 1]) / 2.0
+                    let share = lever(here, mid_seg)
+                    for t in share {
+                        got[t.0] = plus4(got[t.0], parts[q].2, wide * (xs[j] - xs[j - 1]) * t.1)
+                        // With one support across the strip, the load moves along the strip to it.
+                        if here.len() == 1 {
+                            let weight = (parts[q].2[0] + parts[q].2[1] + parts[q].2[2] + parts[q].2[3]) * wide * (xs[j] - xs[j - 1]) * t.1
+                            along_slip += (sups[t.0].pos - mid_seg) * weight
+                        }
+                    }
                 }
             }
             for p in on_slab {
                 let pc = if along_x { p.y } else { p.x }
                 let ps = if along_x { p.x } else { p.y }
                 if pc >= lines[i - 1] && pc < lines[i] && ps >= a - 0.05 && ps <= b + 0.05 {
-                    for t in lever(here, ps) { if t.1 != 0.0 { hits.push(Hit { sup: t.0, c: pc, v: plus4(four(0.0, 0.0, 0.0, 0.0), p.v, t.1) }) } }
+                    for t in lever(here, ps) {
+                        if t.1 != 0.0 {
+                            hits.push(Hit { sup: t.0, c: pc, v: plus4(four(0.0, 0.0, 0.0, 0.0), p.v, t.1) })
+                            if here.len() == 1 {
+                                let weight = (p.v[0] + p.v[1] + p.v[2] + p.v[3]) * t.1
+                                along_slip += (sups[t.0].pos - ps) * weight
+                            }
+                        }
+                    }
                 }
+            }
+            if here.len() == 1 {
+                path.slip = if along_x { (path.slip.0 + along_slip, path.slip.1) } else { (path.slip.0, path.slip.1 + along_slip) }
             }
             for t in here {
                 let g = got[t.1]
@@ -448,13 +895,17 @@ pub fn trace(c: Compiled, s: Structure, without: str) -> Paths {
     let out = Paths {
         beams: [], columns: [], walls: [], lintels: [], slabs: [], ground: [], broken: [],
         applied: four(0.0, 0.0, 0.0, 0.0), turn: (0.0, 0.0), arrived: four(0.0, 0.0, 0.0, 0.0), arrived_turn: (0.0, 0.0),
+        load_sources: [], assumed_loads: [],
     }
+    let ctx = LoadCtx { cache: [], summary: [], assumed: [] }
     let order: Vec<u64> = []
     for i in 0..c.levels.len() { order.push(i) }
     order.sort_by { a, b => if c.levels[a].n.z > c.levels[b].n.z { Ordering.Less } else if c.levels[a].n.z < c.levels[b].n.z { Ordering.Greater } else { Ordering.Equal } }
     let coming: Vec<Vec<Load>> = []
     for _ in 0..c.levels.len() { coming.push([]) }
-    for k in order { floor_path(c, s, k, without, mut coming, mut out) }
+    for k in order { floor_path(c, s, k, without, mut coming, mut out, mut ctx) }
+    out.assumed_loads = ctx.assumed.clone()
+    out.load_sources = summarize(ctx.summary)
     for g in out.ground {
         out.arrived = plus4(out.arrived, g.v, 1.0)
         let t = g.v[0] + g.v[1] + g.v[2] + g.v[3]
@@ -480,9 +931,9 @@ priv fn drop_down(c: Compiled, l: Load, z: f64, mut coming: Vec<Vec<Load>>, mut 
     if level_under(c, l.x, l.y, z) is .Some(j) { coming[j].push(l) } else { out.ground.push(l) }
 }
 
-priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: Vec<Vec<Load>>, mut out: Paths) {
+priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: Vec<Vec<Load>>, mut out: Paths, mut ctx: LoadCtx) {
     let n = c.levels[k]
-    let ds = decks(c, s, k)
+    let ds = decks_with(c, s, k, mut ctx)
     for d in ds { put(mut out, d.r.cx(), d.r.cy(), plus4(four(0.0, 0.0, 0.0, 0.0), d.v, d.r.area())) }
     let walls = bearing_lines(c, s, k)
     let bs: Vec<BeamPath> = []
@@ -556,10 +1007,33 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: 
 
     // The walls: their weight, their openings and how much each half meter carries.
     let height = n.n.height + SLAB
+    let own: Vec<BearingWall> = []
+    for bw in s.walls { if bw.level == n.n.id { own.push(bw.clone()) } }
+    let start = walls.len() - own.len()
+    let facade_flat = 7.0 / 3.0
+    let facade = if is_materials(s) {
+        let id = house_material(c.house, n.n, "facade")
+        pick_whole(c, mut ctx, id, facade_flat, "Exterior walls in level ${n.n.id}")
+    } else {
+        Picked { weight: facade_flat, source: "by hand", note: "flat number".clone() }
+    }
+    let facade_w = facade.weight
+    let facade_src = facade.source.clone()
+    let facade_note = facade.note.clone()
     for i in 0..walls.len() {
         let w = walls[i]
-        // Outer leaf, insulation and inner lining are carried too: 2.33 kN/m² of facade, 7 kN/m in 3 m. Inner walls, perforated brick.
-        let weigh = if i < walls.len() - own_walls(s, n.n.id) { 7.0 / 3.0 } else { w.t * 15.0 + 0.3 }
+        let inner = i >= start
+        let old = if inner { w.t * 15.0 + 0.3 } else { 7.0 / 3.0 }
+        // Outer leaf, insulation and inner lining are carried too. Inner walls, perforated brick.
+        let (weigh, src, note) = if !inner { (facade_w, facade_src.clone(), facade_note.clone()) }
+            else if is_materials(s) {
+                let bw = own[i - start]
+                if bw.material.is_empty() { (old, "by hand".clone(), "no wall material chosen; flat thickness formula used".clone()) }
+                else {
+                    let p = pick_whole(c, mut ctx, bw.material, old, "Bearing wall ${bw.id} in level ${n.n.id}")
+                    (p.weight, p.source, p.note)
+                }
+            } else { (old, "by hand".clone(), "flat thickness formula".clone()) }
         let steps = ((w.hi - w.lo) / 0.25).ceil().max(1.0).to_u64()
         let step = (w.hi - w.lo) / steps.to_f64()
         for j in 0..steps {
@@ -570,6 +1044,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: 
             let spot = w.spot(q)
             put(mut out, spot.0, spot.1, v)
             on_wall.push((i, q, v))
+            note_load(mut ctx, if inner { "inner bearing walls" } else { "exterior walls" }, weigh, src, note, solid * step)
         }
     }
     // Exterior walls that carry nothing still weigh, on the beams or the ground below them.
@@ -582,8 +1057,9 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: 
                 let solid = n.n.height
                 for h in n.openings { if over(w, h, q) { solid = (h.z0 - n.n.z + n.n.z + n.n.height - h.z1).max(0.0) } }
                 let spot = w.spot(q)
-                let v = four(0.0, 7.0 / 3.0 * solid * step, 0.0, 0.0)
+                let v = four(0.0, facade_w * solid * step, 0.0, 0.0)
                 put(mut out, spot.0, spot.1, v)
+                note_load(mut ctx, "exterior walls", facade_w, facade_src, facade_note, solid * step)
                 drop_down(c, Load { x: spot.0, y: spot.1, v, column: false }, n.n.z, mut coming, mut out)
             }
         }
