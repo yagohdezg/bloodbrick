@@ -690,7 +690,8 @@ int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height
     uint64_t coff = 0u, hoff = 0u;
     uint32_t w = size;
     for (uint32_t l = 0u; l < TEX_LEVELS; l++) {
-        UINT sub = D3D11CalcSubresource(l, (UINT)(slot - 1), TEX_LEVELS);
+        // The same as D3D11CalcSubresource, which only exists for C++.
+        UINT sub = l + (UINT)(slot - 1) * TEX_LEVELS;
         ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_color, sub, NULL, color + coff, w * 4u, 0u);
         ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_height, sub, NULL, height + hoff, w, 0u);
         coff += (uint64_t)w * w * 4u;
