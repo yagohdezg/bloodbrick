@@ -1,1 +1,1 @@
-Screenshots for issue #67: wardrobe variants, upholstery and a dark window frame. Not part of the app.
+Photos for issue #72: the example house path-traced at 1280 by 720 with 5 threads, exterior (default view) and interior (living room toward the north window) at draft, good and best. Not part of the app.
