@@ -93,8 +93,8 @@ priv struct Shadow {
 @derive(Copy)
 priv struct SP { x: f32, y: f32, z: f32 }
 
-priv fn shadow(ts: [RTri], center: V3, radius: f64) -> Shadow {
-    let s = SUN.unit()
+priv fn shadow(ts: [RTri], center: V3, radius: f64, sun: V3) -> Shadow {
+    let s = sun.unit()
     let u = v3(0.0, 0.0, 1.0).cross(s).unit()
     let v = s.cross(u)
     let n: u64 = 640
@@ -233,7 +233,7 @@ priv fn pattern_code(p: str) -> u8 {
     if p == "tile" { 4 } else if p == "wallpaper" { 3 } else if p == "wood" { 5 } else if p == "brick" { 6 } else if p == "stone" { 7 } else if p == "paint" { 1 } else if p == "plaster" { 2 } else { 0 }
 }
 
-priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool) -> RTri {
+priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool, sun: V3) -> RTri {
     let n = t.b.minus(t.a).cross(t.c.minus(t.a)).unit()
     let qx = (n.x * 7.0 + 8.0).round().max(0.0).to_u32()
     let qy = (n.y * 7.0 + 8.0).round().max(0.0).to_u32()
@@ -246,8 +246,7 @@ priv fn make_rtri(t: Tri, sh: Shade, is_ceiling: bool) -> RTri {
     let mxx = t.a.x.max(t.b.x).max(t.c.x).to_f32()
     let mxy = t.a.y.max(t.b.y).max(t.c.y).to_f32()
     let mxz = t.a.z.max(t.b.z).max(t.c.z).to_f32()
-    let sun = SUN.unit()
-    let ndl = (n.x * sun.x + n.y * sun.y + n.z * sun.z).max(0.0)
+    let ndl = if sun.z <= 0.0 { 0.0 } else { n.dot(sun).max(0.0) }
     let amb = 0.57 + 0.09 * n.z + 0.05 * n.x - 0.04 * n.y
     let dart = ((mxx - mnx) * (mxx - mnx) + (mxy - mny) * (mxy - mny) + (mxz - mnz) * (mxz - mnz)).sqrt() * 0.5
     RTri {
@@ -289,10 +288,11 @@ pub struct Stage {
     extra: Vec<RTri>,
     palette: Palette,
     sun: Shadow,
+    sun_dir: V3,
     buf: RenderBuffers,
 }
 
-priv fn shadow_for(ts: [RTri], palette: Palette) -> Shadow {
+priv fn shadow_for(ts: [RTri], palette: Palette, sun: V3) -> Shadow {
     let lo = v3(UNBOUNDED, UNBOUNDED, UNBOUNDED)
     let hi = v3(-UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
     for t in ts {
@@ -304,26 +304,28 @@ priv fn shadow_for(ts: [RTri], palette: Palette) -> Shadow {
     }
     let center = lo.plus(hi).times(0.5)
     let diag = hi.minus(lo)
-    shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0))
+    shadow(ts, center, (diag.dot(diag).sqrt() / 2.0).max(1.0), sun)
 }
 
 pub fn Stage.new(move ts: Vec<Tri>) -> Stage {
     let palette = Palette.default()
+    let sun_dir = SUN.unit()
     let rt: Vec<RTri> = []
     for t in ts {
         let mi = t.mat.to_u64()
         if mi >= palette.shades.len() { continue }
         let sh = palette.shades[mi]
         let ceiling = t.m == .Ceiling
-        rt.push(make_rtri(t, sh, ceiling))
+        rt.push(make_rtri(t, sh, ceiling, sun_dir))
     }
-    let sun = shadow_for(rt, palette)
-    Stage { tris: rt, extra: [], palette, sun, buf: RenderBuffers.new() }
+    let sun = shadow_for(rt, palette, sun_dir)
+    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new() }
 }
 
 /// Builds a stage from a tagged mesh with its dynamic material palette.
 pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
     let palette = m.palette.clone()
+    let sun_dir = SUN.unit()
     let rt: Vec<RTri> = []
     for t in m.tris {
         let mi = t.mat.to_u64()
@@ -331,10 +333,38 @@ pub fn Stage.from_tagged(m: TaggedMesh) -> Stage {
         let sh = palette.shades[mi]
         let ceiling = t.m == .Ceiling
         if t.tag.to_u64() < m.tags.len() && m.tags[t.tag].kind == .Ceiling { ceiling = true }
-        rt.push(make_rtri(t, sh, ceiling))
+        rt.push(make_rtri(t, sh, ceiling, sun_dir))
     }
-    let sun = shadow_for(rt, palette)
-    Stage { tris: rt, extra: [], palette, sun, buf: RenderBuffers.new() }
+    let sun = shadow_for(rt, palette, sun_dir)
+    Stage { tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new() }
+}
+
+priv fn rt_ndl(t: RTri, sun: V3) -> f32 {
+    if sun.z <= 0.0 { return 0.0 }
+    (t.nx.to_f64() * sun.x + t.ny.to_f64() * sun.y + t.nz.to_f64() * sun.z).max(0.0).to_f32()
+}
+
+/// Changes the sun direction and rebuilds both the per-face lighting and the shadow map.
+/// A sun below the horizon turns lighting ambient-only; a very low sun is clamped to 0.05 z.
+pub fn Stage.set_sun(mut st: Stage, dir: V3) {
+    let l = dir.dot(dir).sqrt()
+    let d = if l > 0.000000001 { dir.times(1.0 / l) } else { SUN.unit() }
+    if d.z <= 0.0 {
+        st.sun_dir = v3(0.0, 0.0, -1.0)
+    } else {
+        if d.z < 0.05 { d = v3(d.x, d.y, 0.05).unit() }
+        st.sun_dir = d
+    }
+    for i in 0..st.tris.len() { st.tris[i].ndl = rt_ndl(st.tris[i], st.sun_dir) }
+    for i in 0..st.extra.len() { st.extra[i].ndl = rt_ndl(st.extra[i], st.sun_dir) }
+    let sh_dir = if st.sun_dir.z <= 0.0 { v3(0.0, 0.0, 1.0) } else { st.sun_dir }
+    st.sun = shadow_for(st.tris, st.palette.clone(), sh_dir)
+}
+
+/// A copy-returning form of `set_sun`.
+pub fn Stage.with_sun(move st: Stage, dir: V3) -> Stage {
+    Stage.set_sun(mut st, dir)
+    st
 }
 
 priv fn ensure_buf(mut st: Stage, w: u64, h: u64) {
@@ -999,7 +1029,7 @@ priv fn load_extra(mut st: Stage, extra: [Tri]) {
         let mi = t.mat.to_u64()
         if mi >= st.palette.shades.len() { continue }
         let sh = st.palette.shades[mi]
-        st.extra.push(make_rtri(t, sh, t.m == .Ceiling))
+        st.extra.push(make_rtri(t, sh, t.m == .Ceiling, st.sun_dir))
     }
 }
 
