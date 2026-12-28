@@ -1,14 +1,17 @@
 /// Another program running while the window stays alive.
 namespace bloodbrick_app
 
-pub linear struct Run { child: std.sys.IoChild, pub out: std.bytes.Bytes }
+pub linear struct Run { child: std.sys.IoChild, pub out: std.bytes.Bytes, pub err: std.bytes.Bytes }
+
+/// Everything a finished command produced.
+pub struct RunResult { pub ok: bool, pub stdout: str, pub stderr: str, pub exit_code: i32 }
 
 /// Starts `cmd` and gives it `input`. `missing` is what to say if the program cannot be started.
 pub fn Run.start(cmd: std.sys.Command, input: str, missing: str) -> Run needs { std.sys.Process } fails { bloodbrick.Invalid } {
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => fail bloodbrick.Invalid { message: missing.clone() } }
     let sent = input.is_empty() || (try { child.write_all(input)?; true } catch { std.sys.IoError { .. } => false })
     child.close_stdin()
-    let r = Run { child, out: std.bytes.Bytes.new() }
+    let r = Run { child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
     if !sent {
         r.stop()
         fail bloodbrick.Invalid { message: missing.clone() }
@@ -25,21 +28,35 @@ pub fn Run.done(mut r: Run) -> bool {
 
 pub fn Run.drain(mut r: Run) {
     for _ in 0..64u64 {
-        let n = r.child.read_stdout_within(mut r.out, 1000000) ?? 0
-        if n == 0 { break }
+        let out = r.child.read_stdout_within(mut r.out, 1000000) ?? 0
+        let err = r.child.read_stderr_within(mut r.err, 1000000) ?? 0
+        if out == 0 && err == 0 { break }
     }
+}
+
+pub fn Run.finish_detailed(move r: Run) -> RunResult needs { std.sys.Process } {
+    let Run { child, out, err } = move r
+    let end: Option<std.sys.Output> = try std.sys.IoChild.close(move child)
+    let stdout = out.to_str() ?? ""
+    let stderr = err.to_str() ?? ""
+    let .Some(o) = end else { return RunResult { ok: false, stdout, stderr, exit_code: -1 } }
+    stdout = "${stdout}${o.stdout}"
+    stderr = "${stderr}${o.stderr}"
+    let ok = o.status == std.sys.Exit.Code { code: 0 }
+    let exit_code: i32 = match o.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -(number.to_i32()),
+        .Unknown => -1i32,
+    }
+    RunResult { ok, stdout, stderr, exit_code }
 }
 
 /// Whether it went well, and what it wrote (or its error message).
 pub fn Run.finish(move r: Run) -> (bool, str) needs { std.sys.Process } {
-    let Run { child, out } = move r
-    let end: Option<std.sys.Output> = try std.sys.IoChild.close(move child)
-    let said = out.to_str() ?? ""
-    let .Some(o) = end else { return (false, said) }
-    said = "$said${o.stdout}".trim()
-    let ok = o.status == std.sys.Exit.Code { code: 0 }
-    if !ok && said.is_empty() { said = o.stderr.trim() }
-    (ok, said)
+    let res = r.finish_detailed()
+    let said = res.stdout.trim()
+    if said.is_empty() { said = res.stderr.trim() }
+    (res.ok, said)
 }
 
 pub fn Run.stop(move r: Run) needs { std.sys.Process } {
