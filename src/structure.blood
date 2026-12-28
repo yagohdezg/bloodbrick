@@ -130,8 +130,42 @@ priv fn pick_weight(c: Compiled, mut ctx: LoadCtx, id: str, flat: f64, what: str
         return Picked { weight: w.weight, source: "material", note: id.clone() }
     }
     let unk = std.text.join(w.unknown, ", ")
-    say_assumed(mut ctx, "$what: material $id is incomplete or unknown ($unk); the flat number $flat kN/m² is used.")
+    say_assumed(mut ctx, "$what: material $id is incomplete or unknown ($unk); the flat number ${dec(flat)} kN/m² is used.")
     Picked { weight: flat, source: "assumed", note: "$id unknown ($unk); flat number used".clone() }
+}
+
+/// True for something built of layers. A single material is only its finish or one of its leaves.
+priv fn has_layers(house: House, id: str) -> bool {
+    if find_assembly(house, id) is .Some(_) { return true }
+    if find_material(house, id) is .Some(m) { return m.kind == "assembly" }
+    false
+}
+
+/// The same for a whole facade, roof or bearing wall. A single material does not say what is behind it, so it never weighs less than the flat number.
+priv fn pick_whole(c: Compiled, mut ctx: LoadCtx, id: str, flat: f64, what: str) -> Picked {
+    let p = pick_weight(c, mut ctx, id, flat, what)
+    if p.source != "material" || p.weight >= flat || has_layers(c.house, id) { return p }
+    say_assumed(mut ctx, "$what: $id is a single material, not a whole construction; the flat number ${dec(flat)} kN/m² is used. Choose an assembly with all its layers.")
+    Picked { weight: flat, source: "assumed", note: "$id is only one layer; flat number used".clone() }
+}
+
+/// Finishes of the inner walls of level `k`, such as tile or stone, spread over its floor like the partitions.
+priv fn wall_finish_equivalent(c: Compiled, k: u64, mut ctx: LoadCtx) -> Picked {
+    let floor_area = area_union(c.levels[k].footings)
+    let total: f64 = 0.0
+    let names: Vec<str> = []
+    if floor_area > 0.0 {
+        for f in finish_areas(c, k) {
+            let w = weighed(c, mut ctx, f.0)
+            if w.unknown.len() > 0 {
+                say_assumed(mut ctx, "Wall finish ${f.0} in level ${c.levels[k].n.id} has no known weight and is not counted.")
+                continue
+            }
+            total += w.weight * f.1 / floor_area
+            names.push("${f.0}: ${dec(f.1)} m²")
+        }
+    }
+    Picked { weight: total, source: "material", note: std.text.join(names, ", ") }
 }
 
 priv fn summarize(s: [LoadSum]) -> Vec<LoadSource> {
@@ -361,7 +395,6 @@ priv fn split_rooms(c: Compiled, k: u64, r: Rect) -> Vec<(Rect, Option<u64>)> {
 priv fn finish_weight(c: Compiled, s: Structure, up: u64, down: u64, up_room: Option<u64>, down_room: Option<u64>, area: f64, mut ctx: LoadCtx) -> f64 {
     let has_up = up_room is .Some(_)
     let has_down = down_room is .Some(_)
-    if !has_up && !has_down { return 0.0 }
     let fid = match up_room {
         .Some(i) => resolve_floor_material(c.house, c.levels[up].n, c.levels[up].n.rooms[i]),
         .None => "",
@@ -372,43 +405,44 @@ priv fn finish_weight(c: Compiled, s: Structure, up: u64, down: u64, up_room: Op
     }
     let floor_chosen = !fid.is_empty()
     let ceil_chosen = !cid.is_empty()
-    if has_up && has_down && !floor_chosen && !ceil_chosen {
-        note_load(mut ctx, "floor finish", s.finish, "by hand", "no floor or ceiling material chosen; flat finish used", area)
+    if !floor_chosen && !ceil_chosen {
+        // Under the walls there is no room to ask: the flat number stays, on a line of its own.
+        let kind = if has_up || has_down { "floor finish" } else { "floor under the walls" }
+        note_load(mut ctx, kind, s.finish, "by hand", "no floor or ceiling material chosen; flat finish used", area)
         return s.finish
     }
     let up_name = c.levels[up].n.id
     let down_name = c.levels[down].n.id
-    let total = 0.0
-    if has_up {
-        let fp = if floor_chosen {
-            pick_weight(c, mut ctx, fid, s.finish, "Floor finish in level $up_name")
-        } else {
-            Picked { weight: s.finish, source: "by hand", note: "no floor material chosen; flat number used".clone() }
-        }
+    let total: f64 = 0.0
+    if floor_chosen {
+        let fp = pick_weight(c, mut ctx, fid, s.finish, "Floor finish in level $up_name")
         note_load(mut ctx, "floor finish", fp.weight, fp.source, fp.note, area)
         total += fp.weight
     }
-    if has_down {
-        let cp = if ceil_chosen {
-            pick_weight(c, mut ctx, cid, s.finish, "Ceiling in level $down_name")
-        } else {
-            Picked { weight: s.finish, source: "by hand", note: "no ceiling material chosen; flat number used".clone() }
-        }
+    if ceil_chosen {
+        let cp = pick_weight(c, mut ctx, cid, s.finish, "Ceiling in level $down_name")
         note_load(mut ctx, "ceiling", cp.weight, cp.source, cp.note, area)
         total += cp.weight
+    }
+    // The flat number stands for the floor and the ceiling together: what is not chosen fills it up.
+    let open = (has_up && !floor_chosen) || (has_down && !ceil_chosen)
+    if open && total < s.finish {
+        note_load(mut ctx, if floor_chosen { "ceiling" } else { "floor finish" }, s.finish - total, "by hand", "not chosen; up to the flat finish of floor and ceiling", area)
+        total = s.finish
     }
     total
 }
 
 /// One piece of a floor above, split by the rooms above and below, with real finishes and partitions.
-priv fn material_floor(c: Compiled, s: Structure, down: u64, up: u64, r: Rect, use_load: f64, part: Picked, mut ctx: LoadCtx, mut v: Vec<Deck>) {
+priv fn material_floor(c: Compiled, s: Structure, down: u64, up: u64, r: Rect, use_load: f64, part: Picked, walls: Picked, mut ctx: LoadCtx, mut v: Vec<Deck>) {
     for above in split_rooms(c, up, r) {
         for below in split_rooms(c, down, above.0) {
             let area = below.0.area()
             let finish = finish_weight(c, s, up, down, above.1, below.1, area, mut ctx)
-            v.push(Deck { r: below.0, v: four(s.slab, finish + part.weight, use_load, 0.0) })
+            v.push(Deck { r: below.0, v: four(s.slab, finish + part.weight + walls.weight, use_load, 0.0) })
             note_load(mut ctx, "slab", s.slab, "by hand", "flat number", area)
             note_load(mut ctx, "partitions", part.weight, part.source, part.note, area)
+            if walls.weight > 0.0 { note_load(mut ctx, "wall finishes", walls.weight, walls.source, walls.note, area) }
         }
     }
 }
@@ -431,8 +465,9 @@ priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> 
         }
         if mine.len() == 0 { continue }
         let part = partition_equivalent(c, s, i, mut ctx)
-        for r in subtract(mine, stairs) { material_floor(c, s, k, i, r, 2.0, part, mut ctx, mut v) }
-        for r in pieces(mine, stairs) { material_floor(c, s, k, i, r, 3.0, part, mut ctx, mut v) }
+        let lining = wall_finish_equivalent(c, i, mut ctx)
+        for r in subtract(mine, stairs) { material_floor(c, s, k, i, r, 2.0, part, lining, mut ctx, mut v) }
+        for r in pieces(mine, stairs) { material_floor(c, s, k, i, r, 3.0, part, lining, mut ctx, mut v) }
     }
     let snow = ground_snow(s)
     let planes: Vec<Rect> = []
@@ -443,7 +478,7 @@ priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> 
             let id = resolve_roof_material(c.house, n.n, f)
             let slope = (1.0 + f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt()
             let what = "Pitched roof ${f.id} in level ${n.n.id}"
-            let picked = pick_weight(c, mut ctx, id, s.roof, what)
+            let picked = pick_whole(c, mut ctx, id, s.roof, what)
             let w = if picked.source == "material" { picked.weight * slope } else { picked.weight }
             for r in parts {
                 let deg = (f.p[1] * f.p[1] + f.p[2] * f.p[2]).sqrt().atan() * 180.0 / std.f64.PI
@@ -452,7 +487,7 @@ priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> 
                 v.push(Deck { r, v: four(s.slab, w, 0.0, (snow * shape).max(upkeep)) })
                 let area = r.area()
                 note_load(mut ctx, "slab", s.slab, "by hand", "flat number", area)
-                let note = if picked.source == "material" { "${picked.note}; slope factor ${slope}" } else { picked.note }
+                let note = if picked.source == "material" { "${picked.note}; slope factor ${dec(slope)}" } else { picked.note }
                 note_load(mut ctx, "pitched roof", w, picked.source, note, area)
             }
         }
@@ -461,7 +496,7 @@ priv fn decks_materials(c: Compiled, s: Structure, k: u64, mut ctx: LoadCtx) -> 
     let bare = subtract(subtract(n.footings, planes), covered)
     if bare.len() > 0 {
         let flat_id = resolve_flat_roof_material(c.house, n.n)
-        let flat = pick_weight(c, mut ctx, flat_id, s.flat_roof, "Flat roof in level ${n.n.id}")
+        let flat = pick_whole(c, mut ctx, flat_id, s.flat_roof, "Flat roof in level ${n.n.id}")
         for r in bare {
             v.push(Deck { r, v: four(s.slab, flat.weight, 0.0, snow.max(1.0)) })
             let area = r.area()
@@ -563,6 +598,10 @@ priv fn partition_equivalent(c: Compiled, s: Structure, idx: u64, mut ctx: LoadC
         let unk = std.text.join(w.unknown, ", ")
         say_assumed(mut ctx, "Partitions in level ${n.n.id}: material $id is incomplete or unknown ($unk); the flat number ${s.partitions} kN/m² is used.")
         return Picked { weight: s.partitions, source: "assumed", note: "$id unknown ($unk); flat number used".clone() }
+    }
+    if !has_layers(c.house, id) {
+        say_assumed(mut ctx, "Partitions in level ${n.n.id}: $id is a single material, not a whole partition; the flat number ${dec(s.partitions)} kN/m² is used. Choose an assembly with all its layers.")
+        return Picked { weight: s.partitions, source: "assumed", note: "$id is only one layer; flat number used".clone() }
     }
     let wall = partition_area(c, s, idx)
     let floor_area = area_union(n.footings)
@@ -948,7 +987,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: 
     let facade_flat = 7.0 / 3.0
     let facade = if is_materials(s) {
         let id = house_material(c.house, n.n, "facade")
-        pick_weight(c, mut ctx, id, facade_flat, "Exterior walls in level ${n.n.id}")
+        pick_whole(c, mut ctx, id, facade_flat, "Exterior walls in level ${n.n.id}")
     } else {
         Picked { weight: facade_flat, source: "by hand", note: "flat number".clone() }
     }
@@ -965,7 +1004,7 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: str, mut coming: 
                 let bw = own[i - start]
                 if bw.material.is_empty() { (old, "by hand".clone(), "no wall material chosen; flat thickness formula used".clone()) }
                 else {
-                    let p = pick_weight(c, mut ctx, bw.material, old, "Bearing wall ${bw.id} in level ${n.n.id}")
+                    let p = pick_whole(c, mut ctx, bw.material, old, "Bearing wall ${bw.id} in level ${n.n.id}")
                     (p.weight, p.source, p.note)
                 }
             } else { (old, "by hand".clone(), "flat thickness formula".clone()) }

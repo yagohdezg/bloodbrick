@@ -519,3 +519,56 @@ test "materials: a structure edit changes the load choice and keeps the sections
     let bad = validate(House { structure: .Some(Structure { loads: "nope".clone(), ..s.clone() }), ..t.house.clone() })
     assert t_has(bad, "loads")
 }
+
+/// The weight put on `h` with loads from its materials, and its report.
+priv fn t_weigh(move h: House) -> (f64, StructureReport) fails { Invalid, std.json.Bad } {
+    let .Some(now) = h.structure else { fail Invalid { message: "no structure" } }
+    h.structure = .Some(Structure { loads: "materials".clone(), ..now })
+    let t = t_open(h)?
+    let .Some(s) = t.house.structure else { fail Invalid { message: "no structure" } }
+    let r = structure_report(t.c, s, trace(t.c, s, ""))
+    (r.balance.applied, r)
+}
+
+test "materials: with nothing chosen the house weighs the same as by hand" {
+    let h = std.json.decode<House>(TOWER)?
+    let t = t_open(h.clone())?
+    let .Some(s) = t.house.structure else { assert false; return }
+    let hand = structure_report(t.c, s, trace(t.c, s, "")).balance.applied
+    assert near(t_weigh(h)?.0, hand, 0.000001)
+}
+
+test "materials: a single material never makes a whole construction lighter" {
+    let base = t_weigh(std.json.decode<House>(TOWER)?)?.0
+    // A render weighs 0.15, a board 0.13 and a membrane almost nothing: none of them is a facade, a partition or a roof.
+    for m in [HouseMaterials { facade: "lime_render" }, HouseMaterials { partition: "plasterboard" }, HouseMaterials { flat_roof: "epdm_membrane" }, HouseMaterials { flat_roof: "terrace_tile" }] {
+        let h = std.json.decode<House>(TOWER)?
+        h.materials = .Some(m.clone())
+        let r = t_weigh(h)?
+        assert near(r.0, base, 0.000001) && r.1.balance.ok
+        assert t_has(r.1.assumed, "flat number")
+    }
+    let e = std.json.decode<House>(EXAMPLE)?
+    e.structure = .Some(propose(compile(e.clone()), Structure {}, "concrete")?)
+    let flat = t_weigh(e.clone())?.0
+    e.materials = .Some(HouseMaterials { roof: "clay_roof_tile" })
+    assert near(t_weigh(e)?.0, flat, 0.000001)
+}
+
+test "materials: choosing only the floor does not add a second flat finish" {
+    // Oak weighs 0.40 and the ceiling is open: the pair stays at the flat 1.0.
+    let base = t_weigh(std.json.decode<House>(TOWER)?)?.0
+    let h = std.json.decode<House>(TOWER)?
+    h.materials = .Some(HouseMaterials { floor: "floor_oak" })
+    assert near(t_weigh(h)?.0, base, 0.000001)
+}
+
+test "materials: stone on the inner walls weighs on the floor that carries them" {
+    // Each upper room has 2 × (4.65 + 5.4) = 20.1 m of wall, 2.6 m high: 52.26 m², and 104.52 m² the two.
+    // Stone of 20 mm: 28 × 0.02 = 0.56 kN/m², so 58.5312 kN more. The walls below rest on the ground.
+    let base = t_weigh(std.json.decode<House>(TOWER)?)?.0
+    let h = std.json.decode<House>(TOWER)?
+    h.materials = .Some(HouseMaterials { wall_finish: "stone_cladding" })
+    let r = t_weigh(h)?
+    assert near(r.0 - base, 104.52 * 0.56, 0.000001) && r.1.balance.ok
+}

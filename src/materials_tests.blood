@@ -404,3 +404,204 @@ test "materials: weight fields round-trip and old files stay unchanged" {
     let old_text = std.json.encode(plain.house)
     assert !old_text.contains("\"density\"") && !old_text.contains("\"weight\"") && !old_text.contains("\"weight_source\"") && !old_text.contains("\"weight_incomplete\"")
 }
+
+test "materials: furniture and opening new fields round-trip and default cleanly" {
+    let old = std.json.decode<House>(MAT_BOX)?
+    let old_text = std.json.encode(old)
+    assert !old_text.contains("\"frame\"") && !old_text.contains("\"glass\"")
+    assert !old_text.contains("\"variant\"") && !old_text.contains("\"parts\"")
+    assert std.json.encode(std.json.decode<House>(old_text)?) == old_text
+
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"furniture","id":"ward_1","data":{"t":"wardrobe","x":0.5,"y":0.5,"f":"S","w":1.6,"material":"oak_wood","variant":"sliding","parts":[{"part":"doors","material":"white_lacquer"}]}},
+      {"op":"set","type":"furniture","id":"sofa_1","data":{"t":"sofa","x":3.5,"y":0.5,"f":"E","material":"wool_fabric","parts":[{"part":"legs","material":"steel"}]}},
+      {"op":"set","type":"opening","id":"w","data":{"frame":"steel","glass":"glass_frosted"}}
+    ]"##)?
+    let text = std.json.encode(t.house)
+    assert text.contains("\"variant\"") && text.contains("\"parts\"") && text.contains("\"frame\"") && text.contains("\"glass\"")
+    let back = std.json.decode<House>(text)?
+    assert std.json.encode(back) == text
+    let _ = validate(back)
+    assert validate(back).len() == 0
+
+    // A piece without its own finish falls back to the whole-piece material.
+    let h = std.json.decode<House>(MAT_BOX)?
+    h.levels[0].furniture.push(Furniture { t: "sofa", x: 0.5, y: 0.5, f: "S", material: "wool_fabric" })
+    let f = h.levels[0].furniture[0]
+    assert furniture_part_material(f, "fabric") == "wool_fabric"
+    // Not its legs, nor the bedding of an oak bed: they change only when named.
+    assert furniture_part_material(f, "legs") == ""
+    let bed = Furniture { t: "bed150", x: 0.5, y: 0.5, material: "oak_wood", parts: [FurniturePart { part: "blanket", material: "velvet_fabric" }] }
+    assert furniture_part_material(bed, "headboard") == "oak_wood" && furniture_part_material(bed, "pillow") == "" && furniture_part_material(bed, "blanket") == "velvet_fabric"
+    let lv = std.json.decode<House>(MAT_BOX)?.levels[0]
+    let o = lv.openings[0]
+    assert resolve_opening_frame_material(std.json.decode<House>(MAT_BOX)?, lv, o) == ""
+    let hframe = std.json.decode<House>(MAT_BOX)?
+    hframe.levels[0].openings[0].material = "steel".clone()
+    assert resolve_opening_frame_material(hframe, hframe.levels[0], hframe.levels[0].openings[0]) == "steel"
+    assert resolve_opening_glass_material(hframe, hframe.levels[0], hframe.levels[0].openings[0]) == ""
+}
+
+test "materials: new built-in furniture, fabric, glass and metal materials are present and sourced" {
+    assert includes(MATERIAL_CATEGORIES, "furniture") && includes(MATERIAL_CATEGORIES, "fabric")
+    assert includes(MATERIAL_CATEGORIES, "glass") && includes(MATERIAL_CATEGORIES, "metal")
+    let t = m_open(MAT_BOX)?
+    let names: [str; 9] = ["oak_wood", "walnut_wood", "white_lacquer", "graphite_lacquer", "wool_fabric", "velvet_fabric", "steel", "glass_clear", "glass_frosted"]
+    let cats: [str; 9] = ["furniture", "furniture", "furniture", "furniture", "fabric", "fabric", "metal", "glass", "glass"]
+    for i in 0..9 {
+        let .Some(m) = find_material(t.house, names[i]) else { assert false }
+        assert m.category == cats[i]
+        assert m.density is .Some(d) && d > 0.0 || m.weight is .Some(w) && w > 0.0
+        assert !m.weight_source.is_empty()
+    }
+}
+
+test "materials: unknown furniture part, material and variant are refused" {
+    let base = std.json.decode<House>(MAT_BOX)?
+    base.levels[0].furniture.push(Furniture { t: "wardrobe", x: 0.5, y: 0.5, f: "S", w: .Some(1.6) })
+    assert validate(base).len() == 0
+
+    let h = base.clone()
+    h.levels[0].furniture[0].material = "nope".clone()
+    assert m_has_bad(validate(h), "unknown material")
+
+    let h = base.clone()
+    h.levels[0].furniture[0].parts.push(FurniturePart { part: "roof", material: "oak_wood" })
+    assert m_has_bad(validate(h), "unknown part")
+
+    let h = base.clone()
+    h.levels[0].furniture[0].parts.push(FurniturePart { part: "doors", material: "nope" })
+    assert m_has_bad(validate(h), "unknown material")
+
+    let h = base.clone()
+    h.levels[0].furniture[0].parts.push(FurniturePart { part: "doors", material: "oak_wood" })
+    h.levels[0].furniture[0].parts.push(FurniturePart { part: "doors", material: "walnut_wood" })
+    assert m_has_bad(validate(h), "repeated")
+
+    let h = base.clone()
+    h.levels[0].furniture[0].variant = "folding".clone()
+    assert m_has_bad(validate(h), "unknown variant")
+
+    let h = base.clone()
+    h.levels[0].openings[0].frame = "nope".clone()
+    assert m_has_bad(validate(h), "unknown frame material")
+    let h = base.clone()
+    h.levels[0].openings[0].glass = "nope".clone()
+    assert m_has_bad(validate(h), "unknown glass material")
+}
+
+test "materials: opening frame and glass resolve and render apart" {
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[{"op":"set","type":"opening","id":"w","data":{"frame":"steel","glass":"glass_clear"}}]"##)?
+    let tm = tagged_mesh(t.c, Scene { terrain: false })
+    let has_steel = false
+    let has_glass = false
+    let glass_slot: u64 = 0
+    for i in 0..tm.palette.ids.len() {
+        if tm.palette.ids[i] == "steel" { has_steel = true }
+        if tm.palette.ids[i] == "glass_clear" { has_glass = true; glass_slot = 22 + i }
+    }
+    assert has_steel && has_glass
+    assert tm.palette.shades[glass_slot].opacity < 1.0
+    let seen: Vec<u16> = []
+    for tr in tm.tris {
+        let tag = tm.tags[tr.tag]
+        if tag.kind == .Opening && tag.id == "w" && !seen.contains(tr.mat) { seen.push(tr.mat) }
+    }
+    assert seen.len() == 2
+
+    // A frame of a window material is solid, although the same material draws whole windows as glass.
+    let _ = m_batch(mut t, r##"[{"op":"set","type":"opening","id":"w","data":{"material":"window_alu","frame":"","glass":"glass_frosted"}}]"##)?
+    let alu = tagged_mesh(t.c, Scene { terrain: false })
+    let solid = false
+    let clear: u64 = 0
+    for tr in alu.tris {
+        let tag = alu.tags[tr.tag]
+        if tag.kind != .Opening || tag.id != "w" { continue }
+        if alu.palette.shades[tr.mat.to_u64()].opacity < 1.0 { clear += 1 } else if alu.palette.ids[tr.mat.to_u64() - 22] == "window_alu frame" { solid = true } else { assert false }
+    }
+    // Only the pane, one box of 12 triangles.
+    assert solid && clear == 12
+
+    // A material in category glass is translucent even when its id does not say glass.
+    let h = t.house.clone()
+    h.materials_catalog.push(MaterialSpec { id: "frosty", category: "glass", color: "#eeeeee" })
+    let pal = Palette.default()
+    let slot = pal.add_material(h, "frosty")
+    assert slot.to_u64() >= 22 && pal.shades[slot.to_u64()].opacity < 1.0
+    // Existing window materials keep their translucency.
+    let slot_w = pal.add_material(h, "window_pvc")
+    assert slot_w.to_u64() >= 22 && pal.shades[slot_w.to_u64()].opacity < 1.0
+}
+
+test "materials: wardrobe variants stay inside their furniture box" {
+    let t = m_open(MAT_BOX)?
+    let _ = m_batch(mut t, r##"[
+      {"op":"set","type":"furniture","id":"w_hinged","data":{"t":"wardrobe","x":0.5,"y":0.5,"f":"S","w":1.4,"material":"oak_wood","variant":"hinged","parts":[{"part":"doors","material":"white_lacquer"}]}},
+      {"op":"set","type":"furniture","id":"w_sliding","data":{"t":"wardrobe","x":0.5,"y":2.2,"f":"S","w":1.4,"material":"oak_wood","variant":"sliding","parts":[{"part":"doors","material":"white_lacquer"}]}},
+      {"op":"set","type":"furniture","id":"w_open","data":{"t":"wardrobe","x":3.5,"y":0.5,"f":"S","w":1.4,"variant":"open"}},
+      {"op":"set","type":"furniture","id":"w_plain","data":{"t":"wardrobe","x":3.5,"y":2.2,"f":"S","w":1.4}}
+    ]"##)?
+    let tm = tagged_mesh(t.c, Scene { terrain: false })
+    let ids: [str; 4] = ["w_hinged", "w_sliding", "w_open", "w_plain"]
+    let hgt = 2.35
+    for id in ids {
+        let r = rect(0.0, 0.0, 0.0, 0.0)
+        for m in t.house.levels[0].furniture { if m.id == id { r = m.r() } }
+        let count: u64 = 0
+        let minx: f64 = 1000.0
+        let maxx: f64 = -1000.0
+        let miny: f64 = 1000.0
+        let maxy: f64 = -1000.0
+        let minz: f64 = 1000.0
+        let maxz: f64 = -1000.0
+        for tr in tm.tris {
+            let tag = tm.tags[tr.tag]
+            if tag.kind != .Furniture || tag.id != id { continue }
+            count += 1
+            let ps: [V3; 3] = [tr.a, tr.b, tr.c]
+            for p in ps {
+                minx = minx.min(p.x); maxx = maxx.max(p.x)
+                miny = miny.min(p.y); maxy = maxy.max(p.y)
+                minz = minz.min(p.z); maxz = maxz.max(p.z)
+            }
+        }
+        if id == "w_plain" { assert count == 12 } else { assert count > 12 }
+        assert minx >= r.x0 - 0.0001 && maxx <= r.x1 + 0.0001
+        assert miny >= r.y0 - 0.0001 && maxy <= r.y1 + 0.0001
+        assert minz >= -0.0001 && maxz <= hgt + 0.0001
+    }
+}
+
+test "materials: one edit makes an oak wardrobe with white sliding doors and keeps the price" {
+    let t = m_example()?
+    let before = std.json.encode(t.house)
+    let r = m_batch(mut t, r##"[{"op":"set","type":"furniture","level":"house","id":"wardrobe1","data":{"material":"oak_wood","variant":"sliding","parts":[{"part":"doors","material":"white_lacquer"}]}}]"##)?
+    assert r.errors == 0
+    assert r.difference.abs() < 0.0001
+    assert std.json.encode(t.house) != before
+    let found = false
+    for m in t.house.levels[0].furniture {
+        if m.id == "wardrobe1" {
+            found = true
+            assert m.material == "oak_wood" && m.variant == "sliding"
+            assert m.parts.len() == 1 && m.parts[0].part == "doors" && m.parts[0].material == "white_lacquer"
+        }
+    }
+    assert found
+    let tm = tagged_mesh(t.c, Scene { terrain: false })
+    let has_oak = false
+    let has_white = false
+    for id in tm.palette.ids {
+        if id == "oak_wood" { has_oak = true }
+        if id == "white_lacquer" { has_white = true }
+    }
+    assert has_oak && has_white
+    let count: u64 = 0
+    for tr in tm.tris {
+        let tag = tm.tags[tr.tag]
+        if tag.kind == .Furniture && tag.id == "wardrobe1" { count += 1 }
+    }
+    assert count > 12
+}
