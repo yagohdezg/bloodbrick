@@ -1,11 +1,114 @@
-/// Plan of the plot: boundaries, setback, ground heights and the house in place. In plot axes.
+/// Plan of the plot: boundaries, setback, ground heights, surrounding context and the house in place. In plot axes.
 namespace bloodbrick
 
+priv fn site_in_poly(poly: [Vec<f64>], x: f64, y: f64) -> bool {
+    let inside = false
+    let n = poly.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] { inside = !inside }
+    }
+    inside
+}
+
+priv fn site_seg_dist(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l2 = dx * dx + dy * dy
+    let t = if l2 > 0.000000001 { (((x - ax) * dx + (y - ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+    let ex = x - ax - t * dx
+    let ey = y - ay - t * dy
+    (ex * ex + ey * ey).sqrt()
+}
+
+priv fn site_street_distance(path: [Vec<f64>], x: f64, y: f64) -> f64 {
+    let best = UNBOUNDED
+    for i in 0..path.len() - 1 {
+        let a = path[i]
+        let b = path[i + 1]
+        if a.len() < 2 || b.len() < 2 { continue }
+        let d = site_seg_dist(a[0], a[1], b[0], b[1], x, y)
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn site_dashes(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, dash: f64, gap: f64, g: f64, c: V3) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt()
+    if len < 0.01 { return }
+    let step = (dash + gap).max(0.01)
+    let t: f64 = 0.0
+    while t < len {
+        let a = (t / len).min(1.0)
+        let b = ((t + dash) / len).min(1.0)
+        l.line(x0 + dx * a, y0 + dy * a, x0 + dx * b, y0 + dy * b, g, c)
+        t += step
+    }
+}
+
+priv fn site_path_mid(path: [Vec<f64>]) -> (f64, f64) {
+    if path.len() == 0 { return (0.0, 0.0) }
+    let total: f64 = 0.0
+    for i in 0..path.len() - 1 {
+        let a = path[i]
+        let b = path[i + 1]
+        if a.len() < 2 || b.len() < 2 { continue }
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        total += (dx * dx + dy * dy).sqrt()
+    }
+    if total <= 0.000001 {
+        let a = path[0]
+        if a.len() >= 2 { return (a[0], a[1]) }
+        return (0.0, 0.0)
+    }
+    let target = total / 2.0
+    let run: f64 = 0.0
+    for i in 0..path.len() - 1 {
+        let a = path[i]
+        let b = path[i + 1]
+        if a.len() < 2 || b.len() < 2 { continue }
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        let seg = (dx * dx + dy * dy).sqrt()
+        if run + seg >= target {
+            let f = if seg > 0.000001 { (target - run) / seg } else { 0.0 }
+            return (a[0] + dx * f, a[1] + dy * f)
+        }
+        run += seg
+    }
+    let last = path[path.len() - 1]
+    if last.len() >= 2 { (last[0], last[1]) } else { (0.0, 0.0) }
+}
+
 pub fn site_plan(c: Compiled, width: u64) -> image.Image {
+    let ctx: SiteContext = match c.house.context {
+        .Some(q) => q.clone(),
+        .None => SiteContext {},
+    }
+    let neighbor_polys: Vec<Vec<Vec<f64>>> = []
+    for nb in ctx.neighbors { neighbor_polys.push(neighbor_outline(nb)) }
     let g = plot_bounds(c.house.plot).grow(1.6)
+    for s in ctx.streets {
+        let reach = s.width / 2.0 + s.sidewalk
+        for p in s.path {
+            if p.len() >= 2 {
+                g = rect(g.x0.min(p[0] - reach), g.y0.min(p[1] - reach), g.x1.max(p[0] + reach), g.y1.max(p[1] + reach))
+            }
+        }
+    }
+    for poly in neighbor_polys {
+        for v in poly {
+            g = rect(g.x0.min(v[0]), g.y0.min(v[1]), g.x1.max(v[0]), g.y1.max(v[1]))
+        }
+    }
     let w = width.to_f64()
-    let scale = (w / g.width()).min(w * 1.4 / g.depth())
-    let height = (g.depth() * scale).ceil().to_u64()
+    let scale = (w / g.width()).min(w * 1.4 / g.depth()).max(0.0001)
+    let height = (g.depth() * scale).ceil().max(1.0).to_u64()
     let u = w / 1200.0
     let e = Scale { x: g.x0 - (w / scale - g.width()) / 2.0, y: g.y1, k: scale }
     let l = Canvas.new(width, height, v3(232.0, 232.0, 230.0))
@@ -21,16 +124,68 @@ pub fn site_plan(c: Compiled, width: u64) -> image.Image {
         for x in 0..width {
             let px = e.x + (x.to_f64() + 0.5) / scale
             let py = e.y - (y.to_f64() + 0.5) / scale
-            if !in_plot(c.house.plot, px, py) { continue }
-            let q = c.frame.to_house(px, py)
-            let color = v3(222.0, 234.0, 208.0)
-            if setback_m > 0.0 && boundary_distance(c.house.plot, px, py) < setback_m { color = v3(246.0, 226.0, 214.0) }
-            for t in c.house.terraces { if t.r.inside(q.x, q.y, 0.0) { color = v3(206.0, 198.0, 186.0) } }
-            for o in c.house.obstacles { if o.r.inside(q.x, q.y, 0.0) { color = SOFT } }
-            if in_any(tiled, q.x, q.y) { color = v3(222.0, 178.0, 160.0) }
-            if in_any(house, q.x, q.y) { color = v3(196.0, 122.0, 98.0) }
+            let color = v3(232.0, 232.0, 230.0)
+            if in_plot(c.house.plot, px, py) {
+                let q = c.frame.to_house(px, py)
+                color = v3(222.0, 234.0, 208.0)
+                if setback_m > 0.0 && boundary_distance(c.house.plot, px, py) < setback_m { color = v3(246.0, 226.0, 214.0) }
+                for t in c.house.terraces { if t.r.inside(q.x, q.y, 0.0) { color = v3(206.0, 198.0, 186.0) } }
+                for o in c.house.obstacles { if o.r.inside(q.x, q.y, 0.0) { color = SOFT } }
+                if in_any(tiled, q.x, q.y) { color = v3(222.0, 178.0, 160.0) }
+                if in_any(house, q.x, q.y) { color = v3(196.0, 122.0, 98.0) }
+            }
+            for i in 0..neighbor_polys.len() {
+                if site_in_poly(neighbor_polys[i], px, py) { color = v3(212.0, 216.0, 222.0) }
+            }
+            for s in ctx.streets {
+                let d = site_street_distance(s.path, px, py)
+                let half = s.width / 2.0
+                if d <= half { color = v3(156.0, 160.0, 166.0) }
+                else if d <= half + s.sidewalk { color = v3(214.0, 212.0, 205.0) }
+            }
             l.put(x, y, color, 1.0)
         }
+    }
+    // Streets: dashed centerline and name.
+    for s in ctx.streets {
+        for i in 0..s.path.len() - 1 {
+            let a = s.path[i]
+            let b = s.path[i + 1]
+            if a.len() < 2 || b.len() < 2 { continue }
+            site_dashes(mut l, e.px(a[0]), e.py(a[1]), e.px(b[0]), e.py(b[1]), u * 8.0, u * 6.0, u * 1.8, v3(232.0, 232.0, 224.0))
+        }
+        let txt = if !s.name.is_empty() { s.name.clone() } else { s.id.clone() }
+        if !txt.is_empty() && s.path.len() >= 2 {
+            let (mx, my) = site_path_mid(s.path)
+            label(mut l, e.px(mx), e.py(my), u * 1.4, txt, v3(42.0, 46.0, 53.0))
+        }
+    }
+    // Neighboring buildings: dashed outlines and name with total height.
+    for i in 0..ctx.neighbors.len() {
+        let nb = ctx.neighbors[i]
+        let poly = neighbor_polys[i]
+        if poly.len() < 3 { continue }
+        for j in 0..poly.len() {
+            let a = poly[j]
+            let b = poly[(j + 1) % poly.len()]
+            site_dashes(mut l, e.px(a[0]), e.py(a[1]), e.px(b[0]), e.py(b[1]), u * 7.0, u * 5.0, u * 1.8, v3(92.0, 104.0, 122.0))
+        }
+        let cx: f64 = 0.0
+        let cy: f64 = 0.0
+        for v in poly {
+            cx += v[0]
+            cy += v[1]
+        }
+        cx /= poly.len().to_f64()
+        cy /= poly.len().to_f64()
+        let nm = if !nb.name.is_empty() {
+            "Neighbor ${nb.name}"
+        } else if !nb.id.is_empty() {
+            "Neighbor ${nb.id}"
+        } else {
+            "Neighbor".clone()
+        }
+        label(mut l, e.px(cx), e.py(cy), u * 1.35, "${nm} · ${dec(nb.height + nb.ridge_height)} m", v3(70.0, 78.0, 90.0))
     }
     rulers(mut l, e, g, w, height.to_f64(), u)
     let v = c.house.plot.outline
