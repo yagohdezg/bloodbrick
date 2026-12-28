@@ -153,15 +153,97 @@ pub fn opencode_agent_args(model: str) -> Vec<str> {
     args
 }
 
-/// The `opencode.json` placed in the agent folder: Bloodbrick's MCP server only, all other tools off.
+/// The `opencode.json` placed in the agent folder: deny every tool by default and allow
+/// only Bloodbrick's MCP tools (`bloodbrick_*`), matching Claude Code's tool isolation.
+/// Both V2 `permissions` and the legacy wildcard `tools` form are written so current and
+/// older OpenCode builds enforce the same allowlist.
 pub fn opencode_agent_config(program: str, folder: str) -> str {
-    let text = "{\"mcp\":{\"bloodbrick\":{\"type\":\"local\",\"command\":[${std.json.encode(program)},\"mcp\",${std.json.encode(folder)}],\"enabled\":true}},\"tools\":{\"bash\":false,\"write\":false,\"edit\":false,\"read\":false,\"glob\":false,\"grep\":false,\"webfetch\":false}}"
+    let permissions = "[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"bloodbrick_*\",\"resource\":\"*\",\"effect\":\"allow\"}]"
+    let tools = "{\"*\":false,\"bloodbrick_*\":true}"
+    let text = "{\"mcp\":{\"bloodbrick\":{\"type\":\"local\",\"command\":[${std.json.encode(program)},\"mcp\",${std.json.encode(folder)}],\"enabled\":true}},\"permissions\":${permissions},\"tools\":${tools}}"
     std.json.format_pretty(text) catch { _ => text }
 }
 
 /// Combined system instructions and user prompt for providers that take one stdin stream.
 pub fn combined_instructions(instructions: str, prompt: str) -> str {
     "${instructions}\n\n${prompt}"
+}
+
+priv fn cmd_char_special(c: u32) -> bool {
+    c == 38u32 || c == 124u32 || c == 60u32 || c == 62u32 || c == 94u32 || c == 40u32 || c == 41u32
+}
+
+priv fn batch_check(s: str) fails { bloodbrick.Invalid } {
+    for c in s.chars() {
+        if c == 0u32 || c == 10u32 || c == 13u32 {
+            fail bloodbrick.Invalid { message: "An agent command path or argument contains a line break or NUL byte." }
+        }
+    }
+}
+
+/// Appends one safely quoted argument for a batch script launched via `cmd.exe /d /s /c`.
+/// Tracks both cmd.exe's quote state and the child program's quote state so quotes,
+/// backslashes, `%`, spaces and cmd metacharacters arrive unchanged through an npm `.cmd` shim.
+priv fn batch_quote_into(mut out: str, mut cmd_q: bool, s: str) -> bool {
+    let prog_q = false
+    let backslashes = 0u64
+    out.push("\"")
+    prog_q = !prog_q
+    cmd_q = !cmd_q
+    for c in s.chars() {
+        if c == 92u32 {
+            backslashes += 1u64
+        } else if c == 34u32 {
+            let n = backslashes * 2u64
+            for _ in 0..n { out.push("\\") }
+            backslashes = 0u64
+            out.push("\\\"")
+            cmd_q = !cmd_q
+        } else if c == 37u32 {
+            for _ in 0..backslashes { out.push("\\") }
+            backslashes = 0u64
+            out.push("%%cd:~,%")
+        } else {
+            let need_toggle = ((c == 32u32 || c == 9u32) && !prog_q)
+                || (cmd_char_special(c) && !cmd_q)
+            if need_toggle {
+                let n = backslashes * 2u64
+                for _ in 0..n { out.push("\\") }
+                backslashes = 0u64
+                out.push("\"")
+                prog_q = !prog_q
+                cmd_q = !cmd_q
+            }
+            for _ in 0..backslashes { out.push("\\") }
+            backslashes = 0u64
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    if prog_q {
+        let n = backslashes * 2u64
+        for _ in 0..n { out.push("\\") }
+        backslashes = 0u64
+        out.push("\"")
+        prog_q = !prog_q
+        cmd_q = !cmd_q
+    }
+    for _ in 0..backslashes { out.push("\\") }
+    cmd_q
+}
+
+/// The command string passed to `cmd.exe /d /s /c` to run a Windows `.cmd`/`.bat` tool
+/// (such as npm-installed Codex or OpenCode shims) with escaped arguments.
+pub fn windows_batch_script(program: str, args: [str]) -> str fails { bloodbrick.Invalid } {
+    batch_check(program)?
+    for a in args { batch_check(a)? }
+    let out = "setlocal DisableDelayedExpansion & "
+    let cmd_q = false
+    cmd_q = batch_quote_into(mut out, mut cmd_q, program)
+    for a in args {
+        out.push(" ")
+        cmd_q = batch_quote_into(mut out, mut cmd_q, a)
+    }
+    out
 }
 
 /// Human-readable command line for the agent log.
@@ -198,24 +280,9 @@ pub fn house_after_agent(original: str, current: Option<str>) -> Option<str> {
     }
 }
 
-/// The Claude command: the installer's copy in the person's profile when present, otherwise PATH.
+/// The Claude command: the resolved installer copy when present, otherwise PATH.
 pub fn claude_command() -> str needs { std.sys.Fs, std.sys.Env } {
-    let os = std.os.target_os()
-    if os == 2u8 {
-        let home = std.sys.Env.var("USERPROFILE") ?? ""
-        if !home.is_empty() {
-            let p = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "claude.exe")
-            if std.sys.Fs.exists(p) catch { _ => false } { return p }
-        }
-    }
-    if os == 0u8 || os == 1u8 {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if !home.is_empty() {
-            let p = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "claude")
-            if std.sys.Fs.exists(p) catch { _ => false } { return p }
-        }
-    }
-    "claude"
+    resolve_tool("claude") ?? "claude"
 }
 
 /// `program` is this same app, which is also the MCP server. `walk_png`, when present, is the
@@ -263,9 +330,14 @@ pub fn Agent.start_with(ws: bloodbrick.Workspace, level: str, pick: str, request
     let input = if provider == .Claude { prompt } else { combined_instructions(TASK, prompt) }
     let binary = provider_command(provider, settings.custom_binary.clone())
     let summary = command_summary(binary, args)
-    let cmd = std.sys.command(binary.clone())
+    let cmd = if std.os.target_os() == 2u8 && std.sys.win_is_batch_extension(binary) {
+        std.sys.shell_command(windows_batch_script(binary, args)?)
+    } else {
+        let c = std.sys.command(binary.clone())
+        for a in args { std.sys.arg(mut c, a) }
+        c
+    }
     cmd.cwd = folder.clone()
-    for a in args { std.sys.arg(mut cmd, a) }
     // The request goes through standard input, so nothing in it can be taken as an option.
     let run = Run.start(cmd, input, provider_missing_message(provider))?
     Agent { run, folder, original_house, provider, command_summary: summary }

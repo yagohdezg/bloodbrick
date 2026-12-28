@@ -271,13 +271,115 @@ test "opencode agent config only enables the bloodbrick mcp server" {
     let .Some(a1) = command.at_view(1) else { assert false; return }
     let .Some(a2) = command.at_view(2) else { assert false; return }
     assert (a0.as_str() ?? "") == program && (a1.as_str() ?? "") == "mcp" && (a2.as_str() ?? "") == folder
+
+    // V2 permissions: deny everything by default, then allow only bloodbrick_* tools.
+    let .Some(permissions) = root.get_view("permissions") else { assert false; return }
+    assert permissions.is_array() && permissions.len() == 2
+    let .Some(deny) = permissions.at_view(0) else { assert false; return }
+    let .Some(allow) = permissions.at_view(1) else { assert false; return }
+    assert st_json_str(deny, "action") == "*" && st_json_str(deny, "resource") == "*" && st_json_str(deny, "effect") == "deny"
+    assert st_json_str(allow, "action") == "bloodbrick_*" && st_json_str(allow, "resource") == "*" && st_json_str(allow, "effect") == "allow"
+
+    // Legacy wildcard tools form: false for everything except bloodbrick_*.
     let .Some(tools) = root.get_view("tools") else { assert false; return }
-    for key in ["bash", "write", "edit", "read", "glob", "grep", "webfetch"] {
-        match tools.get_view(key) {
-            .Some(v) => assert !(v.as_bool() ?? true),
-            .None => assert false,
-        }
+    assert tools.len() == 2
+    let all_denied = match tools.get_view("*") {
+        .Some(v) => !(v.as_bool() ?? true),
+        .None => false,
     }
+    let mcp_allowed = match tools.get_view("bloodbrick_*") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    assert all_denied && mcp_allowed
+    for key in ["bash", "write", "edit", "read", "glob", "grep", "webfetch", "task", "patch"] {
+        assert tools.get_view(key) is .None
+    }
+}
+
+test "tool resolver returns the full path used for launch" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        std.sys.Env.Test.set("APPDATA", "/appdata")
+        std.sys.Env.Test.set("PATH", "")
+        std.sys.Env.Test.set("Path", "")
+        let codex_path = if std.os.target_os() == 2u8 {
+            let dir = std.path.join("/appdata", "npm")
+            std.sys.Fs.make_dir_all(dir)?
+            let p = std.path.join(dir, "codex.cmd")
+            std.sys.write_text(p.clone(), "@echo off\r\n")?
+            p
+        } else {
+            let dir = std.path.join(std.path.join("/home/ana", ".local"), "bin")
+            std.sys.Fs.make_dir_all(dir)?
+            let p = std.path.join(dir, "codex")
+            std.sys.write_text(p.clone(), "#!/bin/sh\n")?
+            p
+        }
+        let opencode_path = if std.os.target_os() == 2u8 {
+            let dir = std.path.join("/appdata", "npm")
+            let p = std.path.join(dir, "opencode.cmd")
+            std.sys.write_text(p.clone(), "@echo off\r\n")?
+            p
+        } else {
+            let dir = std.path.join(std.path.join("/home/ana", ".local"), "bin")
+            let p = std.path.join(dir, "opencode")
+            std.sys.write_text(p.clone(), "#!/bin/sh\n")?
+            p
+        }
+        let .Some(found_codex) = resolve_tool("codex") else { assert false; return }
+        assert found_codex == codex_path
+        assert find_tool("codex")
+        assert codex_command() == codex_path
+        let .Some(found_opencode) = resolve_tool("opencode") else { assert false; return }
+        assert found_opencode == opencode_path
+        assert opencode_command() == opencode_path
+        assert provider_command(.Codex, "") == codex_path
+        assert provider_command(.OpenCode, "") == opencode_path
+        assert provider_command(.Codex, " /custom/codex ") == "/custom/codex"
+        let tools = detect_tools()
+        assert tools.codex && tools.opencode && !tools.claude && !tools.hex
+    }
+}
+
+test "opencode config path uses XDG config and user profile .config" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "/appdata")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        let .Some(with_xdg) = opencode_config_path() else { assert false; return }
+        let expected_xdg = std.path.join(std.path.join("/xdg", "opencode"), "opencode.json")
+        assert with_xdg == expected_xdg
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "/appdata")
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        let .Some(no_xdg) = opencode_config_path() else { assert false; return }
+        let expected = std.path.join(std.path.join(std.path.join("/home/ana", ".config"), "opencode"), "opencode.json")
+        assert no_xdg == expected
+    }
+}
+
+test "windows batch script quoting escapes quotes percent and command characters" {
+    let program = r#"C:\Users\Ana\AppData\Roaming\npm\codex.cmd"#
+    let arg = r#"mcp_servers.bloodbrick.command="C:\Users\Ana\codex.exe""#
+    let script = windows_batch_script(program, ["exec", "-c", arg, "100% & echo bad"])?
+    assert script.starts_with("setlocal DisableDelayedExpansion & ")
+    assert script.contains("\"C:\\Users\\Ana\\AppData\\Roaming\\npm\\codex.cmd\"")
+    assert script.contains("\"exec\" \"-c\"")
+    assert script.contains("mcp_servers.bloodbrick.command=\\\"C:\\Users\\Ana\\codex.exe\\\"")
+    assert script.contains("%%cd:~,%")
+    assert !script.contains("100% &")
+    // A line break cannot be represented safely in a cmd.exe command line.
+    let rejected: Option<str> = try {
+        .Some(windows_batch_script(program, ["bad\narg"])?)
+    } catch {
+        bloodbrick.Invalid { message } => { assert !message.is_empty(); .None }
+    }
+    assert rejected is .None
 }
 
 test "fallback house detection uses a changed house.json" {

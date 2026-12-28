@@ -100,6 +100,23 @@ priv fn is_windows() -> bool { std.os.target_os() == 2u8 }
 
 priv fn search_dirs() -> Vec<str> needs { std.sys.Env } {
     let dirs: Vec<str> = []
+    let home = if is_windows() {
+        let h = std.sys.Env.var("USERPROFILE") ?? ""
+        if h.is_empty() { std.sys.Env.var("HOME") ?? "" } else { h }
+    } else {
+        let h = std.sys.Env.var("HOME") ?? ""
+        if h.is_empty() { std.sys.Env.var("USERPROFILE") ?? "" } else { h }
+    }
+    if !home.is_empty() {
+        dirs.push(std.path.join(std.path.join(home.clone(), ".local"), "bin"))
+        dirs.push(std.path.join(std.path.join(home.clone(), ".cargo"), "bin"))
+        dirs.push(std.path.join(std.path.join(home.clone(), ".opencode"), "bin"))
+        dirs.push(std.path.join(std.path.join(home, ".mix"), "escripts"))
+    }
+    if is_windows() {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        if !appdata.is_empty() { dirs.push(std.path.join(appdata, "npm")) }
+    }
     let path_var = std.sys.Env.var("PATH") ?? ""
     let path_var = if path_var.is_empty() { std.sys.Env.var("Path") ?? "" } else { path_var }
     let sep = if is_windows() { ";" } else { ":" }
@@ -107,22 +124,7 @@ priv fn search_dirs() -> Vec<str> needs { std.sys.Env } {
         let d = part.trim()
         if !d.is_empty() { dirs.push(d.clone()) }
     }
-    let home = if is_windows() {
-        let h = std.sys.Env.var("USERPROFILE") ?? ""
-        if h.is_empty() { std.sys.Env.var("HOME") ?? "" } else { h }
-    } else {
-        std.sys.Env.var("HOME") ?? ""
-    }
-    if !home.is_empty() {
-        dirs.push(std.path.join(std.path.join(home.clone(), ".local"), "bin"))
-        dirs.push(std.path.join(std.path.join(home.clone(), ".cargo"), "bin"))
-        dirs.push(std.path.join(std.path.join(home.clone(), ".opencode"), "bin"))
-        dirs.push(std.path.join(std.path.join(home.clone(), ".mix"), "escripts"))
-    }
-    if is_windows() {
-        let appdata = std.sys.Env.var("APPDATA") ?? ""
-        if !appdata.is_empty() { dirs.push(std.path.join(appdata, "npm")) }
-    } else {
+    if !is_windows() {
         dirs.push("/usr/local/bin")
         dirs.push("/opt/homebrew/bin")
         dirs.push("/usr/bin")
@@ -130,20 +132,36 @@ priv fn search_dirs() -> Vec<str> needs { std.sys.Env } {
     dirs
 }
 
-/// Whether `name` exists in PATH or one of the usual install folders.
-pub fn find_tool(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn tool_file_in_dir(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if is_windows() {
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            let p = std.path.join(dir.clone(), "${name}${ext}")
+            if tool_file_exists(p.clone()) { return .Some(p) }
+        }
+        let bare = std.path.join(dir, name.clone())
+        if tool_file_exists(bare.clone()) { return .Some(bare) }
+        .None
+    } else {
+        let p = std.path.join(dir, name.clone())
+        if tool_file_exists(p.clone()) { .Some(p) } else { .None }
+    }
+}
+
+/// Resolves `name` to the full path of the executable found in the profile folders,
+/// PATH or usual install locations. Detection and launch both use this resolver.
+pub fn resolve_tool(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let dirs = search_dirs()
     for dir in dirs {
-        if is_windows() {
-            if tool_file_exists(std.path.join(dir.clone(), name.clone())) { return true }
-            if tool_file_exists(std.path.join(dir.clone(), "${name}.exe")) { return true }
-            if tool_file_exists(std.path.join(dir.clone(), "${name}.cmd")) { return true }
-            if tool_file_exists(std.path.join(dir.clone(), "${name}.bat")) { return true }
-        } else if tool_file_exists(std.path.join(dir, name.clone())) {
-            return true
+        if tool_file_in_dir(dir, name) is .Some(path) {
+            return .Some(path)
         }
     }
-    false
+    .None
+}
+
+/// Whether `name` exists in PATH or one of the usual install folders.
+pub fn find_tool(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    resolve_tool(name) is .Some(_)
 }
 
 /// Detects the installed agent CLIs and `hex` without starting a subprocess.
@@ -156,48 +174,14 @@ pub fn detect_tools() -> ToolStatus needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-/// The Codex command: the installer's copy in the person's profile when present, otherwise PATH.
+/// The Codex command: the resolved path when present, otherwise the bare name for PATH lookup.
 pub fn codex_command() -> str needs { std.sys.Fs, std.sys.Env } {
-    if is_windows() {
-        let home = std.sys.Env.var("USERPROFILE") ?? ""
-        if !home.is_empty() {
-            let p = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "codex.exe")
-            if tool_file_exists(p) { return p }
-            let q = std.path.join(std.path.join(std.path.join(home.clone(), ".cargo"), "bin"), "codex.exe")
-            if tool_file_exists(q) { return q }
-        }
-    } else {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if !home.is_empty() {
-            let p = std.path.join(std.path.join(std.path.join(home.clone(), ".local"), "bin"), "codex")
-            if tool_file_exists(p) { return p }
-            let q = std.path.join(std.path.join(std.path.join(home, ".cargo"), "bin"), "codex")
-            if tool_file_exists(q) { return q }
-        }
-    }
-    "codex"
+    resolve_tool("codex") ?? "codex"
 }
 
-/// The OpenCode command: the installer's copy in the person's profile when present, otherwise PATH.
+/// The OpenCode command: the resolved path when present, otherwise the bare name for PATH lookup.
 pub fn opencode_command() -> str needs { std.sys.Fs, std.sys.Env } {
-    if is_windows() {
-        let home = std.sys.Env.var("USERPROFILE") ?? ""
-        if !home.is_empty() {
-            let p = std.path.join(std.path.join(std.path.join(home.clone(), ".opencode"), "bin"), "opencode.exe")
-            if tool_file_exists(p) { return p }
-            let q = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "opencode.exe")
-            if tool_file_exists(q) { return q }
-        }
-    } else {
-        let home = std.sys.Env.var("HOME") ?? ""
-        if !home.is_empty() {
-            let p = std.path.join(std.path.join(std.path.join(home.clone(), ".opencode"), "bin"), "opencode")
-            if tool_file_exists(p) { return p }
-            let q = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "opencode")
-            if tool_file_exists(q) { return q }
-        }
-    }
-    "opencode"
+    resolve_tool("opencode") ?? "opencode"
 }
 
 /// Resolves the binary used for a provider, honoring a custom binary override.
