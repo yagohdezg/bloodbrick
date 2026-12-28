@@ -207,32 +207,40 @@ test "simulate: storage grows one room and picks the largest room by default" {
     assert g.steps.len() == 0 && g.first_factor == 0.0
 }
 
-test "simulate: every step closes its balance for the example and the tower in all materials" {
-    let ex = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
-    let twbase = std.json.decode<House>(SIM_TOWER)?
-    let twc = compile(twbase.clone())
-    for m in ["steel", "timber", "concrete"] {
-        let ex_s = propose(ex.c, Structure {}, m)?
-        let tw_s0 = propose(twc, Structure {}, m)?
-        let tw = sim_open(SIM_TOWER, tw_s0)?
-        let .Some(tws) = tw.house.structure else { assert false; return }
-        for sc in [Scenario { kind: "all".clone() }, Scenario { kind: "people".clone() }, Scenario { kind: "snow".clone() }, Scenario { kind: "storage".clone() }, Scenario { kind: "lost".clone(), without: ex_s.columns[0].id.clone() }, Scenario { kind: "soil".clone() }] {
-            let r = simulate(ex.c, ex_s.clone(), sc)?
-            assert r.method.contains("static") && r.method.contains("not an animation")
-            for st in r.steps {
-                assert st.balance.ok
-                assert (st.balance.applied - st.balance.arrived - st.balance.fallen).abs() <= 0.005 * st.balance.applied.abs().max(1.0)
-            }
-        }
-        let lost_id = tws.columns[0].id.clone()
-        for sc in [Scenario { kind: "all".clone() }, Scenario { kind: "people".clone() }, Scenario { kind: "snow".clone() }, Scenario { kind: "storage".clone() }, Scenario { kind: "lost".clone(), without: lost_id }, Scenario { kind: "soil".clone() }] {
-            let r = simulate(tw.c, tws.clone(), sc)?
-            for st in r.steps {
-                assert st.balance.ok
-                assert (st.balance.applied - st.balance.arrived - st.balance.fallen).abs() <= 0.005 * st.balance.applied.abs().max(1.0)
-            }
+priv fn sim_closes(text: str, material: str) -> bool fails { Invalid, std.json.Bad } {
+    let s0 = propose(compile(std.json.decode<House>(text)?), Structure {}, material)?
+    let t = sim_open(text, s0)?
+    let .Some(s) = t.house.structure else { return false }
+    let plan = plan_footings(t.c, s, trace(t.c, s, ""), subsoil(t.c.house))
+    let seen: u64 = 0
+    for kind in ["all", "people", "snow", "storage", "lost", "soil"] {
+        let sc = Scenario { kind: kind.clone(), without: if kind == "lost" { s.columns[0].id.clone() } else { "" } }
+        let r = run_simulation(t.c, s, plan, sc, MAX_STEPS, false)?
+        if !r.method.contains("not an animation") { return false }
+        for q in r.steps {
+            seen += 1
+            if !q.balance.ok || (q.balance.applied - q.balance.arrived - q.balance.fallen).abs() > 0.001 { return false }
         }
     }
+    seen > 5
+}
+
+test "simulate: every step closes its balance in steel" { assert sim_closes(EXAMPLE, "steel")? && sim_closes(SIM_TOWER, "steel")? }
+test "simulate: every step closes its balance in timber" { assert sim_closes(EXAMPLE, "timber")? && sim_closes(SIM_TOWER, "timber")? }
+test "simulate: every step closes its balance in concrete" { assert sim_closes(EXAMPLE, "concrete")? && sim_closes(SIM_TOWER, "concrete")? }
+
+test "simulate: a fix is only suggested when it helps" {
+    let s0 = propose(compile(std.json.decode<House>(SIM_TOWER)?), Structure {}, "steel")?
+    let t = sim_open(SIM_TOWER, s0)?
+    let .Some(s) = t.house.structure else { assert false; return }
+    // Two equal beams fail at almost the same load: one alone does not help.
+    let r = simulate(t.c, s, Scenario { kind: "people".clone() })?
+    let .Some(q) = r.suggestion else { assert false; return }
+    assert q.new_factor >= r.first_factor * 1.05 && q.fix.contains("beams of")
+    // A corner without its column needs a support, not a larger beam.
+    let l = simulate(t.c, s, Scenario { kind: "lost".clone(), without: s.columns[0].id.clone() })?
+    let .Some(n) = l.suggestion else { assert false; return }
+    assert n.fix == "none" && n.note.contains("support")
 }
 
 test "simulate: a zero-strength ground still ends" {
@@ -337,9 +345,71 @@ test "simulate: the picture state records deflections and the written exaggerati
     let .Some(s) = t.house.structure else { assert false; return }
     let r = simulate(t.c, s, Scenario { kind: "people".clone() })?
     let .Some(fs) = frame_state(r, 0) else { assert false; return }
-    assert fs.exaggeration == DEFLECTION_FACTOR && fs.label.contains("20")
-    assert fs.deflections.len() > 0
-    let drawn = fs.deflections[0].mm / 1000.0 * fs.exaggeration
-    assert drawn == fs.deflections[0].mm / 1000.0 * DEFLECTION_FACTOR
+    assert fs.label.contains("${fs.exaggeration.to_u64()} times") && fs.deflections.len() > 0
+    for q in fs.deflections {
+        assert q.shape.len() > 2 && q.mm / 1000.0 * fs.exaggeration <= 0.4 + 0.000001
+        for p in q.shape { assert (drawn_sag(q.shape, p.s, fs.exaggeration) - p.mm / 1000.0 * fs.exaggeration).abs() < 0.0001 }
+    }
     assert fs.members.len() > 0 && fs.fallen.len() > 0
+}
+
+test "simulate: a failed footing takes away the column that stands on it, in the right level" {
+    let base = std.json.decode<House>(SIM_TOWER)?
+    let s0 = propose(compile(base.clone()), Structure {}, "steel")?
+    let t = sim_open(SIM_TOWER, s0)?
+    let .Some(s) = t.house.structure else { assert false; return }
+    let r = simulate(t.c, s, Scenario { kind: "soil".clone(), soil: 0.0 })?
+    assert r.steps.len() > 0 && r.steps[0].factor == 1.0
+    let pads: u64 = 0
+    let low: u64 = 0
+    for st in r.steps {
+        let all = st.dragged.clone()
+        all.push(st.failure.clone())
+        for q in all {
+            if q.kind == "footing" && q.note == "pad" { pads += 1 }
+            if q.kind == "column" && q.level == "g" && q.rule.contains("footing") { low += 1 }
+        }
+        assert st.balance.ok
+    }
+    // Every column of the ground floor falls with its own pad.
+    let columns: u64 = 0
+    for q in s.columns { if q.level == "g" { columns += 1 } }
+    assert pads > 0 && low == columns
+}
+
+test "simulate: what falls is counted where it falls" {
+    // One beam of two columns: without a column, the beam and all that lies on it fall.
+    let t = Workspace.open(std.json.decode<House>(SIM_HAND)?)?
+    let .Some(s) = t.house.structure else { assert false; return }
+    let p = trace_missing(t.c, s, ["c1".clone()])
+    let .Some(sec) = section("IPE 300") else { assert false; return }
+    // 6 m² at 7.5 kN/m² and 6 m of beam.
+    assert near(sum4(p.fallen), 45.0 + 6.0 * sec.g, 0.001)
+    assert near(sum4(p.applied), sum4(p.arrived) + sum4(p.fallen), 0.0001)
+    let whole = trace(t.c, s, "")
+    assert sum4(whole.fallen).abs() < 0.000001
+}
+
+test "simulate: a slab left hanging from one beam falls, and one with two keeps up" {
+    let t = Workspace.open(std.json.decode<House>(SIM_THREE)?)?
+    let .Some(s) = t.house.structure else { assert false; return }
+    // 5 x 4 m at 7.5 kN/m². Only an edge of up to a meter beside the beam stays, like an eave.
+    let one = trace_extra(t.c, s, ["b1".clone(), "b2".clone()], Extra { slab_span: 7.8 })
+    assert slab_total(one) >= 16.0 - 0.001 && slab_total(one) < 20.0
+    assert near(sum4(one.fallen), slab_total(one) * 7.5, 0.001) && near(sum4(one.applied), sum4(one.arrived) + sum4(one.fallen), 0.0001)
+    let two = trace_extra(t.c, s, ["b2".clone()], Extra { slab_span: 7.8 })
+    assert sum4(two.fallen).abs() < 0.000001
+    // The same two beams, 4.7 m apart, cannot hold a slab that only takes 4 m.
+    let far = trace_extra(t.c, s, ["b2".clone()], Extra { slab_span: 4.0 })
+    assert slab_total(far) > 4.0 * 2.5 && near(sum4(far.fallen), slab_total(far) * 7.5, 0.001) && near(sum4(far.applied), sum4(far.arrived) + sum4(far.fallen), 0.0001)
+}
+
+test "simulate: footings have the ids of the breakdown" {
+    let t = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let s = propose(t.c, Structure {}, "concrete")?
+    let p = trace(t.c, s, "")
+    let plan = plan_footings(t.c, s, p, subsoil(t.c.house))
+    let b = load_breakdown(t.c, s, p, plan)
+    let ids = footing_ids(plan)
+    for q in b.pieces { if q.kind == "footing" { for i in q.items { assert ids[i] == q.id } } }
 }

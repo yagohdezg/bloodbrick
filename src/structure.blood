@@ -107,6 +107,8 @@ priv struct Extra {
     pub storage_rects: Vec<Rect> = [],
     pub storage_extra: f64 = 0.0,
     pub points: Vec<(u64, Load)> = [],
+    /// A slab that has to span more than this falls, and so does one that hangs from a single support. Zero leaves it in the air, as the design does.
+    pub slab_span: f64 = 0.0,
 }
 
 /// The sources that a piece of the structure can carry, in the order shown everywhere.
@@ -344,7 +346,7 @@ pub struct WallPath { pub level: u64, pub line: u64, pub x: f64, pub y: f64, pub
 /// The load over a door or window, which goes to its sides.
 pub struct LintelPath { pub id: str, pub level: u64, pub span: f64, pub loads: Vec<Held> }
 
-pub struct SlabPath { pub level: u64, pub x: bool, pub span: f64, pub cantilever: f64, pub at: (f64, f64), pub lost: f64, pub slip: (f64, f64), pub lost_area: f64 }
+pub struct SlabPath { pub level: u64, pub x: bool, pub span: f64, pub cantilever: f64, pub at: (f64, f64), pub lost: f64, pub slip: (f64, f64), pub lost_area: f64, pub fallen: [f64; 4] }
 
 pub struct Paths {
     pub beams: Vec<BeamPath>
@@ -370,6 +372,8 @@ pub struct Paths {
     pub assumed_loads: Vec<str>
     /// Area of all decks put on the floors and roofs, m².
     pub deck_area: f64
+    /// kN that found nothing to rest on, counted where each one was lost.
+    pub fallen: [f64; 4]
 }
 
 pub fn meet(a: Rect, b: Rect) -> Option<Rect> {
@@ -889,7 +893,7 @@ pub fn beam_line(b: Beam) -> Line {
 
 /// What a strip of slab leaves on support `sup` at `c` along it.
 @derive(Copy)
-pub struct Hit { sup: u64, c: f64, v: [f64; 4] }
+pub struct Hit { sup: u64, c: f64, v: [f64; 4], pub stood: bool = false }
 
 /// Splits a load at `p` between the supports at either side, by levers. Outside them, the slab works as a cantilever.
 priv fn lever(sups: [(f64, u64)], p: f64) -> [(u64, f64); 2] {
@@ -913,9 +917,12 @@ priv fn rests_along(sups: [Line], along_x: bool, c: f64, at: f64) -> bool {
 }
 
 /// Spreads the ceiling of a level over its supports, with the slab spanning along x or along y.
-pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<Hit>, SlabPath) {
+pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<Hit>, SlabPath) { spread_or_fall(ds, on_slab, sups, along_x, 0.0) }
+
+/// The same. With `limit`, what spans more than it or hangs from a single support falls.
+priv fn spread_or_fall(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool, limit: f64) -> (Vec<Hit>, SlabPath) {
     let hits: Vec<Hit> = []
-    let path = SlabPath { level: 0, x: along_x, span: 0.0, cantilever: 0.0, at: (0.0, 0.0), lost: 0.0, slip: (0.0, 0.0), lost_area: 0.0 }
+    let path = SlabPath { level: 0, x: along_x, span: 0.0, cantilever: 0.0, at: (0.0, 0.0), lost: 0.0, slip: (0.0, 0.0), lost_area: 0.0, fallen: four(0.0, 0.0, 0.0, 0.0) }
     // The worst place so far, comparing spans, cantilevers and slabs in the air.
     let worst: f64 = 0.0
     let marks: Vec<f64> = []
@@ -990,11 +997,17 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
                         }
                         if beside.len() == 0 {
                             path.lost_area += wide * bit
+                            path.fallen = plus4(path.fallen, parts[q].2, wide * bit)
                             if b - a > path.lost {
                                 path.lost = b - a
                                 path.at = spot
                                 worst = 1000.0
                             }
+                            continue
+                        }
+                        if limit > 0.0 && hangs_beside(beside, c, reach, limit) {
+                            path.lost_area += wide * bit
+                            path.fallen = plus4(path.fallen, parts[q].2, wide * bit)
                             continue
                         }
                         path.cantilever = path.cantilever.max(reach)
@@ -1045,6 +1058,15 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
                 let m = if left > right { (a + here[0].0) / 2.0 } else { (last + b) / 2.0 }
                 path.at = if along_x { (m, c) } else { (c, m) }
             }
+            if limit > 0.0 && here.len() == 1 && left.max(right) > 0.8 {
+                for q in k..e {
+                    let area = wide * (parts[q].1 - parts[q].0)
+                    path.lost_area += area
+                    path.fallen = plus4(path.fallen, parts[q].2, area)
+                }
+                k = e
+                continue
+            }
             for t in here { on = on.max(sups[t.1].lo - 0.16).min(sups[t.1].hi + 0.16) }
             let got: Vec<[f64; 4]> = Vec.filled(sups.len(), four(0.0, 0.0, 0.0, 0.0))
             let along_slip: f64 = 0.0
@@ -1054,6 +1076,11 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
                 let xs = cuts(move stops)
                 for j in 1..xs.len() {
                     let mid_seg = (xs[j] + xs[j - 1]) / 2.0
+                    if too_long(sups, along_x, c, here, mid_seg, limit) {
+                        path.lost_area += wide * (xs[j] - xs[j - 1])
+                        path.fallen = plus4(path.fallen, parts[q].2, wide * (xs[j] - xs[j - 1]))
+                        continue
+                    }
                     let share = lever(here, mid_seg)
                     for t in share {
                         got[t.0] = plus4(got[t.0], parts[q].2, wide * (xs[j] - xs[j - 1]) * t.1)
@@ -1069,9 +1096,10 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
                 let pc = if along_x { p.y } else { p.x }
                 let ps = if along_x { p.x } else { p.y }
                 if pc >= lines[i - 1] && pc < lines[i] && ps >= a - 0.05 && ps <= b + 0.05 {
+                    if too_long(sups, along_x, c, here, ps, limit) { continue }
                     for t in lever(here, ps) {
                         if t.1 != 0.0 {
-                            hits.push(Hit { sup: t.0, c: pc, v: plus4(four(0.0, 0.0, 0.0, 0.0), p.v, t.1) })
+                            hits.push(Hit { sup: t.0, c: pc, v: plus4(four(0.0, 0.0, 0.0, 0.0), p.v, t.1), stood: true })
                             if here.len() == 1 {
                                 let weight = (p.v[0] + p.v[1] + p.v[2] + p.v[3]) * t.1
                                 along_slip += (sups[t.0].pos - ps) * weight
@@ -1095,6 +1123,30 @@ pub fn spread(ds: [Deck], on_slab: [Load], sups: [Line], along_x: bool) -> (Vec<
         }
     }
     (hits, path)
+}
+
+/// A strip that runs beside its supports, at `c`, has a single one that is not next to it, or two that are too far apart.
+priv fn hangs_beside(beside: [(f64, u64)], c: f64, reach: f64, limit: f64) -> bool {
+    if reach <= 0.8 { return false }
+    let below = -UNBOUNDED
+    let above = UNBOUNDED
+    let places: Vec<f64> = []
+    for q in beside {
+        if !places.contains(q.0) { places.push(q.0) }
+        if q.0 <= c { below = below.max(q.0) } else { above = above.min(q.0) }
+    }
+    if places.len() < 2 { return true }
+    below > -UNBOUNDED && above < UNBOUNDED && above - below > limit
+}
+
+/// The slab at `at` is between two supports further apart than `limit`.
+priv fn too_long(sups: [Line], along_x: bool, c: f64, here: [(f64, u64)], at: f64, limit: f64) -> bool {
+    if limit <= 0.0 { return false }
+    for j in 1..here.len() {
+        if at <= here[j - 1].0 || at >= here[j].0 { continue }
+        return here[j].0 - here[j - 1].0 > limit && !rests_along(sups, along_x, c, (here[j].0 + here[j - 1].0) / 2.0)
+    }
+    false
 }
 
 /// How far a way of spanning is from working: 1 is just right, 10 if something has no support.
@@ -1139,7 +1191,7 @@ pub fn trace(c: Compiled, s: Structure, without: str) -> Paths {
 }
 
 /// The same with a list of missing pieces: beams and columns by id, and bearing wall lines by
-/// `wall:<level index>:<line index>`. Empty or one piece gives exactly the result of `trace`.
+/// `wall:<level index>:<line index>`, lintels by `lintel:<level index>:<opening>`. Empty or one piece gives exactly the result of `trace`.
 pub fn trace_missing(c: Compiled, s: Structure, without: [str]) -> Paths {
     trace_spec(c, s, without, Only { source: "", level: 0 }, Extra {})
 }
@@ -1170,7 +1222,7 @@ priv fn trace_spec(c: Compiled, s: Structure, without: [str], only: Only, extra:
     let out = Paths {
         beams: [], columns: [], walls: [], lintels: [], slabs: [], ground: [], broken: [],
         applied: four(0.0, 0.0, 0.0, 0.0), turn: (0.0, 0.0), arrived: four(0.0, 0.0, 0.0, 0.0), arrived_turn: (0.0, 0.0),
-        load_sources: [], materials: [], handed: [], assumed_loads: [], deck_area: 0.0,
+        load_sources: [], materials: [], handed: [], assumed_loads: [], deck_area: 0.0, fallen: four(0.0, 0.0, 0.0, 0.0),
     }
     let ctx = LoadCtx { cache: [], summary: [], parts: [], assumed: [] }
     let order: Vec<u64> = []
@@ -1179,7 +1231,11 @@ priv fn trace_spec(c: Compiled, s: Structure, without: [str], only: Only, extra:
     let coming: Vec<Vec<Load>> = []
     for _ in 0..c.levels.len() { coming.push([]) }
     for k in order {
-        for p in extra.points { if p.0 == k { coming[k].push(p.1) } }
+        for p in extra.points {
+            if p.0 != k { continue }
+            put(mut out, p.1.x, p.1.y, p.1.v)
+            coming[k].push(p.1)
+        }
         floor_path(c, s, k, without, only, extra, mut coming, mut out, mut ctx)
     }
     out.assumed_loads = ctx.assumed.clone()
@@ -1216,7 +1272,8 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: [str], only: Only
     let ds = decks_with(c, s, k, mut ctx, only, extra)
     for d in ds {
         put(mut out, d.r.cx(), d.r.cy(), plus4(four(0.0, 0.0, 0.0, 0.0), d.v, d.r.area()))
-        out.deck_area += d.r.area()
+        // The extra load of a full room lies on a deck that is already counted.
+        if !(extra.storage && d.v[0] == 0.0 && d.v[1] == 0.0) { out.deck_area += d.r.area() }
     }
     let all_walls = bearing_lines(c, s, k)
     let walls: Vec<Line> = []
@@ -1273,18 +1330,22 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: [str], only: Only
     // The slab. It spans the way that works best.
     let sups: Vec<Line> = walls.clone()
     for b in bs { sups.push(b.line) }
+    // What stands on the slab falls with it: all that came less what a wall or a beam took.
+    for l in on_slab { out.fallen = plus4(out.fallen, l.v, 1.0) }
     for part in parts_of(c, ds, k) {
         if part.len() == 0 { continue }
         let here: Vec<Load> = []
         for l in on_slab { for d in part { if l.x >= d.r.x0 && l.x < d.r.x1 && l.y >= d.r.y0 && l.y < d.r.y1 { here.push(l); break } } }
-        let a = spread(part, here, sups, true)
-        let b = spread(part, here, sups, false)
+        let a = spread_or_fall(part, here, sups, true, extra.slab_span)
+        let b = spread_or_fall(part, here, sups, false, extra.slab_span)
         let best = if strain(a.1, s) <= strain(b.1, s) { a } else { b }
         let p = best.1
         p.level = k
         out.turn = (out.turn.0 + p.slip.0, out.turn.1 + p.slip.1)
+        out.fallen = plus4(out.fallen, p.fallen, 1.0)
         out.slabs.push(p)
         for h in best.0 {
+            if h.stood { out.fallen = plus4(out.fallen, h.v, -1.0) }
             if h.sup < walls.len() { on_wall.push((h.sup, h.c, h.v, Part {})) } else {
                 let i = h.sup - walls.len()
                 // Strips over the thickness of the wall at its end go to the end of the beam.
@@ -1379,6 +1440,10 @@ priv fn floor_path(c: Compiled, s: Structure, k: u64, without: [str], only: Only
                 let h = n.openings[j]
                 if hit || !over(w, h, q.0) { continue }
                 hit = true
+                if listed(without, "lintel:${k}:${h.id}") {
+                    out.fallen = plus4(out.fallen, q.1, 1.0)
+                    continue
+                }
                 let lo = (if h.horizontal { h.r.x0 } else { h.r.y0 }) - 0.05
                 let hi = (if h.horizontal { h.r.x1 } else { h.r.y1 }) + 0.05
                 above[j].loads.push(Held { s: q.0 - lo, v: q.1 })
@@ -1504,6 +1569,7 @@ priv fn solve_beams(k: u64, walls: [Line], mut bs: Vec<BeamPath>, mut cs: Vec<Co
         }
     }
     // Beams that hold each other up in a ring hold nothing.
+    for i in 0..bs.len() { if !solved[i] { for h in bs[i].loads { out.fallen = plus4(out.fallen, h.v, 1.0) } } }
     for i in 0..bs.len() { if !solved[i] { out.broken.push(("beam_in_a_ring", k, bs[i].id.clone(), bs[i].line.spot(bs[i].line.lo).0, bs[i].line.spot(bs[i].line.lo).1)) } }
 }
 
@@ -1522,6 +1588,8 @@ priv fn pass_on(k: u64, i: u64, walls: [Line], rests: [Rest], mut bs: Vec<BeamPa
     for r in rests { bs[i].supports.push(r.s - l.lo) }
     if rests.len() < 2 {
         out.broken.push(("beam_without_support", k, bs[i].id.clone(), mid.0, mid.1))
+        out.fallen[0] += g * length
+        for h in bs[i].loads { out.fallen = plus4(out.fallen, h.v, 1.0) }
         return
     }
     let give: Vec<[f64; 4]> = Vec.filled(rests.len(), four(0.0, 0.0, 0.0, 0.0))

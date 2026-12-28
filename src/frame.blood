@@ -287,28 +287,38 @@ priv fn state_used(state: FrameState, kind: str, id: str, level: str) -> f64 {
     0.0
 }
 
-priv fn state_mm(state: FrameState, id: str, level: str) -> f64 {
-    for q in state.deflections { if q.id == id && q.level == level { return q.mm } }
-    0.0
+priv fn state_shape(state: FrameState, id: str, level: str) -> Vec<Sag> {
+    for q in state.deflections { if q.id == id && q.level == level { return q.shape.clone() } }
+    []
 }
 
-/// A beam drawn bent downwards by its calculated deflection times the state factor.
-priv fn bent_beam(mut t: Vec<Tri>, l: Line, width: f64, z0: f64, z1: f64, mm: f64, factor: f64, mat: Material) {
-    let sag = mm / 1000.0 * factor
-    if sag.abs() < 0.000001 {
-        let r = if l.x { rect(l.pos - width / 2.0, l.lo, l.pos + width / 2.0, l.hi) } else { rect(l.lo, l.pos - width / 2.0, l.hi, l.pos + width / 2.0) }
-        box(mut t, r, z0, z1, mat)
-        return
+/// How far down a beam goes at `s` along it, in meters and already exaggerated.
+pub fn drawn_sag(shape: [Sag], s: f64, factor: f64) -> f64 {
+    if shape.len() == 0 { return 0.0 }
+    if s <= shape[0].s { return shape[0].mm / 1000.0 * factor }
+    for i in 1..shape.len() {
+        let a = shape[i - 1]
+        let b = shape[i]
+        if s <= b.s {
+            let t = if b.s - a.s > 0.000001 { (s - a.s) / (b.s - a.s) } else { 1.0 }
+            return (a.mm + (b.mm - a.mm) * t) / 1000.0 * factor
+        }
     }
-    let n: u64 = 15
+    shape[shape.len() - 1].mm / 1000.0 * factor
+}
+
+/// A beam drawn with its calculated shape, exaggerated by the factor of the state.
+priv fn bent_beam(mut t: Vec<Tri>, l: Line, width: f64, z0: f64, z1: f64, shape: [Sag], factor: f64, mat: Material) {
+    let n: u64 = if shape.len() == 0 { 1 } else { 24 }
+    let long = l.hi - l.lo
     for i in 0..n {
-        let tc = (i.to_f64() + 0.5) / n.to_f64()
-        let shape = 4.0 * tc * (1.0 - tc)
-        let dz = -sag * shape
-        let s0 = l.lo + (l.hi - l.lo) * (i.to_f64() / n.to_f64())
-        let s1 = l.lo + (l.hi - l.lo) * ((i + 1).to_f64() / n.to_f64())
-        let r = if l.x { rect(l.pos - width / 2.0, s0, l.pos + width / 2.0, s1) } else { rect(s0, l.pos - width / 2.0, s1, l.pos + width / 2.0) }
-        box(mut t, r, z0 + dz, z1 + dz, mat)
+        let s0 = long * i.to_f64() / n.to_f64()
+        let s1 = long * (i + 1).to_f64() / n.to_f64()
+        let d0 = drawn_sag(shape, s0, factor)
+        let d1 = drawn_sag(shape, s1, factor)
+        let r = if l.x { rect(l.pos - width / 2.0, l.lo + s0, l.pos + width / 2.0, l.lo + s1) } else { rect(l.lo + s0, l.pos - width / 2.0, l.lo + s1, l.pos + width / 2.0) }
+        let d: [f64; 4] = if l.x { [d0, d0, d1, d1] } else { [d0, d1, d1, d0] }
+        prism(mut t, r, [z0 - d[0], z0 - d[1], z0 - d[2], z0 - d[3]], [z1 - d[0], z1 - d[1], z1 - d[2], z1 - d[3]], mat, mat)
     }
 }
 
@@ -336,8 +346,7 @@ pub fn frame_mesh_state(c: Compiled, f: Skeleton, state: FrameState) -> Vec<Tri>
             let mat: Material = if state_fallen(state, "beam", b0.id, n.n.id) { .Over } else { effort(state_used(state, "beam", b0.id, n.n.id)) }
             let z0 = top - (sec.h / 1000.0 - 0.3).max(0.0)
             let z1 = z0 + sec.h / 1000.0
-            let mm = state_mm(state, b0.id, n.n.id)
-            bent_beam(mut t, l, sec.b / 1000.0, z0, z1, mm, state.exaggeration, mat)
+            bent_beam(mut t, l, sec.b / 1000.0, z0, z1, state_shape(state, b0.id, n.n.id), state.exaggeration, mat)
         }
         for q in s.columns {
             if q.level != n.n.id { continue }
@@ -345,9 +354,10 @@ pub fn frame_mesh_state(c: Compiled, f: Skeleton, state: FrameState) -> Vec<Tri>
             box(mut t, column_rect(q), n.n.z - 0.3, top, mat)
         }
     }
+    let ids = footing_ids(f.report.footings)
     for item in 0..f.report.footings.items.len() {
         let q = f.report.footings.items[item]
-        let fid = "footing${item + 1}"
+        let fid = ids[item]
         let mat: Material = if state_fallen(state, "footing", fid, "") { .Over } else if q.ok { .Stone } else { .Over }
         box(mut t, q.rect(), q.z, q.z + q.thick, mat)
     }
@@ -377,13 +387,12 @@ pub fn draw_frame_state(mut l: Canvas, e: Scale, c: Compiled, k: u64, state: Fra
         let mat = effort(state_used(state, "beam", b0.id, level))
         let col = if fallen { fallen_col } else { mat.color() }
         let alpha = if fallen { 0.35 } else { 0.85 }
-        let mm = state_mm(state, b0.id, level)
-        let sag = mm / 1000.0 * state.exaggeration
-        if !fallen && sag.abs() >= 0.000001 {
+        let shape = state_shape(state, b0.id, level)
+        if !fallen && shape.len() > 0 {
             let n: u64 = 15
             for i in 0..n {
                 let tc = (i.to_f64() + 0.5) / n.to_f64()
-                let off = sag * 4.0 * tc * (1.0 - tc)
+                let off = drawn_sag(shape, tc * (q.hi - q.lo), state.exaggeration)
                 let s0 = q.lo + (q.hi - q.lo) * (i.to_f64() / n.to_f64())
                 let s1 = q.lo + (q.hi - q.lo) * ((i + 1).to_f64() / n.to_f64())
                 let r = if q.x { rect(q.pos + off - w / 2.0, s0, q.pos + off + w / 2.0, s1) } else { rect(s0, q.pos + off - w / 2.0, s1, q.pos + off + w / 2.0) }
