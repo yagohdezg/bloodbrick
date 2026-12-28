@@ -52,6 +52,8 @@ priv const HELP: str = """
                                              for example '{"view":"plan","discipline":"plumbing"}'
                                              day and hour place the sun for 3D views
                                              for example '{"view":"exterior","day":172,"hour":9}'
+                                             quality photo renders a path-traced still picture of exterior, cutaway or interior
+                                             for example '{"view":"interior","from":[5.5,1],"to":[1,6],"quality":"photo","photo_quality":"good","seconds":8}'
     bloodbrick export house.json output.glb  3D model
     bloodbrick prices export house.json prices.csv
                                              writes the house price table as CSV
@@ -85,14 +87,14 @@ priv fn bare_name(path: str) -> str {
     v[v.len() - 1].clone()
 }
 
-priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid, mcp.Error, mcp.stdio.Error } {
+priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid, mcp.Error, mcp.stdio.Error } {
     if a.len() == 0 {
         say(HELP)?
         return 2
     }
     match a[0] {
         "mcp" => {
-            serve_today(if a.len() > 1 { a[1].clone() } else { "." }, today_date())?
+            serve_with_options_par(if a.len() > 1 { a[1].clone() } else { "." }, today_date(), "", "")?
             return 0
         }
         "guide" => {
@@ -213,7 +215,9 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } f
         }
         "view" if a.len() > 2 => {
             let p = std.json.decode<ViewArgs>(if a.len() > 3 { a[3].clone() } else { "{}" })?
-            std.sys.Fs.write(a[2], png(view(t, p)?)?)?
+            let r = view_full_par(t, p)?
+            std.sys.Fs.write(a[2], png(r.image)?)?
+            if !r.note.is_empty() { say(r.note)? }
             0
         }
         "export" if a.len() > 2 => {
@@ -229,12 +233,14 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } f
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let a = std.os.args()
-    try { run(a)? } catch {
-        Invalid { message } => { std.sys.Stdio.eprintln(message); 2 }
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read or write $path"); 2 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("The file is not UTF-8 text"); 2 }
-        std.json.Bad { expected, .. } => { std.sys.Stdio.eprintln("Invalid JSON: expected $expected"); 2 }
-        mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 2 }
-        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 2 }
+    provide { std.tasks.PoolTasks } {
+        try { run(a)? } catch {
+            Invalid { message } => { std.sys.Stdio.eprintln(message); 2 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read or write $path"); 2 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("The file is not UTF-8 text"); 2 }
+            std.json.Bad { expected, .. } => { std.sys.Stdio.eprintln("Invalid JSON: expected $expected"); 2 }
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln(message); 2 }
+            mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln(message); 2 }
+        }
     }
 }

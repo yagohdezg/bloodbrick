@@ -79,7 +79,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk, DeleteHouse(str) }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk, DeleteHouse(str), SavePhoto }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -172,6 +172,12 @@ pub enum Msg {
     EyeHeight(f64)
     Nop
     Discipline(bloodbrick.Discipline)
+    /// Photo mode: take a picture, run or pause it, choose quality, save or leave.
+    Photo
+    PhotoRun(bool)
+    PhotoQuality(u64)
+    PhotoSave
+    PhotoClose
     InstallUpdate
     DismissUpdate
     Quit
@@ -190,6 +196,15 @@ pub struct CsvPreviewModal {
 
 /// A point in the area, in points of the screen.
 @derive(Copy) pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+/// The progressive photo of the house shown over the stage.
+pub struct PhotoUi {
+    pub active: bool = false
+    pub running: bool = false
+    pub quality: bloodbrick.Quality = .Good
+    pub samples: u64 = 0
+    pub target: u64 = 24u64
+}
 
 pub struct State {
     pub ws: bloodbrick.Workspace
@@ -271,6 +286,7 @@ pub struct State {
     pub walker: Option<bloodbrick.Walker> = .None
     pub walk_world: Option<bloodbrick.Walk> = .None
     pub walk_world_rev: u64 = 0u64
+    pub photo: PhotoUi = PhotoUi {}
     pub walk_hovered: Option<bloodbrick.PickHit> = .None
     pub walk_pins: Vec<WalkPin> = []
     pub walk_talk_locked: Option<WalkPin> = .None
@@ -544,7 +560,7 @@ pub fn State.enter_walk(mut s: State) {
 }
 
 /// Whether the mouse should be captured now.
-pub fn State.mouse_wanted(s: State) -> bool { s.mode == .Walk && s.look && s.csv_preview is .None }
+pub fn State.mouse_wanted(s: State) -> bool { s.mode == .Walk && s.look && s.csv_preview is .None && !s.photo.active }
 
 /// The mouse has been captured.
 pub fn State.mouse_taken(mut s: State) {
@@ -983,6 +999,8 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
     s.confirm_delete = ""
+    s.photo.active = false
+    s.photo.running = false
     if s.mode == .Walk { s.mode = .Exterior }
     s.say("", false)
 }
@@ -1696,7 +1714,10 @@ pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
     s.sync_today()
     match move msg {
-        .Show(m) => if m == .Walk && s.has_house() {
+        .Show(m) => {
+            s.photo.active = false
+            s.photo.running = false
+            if m == .Walk && s.has_house() {
             if s.mode == .Walk { s.clear_walk() }
             s.mode = .Walk
             s.menu = ""
@@ -1707,8 +1728,11 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.menu = ""
             if m != .Plan { s.plan_panning = false }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
-        } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
+            } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
+        }
         .Level(i) => {
+            s.photo.active = false
+            s.photo.running = false
             s.level = i
             s.pick = .None
             if s.mode == .Exterior || s.mode == .Plot { s.mode = .Plan }
@@ -1867,7 +1891,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Delete => if s.mode == .Plan && s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
         .Clear => {
             s.pick = .None
-            if !s.confirm_delete.is_empty() {
+            if s.photo.active {
+                s.photo.active = false
+                s.photo.running = false
+            } else if !s.confirm_delete.is_empty() {
                 s.confirm_delete = ""
             } else if s.mode == .Walk {
                 // The first Escape only frees the mouse.
@@ -1980,6 +2007,46 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .OpenSite(key) => s.site_open = if s.site_open == key { "" } else { key }
         .EditSite { kind, id, field, value } => edit_site(mut s, kind, id, field, value)
         .RemoveSite { kind, id } => remove_site(mut s, kind, id)
+        .Photo => {
+            if s.has_house() && (s.mode == .Exterior || s.mode == .Walk) {
+                s.photo.active = true
+                s.photo.running = true
+                s.photo.samples = 0u64
+                s.photo.target = s.photo.quality.samples()
+                s.look = false
+                s.say("", false)
+            } else {
+                s.say("A photo can be taken in Exterior or Walk mode.", false)
+            }
+        }
+        .PhotoRun(run) => if s.photo.active {
+            if run {
+                if s.photo.samples < s.photo.target {
+                    s.photo.running = true
+                    s.say("", false)
+                }
+            } else {
+                s.photo.running = false
+            }
+        }
+        .PhotoQuality(i) => if s.photo.active {
+            let q: bloodbrick.Quality = match i { 0u64 => .Draft, 1u64 => .Good, _ => .Best }
+            if q != s.photo.quality {
+                s.photo.quality = q
+                s.photo.samples = 0u64
+                s.photo.target = q.samples()
+                s.photo.running = true
+            }
+        }
+        .PhotoSave => if s.photo.active && s.photo.samples > 0u64 {
+            s.job = .Some(.SavePhoto)
+        } else {
+            s.say("The photo has no samples yet.", false)
+        }
+        .PhotoClose => {
+            s.photo.active = false
+            s.photo.running = false
+        }
         .InstallUpdate => if !s.updating {
             if s.update_available is .Some(rel) {
                 if std.os.target_os() == 2u8 && !rel.exe_url.is_empty() {

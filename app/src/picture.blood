@@ -21,6 +21,24 @@ priv struct WalkShot {
     sun: SunKey
 }
 
+/// Everything a photo depends on, so it is rebuilt only when one of them changes.
+@derive(Copy, Eq)
+priv struct PhotoKey {
+    rev: u64,
+    walk: bool,
+    w: u64,
+    h: u64,
+    q: u8,
+    day: u64,
+    hour: i64,
+    c0: i64,
+    c1: i64,
+    c2: i64,
+    c3: i64,
+    c4: i64,
+    c5: i64,
+}
+
 /// The exact plan view currently uploaded to the graphics card.
 @derive(Copy, Eq)
 pub struct PlanShot {
@@ -86,6 +104,14 @@ pub struct Picture {
     pub plan_renders: u64 = 0u64
     plan_view: Option<(f64, f64, f64)> = .None
     plan_was_panning: bool = false
+    /// The progressive path-traced picture while Photo mode is open.
+    photo: Option<bloodbrick.Photo> = .None
+    photo_key: Option<PhotoKey> = .None
+    photo_uploaded: u64 = 0u64
+    photo_last_ns: u64 = 0u64
+    photo_final: bool = false
+    /// The last finished picture, to save it without working it out again.
+    photo_img: Option<image.Image> = .None
 }
 
 /// True for a door leaf that the dynamic door pass draws at its current open ratio.
@@ -401,8 +427,150 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
     true
 }
 
+priv fn photo_dims(s: State, scale: f64) -> (u64, u64) {
+    let ss = if scale > 0.0 { scale } else { 1.0 }
+    cap_dims((s.area.x * ss).round().max(64.0).to_u64(), (s.area.y * ss).round().max(64.0).to_u64(), 1024u64, 768u64)
+}
+
+priv fn photo_key_of(s: State, scale: f64) -> PhotoKey {
+    let (w, h) = photo_dims(s, scale)
+    let q: u8 = match s.photo.quality { .Draft => 0u8, .Good => 1u8, .Best => 2u8 }
+    let c0 = 0i64
+    let c1 = 0i64
+    let c2 = 0i64
+    let c3 = 0i64
+    let c4 = 0i64
+    let c5 = 0i64
+    if s.mode == .Walk {
+        if s.walker is .Some(wk) {
+            c0 = quant(wk.x)
+            c1 = quant(wk.y)
+            c2 = quant(wk.z)
+            c3 = quant(wk.yaw)
+            c4 = quant(wk.pitch)
+            c5 = quant(wk.eye_height)
+        }
+    } else {
+        c0 = quant(s.rotation)
+        c1 = quant(s.elevation)
+        c2 = quant(s.zoom)
+    }
+    PhotoKey { rev: s.rev, walk: s.mode == .Walk, w, h, q, day: s.sun_day, hour: quant(s.sun_hour), c0, c1, c2, c3, c4, c5 }
+}
+
+priv fn build_photo(mut p: Picture, s: State, w: u64, h: u64) -> Option<bloodbrick.Photo> {
+    let env = bloodbrick.PhotoEnv.from_house(s.ws.c, s.sun_day, s.sun_hour)
+    let settings = bloodbrick.PhotoSettings { quality: s.photo.quality, seed: 1u64, filter: true }
+    if s.mode == .Walk {
+        let wk = match s.walker { .Some(x) => x.clone(), .None => return .None }
+        ensure_walk(mut p, s.ws.c, s.rev)
+        let (wc, _, _) = walk_frame_prepare(mut p, s.ws.c, wk, s.rev)
+        let pal: bloodbrick.Palette = if p.walk_mesh is .Some(m) { m.palette.clone() } else { bloodbrick.Palette.default() }
+        let tags: Vec<bloodbrick.SurfaceTag> = if p.walk_mesh is .Some(m) { m.tags.clone() } else { [] }
+        let tris: Vec<bloodbrick.Tri> = []
+        for t in p.walk_still { tris.push(t) }
+        for t in p.door_tris { tris.push(t) }
+        let m = bloodbrick.TaggedMesh { tris, palette: pal, tags }
+        return .Some(bloodbrick.photo_new(m, bloodbrick.walk_photo_camera(wc), env, settings, w, h))
+    }
+    let m = bloodbrick.tagged_mesh(s.ws.c, bloodbrick.Scene {})
+    let cam = bloodbrick.photo_camera(scene_camera(s, w.to_f64() / h.to_f64()))
+    .Some(bloodbrick.photo_new(m, cam, env, settings, w, h))
+}
+
+priv fn ensure_photo(mut p: Picture, s: State, scale: f64) -> bool {
+    let key = photo_key_of(s, scale)
+    let same = match p.photo_key { .Some(k) => k == key, .None => false }
+    if same && p.photo is .Some(_) { return false }
+    let (w, h) = photo_dims(s, scale)
+    match build_photo(mut p, s, w, h) {
+        .Some(ph) => {
+            p.photo = .Some(ph)
+            p.photo_key = .Some(key)
+            p.photo_uploaded = 0u64
+            p.photo_img = .None
+            p.photo_last_ns = 0u64
+            p.photo_final = false
+            true
+        },
+        .None => {
+            p.photo = .None
+            p.photo_key = .None
+            false
+        },
+    }
+}
+
+/// Whether the picture on the screen has to change, and if it is the last one, which is the one that is filtered.
+priv fn photo_due(p: Picture, mut s: State, ph: bloodbrick.Photo) -> Option<bool> {
+    let done = ph.samples >= ph.target && ph.target > 0u64
+    if done { s.photo.running = false }
+    s.photo.samples = ph.samples
+    s.photo.target = ph.target
+    if ph.samples == 0u64 { return .None }
+    if !s.photo.running { return if !p.photo_final || p.photo_uploaded != ph.samples { .Some(true) } else { .None } }
+    if ph.samples > p.photo_uploaded && std.perf.now_ns() >= p.photo_last_ns + 150_000_000u64 { .Some(false) } else { .None }
+}
+
+priv fn photo_show(mut p: Picture, mut sh: ui.Window, move img: image.Image, samples: u64, last: bool) needs { ui.WindowHost } {
+    p.id = sh.replace_image(p.id, img.pixels, img.w.to_u64(), img.h.to_u64())
+    p.photo_uploaded = samples
+    p.photo_last_ns = std.perf.now_ns()
+    p.photo_final = last
+    p.photo_img = if last { .Some(img) } else { .None }
+}
+
+priv fn update_photo_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost, std.tasks.Tasks } {
+    let built = ensure_photo(mut p, s, scale)
+    let old = s.photo.samples
+    let .Some(ph) = std.mem.replace(mut p.photo, .None) else { return built }
+    if s.photo.running { let _ = bloodbrick.Photo.slice_par(mut ph, 12_000_000u64) }
+    let due = photo_due(p, mut s, ph)
+    if due is .Some(last) { photo_show(mut p, mut sh, bloodbrick.Photo.image_par(ph, last), ph.samples, last) }
+    let changed = built || ph.samples != old || (due is .Some(_))
+    p.photo = .Some(ph)
+    changed
+}
+
+priv fn update_photo_seq(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost } {
+    let built = ensure_photo(mut p, s, scale)
+    let old = s.photo.samples
+    let .Some(ph) = std.mem.replace(mut p.photo, .None) else { return built }
+    if s.photo.running { let _ = bloodbrick.Photo.slice(mut ph, 12_000_000u64) }
+    let due = photo_due(p, mut s, ph)
+    if due is .Some(last) { photo_show(mut p, mut sh, bloodbrick.Photo.image(ph, last), ph.samples, last) }
+    let changed = built || ph.samples != old || (due is .Some(_))
+    p.photo = .Some(ph)
+    changed
+}
+
+/// Clears the photo job and any live-picture cache that the photo replaced, after leaving Photo mode.
+pub fn Picture.release_photo(mut p: Picture) {
+    if p.photo is .None && p.photo_key is .None { return }
+    p.photo = .None
+    p.photo_key = .None
+    p.photo_uploaded = 0u64
+    p.photo_last_ns = 0u64
+    p.photo_final = false
+    p.photo_img = .None
+    p.shot = .None
+    p.walk_shot = .None
+    p.plan_rendered = .None
+}
+
+/// PNG bytes of the current photo, filtered for saving.
+pub fn Picture.photo_png(p: Picture) -> Option<Vec<u8>> {
+    let .Some(ph) = p.photo else { return .None }
+    if ph.samples == 0u64 { return .None }
+    let img = if p.photo_img is .Some(done) { done.clone() } else { bloodbrick.Photo.image(ph, true) }
+    let bytes: Option<Vec<u8>> = try { .Some(image.png_encode(img)?) } catch { _ => .None }
+    bytes
+}
+
 /// Draws it again if needed, and says whether it did. `scale` is pixels per point.
 pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost, std.tasks.Tasks } {
+    if s.photo.active { return update_photo_par(mut p, mut s, mut sh, scale) }
+    Picture.release_photo(mut p)
     if s.mode == .Walk {
         p.rough = false
         p.plan_rendered = .None
@@ -482,6 +650,8 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
 
 /// Sequential fallback for callers that do not provide Tasks (such as headless UI tests).
 pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f64) -> bool needs { ui.WindowHost } {
+    if s.photo.active { return update_photo_seq(mut p, mut s, mut sh, scale) }
+    Picture.release_photo(mut p)
     if s.mode == .Walk {
         p.rough = false
         p.plan_rendered = .None

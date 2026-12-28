@@ -1,0 +1,206 @@
+namespace bloodbrick
+
+priv fn pt_example() -> Workspace fails { Invalid, std.json.Bad } {
+    Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+}
+
+priv fn pt_solid(color: V3, roughness: f64) -> Palette {
+    let shades: Vec<Shade> = [Shade { color, opacity: 1.0, roughness, pattern: "solid".clone(), is_terrain: false }]
+    Palette { shades, ids: [] }
+}
+
+priv fn pt_camera_down() -> PhotoCamera {
+    PhotoCamera { eye: v3(0.0, 0.0, 2.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), forward: v3(0.0, 0.0, -1.0), tan_half_y: 0.5 }
+}
+
+priv fn pt_plane(color: V3, roughness: f64, pattern: str) -> TaggedMesh {
+    let tris: Vec<Tri> = [
+        tri_tagged(v3(-30.0, -30.0, 0.0), v3(30.0, -30.0, 0.0), v3(30.0, 30.0, 0.0), .White, 0u16, 0u32, 0.0),
+        tri_tagged(v3(-30.0, -30.0, 0.0), v3(30.0, 30.0, 0.0), v3(-30.0, 30.0, 0.0), .White, 0u16, 0u32, 0.0),
+    ]
+    let shades: Vec<Shade> = [Shade { color, opacity: 1.0, roughness, pattern: pattern.clone(), is_terrain: false }]
+    TaggedMesh { tris, palette: Palette { shades, ids: [] }, tags: [] }
+}
+
+priv fn pt_close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "photo furnace: a white plane under a uniform sky neither gains nor loses light" {
+    let env = uniform_env(v3(0.5, 0.6, 0.7))
+    let p = photo_new(pt_plane(v3(255.0, 255.0, 255.0), 0.9, "solid"), pt_camera_down(), env, PhotoSettings { quality: .Draft, seed: 3u64, filter: false }, 8, 8)
+    Photo.render_more(mut p, 4u64)
+    let r = Photo.radiance(p, 4u64, 4u64)
+    assert pt_close(r.x, 0.5, 0.000001) && pt_close(r.y, 0.6, 0.000001) && pt_close(r.z, 0.7, 0.000001)
+}
+
+test "photo furnace: a gray plane matches its Fresnel-weighted reflectance" {
+    let env = uniform_env(v3(1.0, 1.0, 1.0))
+    let p = photo_new(pt_plane(v3(188.0, 188.0, 188.0), 1.0, "solid"), pt_camera_down(), env, PhotoSettings { quality: .Draft, seed: 11u64, filter: false }, 4, 4)
+    p.target = 512u64
+    Photo.render_more(mut p, 512u64)
+    let rho = srgb_to_linear_value(188.0)
+    let expected = 0.04 + 0.96 * rho
+    let r = Photo.radiance(p, 2u64, 2u64)
+    assert pt_close(r.x, expected, 0.03)
+}
+
+test "photo BVH finds the same nearest hit as brute force" {
+    let t = pt_example()?
+    let m = tagged_mesh(t.c, Scene {})
+    let p = photo_new(m, photo_camera(Camera { eye: v3(0.0, -20.0, 5.0), target: v3(5.0, 4.0, 1.5), field: 45.0 }), uniform_env(v3(1.0, 1.0, 1.0)), PhotoSettings { quality: .Draft }, 8, 8)
+    let rng = std.rand.seeded(99u64)
+    let hits = 0u64
+    for _ in 0..300u64 {
+        let o = v3(rng.range_f64(-8.0, 20.0), rng.range_f64(-8.0, 16.0), rng.range_f64(-2.0, 12.0))
+        let d = v3(rng.range_f64(-1.0, 1.0), rng.range_f64(-1.0, 1.0), rng.range_f64(-1.0, 1.0))
+        if d.dot(d) < 0.0001 { continue }
+        let dn = d.unit()
+        let a = Photo.nearest(p, o, dn, 1000.0)
+        let b = Photo.brute(p, o, dn, 1000.0)
+        match (a, b) {
+            (.None, .None) => (),
+            (.Some(x), .Some(y)) => {
+                assert x.tri == y.tri && pt_close(x.t, y.t, 0.0000001)
+                hits += 1
+            },
+            _ => assert false,
+        }
+    }
+    assert hits > 30
+}
+
+test "photo is deterministic with one thread and with several" {
+    let t = pt_example()?
+    let m = tagged_mesh(t.c, Scene {})
+    let cam = photo_camera(orbit_camera(t.c, .None, -35.0, 32.0, 1.5))
+    let env = PhotoEnv.from_house(t.c, 172, 12.0)
+    let s = PhotoSettings { quality: .Draft, seed: 5u64, filter: true }
+    let a = photo_new(m.clone(), cam, env.clone(), s, 24, 16)
+    let b = photo_new(m.clone(), cam, env.clone(), s, 24, 16)
+    Photo.render_more(mut a, 2u64)
+    provide { std.tasks.PoolTasks } { Photo.render_more_par(mut b, 2u64) }
+    assert a.samples == b.samples && a.samples == 2u64
+    let ia = Photo.image(a, true)
+    let ib = Photo.image(b, true)
+    assert ia.w == ib.w && ia.h == ib.h && ia.pixels.len() == ib.pixels.len()
+    for i in 0..ia.pixels.len() { if ia.pixels[i] != ib.pixels[i] { assert false } }
+}
+
+test "photo interior is brighter near the window and not black away from it" {
+    let t = pt_example()?
+    let m = tagged_mesh(t.c, Scene {})
+    let z = t.c.levels[0].n.z + 1.5
+    let cam = photo_camera(Camera { eye: v3(4.5, 2.5, z), target: v3(2.2, 8.35, z - 0.3), field: 62.0, interior: true })
+    let env = PhotoEnv.from_house(t.c, 172, 12.0)
+    let p = photo_new(m, cam, env, PhotoSettings { quality: .Good, seed: 2u64, filter: true }, 32, 24)
+    Photo.render_more(mut p, 12u64)
+    let near = 0.0
+    let near_n = 0u64
+    let far = 0.0
+    let far_n = 0u64
+    let dark = 0u64
+    for y in 0..24u64 {
+        for x in 0..32u64 {
+            let r = Photo.radiance(p, x, y)
+            let l = r.x + r.y + r.z
+            if l < 0.00001 { dark += 1 }
+            if x >= 12u64 && x < 20u64 && y >= 7u64 && y < 16u64 { near += l; near_n += 1 }
+            if x < 8u64 { far += l; far_n += 1 }
+        }
+    }
+    assert near / near_n.to_f64() > 1.5 * (far / far_n.to_f64())
+    assert far > 0.0001 && dark == 0
+}
+
+test "photo glass lets sunlight through to the floor" {
+    let floor: Vec<Tri> = [
+        Tri { a: v3(-5.0, -5.0, 0.0), b: v3(5.0, -5.0, 0.0), c: v3(5.0, 5.0, 0.0), m: .White, mat: 0u16 },
+        Tri { a: v3(-5.0, -5.0, 0.0), b: v3(5.0, 5.0, 0.0), c: v3(-5.0, 5.0, 0.0), m: .White, mat: 0u16 },
+    ]
+    let glass: Vec<Tri> = [
+        Tri { a: v3(-5.0, -5.0, 1.0), b: v3(5.0, -5.0, 1.0), c: v3(5.0, 5.0, 1.0), m: .Glass, mat: 1u16 },
+        Tri { a: v3(-5.0, -5.0, 1.0), b: v3(5.0, 5.0, 1.0), c: v3(-5.0, 5.0, 1.0), m: .Glass, mat: 1u16 },
+    ]
+    let shades: Vec<Shade> = [
+        Shade { color: v3(255.0, 255.0, 255.0), opacity: 1.0, roughness: 1.0, pattern: "solid".clone(), is_terrain: false },
+        Shade { color: v3(180.0, 210.0, 225.0), opacity: 0.4, roughness: 0.25, pattern: "solid".clone(), is_terrain: false },
+    ]
+    let env = PhotoEnv { sun_dir: v3(0.0, 0.0, 1.0), sun: v3(100.0, 100.0, 100.0), sky_zenith: v3(0.0, 0.0, 0.0), sky_horizon: v3(0.0, 0.0, 0.0), sky_ground: v3(0.0, 0.0, 0.0), lights: [] }
+    let settings = PhotoSettings { quality: .Draft, seed: 4u64, filter: false }
+    let open = photo_new(TaggedMesh { tris: floor.clone(), palette: Palette { shades: shades.clone(), ids: [] }, tags: [] }, pt_camera_down(), env.clone(), settings, 4, 4)
+    let covered_tris: Vec<Tri> = floor.clone()
+    for t in glass { covered_tris.push(t) }
+    let covered = photo_new(TaggedMesh { tris: covered_tris, palette: Palette { shades: shades.clone(), ids: [] }, tags: [] }, pt_camera_down(), env, settings, 4, 4)
+    open.target = 256u64
+    covered.target = 256u64
+    Photo.render_more(mut open, 256u64)
+    Photo.render_more(mut covered, 256u64)
+    let a = Photo.radiance(open, 2u64, 2u64)
+    let b = Photo.radiance(covered, 2u64, 2u64)
+    // The sun gives 100 / π. The glass takes 4% and gives back part of what the floor sends up: about the same is left.
+    assert pt_close(a.x, 100.0 / std.f64.PI, 0.1) && b.x > a.x * 0.85 && b.x < a.x * 1.1
+}
+
+test "photo filter keeps tile patterns sharp" {
+    let env = uniform_env(v3(300.0, 300.0, 300.0))
+    let cam = PhotoCamera { eye: v3(0.0, 0.0, 2.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), forward: v3(0.0, 0.0, -1.0), tan_half_y: 0.25 }
+    let p = photo_new(pt_plane(v3(230.0, 230.0, 230.0), 1.0, "tile"), cam, env, PhotoSettings { quality: .Draft, seed: 7u64, filter: true }, 160, 120)
+    Photo.render_more(mut p, 16u64)
+    let a = Photo.image(p, true)
+    let b = Photo.image(p, false)
+    let lo_a = 255u64
+    let hi_a = 0u64
+    let lo_b = 255u64
+    let hi_b = 0u64
+    for i in 0..a.pixels.len() / 4u64 {
+        let va = a.pixels[i * 4u64].to_u64()
+        let vb = b.pixels[i * 4u64].to_u64()
+        if va < lo_a { lo_a = va }
+        if va > hi_a { hi_a = va }
+        if vb < lo_b { lo_b = vb }
+        if vb > hi_b { hi_b = vb }
+    }
+    assert hi_b - lo_b > 12
+    assert hi_a - lo_a > (hi_b - lo_b) * 3 / 5
+}
+
+test "photo lamps turn on at night from the light points" {
+    let t = pt_example()?
+    let h = t.house.clone()
+    h.systems = .Some(Systems {
+        groups: [SystemGroup { id: "c1".clone(), kind: "electricity".clone(), circuit_type: "C1".clone() }],
+        nodes: [SystemNode { id: "l1".clone(), system: "c1".clone(), kind: "light".clone(), level: "house".clone(), at: [3.0, 4.0] }],
+        runs: [],
+    })
+    let t2 = Workspace.open(h)?
+    let day = PhotoEnv.from_house(t2.c, 172, 12.0)
+    let night = PhotoEnv.from_house(t2.c, 172, 2.0)
+    assert day.lights.len() == 0
+    assert night.lights.len() == 1 && night.lights[0].color.x > 100.0
+    let m = tagged_mesh(t2.c, Scene {})
+    let z = t2.c.levels[0].n.z + 1.5
+    let cam = photo_camera(Camera { eye: v3(5.5, 3.0, z), target: v3(2.0, 4.0, z), field: 62.0, interior: true })
+    let p = photo_new(m, cam, night, PhotoSettings { quality: .Draft, seed: 1u64, filter: false }, 16, 12)
+    p.bounces = 1u64
+    Photo.render_more(mut p, 2u64)
+    let lit = 0u64
+    for y in 0..12u64 { for x in 0..16u64 {
+        let r = Photo.radiance(p, x, y)
+        if r.x + r.y + r.z > 0.01 { lit += 1 }
+    } }
+    assert lit > 4
+}
+
+/// Brightness on the screen, from 0 to 255, of a gray plane under a sky of radiance `k`.
+priv fn pt_look(k: f64) -> u64 {
+    let p = photo_new(pt_plane(v3(188.0, 188.0, 188.0), 1.0, "solid"), pt_camera_down(), uniform_env(v3(k, k, k)), PhotoSettings { quality: .Draft, filter: false }, 8, 8)
+    Photo.render_more(mut p, 4u64)
+    let img = Photo.image(p, false)
+    img.pixels[4u64 * 36u64].to_u64()
+}
+
+test "photo exposure suits the scene: a dim room and a bright one look alike, and a night stays dark" {
+    let dim = pt_look(5.0)
+    let bright = pt_look(500.0)
+    assert dim > 100 && dim < 170 && (if dim > bright { dim - bright } else { bright - dim }) < 8
+    assert pt_look(0.01) < 40
+}
