@@ -1,0 +1,109 @@
+/// What the graphics card receives, and the mouse and keys that walk with it.
+namespace bloodbrick_app
+
+priv fn walking() -> State fails { bloodbrick.Invalid } {
+    let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Walk, area: Spot { x: 900.0, y: 640.0 }, mouse_look: true }
+    s.enter_walk()
+    s
+}
+
+priv fn tell(mut s: State, move msg: Msg) needs { std.sys.Fs } { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
+
+priv fn dot3(v: [f32], a: u64, b: u64) -> f32 { v[a] * v[b] + v[a + 1] * v[b + 1] + v[a + 2] * v[b + 2] }
+
+test "gpu: every triangle is sent with its corners, color, pattern and tag" {
+    let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, area: Spot { x: 900.0, y: 640.0 } }
+    let m = scene_mesh(s)
+    let (v, ids) = gpu_tris(m.tris, m.palette, m.tags)
+    assert ids.len() == m.tris.len() && v.len() == m.tris.len() * TRI_FLOATS
+    let glass: u64 = 0
+    let ceilings: u64 = 0
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let q = i * TRI_FLOATS
+        assert ids[i] == t.tag && v[q] == t.a.x.to_f32() && v[q + 5] == t.b.z.to_f32() && v[q + 8] == t.c.z.to_f32() && v[q + 14] == t.vc
+        assert v[q + 15] == m.palette.shades[t.mat].color.x.to_f32() && v[q + 19] >= 0.0 && v[q + 19] <= 7.0
+        if v[q + 18] < 0.999 { glass += 1 }
+        if v[q + 20] == 1.0 { ceilings += 1 }
+    }
+    assert glass > 0 && ceilings > 0 && glass < ids.len() / 2
+}
+
+test "gpu: the camera axes are square to each other, also looking straight down" {
+    let s = walking()?
+    let w = match s.walk_camera() { .Some(c) => c, .None => { assert false; return } }
+    let cams: Vec<Vec<f32>> = [walk_cam_floats(w), orbit_cam_floats(scene_camera(s, 1.5))]
+    let down = w
+    down.pitch = -90.0
+    cams.push(walk_cam_floats(down))
+    for c in cams {
+        assert c.len() == CAM_FLOATS && c[12] > 0.0 && c[13] > 0.0
+        for a in [3u64, 6, 9] { assert (dot3(c, a, a) - 1.0).abs() < 0.0001 }
+        assert dot3(c, 3, 6).abs() < 0.0001 && dot3(c, 3, 9).abs() < 0.0001 && dot3(c, 6, 9).abs() < 0.0001
+    }
+}
+
+test "gpu: without a window the processor draws" {
+    let s = walking()?
+    let p = Picture {}
+    let g = Gpu3d {}
+    provide { GpuFfi, MouseFfi } {
+        assert g.update(mut s, mut p, 1.0) == .Off && g.update(mut s, mut p, 1.0) == .Off && !g.shown
+        // Nor can the mouse be captured, and dragging still works.
+        assert !mouse_tick(mut s, 1, 1.0) && !s.mouse_held && !s.look
+    }
+}
+
+test "walk: the captured mouse looks around without a button, and Escape keeps the pins" {
+    provide { std.sys.MemFs } {
+        let s = walking()?
+        assert s.look
+        s.mouse_taken()
+        let w0 = match s.walker { .Some(w) => w.clone(), .None => { assert false; return } }
+        s.mouse_turn(40.0, 10.0)
+        let w1 = match s.walker { .Some(w) => w.clone(), .None => { assert false; return } }
+        // To the right and down.
+        assert w1.yaw < w0.yaw && w1.pitch < w0.pitch && s.walk_moving()
+        s.mouse_turn(0.0, 0.0)
+        assert !s.walk_moving()
+        // The pointer that the window sees does not count twice.
+        tell(mut s, .WalkDown { x: 10.0, y: 10.0 })
+        tell(mut s, .WalkMove { x: 90.0, y: 10.0 })
+        let w2 = match s.walker { .Some(w) => w.clone(), .None => { assert false; return } }
+        assert w2.yaw == w1.yaw
+        let p = Picture {}
+        let _ = pick_walk(mut p, mut s)
+        s.pin_walk()
+        assert s.walk_pins.len() == 1
+        tell(mut s, .Clear)
+        assert !s.look && s.walk_pins.len() == 1
+        s.mouse_freed(std.perf.now_ns())
+        // The same Escape, as a key.
+        tell(mut s, .Clear)
+        assert s.walk_pins.len() == 1 && !s.mouse_held
+        // A click takes it again, and losing the keyboard or leaving lets it go.
+        tell(mut s, .WalkDown { x: 10.0, y: 10.0 })
+        assert s.look
+        tell(mut s, .WalkBlur)
+        assert !s.look
+        tell(mut s, .WalkDown { x: 10.0, y: 10.0 })
+        tell(mut s, .Show(.Exterior))
+        assert !s.look && s.mode == .Exterior
+    }
+}
+
+test "walk: keys that are down move at once and stop at once" {
+    let s = walking()?
+    s.mouse_taken()
+    s.walk_held(WalkHeld { forward: true, shift: true, interact: true }, 1000)
+    assert s.walk_keys.forward && s.walk_keys.shift && s.walk_interact
+    s.walk_interact = false
+    // Holding E does not open and close the door over and over.
+    s.walk_held(WalkHeld { forward: true, interact: true }, 9_000_000_000)
+    assert s.walk_keys.forward && !s.walk_keys.shift && !s.walk_interact
+    s.walk_held(WalkHeld {}, 9_000_000_001)
+    assert !s.walk_keys.forward && !s.walk_moving()
+    s.walk_held(WalkHeld { left: true }, 9_000_000_002)
+    s.mouse_freed(9_000_000_003)
+    assert !s.walk_moving() && !s.mouse_held
+}

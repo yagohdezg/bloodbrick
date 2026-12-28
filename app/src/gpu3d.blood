@@ -1,0 +1,253 @@
+/// The 3D views drawn by the graphics card, on Windows. Where there is none, `picture.blood` draws them.
+namespace bloodbrick_app
+
+/// `native/viewport_win.c`. The window it needs belongs to one thread, so all of this is called from the main loop.
+pub extern service GpuFfi {
+    fn open() -> i32 = "bb_gpu_open"
+    fn mesh(slot: i32, @ptr tris: [f32], @ptr tags: [u32], count: u64) -> i32 = "bb_gpu_mesh"
+    fn frame(@ptr cam: [f32], highlight: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
+    fn hide() = "bb_gpu_hide"
+    fn close() = "bb_gpu_close"
+}
+
+pub extern service MouseFfi {
+    fn available() -> i32 = "bb_mouse_available"
+    fn set_capture(on: i32, x: f64, y: f64) -> i32 = "bb_mouse_set_capture"
+    fn poll_delta(@ptr mut out: [f64]) -> i32 = "bb_mouse_poll_delta"
+    fn key_held(vk: i32) -> i32 = "bb_key_held"
+}
+
+/// What came of asking for a frame. `Off`: the processor has to draw it. `Unseen`: the window is covered or minimized.
+@derive(Copy, Eq) pub enum Drawn { Off, Same, Shown, Unseen }
+
+/// Eye, right, up and forward, tangent of half the vertical field of view, and near plane.
+pub const CAM_FLOATS: u64 = 14
+/// Three corners, their texture coordinates, color, opacity, pattern and whether it is a ceiling.
+pub const TRI_FLOATS: u64 = 21
+
+/// How often the label under the pointer is written again while walking.
+priv const HUD_NS: u64 = 100_000_000
+/// After losing the graphics card this many times, it is left alone.
+priv const MAX_LOST: u64 = 3
+
+pub struct Gpu3d {
+    open: bool = false
+    lost: u64 = 0
+    /// The 3D is on the screen, under the hole that the interface leaves.
+    pub shown: bool = false
+    scene: Option<SceneKey> = .None
+    doors: Option<(u64, u64)> = .None
+    /// The last frame, to not draw it again: camera and rectangle, and highlighted tag.
+    last: Vec<f32> = []
+    tag: u32 = 0
+    hud_tag: u32 = 0
+    hud_ns: u64 = 0
+    hud_stale: bool = false
+}
+
+priv fn pattern_number(p: str) -> f32 {
+    match p { "paint" => 1.0, "plaster" => 2.0, "wallpaper" => 3.0, "tile" => 4.0, "wood" => 5.0, "brick" => 6.0, "stone" => 7.0, _ => 0.0 }
+}
+
+/// Triangles as the graphics card takes them: `TRI_FLOATS` numbers and a tag each.
+pub fn gpu_tris(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> (Vec<f32>, Vec<u32>) {
+    let out: Vec<f32> = Vec.with_capacity<f32>(tris.len() * TRI_FLOATS)
+    let ids: Vec<u32> = Vec.with_capacity<u32>(tris.len())
+    let patterns: Vec<f32> = []
+    for q in palette.shades { patterns.push(pattern_number(q.pattern)) }
+    for t in tris {
+        let mi = t.mat.to_u64()
+        if mi >= palette.shades.len() { continue }
+        for p in [t.a, t.b, t.c] {
+            out.push(p.x.to_f32())
+            out.push(p.y.to_f32())
+            out.push(p.z.to_f32())
+        }
+        for x in [t.ua, t.va, t.ub, t.vb, t.uc, t.vc] { out.push(x) }
+        let color = palette.shades[mi].color
+        out.push(color.x.to_f32())
+        out.push(color.y.to_f32())
+        out.push(color.z.to_f32())
+        out.push(palette.shades[mi].opacity.to_f32())
+        out.push(patterns[mi])
+        let ceiling = t.m == .Ceiling || (t.tag.to_u64() < tags.len() && tags[t.tag].kind == .Ceiling)
+        out.push(if ceiling { 1.0f32 } else { 0.0f32 })
+        ids.push(t.tag)
+    }
+    (out, ids)
+}
+
+priv fn cam_floats(eye: bloodbrick.V3, forward: bloodbrick.V3, field: f64, near_plane: f64) -> Vec<f32> {
+    let side = forward.cross(bloodbrick.v3(0.0, 0.0, 1.0))
+    let right = if side.dot(side) < 0.000000001 { bloodbrick.v3(1.0, 0.0, 0.0) } else { side.unit() }
+    let out: Vec<f32> = []
+    for p in [eye, right, right.cross(forward), forward] {
+        out.push(p.x.to_f32())
+        out.push(p.y.to_f32())
+        out.push(p.z.to_f32())
+    }
+    out.push((field * std.f64.PI / 360.0).tan().to_f32())
+    out.push(near_plane.to_f32())
+    out
+}
+
+pub fn walk_cam_floats(c: bloodbrick.WalkCamera) -> Vec<f32> { cam_floats(c.eye, c.forward(), c.fov_deg, c.near) }
+pub fn orbit_cam_floats(c: bloodbrick.Camera) -> Vec<f32> { cam_floats(c.eye, c.target.minus(c.eye).unit(), c.field, 0.06) }
+
+priv fn same_floats(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn Gpu3d.send(slot: i32, tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> bool needs { GpuFfi } {
+    let (v, ids) = gpu_tris(tris, palette, tags)
+    GpuFfi.mesh(slot, v, ids, ids.len()) == 1
+}
+
+/// Forgets what the card had, because it is gone.
+priv fn Gpu3d.drop(mut g: Gpu3d) {
+    g.open = false
+    g.lost += 1
+    g.scene = .None
+    g.doors = .None
+    g.last = []
+}
+
+/// Draws the 3D view of the moment if it is not on the screen already. `scale` is pixels per point, without the screen's own.
+pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> Drawn needs { GpuFfi } {
+    if s.is_flat() || g.lost >= MAX_LOST { return .Off }
+    if !g.open {
+        if GpuFfi.open() != 1 {
+            g.lost = MAX_LOST
+            return .Off
+        }
+        g.open = true
+    }
+    let sent = true
+    let tag: u32 = 0
+    let shot: Vec<f32> = []
+    if s.mode == .Walk {
+        let w = match s.walker { .Some(x) => x.clone(), .None => return .Off }
+        let (cam, hit, hi) = walk_frame_prepare(mut p, s.ws.c, w, s.rev)
+        s.walk_hovered = hit
+        tag = hi
+        shot = walk_cam_floats(cam)
+        let key = SceneKey { rev: s.rev, mode: s.mode }
+        if g.scene != .Some(key) {
+            sent = p.walk_still.len() == 0 || (p.walk_mesh is .Some(m) && Gpu3d.send(0, p.walk_still, m.palette, m.tags))
+            g.scene = .Some(key)
+            g.doors = .None
+            g.last = []
+        }
+        if sent && g.doors != p.door_key {
+            sent = p.walk_mesh is .Some(m) && Gpu3d.send(1, p.door_tris, m.palette, m.tags)
+            g.doors = p.door_key
+            g.last = []
+        }
+    } else {
+        let key = scene_key(s)
+        if g.scene != .Some(key) {
+            let m = scene_mesh(s)
+            sent = Gpu3d.send(0, m.tris, m.palette, m.tags) && Gpu3d.send(1, [], m.palette, m.tags)
+            g.scene = .Some(key)
+            g.doors = .None
+            g.last = []
+        }
+        shot = orbit_cam_floats(scene_camera(s, s.area.x / s.area.y))
+    }
+    if !sent {
+        GpuFfi.close()
+        g.drop()
+        return .Off
+    }
+    if tag != g.tag || !same_floats(shot, g.last_camera()) { g.hud_stale = true }
+    let top = (TOP + if s.show_discipline() { SUBBAR } else { 0.0 }).to_f64()
+    let cam = shot.clone()
+    for x in [top * scale, s.area.x * scale, s.area.y * scale] { shot.push(x.to_f32()) }
+    if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
+    match GpuFfi.frame(cam, tag, 0.0, top * scale, s.area.x * scale, s.area.y * scale) {
+        1 => {
+            g.last = shot
+            g.tag = tag
+            g.shown = true
+            .Shown
+        }
+        2 => {
+            // It is drawn again when the window can be seen.
+            g.last = []
+            g.shown = true
+            .Unseen
+        }
+        _ => {
+            GpuFfi.close()
+            g.drop()
+            .Off
+        }
+    }
+}
+
+priv fn Gpu3d.last_camera(g: Gpu3d) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 0..std.num.min(g.last.len(), CAM_FLOATS) { v.push(g.last[i]) }
+    v
+}
+
+/// Whether the labels have to be written again: at once when the target changes, and now and then while the point moves.
+pub fn Gpu3d.hud_due(mut g: Gpu3d, now: u64) -> bool {
+    if !g.hud_stale { return false }
+    if g.tag == g.hud_tag && now - g.hud_ns < HUD_NS { return false }
+    g.hud_tag = g.tag
+    g.hud_ns = now
+    g.hud_stale = false
+    true
+}
+
+/// The labels are behind what is seen, and have to be written soon.
+pub fn Gpu3d.hud_waits(g: Gpu3d) -> bool { g.hud_stale }
+
+/// Takes the 3D away, once the interface has covered its hole.
+pub fn Gpu3d.hide(mut g: Gpu3d) needs { GpuFfi } {
+    if !g.shown { return }
+    GpuFfi.hide()
+    g.shown = false
+}
+
+/// Windows virtual keys.
+priv fn held(vk: i32) -> bool needs { MouseFfi } { MouseFfi.key_held(vk) == 1 }
+
+/// Captures or frees the mouse as the state asks, and looks and walks with it. Says whether it has just been captured.
+pub fn mouse_tick(mut s: State, now: u64, scale: f64) -> bool needs { MouseFfi } {
+    let want = s.mode == .Walk && s.look && s.csv_preview is .None
+    let fresh = false
+    if want && !s.mouse_held {
+        let (x, y) = view_center(s)
+        if MouseFfi.set_capture(1, x * scale, y * scale) == 1 {
+            s.mouse_taken()
+            fresh = true
+        } else { s.look = false }
+    }
+    if !want && s.mouse_held {
+        let _ = MouseFfi.set_capture(0, 0.0, 0.0)
+        s.mouse_freed(now)
+    }
+    if !s.mouse_held { return false }
+    let d: [f64; 2] = [0.0; 2]
+    if MouseFfi.poll_delta(mut d) != 1 {
+        s.mouse_freed(now)
+        return false
+    }
+    s.mouse_turn(d[0], d[1])
+    let k = WalkHeld {
+        forward: held(0x57) || held(0x26), back: held(0x53) || held(0x28), left: held(0x41) || held(0x25), right: held(0x44) || held(0x27),
+        shift: held(0x10), interact: held(0x45), pin: held(0x50), talk: held(0x56),
+    }
+    s.walk_held(k, now)
+    fresh
+}
+
+/// Middle of the 3D view, in points of the window.
+pub fn view_center(s: State) -> (f64, f64) {
+    let top = (TOP + if s.show_discipline() { SUBBAR } else { 0.0 }).to_f64()
+    (s.area.x / 2.0, top + s.area.y / 2.0)
+}

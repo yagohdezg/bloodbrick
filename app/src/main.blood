@@ -35,7 +35,7 @@ pub fn main() -> u8 needs { Machine } {
         try { bloodbrick.serve(a[1])? } catch { _ => return 1 }
         return 0
     }
-    provide { ui.WindowHost, MicFfi, std.tasks.PoolTasks } { run(options(a)) }
+    provide { ui.WindowHost, MicFfi, GpuFfi, MouseFfi, std.tasks.PoolTasks } { run(options(a)) }
 }
 
 priv fn start(o: Options) -> State needs { Machine } fails { bloodbrick.Invalid } {
@@ -241,7 +241,14 @@ impl ui.App<Msg> for App {
     }
 }
 
-priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, std.tasks.Tasks } {
+/// Gives the keyboard to the 3D view, with a click on its center: otherwise what is typed goes to the last thing that was clicked.
+priv fn focus_view(s: State, sh: ui.Window) needs { ui.WindowHost } {
+    let (x, y) = view_center(s)
+    // Pointer down and up, in sixteenths of a point.
+    for kind in [4u32, 5u32] { let _ = sh.post_event(kind, 0, (x * 16.0).round().to_i32(), (y * 16.0).round().to_i32()) }
+}
+
+priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, GpuFfi, MouseFfi, std.tasks.Tasks } {
     let s0 = try { start(o)? } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 2 } }
     let sh = ui.Window.open(1280.0, 800.0, "Bloodbrick", T, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
@@ -251,12 +258,17 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, std.tasks.
     defer sh.close()
     let w = ui.Scene.new<Msg>(1280.0, 800.0)
     let p = Picture {}
+    let gpu = Gpu3d {}
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
     let agent: Option<Agent> = .None
     let voice: Option<Voice> = .None
     let turns: u64 = 0
     let app = App { s: s0 }
+    // Screenshots are always drawn by the processor, so that they are the same everywhere.
+    let live = o.shot.is_empty()
+    app.s.mouse_look = live && MouseFfi.available() == 1
+    app.s.look = app.s.mouse_look && app.s.mode == .Walk
     let last_ns = std.perf.now_ns()
     if !o.hear.is_empty() {
         // For tests: a recording instead of the microphone.
@@ -267,12 +279,14 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, std.tasks.
         } catch { bloodbrick.Invalid { message } => app.s.say(message, true) }
     }
     loop {
-        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.ear)
+        let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.ear, app.s.mouse_held)
         let now = std.perf.now_ns()
         let dt = (now - last_ns).to_f64() / 1_000_000_000.0
         last_ns = now
         if dt < 0.001 { dt = 0.001 }
         if dt > 0.05 { dt = 0.05 }
+        let ui_scale = sh.ui_scale().to_f64()
+        if mouse_tick(mut app.s, now, ui_scale) { focus_view(app.s, sh) }
         if app.s.mode == .Walk { app.s.walk_tick(dt, now) }
         work(mut app.s, mut agent, mut voice, mut p)
         collect(mut app.s, mut agent)
@@ -280,12 +294,17 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, std.tasks.
         let size = w.vp()
         let subbar: f32 = if app.s.show_discipline() { SUBBAR } else { 0.0 }
         app.s.area = Spot { x: (size.w - SIDE).to_f64().max(200.0), y: (size.h - TOP - BOTTOM - subbar).to_f64().max(200.0) }
-        let painted = p.update_par(mut app.s, mut sh, 1.0)
+        let drawn = if live { gpu.update(mut app.s, mut p, ui_scale) } else { Drawn.Off }
+        let native = drawn != .Off
+        let painted = native != app.s.native || (native && gpu.hud_due(now))
+        app.s.native = native
+        if !native && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
         app.id = p.id
         let id = app.id
-        if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.ear { w.invalidate() }
+        if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.ear || before.4 != app.s.mouse_held { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw(q, id, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        if !native { gpu.hide() }
         turns += 1
         if !o.shot.is_empty() {
             // For screenshots: no input, and once the agent is done the frame goes to a file.
@@ -295,22 +314,30 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, MicFfi, std.tasks.
             break
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
-        let wait: u64 = if app.s.mode == .Walk {
-            if app.s.walk_moving() || app.s.walk_animating() { 8 } else { 250 }
-        } else if app.s.busy || app.s.ear != .Off || p.rough || w.wants_frame() { 16 } else { 250 }
+        let active = app.s.busy || app.s.ear != .Off || w.wants_frame()
+        let wait: u64 = if drawn == .Unseen { 100 } else if drawn == .Shown {
+            // Showing it has already waited for the screen.
+            0
+        } else if app.s.mode == .Walk {
+            if app.s.walk_moving() || app.s.walk_animating() { if native { 2 } else { 8 } } else if active { 16 } else if native && gpu.hud_waits() { 30 } else { 250 }
+        } else if active || (!native && p.rough) { 16 } else { 250 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
         if pending > 0 {
             let raw = std.mem.replace(mut app.queue, Vec.new<Msg>())
             let msgs = coalesce_queue(raw)
+            let same = native
             for i in 0..msgs.len() {
                 let msg = msgs[i].clone()
+                if !moves_camera(msg) { same = false }
                 let _ = on(mut app.s, move msg, ui.Cmds.new<Msg>())
             }
-            w.invalidate()
+            if !same { w.invalidate() }
         }
     }
-    if o.shot.is_empty() { let _ = rescue(app.s) }
+    let _ = MouseFfi.set_capture(0, 0.0, 0.0)
+    GpuFfi.close()
+    if live { let _ = rescue(app.s) }
     if move agent is .Some(a) { a.stop() }
     if move voice is .Some(v) { v.stop() }
     0

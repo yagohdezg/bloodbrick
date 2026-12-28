@@ -42,6 +42,18 @@ pub struct WalkKeyState {
     pin_until: u64 = 0u64,
 }
 
+/// Keys that are down right now, where the system can say so.
+@derive(Copy)
+pub struct WalkHeld {
+    pub forward: bool = false, pub back: bool = false, pub left: bool = false, pub right: bool = false
+    pub shift: bool = false, pub interact: bool = false, pub pin: bool = false, pub talk: bool = false
+}
+
+/// How much a step of the mouse turns the head, against dragging one point.
+priv const MOUSE_TURN: f64 = 0.3
+/// The Escape that frees the mouse also arrives as a key, which must not clear the pins.
+priv const FREED_NS: u64 = 1_000_000_000u64
+
 priv const WALK_MOVE_HOLD_NS: u64 = 650_000_000u64
 priv const WALK_TALK_HOLD_NS: u64 = 1_200_000_000u64
 priv const WALK_ACTION_NS: u64 = 220_000_000u64
@@ -217,6 +229,16 @@ pub struct State {
     pub walk_keys: WalkKeyState = WalkKeyState {}
     pub walk_auto_send: bool = false
     pub walk_interact: bool = false
+    /// The mouse can be captured to look around without holding a button.
+    pub mouse_look: bool = false
+    /// The person wants to look around with the mouse, and whether it is captured.
+    pub look: bool = false
+    pub mouse_held: bool = false
+    mouse_moved: bool = false
+    freed_ns: u64 = 0
+    held_before: WalkHeld = WalkHeld {}
+    /// The graphics card draws the 3D under the interface, which leaves a hole for it.
+    pub native: bool = false
 }
 
 /// Where the plan is drawn inside the area: its corner and size in points, and the scale from meters to points.
@@ -358,6 +380,7 @@ priv fn State.sync_walk_world(mut s: State) {
 
 /// Stops any movement, look capture or voice hold and clears walk references.
 pub fn State.clear_walk(mut s: State) {
+    s.look = false
     let k = s.walk_keys
     s.walk_keys = WalkKeyState {}
     s.walk_keys.mouse_captured = false
@@ -391,6 +414,47 @@ pub fn State.enter_walk(mut s: State) {
     s.walk_keys = WalkKeyState {}
     s.walk_auto_send = false
     s.walk_interact = false
+    s.look = s.mouse_look
+}
+
+/// The mouse has been captured.
+pub fn State.mouse_taken(mut s: State) {
+    s.mouse_held = true
+    s.held_before = WalkHeld {}
+    let k = s.walk_keys
+    k.mouse_captured = true
+    k.dragging_look = false
+    s.walk_keys = k
+}
+
+/// The mouse has been let go: the person stops, and what was pinned stays.
+pub fn State.mouse_freed(mut s: State, now: u64) {
+    s.mouse_held = false
+    s.look = false
+    s.mouse_moved = false
+    s.freed_ns = now
+    let k = s.walk_keys
+    s.walk_keys = WalkKeyState { talk: k.talk, talk_until: k.talk_until, interact_until: k.interact_until, pin_until: k.pin_until }
+}
+
+/// Looks around by what the mouse has moved.
+pub fn State.mouse_turn(mut s: State, dx: f64, dy: f64) {
+    s.mouse_moved = dx != 0.0 || dy != 0.0
+    if s.mouse_moved { s.walk_look(dx * MOUSE_TURN, dy * MOUSE_TURN) }
+}
+
+/// Walks with the keys that are down. Doors and pins only answer when their key goes down.
+pub fn State.walk_held(mut s: State, h: WalkHeld, now: u64) {
+    let b = s.held_before
+    s.held_before = h
+    s.walk_key_at(.Forward, h.forward, now)
+    s.walk_key_at(.Back, h.back, now)
+    s.walk_key_at(.Left, h.left, now)
+    s.walk_key_at(.Right, h.right, now)
+    s.walk_key_at(.Shift, h.shift, now)
+    if h.interact && !b.interact { s.walk_key_at(.Interact, true, now) }
+    if h.pin && !b.pin { s.walk_key_at(.Pin, true, now) }
+    if h.talk || b.talk { s.walk_key_at(.Talk, h.talk, now) }
 }
 
 /// Sets the eye height, clamped by the walker to a sensible range.
@@ -495,7 +559,7 @@ pub fn State.walk_key_at(mut s: State, key: WalkKey, down: bool, now: u64) {
 
 pub fn State.walk_moving(s: State) -> bool {
     let k = s.walk_keys
-    k.forward || k.back || k.left || k.right || k.dragging_look
+    k.forward || k.back || k.left || k.right || k.dragging_look || s.mouse_moved
 }
 
 /// True while any door leaf in walk mode is still opening or closing.
@@ -543,6 +607,7 @@ pub fn State.walk_targets(s: State) -> Vec<WalkPin> {
 
 /// Window lost focus: let go of keys and mouse look, but keep pinned references.
 pub fn State.walk_blur(mut s: State) {
+    s.look = false
     let k = s.walk_keys
     s.walk_keys = WalkKeyState {}
     if k.talk {
@@ -1085,6 +1150,11 @@ priv fn set_material(mut s: State, id: str, field: str, value: str) {
     }
 }
 
+/// Only moves the camera of a 3D view, and leaves the interface as it was.
+pub fn moves_camera(m: Msg) -> bool {
+    match m { .Drag { .. } | .Zoom(_) | .WalkMove { .. } | .WalkLook { .. } => true, _ => false }
+}
+
 /// Folds high-rate input bursts before dispatch: a contiguous run of `Drag` keeps only the last
 /// position, and a contiguous run of `WalkLook` deltas is summed into one look.
 pub fn coalesce_queue(q: Vec<Msg>) -> Vec<Msg> {
@@ -1242,9 +1312,16 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Clear => {
             s.pick = .None
             s.choosing = false
-            if s.mode == .Walk { s.clear_walk() }
+            if s.mode == .Walk {
+                // The first Escape only frees the mouse.
+                if s.look || s.mouse_held { s.look = false }
+                else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
+            }
         }
-        .Type(c) => { let _ = s.command.apply_change(c) }
+        .Type(c) => {
+            s.look = false
+            let _ = s.command.apply_change(c)
+        }
         .Ask => {
             let t = s.command.value.trim()
             if !t.is_empty() && !s.busy { s.job = .Some(.Ask(t)) }
@@ -1315,12 +1392,14 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Discipline(d) => s.discipline = d
         .Talk => s.job = .Some(if s.ear == .Off || s.ear == .Listen { .Talk } else { .Hush })
-        .WalkKey { key, down } => {
+        // With the mouse captured, the keys are read directly.
+        .WalkKey { key, down } => if !s.mouse_held {
             let now = std.perf.now_ns()
             s.walk_key_at(key, down, now)
         }
         .WalkLook { dx, dy } => s.walk_look(dx, dy)
-        .WalkDown { x, y } => if s.mode == .Walk {
+        .WalkDown { x, y } => if s.mode == .Walk && !s.mouse_held {
+            s.look = s.mouse_look
             let k = s.walk_keys
             k.mouse_captured = true
             k.dragging_look = true
@@ -1328,7 +1407,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             k.last_y = y
             s.walk_keys = k
         }
-        .WalkMove { x, y } => if s.mode == .Walk && s.walk_keys.dragging_look {
+        .WalkMove { x, y } => if s.mode == .Walk && !s.mouse_held && s.walk_keys.dragging_look {
             let k = s.walk_keys
             let dx = x - k.last_x
             let dy = y - k.last_y
@@ -1342,7 +1421,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             k.dragging_look = false
             s.walk_keys = k
         }
-        .WalkMods { shift } => {
+        .WalkMods { shift } => if !s.mouse_held {
             let k = s.walk_keys
             k.shift = shift
             s.walk_keys = k
