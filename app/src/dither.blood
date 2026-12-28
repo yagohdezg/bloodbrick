@@ -1,0 +1,73 @@
+/// The dithered look. The picture of the house is drawn with a dozen inks through an ordered pattern, and the gray
+/// around the panels is the same pattern of ink on paper.
+namespace bloodbrick_app
+
+/// The 4 × 4 pattern of Bayer: the order in which sixteen dots are inked as a tone gets darker.
+priv const BAYER: [i64; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+/// How far a dot of the pattern moves a color before its nearest ink is chosen, from 0 to 255.
+priv const SPREAD: i64 = 64
+
+/// The inks of a house: paper and ink, sky, tile, grass, stone, glass and wood, each with its shade.
+priv const INKS: [u32; 12] = [0xfdfdfa, 0x161412, 0xc9d6dc, 0xb8523a, 0x6a3226, 0x8fa468, 0x56633f, 0xcfc8ba, 0xa9a89f, 0x6f6c66, 0x6f93a3, 0x86603c]
+
+/// `i` in those inks, with each of its pixels as a square of `k` pixels: a dot of the pattern is a point of the window
+/// whatever the screen, and the graphics card has nothing to smooth.
+pub fn dithered(i: image.Image, k: u64) -> image.Image {
+    let (w, h) = (i.w.to_u64(), i.h.to_u64())
+    let out: Vec<u8> = Vec.filled(w * k * h * k * 4, 255)
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y * w + x) * 4
+            let t = (BAYER[(y % 4) * 4 + x % 4] * 2 - 15) * SPREAD / 32
+            let r = i.pixels[at].to_i64() + t
+            let g = i.pixels[at + 1].to_i64() + t
+            let b = i.pixels[at + 2].to_i64() + t
+            let best: u32 = INKS[0]
+            let least: i64 = 1 << 40
+            for q in INKS {
+                let dr = r - ((q >> 16) & 255).to_i64()
+                let dg = g - ((q >> 8) & 255).to_i64()
+                let db = b - (q & 255).to_i64()
+                let d = dr * dr * 3 + dg * dg * 4 + db * db * 2
+                if d < least { least = d; best = q }
+            }
+            let (pr, pg, pb) = (((best >> 16) & 255).to_u8(), ((best >> 8) & 255).to_u8(), (best & 255).to_u8())
+            for dy in 0..k {
+                let row = ((y * k + dy) * w * k + x * k) * 4
+                for dx in 0..k {
+                    out[row + dx * 4] = pr
+                    out[row + dx * 4 + 1] = pg
+                    out[row + dx * 4 + 2] = pb
+                }
+            }
+        }
+    }
+    image.Image { w: (w * k).to_u32(), h: (h * k).to_u32(), pixels: out }
+}
+
+/// The size in points of the pattern that lies under the panels: wider and taller than any of them.
+pub const DESK_W: f32 = 400.0
+pub const DESK_H: f32 = 1200.0
+
+/// Of sixteen dots, how many are inked in the gray under the panels.
+priv const DESK_TONE: i64 = 4
+
+/// That gray: dots of `ink` of `k` pixels, on nothing, so that the paper under it shows.
+pub fn desk_pattern(k: u64, ink: u32) -> image.Image {
+    let (w, h) = (DESK_W.to_u64() * k, DESK_H.to_u64() * k)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let (r, g, b) = (((ink >> 16) & 255).to_u8(), ((ink >> 8) & 255).to_u8(), (ink & 255).to_u8())
+    for y in 0..h {
+        for x in 0..w {
+            if BAYER[((y / k) % 4) * 4 + (x / k) % 4] < DESK_TONE {
+                let at = (y * w + x) * 4
+                out[at] = r
+                out[at + 1] = g
+                out[at + 2] = b
+                out[at + 3] = 255
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
+}
