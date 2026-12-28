@@ -252,6 +252,67 @@ pub fn handle(mut state: Option<Workspace>, folder: str, name: str, data: str) -
     handle_on(mut state, folder, name, data, .None)?
 }
 
+/// Whether a successful call changes the open house.
+priv fn mutates_house(name: str, data: str) -> bool {
+    match name {
+        "create" | "edit" | "undo" | "survey" => true,
+        "structure" => {
+            let p: StructureArgs = std.json.decode<StructureArgs>(data) catch { _ => return false }
+            p.action == "propose" || p.action == "resize"
+        }
+        "prices" => {
+            let p: PricesArgs = std.json.decode<PricesArgs>(data) catch { _ => return false }
+            p.action == "import_csv" && p.apply
+        }
+        _ => false,
+    }
+}
+
+priv fn one_line(s: str) -> str {
+    s.replace("\r", " ").replace("\n", " ").trim()
+}
+
+priv fn append_log(folder: str, log_file: str, line: str) needs { std.sys.Fs } fails { Invalid } {
+    if log_file.is_empty() { return }
+    let path = safe_path(folder, log_file, ".log")?
+    let old = if std.sys.Fs.exists(path) catch { _ => false } {
+        std.sys.Fs.read_text(path) catch { _ => "" }
+    } else {
+        ""
+    }
+    let next = if old.is_empty() || old.ends_with("\n") { "${old}${line}\n" } else { "${old}\n${line}\n" }
+    std.sys.Fs.write_atomic(path, next) catch { _ => fail Invalid { message: "cannot write ${log_file}" } }
+}
+
+priv fn save_auto(t: Workspace, folder: str, auto_save: str) needs { std.sys.Fs } fails { Invalid } {
+    let path = safe_path(folder, auto_save, ".json")?
+    let text = std.json.format_pretty(std.json.encode(t.house)) catch { _ => fail Invalid { message: "the JSON could not be written" } }
+    std.sys.Fs.write_atomic(path, text) catch { _ => fail Invalid { message: "cannot write ${auto_save}" } }
+}
+
+/// Handles a call, auto-saving mutations and logging every call when asked.
+pub fn handle_with_options(mut state: Option<Workspace>, folder: str, name: str, data: str, today: Option<std.time.Date>, auto_save: str, log_file: str) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let r = handle_on(mut state, folder, name, data, today) catch {
+        Invalid { message } => {
+            let _ = try append_log(folder, log_file, "ERR ${name}: ${one_line(message)}")
+            return mcp.Tool.Result.error(message)
+        }
+    }
+    if !auto_save.is_empty() && mutates_house(name, data) {
+        if state is .Some(t) {
+            save_auto(t, folder, auto_save) catch {
+                Invalid { message } => {
+                    let _ = try append_log(folder, log_file, "ERR ${name}: ${one_line(message)}")
+                    return mcp.Tool.Result.error(message)
+                }
+            }
+        }
+    }
+    // The change is already made: a log that cannot be written must not make the agent repeat it.
+    let _ = try append_log(folder, log_file, "OK ${name}")
+    r
+}
+
 priv fn handle_on(mut state: Option<Workspace>, folder: str, name: str, data: str, today: Option<std.time.Date>) -> mcp.Tool.Result needs { std.sys.Fs } fails { Invalid } {
     match name {
         "guide" => {
@@ -457,6 +518,11 @@ pub fn serve(folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error,
 
 /// MCP server with a date for stale quote warnings.
 pub fn serve_today(folder: str, today: Option<std.time.Date>) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
+    serve_with_options(folder, today, "", "")?
+}
+
+/// MCP server with a date, an optional auto-saved house copy and an optional tool log.
+pub fn serve_with_options(folder: str, today: Option<std.time.Date>, auto_save: str, log_file: str) needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
     let conf = mcp.Session.Config.new("bloodbrick", "0.7.0")
     conf.instructions = .Some("Design houses with checked geometry. Start with `guide`. Edit in batches with `edit`, look at the result with `view` and do not finish until `check` gives 0 errors.")
     let s = mcp.Session.new(move conf, mcp_catalog()?)?
@@ -465,7 +531,7 @@ pub fn serve_today(folder: str, today: Option<std.time.Date>) needs { std.sys.St
     while r.next(mut s)? is .Some(ev) {
         match move ev {
             .CallTool(q) => {
-                let res = handle_on(mut state, folder, q.name, q.arguments_raw, today) catch { Invalid { message } => mcp.Tool.Result.error(message) }
+                let res = handle_with_options(mut state, folder, q.name, q.arguments_raw, today, auto_save, log_file)
                 let _ = s.reply_tool(q.id, move res)
             }
             _ => (),

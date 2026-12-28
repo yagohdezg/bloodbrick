@@ -29,13 +29,44 @@ priv fn options(a: [str]) -> Options {
     o
 }
 
+/// Options for the `mcp` subcommand.
+pub struct McpCliArgs { pub folder: str = "", pub auto_save: str = "", pub log_file: str = "" }
+
+/// Parses the `mcp` subcommand arguments, with or without the leading `mcp`.
+pub fn parse_mcp_args(a: [str]) -> Option<McpCliArgs> {
+    let o = McpCliArgs {}
+    let i: u64 = if a.len() > 0 && a[0] == "mcp" { 1 } else { 0 }
+    while i < a.len() {
+        match a[i] {
+            "--auto-save" => {
+                if i + 1 >= a.len() { return .None }
+                o.auto_save = a[i + 1].clone()
+                i += 2
+            }
+            "--log" => {
+                if i + 1 >= a.len() { return .None }
+                o.log_file = a[i + 1].clone()
+                i += 2
+            }
+            s => {
+                if s.starts_with("--") || !o.folder.is_empty() { return .None }
+                o.folder = s.clone()
+                i += 1
+            }
+        }
+    }
+    if o.folder.is_empty() { return .None }
+    .Some(o)
+}
+
 /// Everything the main loop may use besides the window.
 bundle Machine = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
 
 pub fn main() -> u8 needs { Machine } {
     let a = std.os.args()
-    if a.len() == 2 && a[0] == "mcp" {
-        try { bloodbrick.serve(a[1])? } catch { _ => return 1 }
+    if a.len() > 0 && a[0] == "mcp" {
+        let .Some(o) = parse_mcp_args(a) else { return 2 }
+        try { bloodbrick.serve_with_options(o.folder, bloodbrick.today_date(), o.auto_save, o.log_file)? } catch { _ => return 1 }
         return 0
     }
     provide { ui.WindowHost, GpuFfi, MouseFfi, WinFfi, std.tasks.PoolTasks } { run(options(a)) }
@@ -333,6 +364,15 @@ priv fn focus_command(w: ui.Scene<Msg>, sh: ui.Window) needs { ui.WindowHost } {
     for kind in [4u32, 5u32] { let _ = sh.post_event(kind, 0, (x * 16.0).round().to_i32(), (y * 16.0).round().to_i32()) }
 }
 
+/// Gives the state the size of the window, and draws the interface again if it is another.
+/// By itself the window library only moves what it had, which was made for the old size.
+pub fn fit_window(mut s: State, mut w: ui.Scene<Msg>) {
+    let was = s.window
+    let size = w.vp()
+    s.resize(size.w, size.h)
+    if s.window.x != was.x || s.window.y != was.y { w.invalidate() }
+}
+
 priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, WinFfi, std.tasks.Tasks } {
     let s0 = try { start(o)? } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 2 } }
     let sh = ui.Window.open(1280.0, 800.0, "Bloodbrick", T, ui.SurfaceMode.Standard {})
@@ -381,8 +421,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         if update_tick(mut app.s, mut updater) { break }
         let watched = false
         if live && !app.s.busy { watched = watch_tick(mut app.s, now) }
-        let size = w.vp()
-        app.s.resize(size.w, size.h)
+        fit_window(mut app.s, mut w)
         app.s.sync_solar()
         let drawn = if live { gpu.update(mut app.s, mut p, ui_scale) } else { Drawn.Off }
         let native = drawn != .Off

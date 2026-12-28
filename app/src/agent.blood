@@ -84,9 +84,12 @@ pub fn format_conversation_prompt(context: str, history: [ChatTurn], request: st
     s
 }
 
+/// How every agent starts Bloodbrick's MCP server: each change is kept in "result.json" at once, and each call in "mcp.log".
+pub fn agent_mcp_args(folder: str) -> Vec<str> { ["mcp", "--auto-save", "result.json", "--log", "mcp.log", folder.clone()] }
+
 /// The JSON config Claude Code uses to reach Bloodbrick's MCP server.
 pub fn claude_tools_config(program: str, folder: str) -> str {
-    std.json.encode(Config { mcpServers: Servers { bloodbrick: Server { command: program.clone(), args: ["mcp", folder.clone()] } } })
+    std.json.encode(Config { mcpServers: Servers { bloodbrick: Server { command: program.clone(), args: agent_mcp_args(folder) } } })
 }
 
 /// Claude Code arguments (not including the program itself).
@@ -124,7 +127,7 @@ pub fn codex_agent_args(program: str, folder: str, model: str) -> Vec<str> {
     args.push("-c")
     args.push("mcp_servers.bloodbrick.command=${std.json.encode(program)}")
     args.push("-c")
-    args.push("mcp_servers.bloodbrick.args=[\"mcp\",${std.json.encode(folder)}]")
+    args.push("mcp_servers.bloodbrick.args=${std.json.encode(agent_mcp_args(folder))}")
     args.push("-c")
     args.push("mcp_servers.bloodbrick.enabled=true")
     args.push("-o")
@@ -160,7 +163,9 @@ pub fn opencode_agent_args(model: str) -> Vec<str> {
 pub fn opencode_agent_config(program: str, folder: str) -> str {
     let permissions = "[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"bloodbrick_*\",\"resource\":\"*\",\"effect\":\"allow\"}]"
     let tools = "{\"*\":false,\"bloodbrick_*\":true}"
-    let text = "{\"mcp\":{\"bloodbrick\":{\"type\":\"local\",\"command\":[${std.json.encode(program)},\"mcp\",${std.json.encode(folder)}],\"enabled\":true}},\"permissions\":${permissions},\"tools\":${tools}}"
+    let command: Vec<str> = [program.clone()]
+    for a in agent_mcp_args(folder) { command.push(a.clone()) }
+    let text = "{\"mcp\":{\"bloodbrick\":{\"type\":\"local\",\"command\":${std.json.encode(command)},\"enabled\":true}},\"permissions\":${permissions},\"tools\":${tools}}"
     std.json.format_pretty(text) catch { _ => text }
 }
 
@@ -347,12 +352,15 @@ pub fn Agent.done(mut a: Agent) -> bool { a.run.done() }
 
 pub fn Agent.finish(move a: Agent) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let Agent { run, folder, original_house, provider, command_summary } = move a
-    let (ok, said) = run.finish()
+    let res = run.finish_detailed()
+    let stderr = res.stderr.trim()
+    let said = res.stdout.trim()
+    if said.is_empty() { said = stderr.clone() }
     let tool_log = std.sys.Fs.read_text(std.path.join(folder, "mcp.log")) catch { _ => "" }
     let provider_name = provider_id(provider)
-    if !ok {
+    if !res.ok {
         let message = if said.is_empty() { "The agent stopped without an answer." } else { said.clone() }
-        return Outcome { said: message, house: .None, failed: true, changed: false, provider: provider_name, stderr: said, tool_log, command_summary }
+        return Outcome { said: message, house: .None, failed: true, changed: false, provider: provider_name, stderr, tool_log, command_summary }
     }
     let final_said = said
     if provider == .Codex {
@@ -368,13 +376,14 @@ pub fn Agent.finish(move a: Agent) -> Outcome needs { std.sys.Fs, std.sys.Proces
     let current: Option<str> = if std.sys.Fs.exists(house_path) catch { _ => false } {
         .Some(std.sys.Fs.read_text(house_path) catch { _ => "" })
     } else { .None }
+    // Changes that were undone again leave a result like the original, which is no change.
     let house: Option<str> = if !result_text.trim().is_empty() {
-        .Some(result_text)
+        house_after_agent(original_house, .Some(result_text))
     } else {
         house_after_agent(original_house, current)
     }
     let changed = house is .Some(_)
-    Outcome { said: final_said, house, failed: false, changed, provider: provider_name, stderr: "", tool_log, command_summary }
+    Outcome { said: final_said, house, failed: false, changed, provider: provider_name, stderr, tool_log, command_summary }
 }
 
 pub fn Agent.stop(move a: Agent) needs { std.sys.Process } {

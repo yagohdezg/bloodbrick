@@ -808,3 +808,58 @@ test "disciplines, prices, wall finishes and walk mode work in the same house" {
         assert s.ws.house.budget.price_table.len() == 0 && s.ws.house.systems is .Some(_)
     }
 }
+
+test "maximizing the window takes the command box to the bottom" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        for mode in [Mode.Exterior, Mode.Plan, Mode.Prices] {
+            let s = open()?
+            s.mode = mode
+            // On Windows the graphics card draws the 3D, and no new picture asks for the interface to be drawn again.
+            s.native = mode == .Exterior
+            let w = ui.Scene.open<Msg>(512u64, 1280.0, 800.0)
+            let sh = ui.Window.headless(.Light)
+            let text = ui.OutlineText {}
+            let left = ui.key("page_stack").child("root").child("body").child("left")
+            fit_window(mut s, mut w)
+            let _ = w.step_with(s, mut sh, text, |state, mut v| draw(state, ui.ImageId.none(), mut v))
+            for size in [(1920.0f32, 1080.0f32), (1280.0f32, 800.0f32)] {
+                let app = App { s: s.clone() }
+                w.input(mut app, ui.Input.Resize { width: size.0, height: size.1 })
+                // First what the window library does alone, and then what the main loop does.
+                for pass in 0..2u64 {
+                    if pass == 1 { fit_window(mut s, mut w) }
+                    let _ = w.step_with(s, mut sh, text, |state, mut v| draw(state, ui.ImageId.none(), mut v))
+                    let .Some(r) = w.rect_of(left.child("ask")) else { assert false; return }
+                    assert (r.y + r.h - size.1).abs() < 0.5
+                }
+                if mode != .Prices {
+                    let .Some(q) = w.rect_of(left.child("stage")) else { assert false; return }
+                    assert (q.w.to_f64() - s.area.x).abs() < 0.5 && (q.h.to_f64() - s.area.y).abs() < 0.5
+                }
+            }
+        }
+    }
+}
+
+test "mcp arguments take flags in any position" {
+    let plain = parse_mcp_args(["mcp", "/houses"])
+    if plain is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "" && p.log_file == ""
+    } else { assert false }
+    let full = parse_mcp_args(["mcp", "--auto-save", "result.json", "--log", "mcp.log", "/houses"])
+    if full is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "result.json" && p.log_file == "mcp.log"
+    } else { assert false }
+    let shuffled = parse_mcp_args(["mcp", "/houses", "--log", "mcp.log", "--auto-save", "result.json"])
+    if shuffled is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "result.json" && p.log_file == "mcp.log"
+    } else { assert false }
+    let after = parse_mcp_args(["--auto-save", "result.json", "/houses"])
+    if after is .Some(p) {
+        assert p.folder == "/houses" && p.auto_save == "result.json" && p.log_file == ""
+    } else { assert false }
+    assert parse_mcp_args(["mcp"]).is_none()
+    assert parse_mcp_args(["mcp", "/houses", "--log"]).is_none()
+    assert parse_mcp_args(["mcp", "/houses", "--nope"]).is_none()
+    assert parse_mcp_args(["mcp", "/one", "/two"]).is_none()
+}
