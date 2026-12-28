@@ -1,0 +1,401 @@
+/// Physical daylight sky: single-scattering Rayleigh, Mie and Chappuis ozone with a
+/// transmittance table and a small cube map, so a frame samples it with a few operations.
+///
+/// Adapted from Bloodshot (`src/shading/texture/sky_hdr.blood`, MIT, Anomaly).
+namespace bloodbrick
+
+@derive(Copy, Eq)
+pub enum SkyLook { Gradient, Physical }
+
+pub fn sky_id(s: SkyLook) -> str {
+    match s { .Gradient => "gradient".clone(), .Physical => "physical".clone() }
+}
+
+/// `gradient` or `physical`; empty means gradient.
+pub fn parse_sky(s: str) -> Option<SkyLook> {
+    let t = std.text.lower(s.trim())
+    if t.is_empty() || t == "gradient" { return .Some(.Gradient) }
+    if t == "physical" { return .Some(.Physical) }
+    .None
+}
+
+/// Six faces of `n` by `n` linear radiance texels, in +X, -X, +Y, -Y, +Z, -Z order.
+pub struct SkyMap {
+    pub n: u32,
+    pub r: Vec<f32>,
+    pub g: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+pub fn SkyMap.empty() -> SkyMap { SkyMap { n: 0u32, r: [], g: [], b: [] } }
+
+priv fn sky_exp_neg(tau: V3) -> V3 {
+    v3(std.f64.exp(-tau.x), std.f64.exp(-tau.y), std.f64.exp(-tau.z))
+}
+
+priv fn sky_sphere_exit(r: f64, mu: f64, radius: f64) -> f64 {
+    let disc = r * r * (mu * mu - 1.0) + radius * radius
+    if disc <= 0.0 { return 0.0 }
+    std.f64.max(0.0, -r * mu + disc.sqrt())
+}
+
+priv fn sky_hits_earth(r: f64, mu: f64) -> bool {
+    if mu >= 0.0 { return false }
+    let disc = r * r * (mu * mu - 1.0) + 6360000.0 * 6360000.0
+    disc >= 0.0
+}
+
+priv fn sky_henyey_greenstein(ct: f64, g: f64) -> f64 {
+    let g2 = g * g
+    let denom = std.f64.max(1.0e-4, 1.0 + g2 - 2.0 * g * ct)
+    (1.0 - g2) / (4.0 * std.f64.PI * denom * denom.sqrt())
+}
+
+priv fn sky_rayleigh_phase(ct: f64) -> f64 {
+    (3.0 / (16.0 * std.f64.PI)) * (1.0 + ct * ct)
+}
+
+priv const SKY_LUT_W: u64 = 64
+priv const SKY_LUT_H: u64 = 32
+priv const SKY_MU_MIN: f64 = -0.25
+priv const SKY_MU_SPAN: f64 = 1.25
+
+priv struct SkyAtmo {
+    beta_r: V3,
+    beta_m_s: f64,
+    beta_m_e: f64,
+    beta_o: V3,
+    mie_g: f64,
+    obs_r: f64,
+    sun_dir: V3,
+    ground_albedo: V3,
+    multi_scatter: V3,
+    lut_r: Vec<f64>,
+    lut_g: Vec<f64>,
+    lut_b: Vec<f64>,
+}
+
+priv fn sky_densities(h: f64) -> (f64, f64, f64) {
+    let hc = std.f64.max(0.0, h)
+    let dr = std.f64.exp(-hc / 8000.0)
+    let dm = std.f64.exp(-hc / 1200.0)
+    let ozd = (hc - 25000.0).abs() / 15000.0
+    let dod = if ozd < 1.0 { 1.0 - ozd } else { 0.0 }
+    (dr, dm, dod)
+}
+
+priv fn SkyAtmo.transmittance(a: SkyAtmo, r: f64, mu: f64) -> V3 {
+    if mu < SKY_MU_MIN || sky_hits_earth(r, mu) { return v3(0.0, 0.0, 0.0) }
+    let h = std.f64.max(0.0, r - 6360000.0)
+    let v = (h / 100000.0).sqrt().clamp(0.0, 1.0)
+    let u = ((mu - SKY_MU_MIN) / SKY_MU_SPAN).clamp(0.0, 1.0)
+    let fx = u * SKY_LUT_W.to_f64() - 0.5
+    let fy = v * SKY_LUT_H.to_f64() - 0.5
+    let x0 = std.f64.max(0.0, fx.floor()).min((SKY_LUT_W - 1).to_f64())
+    let y0 = std.f64.max(0.0, fy.floor()).min((SKY_LUT_H - 1).to_f64())
+    let x1 = (x0 + 1.0).min((SKY_LUT_W - 1).to_f64())
+    let y1 = (y0 + 1.0).min((SKY_LUT_H - 1).to_f64())
+    let tx = (fx - x0).clamp(0.0, 1.0)
+    let ty = (fy - y0).clamp(0.0, 1.0)
+    let i00 = y0.to_u64() * SKY_LUT_W + x0.to_u64()
+    let i10 = y0.to_u64() * SKY_LUT_W + x1.to_u64()
+    let i01 = y1.to_u64() * SKY_LUT_W + x0.to_u64()
+    let i11 = y1.to_u64() * SKY_LUT_W + x1.to_u64()
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    v3(
+        a.lut_r[i00] * w00 + a.lut_r[i10] * w10 + a.lut_r[i01] * w01 + a.lut_r[i11] * w11,
+        a.lut_g[i00] * w00 + a.lut_g[i10] * w10 + a.lut_g[i01] * w01 + a.lut_g[i11] * w11,
+        a.lut_b[i00] * w00 + a.lut_b[i10] * w10 + a.lut_b[i01] * w01 + a.lut_b[i11] * w11,
+    )
+}
+
+priv fn sky_build_atmo(sun_dir: V3, altitude_m: f64, turbidity: f64) -> SkyAtmo {
+    let turb = turbidity.clamp(1.5, 10.0)
+    let air = 1.0
+    let dust = 1.0
+    let ozone = 1.0
+    let alt = altitude_m.clamp(0.0, 20000.0)
+    let mie_scale = dust * (0.35 + 0.45 * (turb - 1.5))
+    let beta_r = v3(5.802e-6 * air, 13.558e-6 * air, 33.1e-6 * air)
+    let beta_m_s = 3.996e-6 * mie_scale
+    let beta_m_e = beta_m_s * 1.11
+    let beta_o = v3(0.650e-6 * ozone, 1.881e-6 * ozone, 0.085e-6 * ozone)
+    let mie_g = (0.76 + 0.012 * (turb - 2.0)).clamp(0.65, 0.86)
+    let ga = v3(0.25, 0.22, 0.18)
+    let n = SKY_LUT_W * SKY_LUT_H
+    let a = SkyAtmo {
+        beta_r, beta_m_s, beta_m_e, beta_o, mie_g,
+        obs_r: 6360000.0 + alt + 1.0,
+        sun_dir: sun_dir.unit(),
+        ground_albedo: ga,
+        multi_scatter: v3(0.0, 0.0, 0.0),
+        lut_r: Vec.filled<f64>(n, 0.0),
+        lut_g: Vec.filled<f64>(n, 0.0),
+        lut_b: Vec.filled<f64>(n, 0.0),
+    }
+    let steps = 16u64
+    let inv = 1.0 / steps.to_f64()
+    for iy in 0..SKY_LUT_H {
+        let v = (iy.to_f64() + 0.5) / SKY_LUT_H.to_f64()
+        let h = v * v * 100000.0
+        let r = 6360000.0 + h
+        let row = iy * SKY_LUT_W
+        for ix in 0..SKY_LUT_W {
+            let u = (ix.to_f64() + 0.5) / SKY_LUT_W.to_f64()
+            let mu = SKY_MU_MIN + u * SKY_MU_SPAN
+            if sky_hits_earth(r, mu) { continue }
+            let t_max = sky_sphere_exit(r, mu, 6460000.0)
+            let od_r = 0.0
+            let od_m = 0.0
+            let od_o = 0.0
+            let prev_t = 0.0
+            for s in 0..steps {
+                let s1 = (s + 1).to_f64() * inv
+                let next_t = s1 * s1 * t_max
+                let dt = next_t - prev_t
+                let tm = 0.5 * (prev_t + next_t)
+                prev_t = next_t
+                let rs = (r * r + tm * tm + 2.0 * r * mu * tm).max(0.0).sqrt()
+                let (dr, dm, dod) = sky_densities(rs - 6360000.0)
+                od_r += dr * dt
+                od_m += dm * dt
+                od_o += dod * dt
+            }
+            let tau = v3(
+                beta_r.x * od_r + beta_m_e * od_m + beta_o.x * od_o,
+                beta_r.y * od_r + beta_m_e * od_m + beta_o.y * od_o,
+                beta_r.z * od_r + beta_m_e * od_m + beta_o.z * od_o,
+            )
+            let tr = sky_exp_neg(tau)
+            a.lut_r[row + ix] = tr.x
+            a.lut_g[row + ix] = tr.y
+            a.lut_b[row + ix] = tr.z
+        }
+    }
+    // Isotropic multiple scattering and ground bounce keeps twilight and haze luminous.
+    let sun_z = a.sun_dir.z
+    let sun_tr = a.transmittance(a.obs_r, std.f64.max(sun_z, 0.02))
+    let day_w = ((-0.14 - sun_z) / (-0.14 - 0.18)).clamp(0.0, 1.0)
+    let day_w = day_w * day_w * (3.0 - 2.0 * day_w)
+    let bounce = v3(0.08 + 0.16 * ga.x, 0.09 + 0.16 * ga.y, 0.13 + 0.16 * ga.z)
+    let ms_scale = (0.045 + 0.022 * (turb - 1.5)) * day_w * 14.0
+    let t = ((-0.04 - sun_z) / (-0.04 - 0.25)).clamp(0.0, 1.0)
+    let tt = t * t * (3.0 - 2.0 * t)
+    let ms_tint = v3(
+        0.22 + (sun_tr.x - 0.22) * tt,
+        0.34 + (sun_tr.y - 0.34) * tt,
+        0.72 + (sun_tr.z - 0.72) * tt,
+    )
+    let mut_a = a
+    mut_a.multi_scatter = v3(ms_tint.x * bounce.x, ms_tint.y * bounce.y, ms_tint.z * bounce.z).times(ms_scale)
+    mut_a
+}
+
+priv fn SkyAtmo.scatter_sky(a: SkyAtmo, dir: V3) -> (V3, V3) {
+    let r0 = a.obs_r
+    let mu = std.f64.max(0.0, dir.z)
+    let t_max = sky_sphere_exit(r0, mu, 6460000.0)
+    let ct = dir.dot(a.sun_dir)
+    let pr = sky_rayleigh_phase(ct)
+    let pm = sky_henyey_greenstein(ct, a.mie_g)
+    let steps = 10u64
+    let inv = 1.0 / steps.to_f64()
+    let od_r = 0.0
+    let od_m = 0.0
+    let od_o = 0.0
+    let sum_r = v3(0.0, 0.0, 0.0)
+    let sum_m = v3(0.0, 0.0, 0.0)
+    let sum_ms = v3(0.0, 0.0, 0.0)
+    let prev_t = 0.0
+    let sun_z = a.sun_dir.z
+    for s in 0..steps {
+        let s1 = (s + 1).to_f64() * inv
+        let next_t = s1 * s1 * t_max
+        let dt = next_t - prev_t
+        let tm = 0.5 * (prev_t + next_t)
+        prev_t = next_t
+        let rs = (r0 * r0 + tm * tm + 2.0 * r0 * mu * tm).sqrt()
+        let (dr, dm, dod) = sky_densities(rs - 6360000.0)
+        let seg_r = dr * dt
+        let seg_m = dm * dt
+        let seg_o = dod * dt
+        let mid_r = od_r + 0.5 * seg_r
+        let mid_m = od_m + 0.5 * seg_m
+        let mid_o = od_o + 0.5 * seg_o
+        od_r += seg_r
+        od_m += seg_m
+        od_o += seg_o
+        let view_tr = sky_exp_neg(v3(
+            a.beta_r.x * mid_r + a.beta_m_e * mid_m + a.beta_o.x * mid_o,
+            a.beta_r.y * mid_r + a.beta_m_e * mid_m + a.beta_o.y * mid_o,
+            a.beta_r.z * mid_r + a.beta_m_e * mid_m + a.beta_o.z * mid_o,
+        ))
+        let mu_s = (r0 * sun_z + tm * ct) / rs
+        let sun_tr = a.transmittance(rs, mu_s)
+        let att = v3(view_tr.x * sun_tr.x, view_tr.y * sun_tr.y, view_tr.z * sun_tr.z)
+        sum_r.x += att.x * seg_r; sum_r.y += att.y * seg_r; sum_r.z += att.z * seg_r
+        sum_m.x += att.x * seg_m; sum_m.y += att.y * seg_m; sum_m.z += att.z * seg_m
+        let msw = v3(
+            a.beta_r.x * seg_r + a.beta_m_s * seg_m,
+            a.beta_r.y * seg_r + a.beta_m_s * seg_m,
+            a.beta_r.z * seg_r + a.beta_m_s * seg_m,
+        )
+        sum_ms.x += view_tr.x * msw.x
+        sum_ms.y += view_tr.y * msw.y
+        sum_ms.z += view_tr.z * msw.z
+    }
+    let single = v3(
+        (sum_r.x * a.beta_r.x * pr + sum_m.x * a.beta_m_s * pm) * 14.0,
+        (sum_r.y * a.beta_r.y * pr + sum_m.y * a.beta_m_s * pm) * 14.0,
+        (sum_r.z * a.beta_r.z * pr + sum_m.z * a.beta_m_s * pm) * 14.0,
+    )
+    let multi = v3(sum_ms.x * a.multi_scatter.x, sum_ms.y * a.multi_scatter.y, sum_ms.z * a.multi_scatter.z)
+    let total_tr = sky_exp_neg(v3(
+        a.beta_r.x * od_r + a.beta_m_e * od_m + a.beta_o.x * od_o,
+        a.beta_r.y * od_r + a.beta_m_e * od_m + a.beta_o.y * od_o,
+        a.beta_r.z * od_r + a.beta_m_e * od_m + a.beta_o.z * od_o,
+    ))
+    (v3(single.x + multi.x, single.y + multi.y, single.z + multi.z), total_tr)
+}
+
+priv fn sky_face_dir(face: u64, u: f64, v: f64) -> V3 {
+    let raw = match face {
+        0 => v3(1.0, u, v),
+        1 => v3(-1.0, u, v),
+        2 => v3(u, 1.0, v),
+        3 => v3(u, -1.0, v),
+        4 => v3(u, v, 1.0),
+        _ => v3(u, v, -1.0),
+    }
+    raw.unit()
+}
+
+/// Bakes a clear physical sky for `sun_dir` into a cube map of `n` texels a face,
+/// scaled so the cosine-weighted mean luminance of the upper hemisphere is `mean_luma`.
+/// An empty map means the sun is too far below the horizon for the model (use the gradient).
+pub fn bake_physical_sky(sun_dir: V3, n: u32, mean_luma: f64, altitude_m: f64, turbidity: f64) -> SkyMap {
+    let sd = if sun_dir.dot(sun_dir) < 1.0e-12 { v3(0.46, -0.58, 0.67).unit() } else { sun_dir.unit() }
+    let atmo = sky_build_atmo(sd, altitude_m, turbidity)
+    let ground_dir = v3(0.0, 0.0, 1.0)
+    let (zenith_col, _) = atmo.scatter_sky(ground_dir)
+    let (m1, _) = atmo.scatter_sky(v3(0.7071, 0.7071, 0.0))
+    let (m2, _) = atmo.scatter_sky(v3(-0.7071, 0.7071, 0.0))
+    let (m3, _) = atmo.scatter_sky(v3(0.0, 0.7071, 0.7071))
+    let (m4, _) = atmo.scatter_sky(v3(0.0, 0.7071, -0.7071))
+    let sky_avg = v3(
+        zenith_col.x * 0.32 + (m1.x + m2.x + m3.x + m4.x) * 0.17,
+        zenith_col.y * 0.32 + (m1.y + m2.y + m3.y + m4.y) * 0.17,
+        zenith_col.z * 0.32 + (m1.z + m2.z + m3.z + m4.z) * 0.17,
+    )
+    let sun_tr_ground = atmo.transmittance(atmo.obs_r, atmo.sun_dir.z)
+    let sun_cos_g = std.f64.max(0.0, atmo.sun_dir.z)
+    let direct_g = sun_tr_ground.times(14.0 * sun_cos_g / std.f64.PI)
+    let ground_lit = v3(
+        atmo.ground_albedo.x * (direct_g.x + sky_avg.x),
+        atmo.ground_albedo.y * (direct_g.y + sky_avg.y),
+        atmo.ground_albedo.z * (direct_g.z + sky_avg.z),
+    )
+    let nn = n.to_u64()
+    let count = 6u64 * nn * nn
+    let r: Vec<f64> = Vec.with_capacity<f64>(count)
+    let g: Vec<f64> = Vec.with_capacity<f64>(count)
+    let b: Vec<f64> = Vec.with_capacity<f64>(count)
+    let sum_l = 0.0
+    let sum_w = 0.0
+    for face in 0..6u64 {
+        for iy in 0..nn {
+            let v = (iy.to_f64() + 0.5) / nn.to_f64() * 2.0 - 1.0
+            for ix in 0..nn {
+                let u = (ix.to_f64() + 0.5) / nn.to_f64() * 2.0 - 1.0
+                let dir = sky_face_dir(face, u, v)
+                let c = if dir.z >= 0.0 {
+                    let (sc, _) = atmo.scatter_sky(dir)
+                    sc
+                } else {
+                    // Below the horizon the land fills the view; keep a dim ground bounce.
+                    let haze = std.f64.exp(dir.z * 10.0)
+                    let horiz = v3(sky_avg.x, sky_avg.y, sky_avg.z)
+                    v3(
+                        ground_lit.x + (horiz.x - ground_lit.x) * haze,
+                        ground_lit.y + (horiz.y - ground_lit.y) * haze,
+                        ground_lit.z + (horiz.z - ground_lit.z) * haze,
+                    )
+                }
+                r.push(c.x)
+                g.push(c.y)
+                b.push(c.z)
+                if dir.z > 0.0 {
+                    let l = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+                    let inv = 1.0 / (1.0 + u * u + v * v)
+                    let w = dir.z * inv * inv.sqrt()
+                    sum_l += l * w
+                    sum_w += w
+                }
+            }
+        }
+    }
+    let mean = if sum_w > 0.0 { sum_l / sum_w } else { 0.0 }
+    if !(mean > 1.0e-12) || !(mean_luma > 0.0) {
+        return SkyMap.empty()
+    }
+    let k = (mean_luma / mean).to_f32()
+    let sr: Vec<f32> = []
+    let sg: Vec<f32> = []
+    let sb: Vec<f32> = []
+    for i in 0..count {
+        sr.push((r[i] * k.to_f64()).clamp(0.0, 100000.0).to_f32())
+        sg.push((g[i] * k.to_f64()).clamp(0.0, 100000.0).to_f32())
+        sb.push((b[i] * k.to_f64()).clamp(0.0, 100000.0).to_f32())
+    }
+    SkyMap { n, r: sr, g: sg, b: sb }
+}
+
+/// Bilinear sample of the sky cube map in direction `d` (linear radiance).
+pub fn sky_at(m: SkyMap, d: V3) -> V3 {
+    let n = m.n.to_u64()
+    if n == 0u64 || m.r.len() < 6u64 * n * n { return v3(0.0, 0.0, 0.0) }
+    let ax = d.x.abs()
+    let ay = d.y.abs()
+    let az = d.z.abs()
+    let face = 0u64
+    let u = 0.0
+    let v = 0.0
+    if az >= ax && az >= ay {
+        if d.z >= 0.0 { face = 4u64; u = d.x / az; v = d.y / az }
+        else { face = 5u64; u = d.x / az; v = d.y / az }
+    } else if ax >= ay {
+        if d.x >= 0.0 { face = 0u64 } else { face = 1u64 }
+        u = d.y / ax
+        v = d.z / ax
+    } else {
+        if d.y >= 0.0 { face = 2u64 } else { face = 3u64 }
+        u = d.x / ay
+        v = d.z / ay
+    }
+    let nf = n.to_f64()
+    let fx = (u * 0.5 + 0.5) * nf - 0.5
+    let fy = (v * 0.5 + 0.5) * nf - 0.5
+    let x0 = fx.floor().max(0.0).min((n - 1).to_f64())
+    let y0 = fy.floor().max(0.0).min((n - 1).to_f64())
+    let x1 = (x0 + 1.0).min((n - 1).to_f64())
+    let y1 = (y0 + 1.0).min((n - 1).to_f64())
+    let tx = (fx - x0).clamp(0.0, 1.0)
+    let ty = (fy - y0).clamp(0.0, 1.0)
+    let base = face * n * n
+    let i00 = base + y0.to_u64() * n + x0.to_u64()
+    let i10 = base + y0.to_u64() * n + x1.to_u64()
+    let i01 = base + y1.to_u64() * n + x0.to_u64()
+    let i11 = base + y1.to_u64() * n + x1.to_u64()
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    v3(
+        m.r[i00].to_f64() * w00 + m.r[i10].to_f64() * w10 + m.r[i01].to_f64() * w01 + m.r[i11].to_f64() * w11,
+        m.g[i00].to_f64() * w00 + m.g[i10].to_f64() * w10 + m.g[i01].to_f64() * w01 + m.g[i11].to_f64() * w11,
+        m.b[i00].to_f64() * w00 + m.b[i10].to_f64() * w10 + m.b[i01].to_f64() * w01 + m.b[i11].to_f64() * w11,
+    )
+}

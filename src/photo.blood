@@ -28,6 +28,8 @@ pub struct PhotoSettings {
     /// Multiplies the exposure that suits the picture: 1 leaves it as it is, 2 is one stop brighter.
     pub exposure: f64 = 1.0
     pub filter: bool = true
+    /// Tone mapping: the earlier shoulder (neutral) or AgX.
+    pub tone: ToneLook = .Neutral
 }
 
 /// A camera looking down its axes, with the tangent of half the vertical field of view.
@@ -70,6 +72,8 @@ pub struct PhotoEnv {
     pub sky_horizon: V3
     pub sky_ground: V3
     pub lights: Vec<PhotoLight>
+    /// Baked physical sky, or `.None` for the gradient sky.
+    pub sky_map: Option<SkyMap> = .None
 }
 
 /// A uniform white environment with no lamps: for furnace tests.
@@ -82,6 +86,10 @@ pub fn uniform_env(radiance: V3) -> PhotoEnv {
 
 /// Clear-sky sun and sky for the house location, day and hour, with the house lamps on at night.
 pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
+    PhotoEnv.from_house_sky(c, day, hour, .Gradient)
+}
+
+pub fn PhotoEnv.from_house_sky(c: Compiled, day: u64, hour: f64, sky: SkyLook) -> PhotoEnv {
     let loc = house_location(c.house)
     let pos = sun_position(loc, day, hour)
     let irr = clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
@@ -105,7 +113,27 @@ pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
             }
         }
     }
-    PhotoEnv { sun_dir: pos.dir, sun, sky_zenith, sky_horizon, sky_ground, lights }
+    let mut_zen = sky_zenith
+    let mut_hor = sky_horizon
+    let mut_gnd = sky_ground
+    let mut_map: Option<SkyMap> = .None
+    if sky == .Physical {
+        let target = base.max(1.0e-6)
+        let m = bake_physical_sky(pos.dir, 48u32, target, loc.elevation_m, 2.5)
+        if m.n > 0u32 {
+            mut_map = .Some(m)
+            if mut_map is .Some(mm) {
+                let h1 = sky_at(mm, v3(1.0, 0.0, 0.0))
+                let h2 = sky_at(mm, v3(-1.0, 0.0, 0.0))
+                let h3 = sky_at(mm, v3(0.0, 1.0, 0.0))
+                let h4 = sky_at(mm, v3(0.0, -1.0, 0.0))
+                mut_hor = v3((h1.x + h2.x + h3.x + h4.x) * 0.25, (h1.y + h2.y + h3.y + h4.y) * 0.25, (h1.z + h2.z + h3.z + h4.z) * 0.25)
+                mut_zen = sky_at(mm, v3(0.0, 0.0, 1.0))
+                mut_gnd = sky_at(mm, v3(0.0, 0.0, -1.0))
+            }
+        }
+    }
+    PhotoEnv { sun_dir: pos.dir, sun, sky_zenith: mut_zen, sky_horizon: mut_hor, sky_ground: mut_gnd, lights, sky_map: mut_map }
 }
 
 pub fn srgb_to_linear_value(c: f64) -> f64 {
@@ -225,6 +253,7 @@ pub struct Photo {
     pub seed: u64
     pub exposure: f64
     pub filter: bool
+    tone: ToneLook
     cam: PhotoCamera
     env: PhotoEnv
     tris: Vec<PTri>
@@ -313,7 +342,7 @@ pub fn Photo.new(m: TaggedMesh, cam: PhotoCamera, env: PhotoEnv, settings: Photo
     for l in env.lights { brightest += light_of(l.color) }
     Photo {
         w: 0, h: 0, samples: 0, target: settings.quality.samples(), bounces: settings.quality.bounces(),
-        seed: settings.seed, exposure: settings.exposure, filter: settings.filter,
+        seed: settings.seed, exposure: settings.exposure, filter: settings.filter, tone: settings.tone,
         cam, env: env.clone(), tris, mats, nodes, order, portals, tex, plot, room_glass, brightest,
         buf: [], row_cursor: 0,
     }
@@ -573,6 +602,9 @@ pub fn Photo.nearest(p: Photo, o: V3, d: V3, tmax: f64) -> Option<PhotoHit> {
 
 @inline(always)
 fn sky_radiance(env: PhotoEnv, d: V3) -> V3 {
+    if env.sky_map is .Some(m) {
+        if m.n > 0u32 { return sky_at(m, d) }
+    }
     if d.z >= 0.0 {
         let t = d.z.sqrt().clamp(0.0, 1.0)
         v_lerp(env.sky_horizon, env.sky_zenith, t)
@@ -1291,7 +1323,7 @@ priv fn developed(p: Photo, smooth: Vec<f64>) -> image.Image {
     }
     let k = exposure_of(colors) * p.exposure
     for i in 0..colors.len() {
-        let c = tone_map((if smooth.len() > 0 { without_dot(colors, p.w, p.h, i) } else { colors[i] }).times(k))
+        let c = tone_map_look((if smooth.len() > 0 { without_dot(colors, p.w, p.h, i) } else { colors[i] }).times(k), p.tone)
         out[i * 4u64] = linear_to_srgb_byte(c.x)
         out[i * 4u64 + 1u64] = linear_to_srgb_byte(c.y)
         out[i * 4u64 + 2u64] = linear_to_srgb_byte(c.z)
