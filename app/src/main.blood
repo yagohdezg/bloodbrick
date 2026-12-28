@@ -35,7 +35,7 @@ pub fn main() -> u8 needs { Machine } {
         try { bloodbrick.serve(a[1])? } catch { _ => return 1 }
         return 0
     }
-    provide { ui.WindowHost } { run(options(a)) }
+    provide { ui.WindowHost, std.tasks.PoolTasks } { run(options(a)) }
 }
 
 priv fn start(o: Options) -> State needs { Machine } fails { bloodbrick.Invalid } {
@@ -241,7 +241,7 @@ impl ui.App<Msg> for App {
     }
 }
 
-priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine } {
+priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, std.tasks.Tasks } {
     let s0 = try { start(o)? } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 2 } }
     let sh = ui.Window.open(1280.0, 800.0, "Bloodbrick", T, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
@@ -280,7 +280,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine } {
         let size = w.vp()
         let subbar: f32 = if app.s.show_discipline() { SUBBAR } else { 0.0 }
         app.s.area = Spot { x: (size.w - SIDE).to_f64().max(200.0), y: (size.h - TOP - BOTTOM - subbar).to_f64().max(200.0) }
-        let painted = p.update(mut app.s, mut sh, 2.0)
+        let painted = p.update_par(mut app.s, mut sh, 1.0)
         app.id = p.id
         let id = app.id
         if painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.ear { w.invalidate() }
@@ -295,15 +295,18 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine } {
             break
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
-        let wait: u64 = if app.s.mode == .Walk { if app.s.walk_moving() { 8 } else { 16 } } else if app.s.busy || app.s.ear != .Off || p.rough || w.wants_frame() { 16 } else { 250 }
+        let wait: u64 = if app.s.mode == .Walk {
+            if app.s.walk_moving() || app.s.walk_animating() { 8 } else { 250 }
+        } else if app.s.busy || app.s.ear != .Off || p.rough || w.wants_frame() { 16 } else { 250 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
         if pending > 0 {
-            for i in 0..pending {
-                let msg = app.queue[i].clone()
+            let raw = std.mem.replace(mut app.queue, Vec.new<Msg>())
+            let msgs = coalesce_queue(raw)
+            for i in 0..msgs.len() {
+                let msg = msgs[i].clone()
                 let _ = on(mut app.s, move msg, ui.Cmds.new<Msg>())
             }
-            app.queue.clear()
             w.invalidate()
         }
     }
