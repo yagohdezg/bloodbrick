@@ -158,3 +158,45 @@ test "walk: after Escape, a click anywhere on the 3D view takes the mouse again 
         }
     }
 }
+
+/// Whether `p` draws in Walk mode what a picture that has never drawn anything would.
+priv fn walk_is_fresh(mut p: Picture, s: State) -> bool {
+    let w = match s.walker { .Some(x) => x.clone(), .None => return false }
+    let _ = walk_frame_prepare(mut p, s.ws.c, w.clone(), s.rev)
+    let q = Picture {}
+    let _ = walk_frame_prepare(mut q, s.ws.c, w, s.rev)
+    if p.walk_still.len() != q.walk_still.len() || p.door_tris.len() != q.door_tris.len() { return false }
+    for i in 0..q.walk_still.len() {
+        let a = p.walk_still[i]
+        let b = q.walk_still[i]
+        for d in [a.a.minus(b.a), a.b.minus(b.b), a.c.minus(b.c)] { if d.dot(d) > 0.0 { return false } }
+    }
+    true
+}
+
+test "walk: what is moved, removed or undone in the plan is seen when walking again" {
+    provide { std.sys.MemFs } {
+        let s = walking()?
+        let p = Picture {}
+        assert walk_is_fresh(mut p, s)
+        for id in ["tv", "sofa", "table", "rug"] {
+            tell(mut s, .Show(.Plan))
+            s.pick = .Some(Pick { kind: .Furniture, id: id.clone() })
+            let rev = s.rev
+            tell(mut s, .Nudge { dx: 0.1, dy: 0.1 })
+            assert s.rev > rev
+            tell(mut s, .Show(.Walk))
+            assert walk_is_fresh(mut p, s)
+        }
+        // All of it before saving anything.
+        assert s.dirty && s.job is .None
+        tell(mut s, .Show(.Plan))
+        s.pick = .Some(Pick { kind: .Opening, id: "d-bed1" })
+        tell(mut s, .Delete)
+        tell(mut s, .Show(.Walk))
+        assert walk_is_fresh(mut p, s)
+        // Without leaving Walk mode, as when the agent changes the house or a change is undone.
+        tell(mut s, .Undo)
+        assert walk_is_fresh(mut p, s)
+    }
+}
