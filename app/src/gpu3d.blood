@@ -6,7 +6,8 @@ pub extern service GpuFfi {
     fn open() -> i32 = "bb_gpu_open"
     fn mesh(slot: i32, @ptr tris: [f32], @ptr tags: [u32], count: u64) -> i32 = "bb_gpu_mesh"
     fn texture(slot: i32, @ptr color: [u8], @ptr height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 = "bb_gpu_texture"
-    fn frame(@ptr cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
+    fn frame(@ptr cam: [f32], highlight: u32, look: u32, interior: u32, sky: u32, tone: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
+    fn sky(n: u32, @ptr texels: [f32], @ptr env: [f32]) -> i32 = "bb_gpu_sky"
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, @ptr info: [f32], @ptr data: [u8]) -> i32 = "bb_gpu_penumbra"
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn hide() = "bb_gpu_hide"
@@ -24,7 +25,8 @@ pub service Gpu {
     fn open() -> i32
     fn mesh(slot: i32, tris: [f32], tags: [u32], count: u64) -> i32
     fn texture(slot: i32, color: [u8], height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32
-    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32
+    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, sky: u32, tone: u32, x: f64, y: f64, w: f64, h: f64) -> i32
+    fn sky(n: u32, texels: [f32], env: [f32]) -> i32
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32
     fn set_sun(x: f32, y: f32, z: f32)
     fn hide()
@@ -41,9 +43,10 @@ pub layer Gpu.Live: Gpu needs { GpuFfi } {
     fn texture(slot: i32, color: [u8], height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 {
         GpuFfi.texture(slot, color, height, size, inv_size, gain_r, gain_g, gain_b)
     }
-    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32 {
-        GpuFfi.frame(cam, highlight, look, interior, x, y, w, h)
+    fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, sky: u32, tone: u32, x: f64, y: f64, w: f64, h: f64) -> i32 {
+        GpuFfi.frame(cam, highlight, look, interior, sky, tone, x, y, w, h)
     }
+    fn sky(n: u32, texels: [f32], env: [f32]) -> i32 { GpuFfi.sky(n, texels, env) }
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32 {
         GpuFfi.penumbra(w, h, count, x0, y0, sx, sy, info, data)
     }
@@ -98,9 +101,16 @@ pub struct Gpu3d {
     tex_loaded: Vec<bool> = []
     pen_rev: Option<u64> = .None
     pen: Option<bloodbrick.PenumbraSet> = .None
+    /// What the sky table on the card was made for: the effective sun direction.
+    sky_key: Option<SkyKey> = .None
     /// The off-screen picture, reused between frames (Linux).
     pix: Vec<u8> = []
 }
+
+@derive(Copy, Eq)
+priv struct SkyKey { x: i64, y: i64, z: i64 }
+
+priv fn sky_quant(v: f64) -> i64 { (v * 10000.0).round().to_i64() }
 
 priv fn pattern_number(p: str) -> f32 {
     match p { "paint" => 1.0, "plaster" => 2.0, "wallpaper" => 3.0, "tile" => 4.0, "wood" => 5.0, "brick" => 6.0, "stone" => 7.0, _ => 0.0 }
@@ -266,6 +276,7 @@ priv fn Gpu3d.drop(mut g: Gpu3d) {
     g.tex_loaded = []
     g.pen_rev = .None
     g.pen = .None
+    g.sky_key = .None
 }
 
 /// The most pixels of an off-screen picture, about a 4K screen: beyond it the picture is enlarged a little instead of getting slow.
@@ -348,14 +359,35 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     } else { false }
     let (x, y, w, h) = view_rect(s)
     let sun = s.sun_dir()
+    let sky = s.sky_look
+    let tone = s.tone_look
+    let sky_code: u32 = if sky == .Physical { 1u32 } else { 0u32 }
+    let tone_code: u32 = if tone == .Agx { 1u32 } else { 0u32 }
+    if look == .Realistic && sky == .Physical {
+        let eff = bloodbrick.effective_sun_dir(sun)
+        let key = SkyKey { x: sky_quant(eff.x), y: sky_quant(eff.y), z: sky_quant(eff.z) }
+        if g.sky_key != .Some(key) {
+            let (env, map) = bloodbrick.live_env_with_sky(eff, false, bloodbrick.RenderStyle { sky: .Physical })
+            let texels = bloodbrick.sky_gpu_texels(map)
+            let envf: Vec<f32> = Vec.with_capacity<f32>(9u64)
+            for c in [env.sky_top, env.sky_hor, env.sky_gnd] {
+                envf.push(c.x.to_f32()); envf.push(c.y.to_f32()); envf.push(c.z.to_f32())
+            }
+            // If the card cannot take the table it keeps drawing the gradient, never black.
+            let _ = Gpu.sky(map.n, texels, envf)
+            g.sky_key = .Some(key)
+        }
+    }
     let cam = shot.clone()
     let interior_code: u32 = if interior { 1u32 } else { 0u32 }
     shot.push(look_code.to_f32())
     shot.push(interior_code.to_f32())
+    shot.push(sky_code.to_f32())
+    shot.push(tone_code.to_f32())
     for q in [x * scale, y * scale, w * scale, h * scale, sun.x, sun.y, sun.z] { shot.push(q.to_f32()) }
     if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
     Gpu.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
-    match Gpu.frame(cam, tag, look_code, interior_code, x * scale, y * scale, w * scale, h * scale) {
+    match Gpu.frame(cam, tag, look_code, interior_code, sky_code, tone_code, x * scale, y * scale, w * scale, h * scale) {
         1 => {
             g.last = shot
             g.tag = tag

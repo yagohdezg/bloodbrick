@@ -14,10 +14,10 @@ pub struct Camera {
 @derive(Copy, Eq)
 pub enum RenderLook { Realistic, Drawing }
 
-/// Extra choices of the realistic look. The defaults are the earlier look.
+/// Extra choices of the realistic look: physical sky and neutral film look by default.
 @derive(Copy, Eq)
 pub struct RenderStyle {
-    pub sky: SkyLook = .Gradient,
+    pub sky: SkyLook = .Physical,
     pub tone: ToneLook = .Neutral,
 }
 
@@ -257,6 +257,15 @@ priv fn live_sky_physical_xyz(env: LiveEnv, map: SkyMap, dx: f64, dy: f64, dz: f
 priv fn live_sky_xyz(env: LiveEnv, map: SkyMap, dx: f64, dy: f64, dz: f64, for_env: bool) -> V3 {
     if env.sky_look == .Physical && map.n > 0u32 { live_sky_physical_xyz(env, map, dx, dy, dz) }
     else { live_sky_gradient_xyz(env, dx, dy, dz, for_env) }
+}
+
+/// The sun direction that lights the live view: below the horizon there is no sun, and a very low sun is held at z 0.05.
+pub fn effective_sun_dir(sun_dir: V3) -> V3 {
+    let l = sun_dir.dot(sun_dir).sqrt()
+    let d = if l > 0.000000001 { sun_dir.times(1.0 / l) } else { SUN.unit() }
+    if d.z <= 0.0 { return v3(0.0, 0.0, -1.0) }
+    if d.z < 0.05 { d = v3(d.x, d.y, 0.05).unit() }
+    d
 }
 
 pub fn live_env_for(sun_dir: V3, interior: bool) -> LiveEnv {
@@ -642,6 +651,20 @@ pub struct Stage {
     terr_z: f64,
     /// Baked physical sky of the current frame, if any.
     sky_map: SkyMap,
+    /// What the cached physical sky was baked for, so a still sun does not bake it again.
+    sky_ready: bool,
+    sky_ok: bool,
+    sky_sun: V3,
+    sky_hor: V3,
+    sky_top: V3,
+    sky_gnd: V3,
+    /// The live environment of the last paint, rebuilt only when the sun, inside/outside or style changes.
+    env_ready: bool,
+    env_sun: V3,
+    env_interior: bool,
+    env_sky: SkyLook,
+    env_tone: ToneLook,
+    env_cache: LiveEnv,
 }
 
 priv fn load_used_textures(used: [bool]) -> TextureSet {
@@ -711,6 +734,8 @@ priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
     Stage {
         tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex,
         real_sun: .None, pen: .None, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz, sky_map: SkyMap.empty(),
+        sky_ready: false, sky_ok: false, sky_sun: sun_dir, sky_hor: v3(0.0, 0.0, 0.0), sky_top: v3(0.0, 0.0, 0.0), sky_gnd: v3(0.0, 0.0, 0.0),
+        env_ready: false, env_sun: sun_dir, env_interior: false, env_sky: .Gradient, env_tone: .Neutral, env_cache: live_env_for(v3(0.0, 0.0, 0.0), false),
     }
 }
 
@@ -752,6 +777,8 @@ priv fn stage_from_tagged(m: TaggedMesh, move pen: Option<PenumbraSet>) -> Stage
     Stage {
         tris: rt, extra: [], palette, sun, sun_dir, buf: RenderBuffers.new(), tex,
         real_sun: .None, pen, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz, sky_map: SkyMap.empty(),
+        sky_ready: false, sky_ok: false, sky_sun: sun_dir, sky_hor: v3(0.0, 0.0, 0.0), sky_top: v3(0.0, 0.0, 0.0), sky_gnd: v3(0.0, 0.0, 0.0),
+        env_ready: false, env_sun: sun_dir, env_interior: false, env_sky: .Gradient, env_tone: .Neutral, env_cache: live_env_for(v3(0.0, 0.0, 0.0), false),
     }
 }
 
@@ -775,14 +802,7 @@ priv fn rt_ndl(t: RTri, sun: V3) -> f32 {
 /// Changes the sun direction and rebuilds both the per-face lighting and the shadow map.
 /// A sun below the horizon turns lighting ambient-only; a very low sun is clamped to 0.05 z.
 pub fn Stage.set_sun(mut st: Stage, dir: V3) {
-    let l = dir.dot(dir).sqrt()
-    let d = if l > 0.000000001 { dir.times(1.0 / l) } else { SUN.unit() }
-    if d.z <= 0.0 {
-        st.sun_dir = v3(0.0, 0.0, -1.0)
-    } else {
-        if d.z < 0.05 { d = v3(d.x, d.y, 0.05).unit() }
-        st.sun_dir = d
-    }
+    st.sun_dir = effective_sun_dir(dir)
     for i in 0..st.tris.len() { st.tris[i].ndl = rt_ndl(st.tris[i], st.sun_dir) }
     for i in 0..st.extra.len() { st.extra[i].ndl = rt_ndl(st.extra[i], st.sun_dir) }
     let sh_dir = if st.sun_dir.z <= 0.0 { v3(0.0, 0.0, 1.0) } else { st.sun_dir }
@@ -2175,13 +2195,57 @@ priv fn render_view(mut st: Stage, view: View, fast: bool, highlight_tag: u32) {
     apply_highlight(mut st, highlight_tag)
 }
 
+/// Builds the live environment, baking the physical sky only when the sun direction or sky choice changed,
+/// and keeping the whole environment while nothing it depends on changes.
+priv fn stage_env(mut st: Stage, interior: bool, style: RenderStyle) -> LiveEnv {
+    if st.env_ready && st.env_sun.x == st.sun_dir.x && st.env_sun.y == st.sun_dir.y && st.env_sun.z == st.sun_dir.z
+        && st.env_interior == interior && st.env_sky == style.sky && st.env_tone == style.tone {
+        return st.env_cache
+    }
+    let base = live_env_for_style(st.sun_dir, interior, style)
+    let env = base
+    if style.sky == .Physical {
+        let same = st.sky_ready && st.sky_sun.x == st.sun_dir.x && st.sky_sun.y == st.sun_dir.y && st.sky_sun.z == st.sun_dir.z
+        if !same {
+            let target = 0.55 * live_luma(base.sky_top) + 0.45 * live_luma(base.sky_hor)
+            let map = bake_physical_sky(st.sun_dir, 32u32, target.max(0.001), 0.0, 2.5)
+            st.sky_ready = true
+            st.sky_sun = st.sun_dir
+            st.sky_ok = map.n > 0u32
+            st.sky_map = map
+            if st.sky_ok {
+                let h1 = sky_at(st.sky_map, v3(1.0, 0.0, 0.0))
+                let h2 = sky_at(st.sky_map, v3(-1.0, 0.0, 0.0))
+                let h3 = sky_at(st.sky_map, v3(0.0, 1.0, 0.0))
+                let h4 = sky_at(st.sky_map, v3(0.0, -1.0, 0.0))
+                st.sky_hor = v3((h1.x + h2.x + h3.x + h4.x) * 0.25, (h1.y + h2.y + h3.y + h4.y) * 0.25, (h1.z + h2.z + h3.z + h4.z) * 0.25)
+                st.sky_top = sky_at(st.sky_map, v3(0.0, 0.0, 1.0))
+                st.sky_gnd = sky_at(st.sky_map, v3(0.0, 0.0, -1.0))
+            }
+        }
+        if st.sky_ok {
+            env.sky_look = .Physical
+            env.sky_hor = st.sky_hor
+            env.sky_top = st.sky_top
+            env.sky_gnd = st.sky_gnd
+        } else {
+            env.sky_look = .Gradient
+        }
+    }
+    st.env_ready = true
+    st.env_sun = st.sun_dir
+    st.env_interior = interior
+    st.env_sky = style.sky
+    st.env_tone = style.tone
+    st.env_cache = env
+    env
+}
+
 priv fn paint_finished_look(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook, style: RenderStyle) -> image.Image {
     if look == .Realistic {
         ensure_real_stage(mut st)
-        let (env0, sky_map) = live_env_with_sky(st.sun_dir, view.interior, style)
-        let env = env0
+        let env = stage_env(mut st, view.interior, style)
         env.still = !fast
-        st.sky_map = sky_map
         raster_view(mut st, view)
         shade_pass_real(mut st, view, env, fast)
         blend_transparent_real(mut st, view, env, fast)
@@ -2195,10 +2259,8 @@ priv fn paint_finished_look(mut st: Stage, view: View, w: u64, h: u64, ss: u64, 
 priv fn paint_finished_look_par(mut st: Stage, view: View, w: u64, h: u64, ss: u64, fast: bool, highlight_tag: u32, look: RenderLook, style: RenderStyle) -> image.Image needs { std.tasks.Tasks } {
     if look == .Realistic {
         ensure_real_stage(mut st)
-        let (env0, sky_map) = live_env_with_sky(st.sun_dir, view.interior, style)
-        let env = env0
+        let env = stage_env(mut st, view.interior, style)
         env.still = !fast
-        st.sky_map = sky_map
         raster_view(mut st, view)
         shade_pass_real_par(mut st, view, env, fast)
         blend_transparent_real(mut st, view, env, fast)
