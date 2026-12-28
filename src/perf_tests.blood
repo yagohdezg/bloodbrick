@@ -106,3 +106,72 @@ test "perf: exterior frame benchmark on example house" {
         assert ms > 0.0 && fps > 0.0
     }
 }
+
+priv fn perf_min(v: [f64]) -> f64 {
+    let m: f64 = 1.0e30
+    for x in v { m = m.min(x) }
+    m
+}
+
+test "perf: realistic look timing against drawing while moving" {
+    let c = perf_example_compiled()?
+    let tm = tagged_mesh(c, Scene {})
+    let stage = Stage.from_tagged_with(tm, c)
+    let walk = WalkCamera { eye: v3(0.8, 4.0, 1.7), yaw: 0.0, pitch: 0.0 }
+    let orbit = orbit_camera(c, .None, -35.0, 32.0, 960.0 / 600.0)
+    // Sequential frames give a stable cost comparison even while the test runner is busy.
+    let sframes: u64 = 2u64
+    let _ = stage.paint_walk_look(walk, 800, 500, 0, .Drawing)
+    let _ = stage.paint_walk_look(walk, 800, 500, 0, .Realistic)
+    let a0 = std.perf.now_ns()
+    for f in 0..sframes { let _ = stage.paint_walk_look(walk, 800, 500, 0, .Drawing) }
+    let a1 = std.perf.now_ns()
+    let b0 = std.perf.now_ns()
+    for f in 0..sframes { let _ = stage.paint_walk_look(walk, 800, 500, 0, .Realistic) }
+    let b1 = std.perf.now_ns()
+    let seq_draw = (a1 - a0).to_f64() / 1_000_000.0 / sframes.to_f64()
+    let seq_real = (b1 - b0).to_f64() / 1_000_000.0 / sframes.to_f64()
+    dbg(seq_draw)
+    dbg(seq_real)
+    provide { std.tasks.PoolTasks } {
+        let frames: u64 = 3u64
+        let reps: u64 = 3u64
+        let wd: Vec<f64> = []
+        let wr: Vec<f64> = []
+        let ed: Vec<f64> = []
+        let er: Vec<f64> = []
+        for _ in 0..reps {
+            let _ = stage.paint_walk_par_look(walk, 800, 500, 0, .Drawing)
+            let a = std.perf.now_ns()
+            for f in 0..frames { let _ = stage.paint_walk_par_look(walk, 800, 500, 0, .Drawing) }
+            let b = std.perf.now_ns()
+            let _ = stage.paint_walk_par_look(walk, 800, 500, 0, .Realistic)
+            let c0 = std.perf.now_ns()
+            for f in 0..frames { let _ = stage.paint_walk_par_look(walk, 800, 500, 0, .Realistic) }
+            let d = std.perf.now_ns()
+            wd.push((b - a).to_f64() / 1_000_000.0 / frames.to_f64())
+            wr.push((d - c0).to_f64() / 1_000_000.0 / frames.to_f64())
+            let _ = stage.paint_par_look(orbit, 960, 600, 1, .Drawing)
+            let e0 = std.perf.now_ns()
+            for f in 0..frames { let _ = stage.paint_par_look(orbit, 960, 600, 1, .Drawing) }
+            let e1 = std.perf.now_ns()
+            let _ = stage.paint_par_look(orbit, 960, 600, 1, .Realistic)
+            let e2 = std.perf.now_ns()
+            for f in 0..frames { let _ = stage.paint_par_look(orbit, 960, 600, 1, .Realistic) }
+            let e3 = std.perf.now_ns()
+            ed.push((e1 - e0).to_f64() / 1_000_000.0 / frames.to_f64())
+            er.push((e3 - e2).to_f64() / 1_000_000.0 / frames.to_f64())
+        }
+        let wdraw = perf_min(wd.view_of())
+        let wreal = perf_min(wr.view_of())
+        let edraw = perf_min(ed.view_of())
+        let ereal = perf_min(er.view_of())
+        dbg(wdraw)
+        dbg(wreal)
+        dbg(edraw)
+        dbg(ereal)
+        assert wdraw > 0.0 && wreal > 0.0 && edraw > 0.0 && ereal > 0.0
+    }
+    assert seq_draw > 0.0 && seq_real > 0.0
+    assert seq_real <= seq_draw * 1.4
+}

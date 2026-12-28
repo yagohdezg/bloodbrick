@@ -6,7 +6,8 @@ pub extern service GpuFfi {
     fn open() -> i32 = "bb_gpu_open"
     fn mesh(slot: i32, @ptr tris: [f32], @ptr tags: [u32], count: u64) -> i32 = "bb_gpu_mesh"
     fn texture(slot: i32, @ptr color: [u8], @ptr height: [u8], size: u32, inv_size: f32, gain_r: f32, gain_g: f32, gain_b: f32) -> i32 = "bb_gpu_texture"
-    fn frame(@ptr cam: [f32], highlight: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
+    fn frame(@ptr cam: [f32], highlight: u32, look: u32, interior: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
+    fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, @ptr info: [f32], @ptr data: [u8]) -> i32 = "bb_gpu_penumbra"
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn hide() = "bb_gpu_hide"
     fn close() = "bb_gpu_close"
@@ -29,8 +30,8 @@ pub extern service WinFfi {
 
 /// Eye, right, up and forward, tangent of half the vertical field of view, and near plane.
 pub const CAM_FLOATS: u64 = 14
-/// Three corners, their texture coordinates, color, opacity, pattern, ceiling, texture id and relief.
-pub const TRI_FLOATS: u64 = 23
+/// Three corners, their texture coordinates, color, opacity, pattern, ceiling, texture id, relief, level slot and roughness.
+pub const TRI_FLOATS: u64 = 25
 
 /// How often the label under the pointer is written again while walking.
 priv const HUD_NS: u64 = 100_000_000
@@ -51,23 +52,51 @@ pub struct Gpu3d {
     hud_ns: u64 = 0
     hud_stale: bool = false
     tex_loaded: Vec<bool> = []
+    pen_rev: Option<u64> = .None
+    pen: Option<bloodbrick.PenumbraSet> = .None
 }
 
 priv fn pattern_number(p: str) -> f32 {
     match p { "paint" => 1.0, "plaster" => 2.0, "wallpaper" => 3.0, "tile" => 4.0, "wood" => 5.0, "brick" => 6.0, "stone" => 7.0, _ => 0.0 }
 }
 
-/// Triangles as the graphics card takes them: `TRI_FLOATS` numbers and a tag each.
-pub fn gpu_tris(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> (Vec<f32>, Vec<u32>) {
+fn level_names(tags: [bloodbrick.SurfaceTag]) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in tags {
+        if t.level.is_empty() { continue }
+        let found = false
+        for n in names { if n == t.level { found = true; break } }
+        if !found { names.push(t.level.clone()) }
+    }
+    names
+}
+
+fn tag_level_slot(tag: bloodbrick.SurfaceTag, levels: [str]) -> u16 {
+    let allowed = match tag.kind {
+        .Wall | .Floor | .Ceiling | .Furniture | .Door | .Opening => true,
+        _ => false,
+    }
+    if !allowed { return 0u16 }
+    for i in 0..levels.len() {
+        if levels[i] == tag.level { return (i + 1).to_u16() }
+    }
+    0u16
+}
+
+/// Triangles with their level slot taken from the house levels, so Direct3D finds the penumbra map.
+pub fn gpu_tris_levels(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag], levels: [str]) -> (Vec<f32>, Vec<u32>) {
     let out: Vec<f32> = Vec.with_capacity<f32>(tris.len() * TRI_FLOATS)
     let ids: Vec<u32> = Vec.with_capacity<u32>(tris.len())
     let patterns: Vec<f32> = []
     let tex_ids: Vec<f32> = []
     let reliefs: Vec<f32> = []
+    let roughs: Vec<f32> = []
     for q in palette.shades {
         patterns.push(pattern_number(q.pattern))
         tex_ids.push(bloodbrick.texture_id(q.texture).to_f64().to_f32())
         reliefs.push(bloodbrick.texture_relief(q.texture).to_f32())
+        let r = q.roughness.clamp(0.0, 1.0).to_f32()
+        roughs.push(if q.is_terrain { -r } else { r })
     }
     for t in tris {
         let mi = t.mat.to_u64()
@@ -84,13 +113,27 @@ pub fn gpu_tris(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloo
         out.push(color.z.to_f32())
         out.push(palette.shades[mi].opacity.to_f32())
         out.push(patterns[mi])
-        let ceiling = t.m == .Ceiling || (t.tag.to_u64() < tags.len() && tags[t.tag].kind == .Ceiling)
+        let ceiling = t.m == .Ceiling
+        let level: f32 = 0.0
+        if t.tag.to_u64() < tags.len() {
+            let tg = tags[t.tag.to_u64()]
+            if tg.kind == .Ceiling { ceiling = true }
+            level = tag_level_slot(tg, levels).to_f32()
+        }
         out.push(if ceiling { 1.0f32 } else { 0.0f32 })
         out.push(tex_ids[mi])
         out.push(reliefs[mi])
+        out.push(level)
+        out.push(roughs[mi])
         ids.push(t.tag)
     }
     (out, ids)
+}
+
+/// Triangles as the graphics card takes them: `TRI_FLOATS` numbers and a tag each.
+pub fn gpu_tris(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> (Vec<f32>, Vec<u32>) {
+    let names = level_names(tags)
+    gpu_tris_levels(tris, palette, tags, names)
 }
 
 priv fn cam_floats(eye: bloodbrick.V3, forward: bloodbrick.V3, field: f64, near_plane: f64) -> Vec<f32> {
@@ -137,10 +180,28 @@ priv fn send_textures(mut g: Gpu3d, tris: [bloodbrick.Tri], palette: bloodbrick.
     }
 }
 
-priv fn Gpu3d.send(mut g: Gpu3d, slot: i32, tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> bool needs { GpuFfi } {
+priv fn Gpu3d.send(mut g: Gpu3d, slot: i32, tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag], c: bloodbrick.Compiled) -> bool needs { GpuFfi } {
     send_textures(mut g, tris, palette)
-    let (v, ids) = gpu_tris(tris, palette, tags)
+    let names: Vec<str> = []
+    for k in c.levels { names.push(k.n.id.clone()) }
+    let (v, ids) = gpu_tris_levels(tris, palette, tags, names)
     GpuFfi.mesh(slot, v, ids, ids.len()) == 1
+}
+
+priv fn send_penumbra(pen: bloodbrick.PenumbraSet) -> bool needs { GpuFfi } {
+    if !pen.present() { return true }
+    let count = std.num.min(pen.levels.len(), bloodbrick.PENUMBRA_MAX_LEVELS)
+    let info: Vec<f32> = Vec.with_capacity(count * 4)
+    let data: Vec<u8> = Vec.with_capacity(count * pen.w * pen.h * 4)
+    for i in 0..count {
+        let lv = pen.levels[i]
+        info.push(lv.z0.to_f32())
+        info.push(lv.z1.to_f32())
+        info.push(lv.z0.to_f32())
+        info.push(lv.top.to_f32())
+        data.push_bytes(lv.data.view_of())
+    }
+    GpuFfi.penumbra(pen.w.to_u32(), pen.h.to_u32(), count.to_u32(), pen.x0.to_f32(), pen.y0.to_f32(), pen.span_x.to_f32(), pen.span_y.to_f32(), info, data) == 1
 }
 
 /// Forgets what the card had, because it is gone.
@@ -151,6 +212,8 @@ priv fn Gpu3d.drop(mut g: Gpu3d) {
     g.doors = .None
     g.last = []
     g.tex_loaded = []
+    g.pen_rev = .None
+    g.pen = .None
 }
 
 /// Draws the 3D view of the moment if it is not on the screen already. `scale` is pixels per point, without the screen's own.
@@ -166,21 +229,29 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     let sent = true
     let tag: u32 = 0
     let shot: Vec<f32> = []
+    let look = s.view_look()
+    let look_code: u32 = if look == .Realistic { 1u32 } else { 0u32 }
+    if look == .Realistic && g.pen_rev != .Some(s.rev) {
+        let pen = bloodbrick.PenumbraSet.from_compiled(s.ws.c)
+        let _ = send_penumbra(pen)
+        g.pen = .Some(pen)
+        g.pen_rev = .Some(s.rev)
+    }
     if s.mode == .Walk {
         let w = match s.walker { .Some(x) => x.clone(), .None => return .Off }
         let (cam, hit, hi) = walk_frame_prepare(mut p, s.ws.c, w, s.rev)
         s.walk_hovered = hit
         tag = hi
         shot = walk_cam_floats(cam)
-        let key = SceneKey { rev: s.rev, mode: s.mode }
+        let key = SceneKey { rev: s.rev, mode: s.mode, look: look }
         if g.scene != .Some(key) {
-            sent = p.walk_still.len() == 0 || (p.walk_mesh is .Some(m) && Gpu3d.send(mut g, 0, p.walk_still, m.palette, m.tags))
+            sent = p.walk_still.len() == 0 || (p.walk_mesh is .Some(m) && Gpu3d.send(mut g, 0, p.walk_still, m.palette, m.tags, s.ws.c))
             g.scene = .Some(key)
             g.doors = .None
             g.last = []
         }
         if sent && g.doors != p.door_key {
-            sent = p.walk_mesh is .Some(m) && Gpu3d.send(mut g, 1, p.door_tris, m.palette, m.tags)
+            sent = p.walk_mesh is .Some(m) && Gpu3d.send(mut g, 1, p.door_tris, m.palette, m.tags, s.ws.c)
             g.doors = p.door_key
             g.last = []
         }
@@ -188,7 +259,7 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
         let key = scene_key(s)
         if g.scene != .Some(key) {
             let m = scene_mesh(s)
-            sent = Gpu3d.send(mut g, 0, m.tris, m.palette, m.tags) && Gpu3d.send(mut g, 1, [], m.palette, m.tags)
+            sent = Gpu3d.send(mut g, 0, m.tris, m.palette, m.tags, s.ws.c) && Gpu3d.send(mut g, 1, [], m.palette, m.tags, s.ws.c)
             g.scene = .Some(key)
             g.doors = .None
             g.last = []
@@ -201,13 +272,21 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
         return .Off
     }
     if tag != g.tag || !same_floats(shot, g.last_camera()) { g.hud_stale = true }
+    let interior = if s.mode == .Walk && shot.len() >= 3 {
+        if g.pen is .Some(pen) {
+            pen.inside(bloodbrick.v3(shot[0].to_f64(), shot[1].to_f64(), shot[2].to_f64()))
+        } else { false }
+    } else { false }
     let (x, y, w, h) = view_rect(s)
     let sun = s.sun_dir()
     let cam = shot.clone()
+    let interior_code: u32 = if interior { 1u32 } else { 0u32 }
+    shot.push(look_code.to_f32())
+    shot.push(interior_code.to_f32())
     for q in [x * scale, y * scale, w * scale, h * scale, sun.x, sun.y, sun.z] { shot.push(q.to_f32()) }
     if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
     GpuFfi.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
-    match GpuFfi.frame(cam, tag, x * scale, y * scale, w * scale, h * scale) {
+    match GpuFfi.frame(cam, tag, look_code, interior_code, x * scale, y * scale, w * scale, h * scale) {
         1 => {
             g.last = shot
             g.tag = tag
