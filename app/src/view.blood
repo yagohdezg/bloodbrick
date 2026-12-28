@@ -578,7 +578,7 @@ pub fn draw_with_plan(s: State, p: ui.ImageId, plan: Option<PlanShot>, mut v: ui
                 }
                 v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: SP_8, style: side }) { mut v =>
                     hairline(mut v, 0.0, 0.0, LINE, s.area.y.to_f32() + SUBBAR + BOTTOM)
-                    if s.mode == .Walk { walk_panel(mut v, s, k) }
+                    if s.mode == .Walk { if s.mat_walk_open { materials_walk_panel(mut v, s, k) } else { walk_panel(mut v, s, k) } }
                     else if s.mode == .Frame { structure(mut v, s, k) }
                     else if s.mode == .Ground { ground(mut v, s, k) }
                     else if s.mode == .Prices { prices_side(mut v, s, k) }
@@ -1284,6 +1284,7 @@ priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     v.row("walk_head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
         v.text("title", "Walk mode", k.title)
         v.space()
+        if !s.photo.active { small_button(mut v, "walk_materials", "Materials", .Secondary, false, .WalkMaterials(true)) }
         if !s.photo.active { small_button(mut v, "photo", "Photo", .Secondary, false, .Photo) }
     }
     let st = card(mut v)
@@ -1490,10 +1491,14 @@ priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
             stat_tile(mut v, "usable", "${bloodbrick.dec(m.usable)} m²", "Usable", k)
         }
     }
-    let at: u64 = match s.tab { .Details => 0, .Problems => 1, .Price => 2, .Solar => 3 }
-    pills(mut v, "tabs", ["Details", "Problems", "Price", "Solar"], at, SIDE_INNER, |i| .Open(match i { 0 => .Details, 1 => .Problems, 2 => .Price, _ => .Solar }))
-    v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
-        match s.tab { .Details => details(mut v, s, k), .Problems => problems(mut v, s, k), .Price => price(mut v, s, k), .Solar => solar(mut v, s, k) }
+    let at: u64 = match s.tab { .Details => 0, .Problems => 1, .Price => 2, .Solar => 3, .Materials => 4 }
+    pills(mut v, "tabs", ["Details", "Problems", "Price", "Solar", "Materials"], at, SIDE_INNER, |i| .Open(match i { 0 => .Details, 1 => .Problems, 2 => .Price, 3 => .Solar, _ => .Materials }))
+    if s.tab == .Materials {
+        materials_content(mut v, s, k)
+    } else {
+        v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
+            match s.tab { .Details => details(mut v, s, k), .Problems => problems(mut v, s, k), .Price => price(mut v, s, k), .Solar => solar(mut v, s, k), .Materials => () }
+        }
     }
 }
 
@@ -2405,7 +2410,10 @@ priv fn material_picker(mut v: ui.View<Msg>, s: State, k: Look, key: str, label:
     let fld = field.clone()
     let vals = values.clone()
     v.col("pick_$key", ui.Box { gap: SP_4 }) { mut v =>
-        v.text_box("lbl", label, .Fill, .Hug, k.small)
+        v.row("lbl_row", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+            v.text_box("lbl", label, .Fill, .Hug, k.small)
+            small_button(mut v, "browse", "Materials", .Ghost, false, .MatFocus { id: pid.clone(), field: fld.clone() })
+        }
         ui.kit.select(mut v, picker_key, "Default", labels, selected, open, T, .Menu(menu_key.clone())) { i =>
             .SetMaterial { id: pid.clone(), field: fld.clone(), value: vals[i].clone() }
         }
@@ -2642,4 +2650,450 @@ priv fn plot_details(mut v: ui.View<Msg>, s: State, k: Look) {
         v.text_box("add_l", if q.neighbors.len() == 0 { "Add a building beyond one side of the plot:" } else { "Add another beyond:" }, .Fill, .Hug, k.small)
         side_buttons(mut v, "add", |w| .AddNeighbor(w))
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Materials tab: swatches, the page of a material, its assemblies and where it is used.
+// ---------------------------------------------------------------------------------------------------------------------
+
+priv const MAT_IMAGE_H: f32 = 74.0
+
+priv fn mat_small_field(mut v: ui.View<Msg>, key: str, label: str, value: str, k: Look, send: |move str| -> Msg) {
+    let st = field_st(mut v, value.is_empty())
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+        v.text("l", label, k.small)
+        v.field("f", label, value, ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: st }, send)
+    }
+}
+
+priv fn mat_texture_name(spec: bloodbrick.MaterialSpec) -> str {
+    let wanted = if !spec.texture.is_empty() { spec.texture.clone() } else { bloodbrick.texture_for_pattern(spec.pattern, spec.category) }
+    if bloodbrick.texture_id(wanted) != 0 { wanted } else { "None".clone() }
+}
+
+priv fn mat_swatch_view(mut v: ui.View<Msg>, s: State, spec: bloodbrick.MaterialSpec, key: str, w: f32, h: f32) {
+    let wrap = v.style(ui.Style { bg: .Some(c(BG_RAIL)), radius: R_CARD, clip_children: true })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: wrap }, |mut v| {
+        if swatch_lookup(s, spec) is .Some(img) {
+            v.image("i", ui.Size { w, h }, img)
+        } else {
+            v.rect("ph", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(material_color_u32(spec), 1.0)) }) })
+        }
+    })
+}
+
+priv fn mat_swatch_card(mut v: ui.View<Msg>, s: State, k: Look, spec: bloodbrick.MaterialSpec, w: f32) {
+    let t = material_target(s)
+    let selected = t.current == spec.id
+    let custom = is_custom_entry(s.ws.house, spec.id)
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { c(ACCENT_SOFT) } else { c(BG_CARD) })
+        hover_bg: .Some(if selected { c(ACCENT_SOFT_HOVER) } else { c(HOVER) })
+        border_w: LINE
+        border: .Some(if selected { c(ACCENT_EDGE) } else { c(BORDER) })
+        radius: R_CARD
+        clip_children: true
+    })
+    let name = if spec.name.is_empty() { spec.id.clone() } else { spec.name.clone() }
+    v.col("card_${spec.id}", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: MAT_CARD_H }, style: st }, |mut v| {
+        let img_st = v.style(ui.Style { hover_bg: .Some(c(HOVER)), radius: R_CARD })
+        v.stack("imgclick", ui.Box { w: .Fill, h: .Fixed { pt: MAT_IMAGE_H }, style: img_st }, |mut v| {
+            v.on_click(.MatApply(spec.id.clone()))
+            v.describe_click_label("Apply $name")
+            if swatch_lookup(s, spec) is .Some(img) {
+                v.image("i", ui.Size { w, h: MAT_IMAGE_H }, img)
+            } else {
+                v.rect("ph", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(material_color_u32(spec), 1.0)) }) })
+            }
+        })
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: SP_4, pad: ui.Insets { left: PAD_CARD, right: PAD_CARD, top: SP_4, bottom: SP_4 } }, |mut v| {
+            v.text_box("name", elide(name.clone(), 32), .Fill, .Hug, k.strong)
+            v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: SP_4, align: .Center }, |mut v| {
+                v.text_box("price", material_card_cost(s.ws.house, spec), .Fill, .Hug, k.small)
+                small_button(mut v, "open", if custom { "Edit" } else { "Details" }, .Ghost, false, .MatOpen(spec.id.clone()))
+            })
+        })
+    })
+}
+
+priv fn mat_choice_rows(mut v: ui.View<Msg>, choices: Vec<MatChoice>, current: str) {
+    let n = choices.len()
+    if n == 0 { return }
+    let per: u64 = if n <= 4 { n } else { 4 }
+    let rows = (n + per - 1) / per
+    let labels: Vec<str> = []
+    let vals: Vec<str> = []
+    for c in choices { labels.push(c.label.clone()); vals.push(c.value.clone()) }
+    for r in 0..rows {
+        let start = r * per
+        let count = std.num.min(per, n - start)
+        let selected: u64 = 99
+        for j in 0..count { if vals[start + j] == current { selected = j } }
+        let base = start
+        let vv = vals.clone()
+        pills_h(mut v, "mrow$r", labels[start..start + count], selected, CARD_INNER, H_CONTROL_SM, |j| .MatField(vv[base + j].clone()))
+    }
+}
+
+priv fn mat_target_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    let t = material_target(s)
+    let st = card(mut v)
+    v.col("mat_target", ui.Box { style: st, gap: SP_4 }, |mut v| {
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+            v.text("cap", "APPLIES TO", k.eyebrow)
+            v.space()
+            small_button(mut v, "default", "Default", .Secondary, t.current.is_empty() || t.kind == "none", .MatApply("".clone()))
+        })
+        v.text_box("what", t.label.clone(), .Fill, .Hug, k.strong)
+        v.text_box("detail", t.detail.clone(), .Fill, .Hug, k.small)
+        if !t.current.is_empty() {
+            v.row("cur", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+                chip(mut v, "curchip", elide(material_display_name(s.ws.house, t.current.clone()), 26), BG_RAIL, SOFT)
+            })
+        }
+        if t.kind == "house" || t.kind == "level" {
+            if s.ws.house.levels.len() > 0 {
+                pills_h(mut v, "where", ["Whole house", "This level"], if t.kind == "level" { 1 } else { 0 }, CARD_INNER, H_CONTROL_SM, |i| .MatWhere(if i == 0 { "house".clone() } else { "level".clone() }))
+            }
+            v.text_box("warn", if t.kind == "level" { "No element selected. A swatch changes the default of this level." } else { "No element selected. A swatch changes the default of the whole house." }, .Fill, .Hug, k.small)
+        }
+        if t.kind == "none" {
+            v.text_box("hint", if s.mat_category == 6 { "Select a piece of furniture in the plan to choose its finish." } else { "Select a wall, room, opening or piece of furniture in the plan." }, .Fill, .Hug, k.small)
+        }
+        if t.kind != "none" { mat_choice_rows(mut v, t.choices.clone(), t.field.clone()) }
+        if t.kind == "furniture" {
+            if target_variant(s) is .Some(variant) {
+                let at: u64 = match variant { "hinged" => 1, "sliding" => 2, "open" => 3, _ => 0 }
+                pills_h(mut v, "variant", ["Plain", "Hinged", "Sliding", "Open"], at, CARD_INNER, H_CONTROL_SM, |i| .MatVariant(match i { 0 => "".clone(), 1 => "hinged".clone(), 2 => "sliding".clone(), _ => "open".clone() }))
+            }
+        }
+        if target_weight_needs_assembly(t) {
+            let warn_st = soft(mut v)
+            v.col("needs_assembly", ui.Box { style: warn_st }, |mut v| {
+                v.text_box("msg", "A single material changes the look and the price. The weight of the whole construction needs an assembly with all its layers.", .Fill, .Hug, k.small)
+            })
+        }
+    })
+}
+
+priv fn mat_read_row(mut v: ui.View<Msg>, key: str, label: str, value: str, k: Look) {
+    v.row(key, ui.Box { gap: SP_8, align: .Center, pad: ui.Insets.xy(0.0, SP_2) }, |mut v| {
+        v.text_box("a", label, .Fill, .Hug, k.soft)
+        v.text("b", value, k.num)
+    })
+}
+
+priv fn mat_use_box(mut v: ui.View<Msg>, i: u64, u: MaterialUse, k: Look) {
+    let clickable = u.selectable
+    let st = v.style(ui.Style {
+        bg: .Some(c(BG_CARD))
+        hover_bg: if clickable { .Some(c(HOVER)) } else { .None }
+        border_w: LINE
+        border: .Some(c(BORDER))
+        radius: R_CONTROL
+        pad: row_pad()
+    })
+    v.col("use_$i", ui.Box { w: .Fill, h: .Hug, gap: SP_2, style: st }, |mut v| {
+        if clickable {
+            let lv = u.level.clone(); let kd = u.kind.clone(); let id = u.id.clone(); let fd = u.field.clone()
+            v.on_click(.MatUseSelect { level: lv, kind: kd, id, field: fd })
+        }
+        v.text_box("l", u.label.clone(), .Fill, .Hug, k.strong)
+        v.text_box("d", u.detail.clone(), .Fill, .Hug, k.small)
+    })
+}
+
+priv fn mat_delete_card(mut v: ui.View<Msg>, s: State, k: Look, id: str) {
+    let house = s.ws.house
+    let uses = material_use_count(house, id)
+    let need = delete_needs_replacement(house, id)
+    let st = toned_card(mut v, DANGER_SOFT, DANGER_EDGE)
+    v.col("delete_card", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: st }, |mut v| {
+        v.text("h", if uses > 0 { "DELETE MATERIAL IN USE" } else { "DELETE MATERIAL" }, k.eyebrow)
+        if uses > 0 {
+            if need {
+                v.text_box("msg", "Used in $uses place${if uses == 1 { "" } else { "s" }}. Choose a replacement and every use moves in one undo step.", .Fill, .Hug, k.ink)
+                let opts: Vec<str> = []
+                for m in all_materials(house) { if m.id != id { opts.push(m.id.clone()) } }
+                let sel: Option<u64> = .None
+                for i in 0..opts.len() { if opts[i] == s.mat_delete_replace { sel = .Some(i) } }
+                let oo = opts.clone()
+                ui.kit.select(mut v, "del_replace", "Replacement material", opts, sel, s.menu == "del_replace", T, .Menu("del_replace".clone())) { j => .MatDeleteReplace(oo[j].clone()) }
+                if s.mat_delete_replace.is_empty() { v.text_box("need", "Choose a replacement first.", .Fill, .Hug, k.small) }
+                v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+                    small_button(mut v, "cancel", "Cancel", .Secondary, false, .MatDeleteCancel)
+                    v.space()
+                    button(mut v, "confirm", "Replace and delete", .Danger, s.mat_delete_replace.is_empty(), .MatDeleteConfirm)
+                })
+            } else {
+                v.text_box("msg", "Used in $uses place${if uses == 1 { "" } else { "s" }}. They will fall back to the built-in material with the same id.", .Fill, .Hug, k.ink)
+                v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+                    small_button(mut v, "cancel", "Cancel", .Secondary, false, .MatDeleteCancel)
+                    v.space()
+                    button(mut v, "confirm", "Delete", .Danger, false, .MatDeleteConfirm)
+                })
+            }
+        } else {
+            v.text_box("msg", "Not used in this house. Delete this material?", .Fill, .Hug, k.ink)
+            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+                small_button(mut v, "cancel", "Cancel", .Secondary, false, .MatDeleteCancel)
+                v.space()
+                button(mut v, "confirm", "Delete", .Danger, false, .MatDeleteConfirm)
+            })
+        }
+    })
+}
+
+priv fn mat_layers_card(mut v: ui.View<Msg>, s: State, k: Look, id: str, a0: bloodbrick.Assembly) {
+    let house = s.ws.house
+    let w = assembly_total(house, id)
+    let editable = custom_assembly(house, id) is .Some(_)
+    section(mut v, "layers_h", "LAYERS", k)
+    v.row("layer_stats", ui.Box { w: .Fill, h: .Hug, gap: SP_8 }, |mut v| {
+        stat_tile(mut v, "thickness", "${num_text(w.thickness, 3)} m", "Thickness", k)
+        stat_tile(mut v, "weight", "${num_text(w.weight, 2)} kN/m²", "Weight", k)
+    })
+    if editable {
+        let pid = id.clone()
+        let wv = s.draft_of(id.clone(), "assembly_weight".clone()) ?? match a0.weight { .Some(x) => num_text(x, 2), .None => "".clone() }
+        mat_small_field(mut v, "whole_weight", "Whole construction weight kN/m² (blank = layers)", wv, k, |move t| .MatEdit { id: pid.clone(), field: "assembly_weight".clone(), value: move t })
+        let pid = id.clone()
+        let sv = s.draft_of(id.clone(), "assembly_weight_source".clone()) ?? a0.weight_source.clone()
+        mat_small_field(mut v, "whole_source", "Weight source", sv, k, |move t| .MatEdit { id: pid.clone(), field: "assembly_weight_source".clone(), value: move t })
+    } else {
+        if a0.weight is .Some(whole) { v.text_box("whole_weight", "Whole construction weight: ${num_text(whole, 2)} kN/m², instead of the sum of its layers.", .Fill, .Hug, k.small) }
+        if !a0.weight_source.is_empty() {
+            let wst = soft(mut v)
+            v.col("weight_source", ui.Box { style: wst, gap: SP_2 }, |mut v| {
+                v.text("cap", "WEIGHT SOURCE", k.eyebrow)
+                v.text_box("src", a0.weight_source.clone(), .Fill, .Hug, k.small)
+            })
+        }
+    }
+    if w.unknown.len() > 0 {
+        let ust = soft(mut v)
+        v.col("unknown_weight", ui.Box { style: ust, gap: SP_4 }, |mut v| {
+            v.text("cap", "NO KNOWN WEIGHT", k.eyebrow)
+            v.text_box("list", "Some layers have no known weight: ${std.text.join(w.unknown, ", ")}", .Fill, .Hug, k.small)
+        })
+    }
+    if assembly_wall_limit(s, a0.clone()) is .Some(limit) {
+        if w.thickness > limit + 0.005 {
+            let tst = toned_card(mut v, WARN_SOFT, WARN_EDGE)
+            v.col("too_thick", ui.Box { style: tst, gap: SP_4 }, |mut v| {
+                v.text("cap", "THICKER THAN THE WALL", k.eyebrow)
+                v.text_box("msg", "The layers add up to ${num_text(w.thickness, 3)} m and the wall is ${num_text(limit, 3)} m thick. It will not fit.", .Fill, .Hug, k.ink)
+            })
+        }
+    }
+    let a = a0.clone()
+    let mat_ids = layer_material_choices(house)
+    let lst = card(mut v)
+    v.col("layers_card", ui.Box { style: lst, gap: SP_8 }, |mut v| {
+        if a.layers.len() == 0 { v.text_box("none_layers", "No layers yet.", .Fill, .Hug, k.soft) }
+        for i in 0..a.layers.len() {
+            let l = a.layers[i]
+            if editable {
+                let lc = soft(mut v)
+                v.col("layer_$i", ui.Box { w: .Fill, h: .Hug, gap: SP_4, style: lc }, |mut v| {
+                    v.row("lh", ui.Box { w: .Fill, h: .Hug, gap: SP_4, align: .Center }, |mut v| {
+                        v.text("n", "LAYER ${i + 1}", k.eyebrow)
+                        if layer_has_unknown_weight(house, l.clone()) { chip(mut v, "unk", "No weight", WARN_SOFT, WARN) }
+                        v.space()
+                        small_button(mut v, "up", "Up", .Ghost, i == 0, .MatLayerMove { index: i, up: true })
+                        small_button(mut v, "down", "Down", .Ghost, i + 1 >= a.layers.len(), .MatLayerMove { index: i, up: false })
+                        sign_button(mut v, "del", .Bin, "Remove layer", .Danger, false, .MatLayerRemove(i))
+                    })
+                    let sel: Option<u64> = .None
+                    for j in 0..mat_ids.len() { if mat_ids[j] == l.material { sel = .Some(j) } }
+                    let mids = mat_ids.clone()
+                    let keym = "layer_mat_$i".clone()
+                    ui.kit.select(mut v, "msel", "Material", mat_ids, sel, s.menu == keym, T, .Menu(keym.clone())) { j => .MatLayerMaterial { index: i, value: mids[j].clone() } }
+                    let shown = s.draft_of(id.clone(), "layer_$i".clone()) ?? num_text(l.thickness, 3)
+                    mat_small_field(mut v, "thick", "Thickness m", shown, k, |move t| .MatLayerThickness { index: i, value: move t })
+                })
+            } else {
+                v.row("layer_$i", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+                    v.text("n", "${i + 1}", k.faint)
+                    v.text_box("mat", elide(material_label(house, l.material), if layer_has_unknown_weight(house, l.clone()) { 20 } else { 28 }), .Fill, .Hug, k.ink)
+                    if layer_has_unknown_weight(house, l.clone()) { chip(mut v, "unk", "No weight", WARN_SOFT, WARN) }
+                    v.text("th", "${num_text(l.thickness, 3)} m", k.num)
+                })
+            }
+        }
+        if editable { wide_button(mut v, "add_layer", "+ Add layer", .Secondary, false, .MatLayerAdd) }
+    })
+}
+
+priv fn material_page(mut v: ui.View<Msg>, s: State, k: Look) {
+    let id = s.mat_open.clone()
+    let .Some(spec) = catalog_spec(s.ws.house, id.clone()) else {
+        small_button(mut v, "back", "Back", .Secondary, false, .MatOpen("".clone()))
+        v.text_box("missing", "That material is no longer in this house.", .Fill, .Hug, k.soft)
+        return
+    }
+    let house = s.ws.house
+    let custom = is_custom_entry(house, id.clone())
+    let asm = bloodbrick.find_assembly(house, id.clone())
+    let custom_spec = custom_material_spec(house, id.clone())
+    let custom_asm = custom_assembly(house, id.clone())
+    let name = if spec.name.is_empty() { spec.id.clone() } else { spec.name.clone() }
+    v.row("page_head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+        small_button(mut v, "back", "Back", .Secondary, false, .MatOpen("".clone()))
+        v.space()
+        if custom { chip(mut v, "kind", "CUSTOM", ACCENT_SOFT, ACCENT) } else { chip(mut v, "kind", "BUILT-IN", BG_RAIL, SOFT) }
+        if asm is .Some(_) { chip(mut v, "asm", "ASSEMBLY", BG_RAIL, SOFT) }
+    })
+    v.text_box("name", name.clone(), .Fill, .Hug, k.title)
+    let large_w = 220.0f32
+    let large_h = large_w / MAT_SWATCH_ASPECT
+    v.row("large_row", ui.Box { w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+        mat_swatch_view(mut v, s, spec.clone(), "large", large_w, large_h)
+    })
+    if !custom { wide_button(mut v, "duplicate", "Duplicate to edit", .Primary, false, .MatDuplicate(id.clone())) }
+    if custom {
+        let shown_name = s.draft_of(id.clone(), "name".clone()) ?? name.clone()
+        let pid = id.clone()
+        mat_small_field(mut v, "name", "Name", shown_name, k, |move t| .MatEdit { id: pid.clone(), field: "name".clone(), value: move t })
+    }
+    if asm is .Some(a) { mat_layers_card(mut v, s, k, id.clone(), a) }
+    if custom_spec is .Some(sp0) {
+        section(mut v, "look_h", "MATERIAL", k)
+        let pst = card(mut v)
+        v.col("mat_fields", ui.Box { style: pst, gap: SP_8 }, |mut v| {
+            let pid = id.clone()
+            let color_val = s.draft_of(id.clone(), "color".clone()) ?? sp0.color.clone()
+            mat_small_field(mut v, "color", "Color #rrggbb", color_val, k, |move t| .MatEdit { id: pid.clone(), field: "color".clone(), value: move t })
+            let pid = id.clone()
+            let tex_val = s.draft_of(id.clone(), "texture".clone()) ?? sp0.texture.clone()
+            mat_small_field(mut v, "texture", "Texture (blank = auto)", tex_val, k, |move t| .MatEdit { id: pid.clone(), field: "texture".clone(), value: move t })
+            let pid = id.clone()
+            let rough_val = s.draft_of(id.clone(), "roughness".clone()) ?? num_text(sp0.roughness, 2)
+            mat_small_field(mut v, "roughness", "Roughness · 0 to 1", rough_val, k, |move t| .MatEdit { id: pid.clone(), field: "roughness".clone(), value: move t })
+            let units: [str; 7] = bloodbrick.MATERIAL_UNITS
+            let usel: Option<u64> = .None
+            for i in 0..units.len() { if units[i] == sp0.unit { usel = .Some(i) } }
+            let pid = id.clone()
+            ui.kit.select(mut v, "unit", "Unit", units, usel, s.menu == "mat_unit", T, .Menu("mat_unit".clone())) { i => .MatEdit { id: pid.clone(), field: "unit".clone(), value: units[i].clone() } }
+            let pid = id.clone()
+            let pv = match material_price(house, sp0.clone()) { .Some(p) => num_text(p.amount, 2), .None => "".clone() }
+            let price_val = s.draft_of(id.clone(), "price".clone()) ?? pv
+            mat_small_field(mut v, "price", "Price €/${sp0.unit}", price_val, k, |move t| .MatEdit { id: pid.clone(), field: "price".clone(), value: move t })
+            let pid = id.clone()
+            let waste_val = s.draft_of(id.clone(), "waste".clone()) ?? num_text(sp0.waste * 100.0, 1)
+            mat_small_field(mut v, "waste", "Waste %", waste_val, k, |move t| .MatEdit { id: pid.clone(), field: "waste".clone(), value: move t })
+            if sp0.density is .Some(d) {
+                let pid = id.clone()
+                let dv = s.draft_of(id.clone(), "density".clone()) ?? num_text(d, 2)
+                mat_small_field(mut v, "density", "Density kN/m³", dv, k, |move t| .MatEdit { id: pid.clone(), field: "density".clone(), value: move t })
+            } else {
+                let pid = id.clone()
+                let wv = match sp0.weight { .Some(w) => num_text(w, 2), .None => "".clone() }
+                let wval = s.draft_of(id.clone(), "weight".clone()) ?? wv
+                mat_small_field(mut v, "weight", "Weight kN/m²", wval, k, |move t| .MatEdit { id: pid.clone(), field: "weight".clone(), value: move t })
+            }
+            let pid = id.clone()
+            let sv = s.draft_of(id.clone(), "weight_source".clone()) ?? sp0.weight_source.clone()
+            mat_small_field(mut v, "weight_source", "Weight source", sv, k, |move t| .MatEdit { id: pid.clone(), field: "weight_source".clone(), value: move t })
+        })
+    } else if !custom {
+        section(mut v, "look_h", "MATERIAL", k)
+        let pst = card(mut v)
+        v.col("mat_read", ui.Box { style: pst, gap: SP_2 }, |mut v| {
+            v.row("color_row", ui.Box { gap: SP_8, align: .Center, pad: ui.Insets.xy(0.0, SP_2) }, |mut v| {
+                let col = material_color_u32(spec)
+                v.rect("sw", ui.Box { w: .Fixed { pt: SP_16 }, h: .Fixed { pt: SP_16 }, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(col, 1.0)), radius: R_MARK, border_w: LINE, border: .Some(c(BORDER_STRONG)) }) })
+                v.text_box("a", "Color", .Fill, .Hug, k.soft)
+                v.text("b", if spec.color.is_empty() { "—".clone() } else { spec.color.clone() }, k.num)
+            })
+            mat_read_row(mut v, "texture", "Texture", mat_texture_name(spec.clone()), k)
+            mat_read_row(mut v, "pattern", "Pattern", spec.pattern.clone(), k)
+            mat_read_row(mut v, "roughness", "Roughness", num_text(spec.roughness, 2), k)
+            mat_read_row(mut v, "unit", "Unit", spec.unit.clone(), k)
+            mat_read_row(mut v, "price", "Price", material_price_label(house, spec.clone()), k)
+            if spec.ref_labor is .Some(r) { mat_read_row(mut v, "labor", "Reference labor", "€${num_text(r, 2)}/${spec.unit}", k) }
+            mat_read_row(mut v, "waste", "Waste", "${num_text(spec.waste * 100.0, 1)}%", k)
+            if spec.density is .Some(d) { mat_read_row(mut v, "density", "Density", "${num_text(d, 2)} kN/m³", k) }
+            else if spec.weight is .Some(w) { mat_read_row(mut v, "weight", "Weight", "${num_text(w, 2)} kN/m²", k) }
+            else { mat_read_row(mut v, "weight", "Weight", "Not known", k) }
+            if spec.nominal_thickness is .Some(t) { mat_read_row(mut v, "nominal", "Nominal thickness", "${num_text(t, 3)} m", k) }
+            if spec.density is .Some(_) {
+                let aw = assembly_total(house, id.clone())
+                if aw.weight > 0.0 { mat_read_row(mut v, "weight_total", "Weight", "${num_text(aw.weight, 2)} kN/m²", k) }
+            }
+            if !spec.weight_source.is_empty() { v.text_box("source", "Source: ${spec.weight_source}", .Fill, .Hug, k.small) }
+        })
+    } else if custom_asm is .Some(_) {
+        let pst = card(mut v)
+        v.col("asm_fields", ui.Box { style: pst, gap: SP_8 }, |mut v| {
+            mat_read_row(mut v, "unit", "Unit", spec.unit.clone(), k)
+            let pid = id.clone()
+            let pv = match material_price(house, spec.clone()) { .Some(p) => num_text(p.amount, 2), .None => "".clone() }
+            let price_val = s.draft_of(id.clone(), "price".clone()) ?? pv
+            mat_small_field(mut v, "price", "Price €/${spec.unit}", price_val, k, |move t| .MatEdit { id: pid.clone(), field: "price".clone(), value: move t })
+        })
+    }
+    section(mut v, "uses_h", "USED IN THIS HOUSE", k)
+    let uses = material_uses(house, id.clone())
+    v.row("use_count", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+        chip(mut v, "count", "${uses.len()} place${if uses.len() == 1 { "" } else { "s" }}", if uses.len() > 0 { ACCENT_SOFT } else { BG_RAIL }, if uses.len() > 0 { ACCENT } else { SOFT })
+        if uses.len() > 0 { v.text_box("hint", "Press one to select it in the plan.", .Fill, .Hug, k.small) }
+    })
+    if uses.len() == 0 {
+        let ust = soft(mut v)
+        v.col("no_uses", ui.Box { style: ust }, |mut v| { v.text_box("none", "Not used in this house yet.", .Fill, .Hug, k.soft) })
+    } else {
+        for i in 0..uses.len() { mat_use_box(mut v, i, uses[i].clone(), k) }
+    }
+    if custom {
+        if s.mat_delete == id {
+            mat_delete_card(mut v, s, k, id.clone())
+        } else {
+            wide_button(mut v, "delete_entry", if asm is .Some(_) { "Delete assembly" } else { "Delete material" }, .Danger, false, .MatDeleteStart(id.clone()))
+        }
+    }
+}
+
+priv fn materials_content(mut v: ui.View<Msg>, s: State, k: Look) {
+    if !s.mat_open.is_empty() {
+        v.scroll("mat_page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
+            material_page(mut v, s, k)
+        }
+        return
+    }
+    mat_target_card(mut v, s, k)
+    let fst = field_st(mut v, s.mat_query.is_empty())
+    v.field("mat_search", "Search materials", s.mat_query.clone(), ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: fst }, |move t| .MatSearch(move t))
+    pills_h(mut v, "mat_cats_a", ["Walls", "Floors", "Ceilings", "Roof"], if s.mat_category < 4 { s.mat_category } else { 99 }, SIDE_INNER, H_CONTROL_SM, |i| .MatCategory(i))
+    pills_h(mut v, "mat_cats_b", ["Doors", "Windows", "Furniture"], if s.mat_category >= 4 { s.mat_category - 4 } else { 99 }, SIDE_INNER, H_CONTROL_SM, |i| .MatCategory(i + 4))
+    let entries = filtered_materials(s.ws.house, s.mat_category, s.mat_query)
+    if entries.len() == 0 {
+        let est = soft(mut v)
+        v.col("mat_none", ui.Box { style: est, gap: SP_4 }, |mut v| {
+            v.text_box("none", "No materials match \"${s.mat_query}\". Choose another category or clear the search.", .Fill, .Hug, k.soft)
+        })
+        return
+    }
+    v.scroll("mat_grid", ui.Box { h: .Fill, gap: MAT_GRID_GAP }) { mut v =>
+        let card_w = (SIDE_INNER - SP_8) / 2.0
+        let rows = (entries.len() + MAT_COLS - 1) / MAT_COLS
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Start }, |mut v| {
+                for c in 0..MAT_COLS {
+                    let idx = r * MAT_COLS + c
+                    if idx < entries.len() { mat_swatch_card(mut v, s, k, entries[idx].clone(), card_w) }
+                }
+            })
+        }
+    }
+}
+
+priv fn materials_walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.row("walk_mat_head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }, |mut v| {
+        v.text("title", "Materials", k.title)
+        v.space()
+        small_button(mut v, "walk_back", "Back to walk", .Secondary, false, .WalkMaterials(false))
+    })
+    v.text_box("walk_hint", "The surface under the center dot takes the finish you press.", .Fill, .Hug, k.small)
+    materials_content(mut v, s, k)
 }

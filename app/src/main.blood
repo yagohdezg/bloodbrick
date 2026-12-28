@@ -3,7 +3,7 @@ namespace bloodbrick_app
 
 /// Command line options: a file to open, and for tests and screenshots which view and selection to start with.
 /// `--houses closed` hides the list on the left, and `--sun 355,16.5` lights the 3D with the sun of that day of the year and hour.
-struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", headless: bool = false }
+struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", headless: bool = false }
 
 priv fn options(a: [str]) -> Options {
     let o = Options {}
@@ -18,6 +18,12 @@ priv fn options(a: [str]) -> Options {
             "--houses" => { o.houses = next; i += 1 }
             "--sun" => { o.sun = next; i += 1 }
             "--look" => { o.look = next; i += 1 }
+            "--material" => { o.material = next; i += 1 }
+            "--mat-category" => { o.mat_category = next; i += 1 }
+            "--mat-query" => { o.mat_query = next; i += 1 }
+            "--mat-field" => { o.mat_field = next; i += 1 }
+            "--mat-where" => { o.mat_where = next; i += 1 }
+            "--size" => { o.size = next; i += 1 }
             "--select" => { o.pick = next; i += 1 }
             "--ask" => { o.ask = next; i += 1 }
             // Read by the window library.
@@ -89,7 +95,22 @@ priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.
     s.record_disk()
     if !s.has_house() { s.mode = .Ground }
     match o.show { "plan" => s.mode = .Plan, "cutaway" => s.mode = .Cutaway, "plot" => s.mode = .Plot, "prices" => s.mode = .Prices, "structure" => s.mode = .Frame, "structure-plan" => { s.mode = .Frame; s.flat = true }, "contours" => s.mode = .Ground, "dig" => { s.mode = .Ground; s.chart = .Dig }, "footings" => { s.mode = .Ground; s.chart = .Footings }, "section" => { s.mode = .Ground; s.chart = .Section }, "walk" => s.mode = .Walk, _ => () }
-    match o.tab { "price" => s.tab = .Price, "problems" => s.tab = .Problems, "solar" => s.tab = .Solar, _ => () }
+    match o.tab { "price" => s.tab = .Price, "problems" => s.tab = .Problems, "solar" => s.tab = .Solar, "materials" => s.tab = .Materials, _ => () }
+    if !o.material.is_empty() { s.tab = .Materials; s.mat_open = o.material.clone() }
+    if !o.mat_category.is_empty() {
+        s.tab = .Materials
+        let c = bloodbrick.ascii_lower(o.mat_category.trim())
+        s.mat_category = if c == "floors" || c == "floor" { 1u64 }
+            else if c == "ceilings" || c == "ceiling" { 2u64 }
+            else if c == "roof" { 3u64 }
+            else if c == "doors" || c == "door" { 4u64 }
+            else if c == "windows" || c == "glass" || c == "windows and glass" { 5u64 }
+            else if c == "furniture" { 6u64 }
+            else { 0u64 }
+    }
+    if !o.mat_query.is_empty() { s.tab = .Materials; s.mat_query = o.mat_query.clone() }
+    if !o.mat_field.is_empty() { s.tab = .Materials; s.mat_field = o.mat_field.clone() }
+    if !o.mat_where.is_empty() { s.tab = .Materials; s.mat_where = if o.mat_where == "level" { "level".clone() } else { "house".clone() } }
     if o.houses == "closed" { s.left_open = false }
     if !o.discipline.is_empty() {
         let .Some(d) = bloodbrick.parse_discipline(o.discipline) else {
@@ -379,6 +400,15 @@ priv fn focus_command(w: ui.Scene<Msg>, sh: ui.Window) needs { ui.WindowHost } {
     for kind in [4u32, 5u32] { let _ = sh.post_event(kind, 0, (x * 16.0).round().to_i32(), (y * 16.0).round().to_i32()) }
 }
 
+/// Draws swatches one by one on a worker thread, so opening the tab or scrolling never waits for a texture.
+priv fn swatch_worker(jobs: std.sync.Channel<SwatchJob>, results: std.sync.Channel<SwatchDone>) needs { std.tasks.Tasks } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let done = render_swatch_job(job)
+        let _ = results.send(done)
+    }
+}
+
 /// Gives the state the size of the window, and draws the interface again if it is another.
 /// By itself the window library only moves what it had, which was made for the old size.
 pub fn fit_window(mut s: State, mut w: ui.Scene<Msg>) {
@@ -390,7 +420,17 @@ pub fn fit_window(mut s: State, mut w: ui.Scene<Msg>) {
 
 priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, WinFfi, std.tasks.Tasks } {
     let s0 = try { start(o)? } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 2 } }
-    let sh = ui.Window.open(1280.0, 800.0, "Bloodbrick", T, ui.SurfaceMode.Standard {})
+    let win_w = 1280.0
+    let win_h = 800.0
+    if !o.size.is_empty() {
+        let parts = std.text.split(o.size, "x")
+        if parts.len() == 2 {
+            let pw = std.num.parse_f64(parts[0]) ?? 1280.0
+            let ph = std.num.parse_f64(parts[1]) ?? 800.0
+            if pw >= 480.0 && ph >= 360.0 { win_w = pw; win_h = ph }
+        }
+    }
+    let sh = ui.Window.open(win_w.to_f32(), win_h.to_f32(), "Bloodbrick", T, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         std.sys.Stdio.eprintln("The window could not be opened. Bloodbrick needs a graphical session with a working graphics driver.")
         return 2
@@ -398,7 +438,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
     defer sh.close()
     load_faces(mut sh)
     cleanup_old_exe()
-    let w = ui.Scene.new<Msg>(1280.0, 800.0)
+    let w = ui.Scene.new<Msg>(win_w.to_f32(), win_h.to_f32())
     let p = Picture {}
     let gpu = Gpu3d {}
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -421,6 +461,12 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
     }
     app.s.mouse_look = live && MouseFfi.available() == 1
     app.s.look = app.s.mouse_look && app.s.mode == .Walk
+    let swatch_jobs = std.sync.Channel.new<SwatchJob>(64)
+    let swatch_results = std.sync.Channel.new<SwatchDone>(64)
+    let swatch_pending: Vec<SwatchPending> = []
+    let swatch_seq = 0u64
+    scope {
+    let swatch_task = fork { swatch_worker(swatch_jobs, swatch_results) }
     let last_ns = std.perf.now_ns()
     loop {
         let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.focus_command, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.walk_paste_send, app.s.claude_connected, app.s.disk_changed, app.s.claude_login_needed)
@@ -453,11 +499,42 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
         if watched || painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send || before.9 != app.s.claude_connected || before.10 != app.s.disk_changed || before.11 != app.s.claude_login_needed { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw_with_plan(q, id, plan, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        // Take the swatches the worker has finished and ask it for the ones now on the screen.
+        let swatched = false
+        loop {
+            match swatch_results.try_recv() {
+                .Ok(done) => {
+                    let kept: Vec<SwatchPending> = []
+                    let found: Option<SwatchPending> = .None
+                    for p in swatch_pending {
+                        if p.seq == done.seq { found = .Some(p.clone()) } else { kept.push(p.clone()) }
+                    }
+                    swatch_pending = kept
+                    if found is .Some(p) {
+                        if accept_swatch(mut app.s, mut sh, done, p) { swatched = true }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        loop {
+            let req = next_swatch_request(app.s, swatch_pending, swatch_seq)
+            let .Some(q) = req else { break }
+            match swatch_jobs.try_send(q.job) {
+                .Ok(_) => { swatch_pending.push(q.pending); swatch_seq += 1u64 },
+                .Err(_) => break,
+            }
+        }
+        if swatched { w.invalidate() }
         if !native { gpu.hide() }
         turns += 1
         if !o.shot.is_empty() {
             // For screenshots: no input, and once the agent is done the frame goes to a file.
-            if turns < 4 || app.s.busy { continue }
+            if turns < 4 || app.s.busy || swatched { continue }
+            if swatches_pending(app.s) {
+                std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+                continue
+            }
             let _ = sh.present_offscreen(mut w, .Paint, false)
             let _ = sh.screenshot(o.shot)
             break
@@ -469,7 +546,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
             0
         } else if app.s.mode == .Walk {
             if app.s.walk_moving() || app.s.walk_animating() { if native { 2 } else { 8 } } else if active { 16 } else if native && gpu.hud_waits() { 30 } else { 250 }
-        } else if active || (!native && (p.rough || p.plan_settling)) { 16 } else { 250 }
+        } else if active || swatches_pending(app.s) || (!native && (p.rough || p.plan_settling)) { 16 } else { 250 }
         if updater is .Some(_) && wait > 50 { wait = 50 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
@@ -496,6 +573,12 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, MouseFfi, 
             w.invalidate()
         }
     }
+    std.sync.Channel.close(swatch_jobs)
+    swatch_task.join_ok()
+    std.sync.Channel.close(swatch_results)
+    }
+    std.sync.Channel.release(move swatch_jobs)
+    std.sync.Channel.release(move swatch_results)
     let _ = MouseFfi.set_capture(0, 0.0, 0.0)
     GpuFfi.close()
     if live { let _ = rescue(app.s) }

@@ -4,7 +4,7 @@ namespace bloodbrick_app
 @derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices, Walk }
 /// What the ground view shows.
 @derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
-@derive(Copy, Eq) pub enum Tab { Details, Problems, Price, Solar }
+@derive(Copy, Eq) pub enum Tab { Details, Problems, Price, Solar, Materials }
 @derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
 
 /// Width of the list of houses on the left, and how wide the window has to be to open it by itself.
@@ -147,6 +147,28 @@ pub enum Msg {
     SetOpeningMaterial { id: str, value: str }
     SetMaterial { id: str, field: str, value: str }
     SetSelectedMaterial { field: str, value: str }
+    /// Materials tab: browse, apply, create, edit and delete materials and assemblies.
+    MatCategory(u64)
+    MatSearch(str)
+    MatField(str)
+    MatApply(str)
+    MatOpen(str)
+    MatWhere(str)
+    MatVariant(str)
+    MatFocus { id: str, field: str }
+    MatDuplicate(str)
+    MatEdit { id: str, field: str, value: str }
+    MatDeleteStart(str)
+    MatDeleteReplace(str)
+    MatDeleteConfirm
+    MatDeleteCancel
+    MatUseSelect { level: str, kind: str, id: str, field: str }
+    MatLayerAdd
+    MatLayerMaterial { index: u64, value: str }
+    MatLayerThickness { index: u64, value: str }
+    MatLayerMove { index: u64, up: bool }
+    MatLayerRemove { index: u64 }
+    WalkMaterials(bool)
     /// Sun and place: the light of the 3D views and what the roofs can produce.
     SunLive(bool)
     Look(bloodbrick.RenderLook)
@@ -252,6 +274,18 @@ pub struct State {
     pub mode: Mode = .Exterior
     pub discipline: bloodbrick.Discipline = .House
     pub tab: Tab = .Details
+    /// Materials tab: category, search text, open page, picker target, delete prompt and swatch cache.
+    pub mat_category: u64 = 0
+    pub mat_query: str = ""
+    pub mat_open: str = ""
+    pub mat_field: str = ""
+    pub mat_where: str = "house"
+    pub mat_delete: str = ""
+    pub mat_delete_replace: str = ""
+    pub mat_walk_open: bool = false
+    pub mat_scroll: f32 = 0.0
+    pub mat_swatches: Vec<SwatchEntry> = []
+    pub mat_swatch_builds: u64 = 0
     pub level: u64 = 0
     pub rotation: f64 = -35.0
     pub elevation: f64 = 32.0
@@ -1065,6 +1099,15 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
     s.confirm_delete = ""
+    s.mat_category = 0
+    s.mat_query = ""
+    s.mat_open = ""
+    s.mat_field = ""
+    s.mat_where = "house"
+    s.mat_delete = ""
+    s.mat_delete_replace = ""
+    s.mat_walk_open = false
+    s.mat_scroll = 0.0
     s.photo.active = false
     s.photo.running = false
     if s.mode == .Walk { s.mode = .Exterior }
@@ -1790,6 +1833,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.enter_walk()
         } else if m != .Walk && (s.has_house() || m == .Exterior || m == .Plot || m == .Ground || m == .Prices) {
             if s.mode == .Walk { s.clear_walk() }
+            s.mat_walk_open = false
             s.mode = m
             s.menu = ""
             if m != .Plan { s.plan_panning = false }
@@ -1811,6 +1855,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.drafts = []
                 s.menu = ""
                 s.csv_preview = .None
+                s.mat_delete = ""
+                s.mat_delete_replace = ""
                 s.changed(q, "Undone")
             }
         }
@@ -1820,6 +1866,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.drafts = []
                 s.menu = ""
                 s.csv_preview = .None
+                s.mat_delete = ""
+                s.mat_delete_replace = ""
                 s.changed(q, "Redone")
             }
         }
@@ -2062,6 +2110,35 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 }
             } else {
                 s.say("Select a room, an opening or furniture first.", false)
+            }
+        }
+        .MatCategory(i) => { s.menu = ""; mat_category_changed(mut s, i) }
+        .MatSearch(q) => { s.menu = ""; mat_search_changed(mut s, q) }
+        .MatField(f) => { s.menu = ""; s.mat_field = f }
+        .MatApply(id) => { s.menu = ""; apply_material(mut s, id) }
+        .MatOpen(id) => open_material_page(mut s, id)
+        .MatWhere(w) => s.mat_where = if w == "level" { "level".clone() } else { "house".clone() }
+        .MatVariant(v) => { s.menu = ""; apply_variant(mut s, v) }
+        .MatFocus { id, field } => focus_materials(mut s, id, field)
+        .MatDuplicate(id) => duplicate_material(mut s, id)
+        .MatEdit { id, field, value } => { s.menu = ""; edit_material_field(mut s, id, field, value) }
+        .MatDeleteStart(id) => delete_start(mut s, id)
+        .MatDeleteReplace(id) => delete_replace(mut s, id)
+        .MatDeleteConfirm => { s.menu = ""; delete_confirm(mut s) }
+        .MatDeleteCancel => { s.menu = ""; delete_cancel(mut s) }
+        .MatUseSelect { level, kind, id, field } => { s.menu = ""; select_material_use(mut s, level, kind, id, field) }
+        .MatLayerAdd => { s.menu = ""; layer_add(mut s) }
+        .MatLayerMaterial { index, value } => { s.menu = ""; layer_set_material(mut s, index, value) }
+        .MatLayerThickness { index, value } => { s.menu = ""; layer_set_thickness(mut s, index, value) }
+        .MatLayerMove { index, up } => { s.menu = ""; layer_move(mut s, index, up) }
+        .MatLayerRemove(index) => { s.menu = ""; layer_remove(mut s, index) }
+        .WalkMaterials(on) => {
+            s.mat_walk_open = on
+            if on {
+                s.drafts = []
+                s.menu = ""
+                s.mat_delete = ""
+                s.mat_delete_replace = ""
             }
         }
         .Discipline(d) => s.discipline = d
