@@ -47,7 +47,23 @@ try {
   r = await use('structure', { id: 'beam1' }); assert.ok(r.structuredContent.checks.length > 1)
   r = await use('structure', { piece: 'beam1' }); assert.ok(r.structuredContent.total > 0 && r.structuredContent.sources.length > 0 && r.structuredContent.rests_on.length > 0)
   r = await use('structure', { breakdown: true }); assert.ok(r.structuredContent.ok && r.structuredContent.by_source.length > 0 && r.structuredContent.by_material.length > 0 && Math.abs(r.structuredContent.sources_total - r.structuredContent.total) < 0.01 && r.structuredContent.pieces.some(q => q.kind === 'footing' && q.sources.length > 0))
-  for (const view of ['structure', 'structure_plan']) assert.equal((await use('view', { view, width: 600 })).content[0].mimeType, 'image/png')
+  // Simulation: a short answer with a timeline and suggestion, one step in full, and pictures of a step.
+  const proposed = (await use('structure')).structuredContent
+  const columnId = proposed.pieces.find(q => q.kind === 'column').id
+  r = await use('structure', { action: 'simulate', scenario: 'all' })
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  let sim = r.structuredContent
+  assert.ok(sim.summary.length > 10 && sim.timeline.length >= 1 && sim.step_count === sim.timeline.length && sim.suggestion && sim.method.includes('static'))
+  r = await use('structure', { action: 'simulate', scenario: 'all', step: 0 })
+  assert.ok(!r.isError && r.structuredContent.failure && r.structuredContent.balance.ok && r.structuredContent.strength.length > 0 && r.structuredContent.deflections)
+  r = await use('structure', { action: 'simulate', scenario: 'lost', without: columnId, step: 0 })
+  assert.ok(!r.isError && r.structuredContent.balance.ok)
+  for (const view of ['structure', 'structure_plan']) {
+    assert.equal((await use('view', { view, width: 600 })).content[0].mimeType, 'image/png')
+    r = await use('view', { view, scenario: 'all', step: 0, width: 600 })
+    assert.ok(!r.isError, r.content?.[0]?.text)
+    assert.equal(r.content[0].mimeType, 'image/png')
+  }
   await use('undo')
   for (const a of [{}, { view: 'exterior', rotation: 30, elevation: 40 }, { view: 'cutaway' }, { view: 'plot' }, { view: 'interior', from: [5.5, 1], to: [1, 6] }]) {
     r = await use('view', { ...a, width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')

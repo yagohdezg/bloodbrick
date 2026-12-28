@@ -51,8 +51,12 @@ pub struct StructureReport {
 }
 
 /// A situation to test: `live` multiplies use and snow; `accident` uses the reduced loads allowed when a piece is lost.
+/// `use_live` and `snow_live`, when given, multiply use and snow apart. A negative value keeps `live`.
 @derive(Copy)
-pub struct Case { pub live: f64 = 1.0, pub accident: bool = false }
+pub struct Case { pub live: f64 = 1.0, pub accident: bool = false, pub use_live: f64 = -1.0, pub snow_live: f64 = -1.0 }
+
+priv fn use_factor(q: Case) -> f64 { if q.use_live < 0.0 { q.live } else { q.use_live } }
+priv fn snow_factor(q: Case) -> f64 { if q.snow_live < 0.0 { q.live } else { q.snow_live } }
 
 priv const FCD: f64 = 16.667
 priv const FCK: f64 = 25.0
@@ -61,8 +65,8 @@ priv const FYD_BAR: f64 = 434.8
 /// The worst design value of an effect, combining permanent, use and snow loads. DB SE, tables 4.1 and 4.2.
 priv fn ultimate(v: [f64; 4], q: Case) -> f64 {
     let g = v[0] + v[1]
-    let u = v[2] * q.live
-    let s = v[3] * q.live
+    let u = v[2] * use_factor(q)
+    let s = v[3] * snow_factor(q)
     if q.accident { return (g + 0.5 * u + 0.2 * s).abs().max(g.abs()) }
     let hi = g * (if g > 0.0 { 1.35 } else { 0.8 }) + (1.5 * u.max(0.0) + 0.75 * s.max(0.0)).max(1.05 * u.max(0.0) + 1.5 * s.max(0.0))
     let lo = g * (if g < 0.0 { 1.35 } else { 0.8 }) + (1.5 * u.min(0.0) + 0.75 * s.min(0.0)).min(1.05 * u.min(0.0) + 1.5 * s.min(0.0))
@@ -186,8 +190,13 @@ priv fn pick4(s: Solved, i: u64, what: u8) -> [f64; 4] {
 }
 
 pub fn design_beam(p: BeamPath, level: str, q: Case) -> Option<(Member, f64)> {
-    let .Some(sec) = section(p.section) else { return .None }
     let .Some(s) = solve_path(p) else { return .None }
+    design_solved(p, level, q, s)
+}
+
+/// The same with the forces already worked out. They do not depend on `q`, so many cases can share them.
+pub fn design_solved(p: BeamPath, level: str, q: Case, s: Solved) -> Option<(Member, f64)> {
+    let .Some(sec) = section(p.section) else { return .None }
     let m: f64 = 0.0
     let v: f64 = 0.0
     for i in 0..s.at.len() {
@@ -246,7 +255,11 @@ pub fn design_beam(p: BeamPath, level: str, q: Case) -> Option<(Member, f64)> {
                 let u = pick4(s, i, 2)
                 let steady = u[0] + u[1] + 0.3 * u[2]
                 // After the partitions are up; under use alone; and for good.
-                let now: [f64; 3] = [(u[1] + (u[2] + 0.5 * u[3]).max(0.7 * u[2] + u[3]) * q.live + creep * steady).abs(), (u[2] * q.live).abs().max((u[3] * q.live).abs()), (steady * (1.0 + creep)).abs()]
+                let now: [f64; 3] = if use_factor(q) == snow_factor(q) {
+                    [(u[1] + (u[2] + 0.5 * u[3]).max(0.7 * u[2] + u[3]) * use_factor(q) + creep * steady).abs(), (u[2] * use_factor(q)).abs().max((u[3] * use_factor(q)).abs()), (steady * (1.0 + creep)).abs()]
+                } else {
+                    [(u[1] + (u[2] * use_factor(q) + 0.5 * u[3] * snow_factor(q)).max(0.7 * u[2] * use_factor(q) + u[3] * snow_factor(q)) + creep * steady).abs(), (u[2] * use_factor(q)).abs().max((u[3] * snow_factor(q)).abs()), (steady * (1.0 + creep)).abs()]
+                }
                 for j in 0..3 {
                     let mm = now[j] / ei * 1000.0
                     let most = a.2 * 1000.0 / ks[j]
@@ -347,7 +360,7 @@ priv fn design_lintel(p: LintelPath, level: str, q: Case, x: f64, y: f64) -> Mem
     }
     let .Some(m) = last else { return member("lintel", p.id, level, "", x, y, [], "") }
     // Its reserve is found with the section already chosen.
-    if q.live != 1.0 {
+    if use_factor(q) != 1.0 || snow_factor(q) != 1.0 {
         let b = BeamPath { id: p.id.clone(), level: p.level, line: Line { x: false, pos: y, lo: 0.0, hi: p.span, t: 0.0 }, section: m.section.clone(), supports: [0.0, p.span], loads: p.loads.clone() }
         if design_beam(b, level, q) is .Some(r) {
             let z = r.0

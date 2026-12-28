@@ -175,6 +175,11 @@ priv fn total(l: Load) -> f64 { total_at(l, 1.0) }
 /// Service load of one ground load, with use and snow multiplied by `live`. Added in this order, so that 1 changes no decimal.
 priv fn total_at(l: Load, live: f64) -> f64 { l.v[0] + l.v[1] + l.v[2] * live + l.v[3] * live }
 
+/// The same with use and snow multiplied apart.
+priv fn total_at_pair(l: Load, use_live: f64, snow_live: f64) -> f64 {
+    if use_live == snow_live { total_at(l, use_live) } else { l.v[0] + l.v[1] + l.v[2] * use_live + l.v[3] * snow_live }
+}
+
 /// A load away from every wall, up to this one, needs no pad: the floor spreads it. kN.
 priv const SMALL: f64 = 0.5
 
@@ -223,8 +228,12 @@ priv struct GroupedLoads {
 /// Groups the loads of `t` into pads and strips, with use and snow multiplied by `live`.
 /// `plan_footings` and `check_footings` both use this, so the grouping cannot drift.
 priv fn grouped(c: Compiled, s: Structure, t: Paths, live: f64) -> GroupedLoads {
+    grouped_pair(c, s, t, live, live)
+}
+
+priv fn grouped_pair(c: Compiled, s: Structure, t: Paths, use_live: f64, snow_live: f64) -> GroupedLoads {
     let pads: Vec<Foundation> = []
-    for l in t.ground { if l.column { pads.push(blank("pad", l.x, l.y, total_at(l, live))) } }
+    for l in t.ground { if l.column { pads.push(blank("pad", l.x, l.y, total_at_pair(l, use_live, snow_live))) } }
     let lines = wall_lines(c, s)
     let mine: Vec<Vec<(f64, f64)>> = []
     for _ in lines { mine.push([]) }
@@ -243,8 +252,8 @@ priv fn grouped(c: Compiled, s: Structure, t: Paths, live: f64) -> GroupedLoads 
             best = .Some(i)
         }
         if best is .Some(i) {
-            mine[i].push((lines[i].0.along(l.x, l.y), total_at(l, live)))
-            on_walls += total_at(l, live)
+            mine[i].push((lines[i].0.along(l.x, l.y), total_at_pair(l, use_live, snow_live)))
+            on_walls += total_at_pair(l, use_live, snow_live)
         } else { loose.push(l) }
     }
     let v: Vec<Foundation> = []
@@ -439,6 +448,11 @@ priv fn strip_under(v: [Foundation], strip: u64, x: f64, y: f64) -> Option<u64> 
 /// with use and snow multiplied by `live`. Every ground load is assigned to the footing that carries it,
 /// grouped as `plan_footings` groups them. A load with no footing under it is a failure.
 pub fn check_footings(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, t: Paths, live: f64) -> FootingStress {
+    check_footings_pair(c, s, g, plan, t, live, live)
+}
+
+/// The same, with use and snow multiplied apart.
+pub fn check_footings_pair(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, t: Paths, use_live: f64, snow_live: f64) -> FootingStress {
     let v: Vec<Foundation> = []
     for f in plan.items {
         let q = f.clone()
@@ -447,7 +461,7 @@ pub fn check_footings(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, 
     }
     let loads: Vec<f64> = Vec.filled(v.len(), 0.0)
     let missing: Vec<str> = []
-    let raw = grouped(c, s, t, live)
+    let raw = grouped_pair(c, s, t, use_live, snow_live)
     let carried: f64 = 0.0
     for p in raw.pads {
         match pad_under(v, p.x, p.y) {
@@ -459,7 +473,7 @@ pub fn check_footings(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, 
         }
     }
     for l in raw.loose {
-        let w = total_at(l, live)
+        let w = total_at_pair(l, use_live, snow_live)
         match pad_under(v, l.x, l.y) {
             .Some(i) => {
                 loads[i] += w
@@ -524,7 +538,7 @@ pub fn check_footings(c: Compiled, s: Structure, g: Subsoil, plan: FootingPlan, 
         if !v[i].ok { ok0 = false }
     }
     let total: f64 = 0.0
-    for l in t.ground { total += total_at(l, live) }
+    for l in t.ground { total += total_at_pair(l, use_live, snow_live) }
     // Every load was counted once, wherever it went.
     let off = (total - carried).abs() > total.abs() * 0.000001 + 0.001
     if off && missing.len() == 0 { missing.push("The footings carry ${dec(carried)} kN of the ${dec(total)} kN that reaches the ground.") }

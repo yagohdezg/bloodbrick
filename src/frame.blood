@@ -273,3 +273,155 @@ pub fn draw_frame_marked(mut l: Canvas, e: Scale, c: Compiled, k: u64, members: 
     }
     for q in s.columns { if q.level == level { label(mut l, e.px(q.at[0]), e.py(q.at[1]) + u * 14.0, u * 0.9, "${q.id} ${q.section}", v3(30.0, 34.0, 40.0)) } }
 }
+
+/// True when a piece is among the fallen pieces of a simulation state.
+priv fn state_fallen(state: FrameState, kind: str, id: str, level: str) -> bool {
+    for q in state.fallen {
+        if q.kind == kind && q.id == id && (q.level == level || q.level.is_empty()) { return true }
+    }
+    false
+}
+
+priv fn state_used(state: FrameState, kind: str, id: str, level: str) -> f64 {
+    for m in state.members { if m.kind == kind && m.id == id && m.level == level { return m.used } }
+    0.0
+}
+
+priv fn state_shape(state: FrameState, id: str, level: str) -> Vec<Sag> {
+    for q in state.deflections { if q.id == id && q.level == level { return q.shape.clone() } }
+    []
+}
+
+/// How far down a beam goes at `s` along it, in meters and already exaggerated.
+pub fn drawn_sag(shape: [Sag], s: f64, factor: f64) -> f64 {
+    if shape.len() == 0 { return 0.0 }
+    if s <= shape[0].s { return shape[0].mm / 1000.0 * factor }
+    for i in 1..shape.len() {
+        let a = shape[i - 1]
+        let b = shape[i]
+        if s <= b.s {
+            let t = if b.s - a.s > 0.000001 { (s - a.s) / (b.s - a.s) } else { 1.0 }
+            return (a.mm + (b.mm - a.mm) * t) / 1000.0 * factor
+        }
+    }
+    shape[shape.len() - 1].mm / 1000.0 * factor
+}
+
+/// A beam drawn with its calculated shape, exaggerated by the factor of the state.
+priv fn bent_beam(mut t: Vec<Tri>, l: Line, width: f64, z0: f64, z1: f64, shape: [Sag], factor: f64, mat: Material) {
+    let n: u64 = if shape.len() == 0 { 1 } else { 24 }
+    let long = l.hi - l.lo
+    for i in 0..n {
+        let s0 = long * i.to_f64() / n.to_f64()
+        let s1 = long * (i + 1).to_f64() / n.to_f64()
+        let d0 = drawn_sag(shape, s0, factor)
+        let d1 = drawn_sag(shape, s1, factor)
+        let r = if l.x { rect(l.pos - width / 2.0, l.lo + s0, l.pos + width / 2.0, l.lo + s1) } else { rect(l.lo + s0, l.pos - width / 2.0, l.lo + s1, l.pos + width / 2.0) }
+        let d: [f64; 4] = if l.x { [d0, d0, d1, d1] } else { [d0, d1, d1, d0] }
+        prism(mut t, r, [z0 - d[0], z0 - d[1], z0 - d[2], z0 - d[3]], [z1 - d[0], z1 - d[1], z1 - d[2], z1 - d[3]], mat, mat)
+    }
+}
+
+/// The structure at one simulation step: fallen pieces red and transparent, the rest coloured
+/// by the strength used, and beams bent by the calculated deflection times the written factor.
+pub fn frame_mesh_state(c: Compiled, f: Skeleton, state: FrameState) -> Vec<Tri> {
+    let t: Vec<Tri> = []
+    let .Some(s) = c.house.structure else { return t }
+    let none: Vec<Rect> = []
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        let top = n.n.z + n.n.height
+        for r in subtract(n.footings, none) { box(mut t, r, n.n.z - 0.3, n.n.z - 0.02, .Ghost) }
+        let wall_lines = bearing_lines(c, s, k)
+        for li in 0..wall_lines.len() {
+            let l = wall_lines[li]
+            let wid = wall_piece_id(c, s, k, li)
+            let mat: Material = if state_fallen(state, "wall", wid, n.n.id) { .Over } else { .Ghost }
+            box(mut t, if l.x { rect(l.pos - l.t / 2.0, l.lo, l.pos + l.t / 2.0, l.hi) } else { rect(l.lo, l.pos - l.t / 2.0, l.hi, l.pos + l.t / 2.0) }, n.n.z, top, mat)
+        }
+        for b0 in s.beams {
+            if b0.level != n.n.id { continue }
+            let .Some(sec) = section(b0.section) else { continue }
+            let l = beam_line(b0)
+            let mat: Material = if state_fallen(state, "beam", b0.id, n.n.id) { .Over } else { effort(state_used(state, "beam", b0.id, n.n.id)) }
+            let z0 = top - (sec.h / 1000.0 - 0.3).max(0.0)
+            let z1 = z0 + sec.h / 1000.0
+            bent_beam(mut t, l, sec.b / 1000.0, z0, z1, state_shape(state, b0.id, n.n.id), state.exaggeration, mat)
+        }
+        for q in s.columns {
+            if q.level != n.n.id { continue }
+            let mat: Material = if state_fallen(state, "column", q.id, n.n.id) { .Over } else { effort(state_used(state, "column", q.id, n.n.id)) }
+            box(mut t, column_rect(q), n.n.z - 0.3, top, mat)
+        }
+    }
+    let ids = footing_ids(f.report.footings)
+    for item in 0..f.report.footings.items.len() {
+        let q = f.report.footings.items[item]
+        let fid = ids[item]
+        let mat: Material = if state_fallen(state, "footing", fid, "") { .Over } else if q.ok { .Stone } else { .Over }
+        box(mut t, q.rect(), q.z, q.z + q.thick, mat)
+    }
+    t
+}
+
+/// The frame plan at one simulation step. Fallen pieces are red and translucent;
+/// deflected beams are drawn bent sideways by the same exaggerated deflection.
+pub fn draw_frame_state(mut l: Canvas, e: Scale, c: Compiled, k: u64, state: FrameState, u: f64) {
+    let .Some(s) = c.house.structure else { return }
+    let level = c.levels[k].n.id
+    let fallen_col = v3(206.0, 44.0, 36.0)
+    let wall_lines = bearing_lines(c, s, k)
+    for li in 0..wall_lines.len() {
+        let q = wall_lines[li]
+        let wid = wall_piece_id(c, s, k, li)
+        if state_fallen(state, "wall", wid, level) {
+            let r = if q.x { rect(q.pos - q.t / 2.0, q.lo, q.pos + q.t / 2.0, q.hi) } else { rect(q.lo, q.pos - q.t / 2.0, q.hi, q.pos + q.t / 2.0) }
+            l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), fallen_col, 0.35)
+        }
+    }
+    for b0 in s.beams {
+        if b0.level != level { continue }
+        let q = beam_line(b0)
+        let w = match section(b0.section) { .Some(x) => x.b / 1000.0, .None => 0.1 }
+        let fallen = state_fallen(state, "beam", b0.id, level)
+        let mat = effort(state_used(state, "beam", b0.id, level))
+        let col = if fallen { fallen_col } else { mat.color() }
+        let alpha = if fallen { 0.35 } else { 0.85 }
+        let shape = state_shape(state, b0.id, level)
+        if !fallen && shape.len() > 0 {
+            let n: u64 = 15
+            for i in 0..n {
+                let tc = (i.to_f64() + 0.5) / n.to_f64()
+                let off = drawn_sag(shape, tc * (q.hi - q.lo), state.exaggeration)
+                let s0 = q.lo + (q.hi - q.lo) * (i.to_f64() / n.to_f64())
+                let s1 = q.lo + (q.hi - q.lo) * ((i + 1).to_f64() / n.to_f64())
+                let r = if q.x { rect(q.pos + off - w / 2.0, s0, q.pos + off + w / 2.0, s1) } else { rect(s0, q.pos + off - w / 2.0, s1, q.pos + off + w / 2.0) }
+                l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), col, alpha)
+            }
+        } else {
+            let r = if q.x { rect(q.pos - w / 2.0, q.lo, q.pos + w / 2.0, q.hi) } else { rect(q.lo, q.pos - w / 2.0, q.hi, q.pos + w / 2.0) }
+            l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), col, alpha)
+        }
+    }
+    for q in s.columns {
+        if q.level != level { continue }
+        let r = column_rect(q)
+        let fallen = state_fallen(state, "column", q.id, level)
+        let mat = effort(state_used(state, "column", q.id, level))
+        let col = if fallen { fallen_col } else { mat.color() }
+        let alpha = if fallen { 0.35 } else { 1.0 }
+        l.fill_rect(e.px(r.x0), e.py(r.y1), e.px(r.x1), e.py(r.y0), col, alpha)
+    }
+    for b0 in s.beams {
+        if b0.level != level { continue }
+        let q = beam_line(b0)
+        let mid = q.spot(q.lo + (q.hi - q.lo) * 0.36)
+        let col = if state_fallen(state, "beam", b0.id, level) { fallen_col } else { v3(30.0, 34.0, 40.0) }
+        label(mut l, e.px(mid.0), e.py(mid.1), u * 1.1, "${b0.id} ${b0.section}", col)
+    }
+    for q in s.columns {
+        if q.level != level { continue }
+        let col = if state_fallen(state, "column", q.id, level) { fallen_col } else { v3(30.0, 34.0, 40.0) }
+        label(mut l, e.px(q.at[0]), e.py(q.at[1]) + u * 14.0, u * 0.9, "${q.id} ${q.section}", col)
+    }
+}
