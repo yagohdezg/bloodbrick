@@ -395,12 +395,45 @@ priv fn df_field_words(raw: str) -> str {
     }
 }
 
+/// A list or a group of values: it says nothing to a person.
+priv fn df_is_data(s: str) -> bool { s.starts_with("[") || s.starts_with("{") }
+
+/// A value as a person writes it: numbers without the noise of floating point.
+priv fn df_plain(s: str) -> str {
+    let x: Option<f64> = try std.num.parse_f64(s)
+    let .Some(v) = x else { return df_clip(s) }
+    if !s.contains(".") { return s.clone() }
+    let q = std.text.fmt_f64_fixed(v, 2)
+    while q.ends_with("0") { q = q[0..q.len() - 1].clone() }
+    if q.ends_with(".") { q = q[0..q.len() - 1].clone() }
+    q
+}
+
+/// The number of a place in a list.
+priv fn df_is_place(s: str) -> bool {
+    let b: [u8] = s
+    for x in b { if x < 48u8 || x > 57u8 { return false } }
+    b.len() > 0
+}
+
+/// The words for a place inside a list: those of the list, as `heights` for `terrain.heights.3`.
+priv fn df_list_words(raw: str) -> Option<str> {
+    let parts = raw.split(".")
+    let n = parts.len()
+    while n > 0 && df_is_place(parts[n - 1]) { n -= 1 }
+    if n == parts.len() || n == 0 { return .None }
+    .Some(df_field_words(parts[n - 1]))
+}
+
 priv fn df_change_note(c: FieldDiff) -> str {
+    if df_list_words(c.field) is .Some(name) { return "${name} changed" }
     let name = df_field_words(c.field)
-    if c.before.is_empty() && !c.after.is_empty() { return "${name} set to ${df_clip(c.after)}" }
+    let data = df_is_data(c.before) || df_is_data(c.after)
+    if c.before.is_empty() && !c.after.is_empty() { return if data { "${name} added" } else { "${name} set to ${df_plain(c.after)}" } }
     if !c.before.is_empty() && c.after.is_empty() { return "${name} cleared" }
-    if c.before == c.after { return "${name} changed" }
-    "${name} ${df_clip(c.before)} → ${df_clip(c.after)}"
+    let (x, y) = (df_plain(c.before), df_plain(c.after))
+    if data || x == y { return "${name} changed" }
+    "${name} $x → $y"
 }
 
 priv fn df_has_field(fs: [FieldDiff], f: str) -> bool {
@@ -415,7 +448,8 @@ priv fn df_add_residual(changes: Vec<FieldDiff>, handled: [str], mut fields: Vec
         let parts = df_flat_diff(c.field.clone(), c.before.clone(), c.after.clone())
         for p in parts {
             if df_has_field(fields, p.field) { continue }
-            notes.push(df_change_note(p.clone()))
+            let note = df_change_note(p.clone())
+            if !includes(notes, note) { notes.push(note) }
             fields.push(p.clone())
         }
     }
