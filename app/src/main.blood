@@ -231,21 +231,7 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
     let .Some(j) = move job else { return }
     let r = try {
         match move j {
-            .Save => {
-                if s.path.is_empty() {
-                    std.sys.Fs.make_dir_all(s.folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create ${s.folder}" } }
-                    s.path = free_path(s.folder, s.ws.house.name)
-                    put_versions_away(s.path)
-                }
-                write_house(s.path, s.ws.house)?
-                let vwarn = s.record_save_version()
-                s.dirty = false
-                s.record_disk()
-                s.files = houses_in(s.folder)
-                s.surveys = surveys_in(s.folder)
-                s.csv_files = csvs_in(s.folder)
-                s.say(join_warnings("Saved in ${s.path}", vwarn), false)
-            }
+            .Save => save_open_house(mut s)?,
             .SavePhoto => {
                 let .Some(b) = Picture.photo_png(p) else { fail bloodbrick.Invalid { message: "The photo has no samples yet." } }
                 std.sys.Fs.make_dir_all(s.folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create ${s.folder}" } }
@@ -422,6 +408,23 @@ priv fn update_tick(mut s: State, mut updater: Option<Updater>) -> bool needs { 
     }
 }
 
+/// Saves the open house in its file, or in a new one of the folder of houses.
+pub fn save_open_house(mut s: State) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    if s.path.is_empty() {
+        std.sys.Fs.make_dir_all(s.folder) catch { _ => fail bloodbrick.Invalid { message: "Cannot create ${s.folder}" } }
+        s.path = free_path(s.folder, s.ws.house.name)
+        put_versions_away(s.path)
+    }
+    write_house(s.path, s.ws.house)?
+    let vwarn = s.record_save_version()
+    s.dirty = false
+    s.record_disk()
+    s.files = houses_in(s.folder)
+    s.surveys = surveys_in(s.folder)
+    s.csv_files = csvs_in(s.folder)
+    s.say(join_warnings("Saved in ${s.path}", vwarn), false)
+}
+
 /// Checks the open house file and folder about every 500 ms and 2 s for changes made outside Bloodbrick.
 /// Returns true when the interface should be redrawn.
 priv fn watch_tick(mut s: State, now: u64) -> bool needs { std.sys.Fs } {
@@ -593,7 +596,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     let turns: u64 = 0
     let app = App { s: s0 }
     let seed = std.perf.now_ns() ^ wall_time_ms().to_u64()
-    let live_link = live_start(app.s, wall_time_ms(), seed)
+    let live_link = if o.shot.is_empty() { live_start(app.s, wall_time_ms(), seed) } else { LiveHost {} }
     // Screenshots are drawn by the processor unless `--gpu` asks for the graphics card on Linux.
     let live = o.shot.is_empty()
     let shot_gpu = o.gpu && !o.shot.is_empty() && GpuFfi.offscreen() == 1
@@ -649,7 +652,9 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         let gpu_scale = if GpuFfi.offscreen() == 1 { picture_scale(if sh.window_display() is .Some(d) { d.scale.to_f64() } else { 1.0 }, ui_scale, app.s.area.x, app.s.area.y) } else { ui_scale }
         if live { gpu.pace.now = now }
         let t0 = std.perf.now_ns()
-        let drawn = if (live || shot_gpu) && !photo_active { gpu.update(mut app.s, mut p, gpu_scale) } else { Drawn.Off }
+        // On Windows the 3D is a layer of its own that a picture of the window leaves out: the processor draws it for that moment.
+        let for_agent = live_link.pending is .Some(_) && GpuFfi.offscreen() != 1
+        let drawn = if (live || shot_gpu) && !photo_active && !for_agent { gpu.update(mut app.s, mut p, gpu_scale) } else { Drawn.Off }
         let uploaded = false
         let t1 = std.perf.now_ns()
         if drawn == .Picture {
@@ -674,7 +679,19 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
             let show_kind = if kind is ui.engine.FrameKind.Idle { ui.engine.FrameKind.Paint } else { kind }
             let _ = sh.present(mut w, show_kind, w.wants_frame())
         }
-        if live_capture(mut live_link, sh) { w.invalidate() }
+        let settled = !gpu.pace.moving() && !p.rough && !p.plan_settling && !(gpu_owns && gpu.hud_waits())
+        if live_capture_due(mut live_link, settled, now) {
+            if GpuFfi.offscreen() == 1 {
+                let size = w.vp()
+                let twin = if gpu_owns { live_twin(app.s, plan, gpu.pix, gpu.pix_w, gpu.pix_h, size.w, size.h) } else { live_twin(app.s, plan, p.kept, p.kept_w, p.kept_h, size.w, size.h) }
+                let _ = live_capture(mut live_link, twin)
+                twin.close()
+            } else {
+                let _ = sh.present_offscreen(mut w, .Paint, false)
+                let _ = live_capture(mut live_link, sh)
+            }
+            w.invalidate()
+        }
         if timings.on && (uploaded || painted) {
             let ms = [(t1 - t0).to_f64() / 1_000_000.0, (t2 - t1).to_f64() / 1_000_000.0, (t3 - t2).to_f64() / 1_000_000.0, (std.perf.now_ns() - t3).to_f64() / 1_000_000.0]
             let size = "view of ${num_text(app.s.area.x * gpu_scale, 0)}x${num_text(app.s.area.y * gpu_scale, 0)} pixels, drawn at ${num_text(gpu.part * 100.0, 0)}%"

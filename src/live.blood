@@ -110,6 +110,11 @@ pub struct EditArgs {
     pub message: str = ""
 }
 
+/// A whole house that the server worked out from the house of the app at `rev`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AdoptArgs { pub house: str, pub rev: u64, pub message: str = "" }
+
 /// Who or what is selected in the plan.
 @derive(std.Json)
 pub struct LiveSelection { pub kind: str, pub id: str }
@@ -154,6 +159,8 @@ pub struct LiveAppState {
     pub elevation: f64
     pub zoom: f64
     pub walk: Option<LiveWalk> = .None
+    /// Walk mode: what the dot in the center of the view is on.
+    pub looking_at: Option<LivePin> = .None
     pub pins: Vec<LivePin>
     pub opened: u64
     pub rev: u64
@@ -325,6 +332,19 @@ pub fn list_live_apps(root: str) -> Vec<LiveApp> needs { std.sys.Fs } {
     out
 }
 
+/// Removes what apps that crashed left behind, once it is a day old: a younger one may still be starting.
+pub fn clean_live_leftovers(root: str, now_ms: i64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch { _ => return }
+    for e in entries {
+        if e.kind != .Dir || !live_id_ok(e.name) { continue }
+        let dir = std.path.join(root, e.name.clone())
+        if live_lock_held(live_lock_path(dir)) { continue }
+        let .Some(info) = read_live_info(dir) else { continue }
+        if info.id != e.name || now_ms - info.started_ms < 86_400_000i64 { continue }
+        std.sys.Fs.remove_tree(dir) catch { _ => () }
+    }
+}
+
 pub fn find_live_app(root: str, app_id: str) -> Option<LiveApp> needs { std.sys.Fs } {
     if !live_id_ok(app_id) { return .None }
     for a in list_live_apps(root) { if a.id == app_id { return .Some(LiveApp { id: a.id.clone(), dir: a.dir.clone(), info: a.info.clone() }) } }
@@ -406,7 +426,11 @@ pub fn call_live(dir: str, req: LiveRequest) -> LiveResponse needs { std.sys.Fs,
         std.time.sleep(std.time.millis(LIVE_POLL_MS))
     }
     // No answer came. Remove the request so it cannot be acted on later even if the clock moved.
+    let waiting = std.sys.Fs.exists(request_path) catch { _ => false }
     std.sys.Fs.remove(request_path) catch { _ => () }
+    if !waiting && req.kind != "app" {
+        fail Invalid { message: "The Bloodbrick app took the request but has not finished, so it may still be applied. Do not repeat it: look with `app` and `read` first." }
+    }
     fail Invalid { message: "The Bloodbrick app did not answer within 5 seconds. Make sure its window is open and responsive, then try again." }
 }
 

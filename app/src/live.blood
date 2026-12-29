@@ -4,7 +4,12 @@ namespace bloodbrick_app
 /// How long the main loop may wait between looks at the live folder.
 pub const LIVE_WAIT_MS: u64 = 100u64
 
-struct PendingShot { id: str, payload: str, tries: u64 = 0u64 }
+/// How long the chip stays after the last request: an agent that was closed by force does not say goodbye.
+priv const LIVE_QUIET_NS: u64 = 300_000_000_000u64
+/// How long a picture waits for the view to be drawn in full.
+priv const SHOT_WAIT_NS: u64 = 1_500_000_000u64
+
+struct PendingShot { id: str, payload: str, tries: u64 = 0u64, since_ns: u64 = 0u64 }
 
 /// The live link of one running window.
 pub struct LiveHost {
@@ -18,6 +23,7 @@ pub struct LiveHost {
     started_ms: i64 = 0i64
     lock_raw: i32 = -1i32
     next_poll_ns: u64 = 0u64
+    heard_ns: u64 = 0u64
     info_house: str = ""
     info_opened: u64 = 0u64
 }
@@ -63,6 +69,7 @@ priv fn house_label(path: str) -> str {
 
 /// Starts a live session under `root` (the `bloodbrick/live` folder).
 pub fn live_start_at(root: str, s: State, now_ms: i64, seed: u64) -> LiveHost needs { std.sys.Fs } {
+    bloodbrick.clean_live_leftovers(root, now_ms)
     let id = bloodbrick.new_live_id(seed)
     let made = false
     let tries = 0u64
@@ -116,6 +123,19 @@ pub fn live_stop(move host: LiveHost) needs { std.sys.Fs } {
     }
 }
 
+priv fn live_pin(h: bloodbrick.PickHit) -> bloodbrick.LivePin {
+    let t = h.tag
+    bloodbrick.LivePin {
+        kind: surface_kind_name(t.kind),
+        id: t.id.clone(),
+        level: t.level.clone(),
+        room: t.room.clone(),
+        side: t.side.clone(),
+        point: [h.point.x, h.point.y, h.point.z],
+        height_above_floor: h.height_above_floor,
+    }
+}
+
 fn app_state(host: LiveHost, s: State) -> bloodbrick.LiveAppState {
     let levels: Vec<str> = []
     for n in s.ws.house.levels { levels.push(n.id.clone()) }
@@ -134,19 +154,8 @@ fn app_state(host: LiveHost, s: State) -> bloodbrick.LiveAppState {
         })
     } else { .None }
     let pins: Vec<bloodbrick.LivePin> = []
-    for p in s.walk_pins {
-        let t = p.hit.tag
-        let pt = p.hit.point
-        pins.push(bloodbrick.LivePin {
-            kind: surface_kind_name(t.kind),
-            id: t.id.clone(),
-            level: t.level.clone(),
-            room: t.room.clone(),
-            side: t.side.clone(),
-            point: [pt.x, pt.y, pt.z],
-            height_above_floor: p.hit.height_above_floor,
-        })
-    }
+    for p in s.walk_pins { pins.push(live_pin(p.hit)) }
+    let looking_at: Option<bloodbrick.LivePin> = if s.mode == .Walk { match s.walk_hovered { .Some(h) => .Some(live_pin(h)), .None => .None } } else { .None }
     bloodbrick.LiveAppState {
         running: true,
         app: host.id.clone(),
@@ -163,6 +172,7 @@ fn app_state(host: LiveHost, s: State) -> bloodbrick.LiveAppState {
         elevation: s.elevation,
         zoom: s.zoom,
         walk,
+        looking_at,
         pins,
         opened: s.opened,
         rev: s.rev,
@@ -189,7 +199,8 @@ priv fn require_bound(s: State, req: bloodbrick.LiveRequest) fails { bloodbrick.
 
 priv fn check_edit_allowed(s: State) fails { bloodbrick.Invalid } {
     if s.busy { fail bloodbrick.Invalid { message: "The app's own agent is working. Wait for it to finish, then try again." } }
-    if s.grab != .None || s.plan_panning || s.mouse_held {
+    // The mouse that Walk holds to look around does not count: the house may change around the person.
+    if s.grab != .None || s.plan_panning {
         fail bloodbrick.Invalid { message: "The person is dragging something in the window. Try again when they let go." }
     }
 }
@@ -214,9 +225,27 @@ priv fn app_edit(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, 
     let before = s.ws.house.clone()
     s.ws.today = s.today
     let sum = s.ws.edit(p.changes)?
+    agent_changed(mut host, mut s, req, before, sum, p.message, now_ms)?
+}
+
+/// Puts in the app a house that a tool of the server worked out, such as a structure, if nothing changed meanwhile.
+priv fn app_adopt(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64) -> bloodbrick.LiveResponse needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    require_house(s, req)?
+    check_edit_allowed(s)?
+    let p: bloodbrick.AdoptArgs = live_parse<bloodbrick.AdoptArgs>(req.args)?
+    if p.rev != s.rev { fail bloodbrick.Invalid { message: "The person changed the house meanwhile. Nothing was changed: try again." } }
+    let next = parse_house_on(p.house, s.today)?
+    let before = s.ws.house.clone()
+    s.ws.today = s.today
+    let sum = s.ws.adopt(next.house.clone())?
+    agent_changed(mut host, mut s, req, before, sum, p.message, now_ms)?
+}
+
+/// Records and shows a change that an agent has just made to the house.
+priv fn agent_changed(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, before: bloodbrick.House, sum: bloodbrick.Summary, note: str, now_ms: i64) -> bloodbrick.LiveResponse needs { std.sys.Fs } fails { bloodbrick.Invalid } {
     let before_ws = bloodbrick.Workspace.open_on(before.clone(), s.today)?
     let d = bloodbrick.diff_houses(before_ws, s.ws)
-    let message = p.message.trim()
+    let message = note.trim()
     let what = "Changed by an agent".clone()
     if !message.is_empty() {
         what = message.clone()
@@ -225,7 +254,7 @@ priv fn app_edit(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, 
         if d.items.len() > 1u64 { what = "${what} (+${d.items.len() - 1u64} more)" }
     }
     took_house(mut s)
-    let (_, base_w) = s.record_version(.Person, "Before an agent changed the house", "", "", true, false, .Some(before), true)
+    let (_, base_w) = s.record_version(.Person, "Before an agent changed the house", "", "", true, false, .Some(before.clone()), true)
     let warning = base_w
     let ver_msg = if message.is_empty() { "Changed by an agent".clone() } else { message.clone() }
     let (_, vw) = s.record_version(.Agent, ver_msg, "", "", true, false, .Some(s.ws.house.clone()), true)
@@ -234,6 +263,15 @@ priv fn app_edit(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, 
     if !warning.is_empty() { s.note = join_warnings(s.note.clone(), warning) }
     host.dirty_ui = true
     bloodbrick.live_ok(req.id.clone(), std.json.encode(sum), std.json.encode(s.ws.house), "".clone(), now_ms)
+}
+
+/// Saves the house as the button of the window does.
+priv fn app_save(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64) -> bloodbrick.LiveResponse needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    require_house(s, req)?
+    check_edit_allowed(s)?
+    save_open_house(mut s)?
+    host.dirty_ui = true
+    bloodbrick.live_ok(req.id, std.json.encode(house_info(host, s)), "", "", now_ms)
 }
 
 priv fn app_undo(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64) -> bloodbrick.LiveResponse needs { std.sys.Fs } fails { bloodbrick.Invalid } {
@@ -436,6 +474,8 @@ priv fn app_show(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, 
                 match p.yaw { .Some(d) => { w.yaw = d * std.f64.PI / 180.0 }, .None => () }
                 match p.pitch { .Some(d) => { w.pitch = (d * std.f64.PI / 180.0).clamp(-1.45, 1.45) }, .None => () }
                 s.walker = .Some(w)
+                // Found again when the view is drawn from the new place.
+                s.walk_hovered = .None
             },
             .None => fail bloodbrick.Invalid { message: "There is no Walk camera in this house." },
         }
@@ -480,6 +520,10 @@ pub fn live_answer(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest
             bloodbrick.live_ok(id, std.json.encode(house_info(host, s)), std.json.encode(s.ws.house), "".clone(), now_ms)
         } else if kind == "edit" {
             app_edit(mut host, mut s, req, now_ms)?
+        } else if kind == "adopt" {
+            app_adopt(mut host, mut s, req, now_ms)?
+        } else if kind == "save" {
+            app_save(mut host, mut s, req, now_ms)?
         } else if kind == "undo" {
             app_undo(mut host, mut s, req, now_ms)?
         } else if kind == "disconnect" {
@@ -505,6 +549,11 @@ pub fn live_poll(mut host: LiveHost, mut s: State, now_ns: u64, now_ms: i64) -> 
     if now_ns < host.next_poll_ns { return false }
     host.next_poll_ns = now_ns + 50_000_000u64
     let changed = false
+    if s.live_agent && now_ns >= host.heard_ns + LIVE_QUIET_NS {
+        host.client = ""
+        s.live_agent = false
+        changed = true
+    }
     if host.info_house != s.path || host.info_opened != s.opened {
         host.info_house = s.path.clone()
         host.info_opened = s.opened
@@ -522,6 +571,7 @@ pub fn live_poll(mut host: LiveHost, mut s: State, now_ns: u64, now_ms: i64) -> 
         let .Some(req) = decoded else { continue }
         if req.id != req_id { continue }
         if !bloodbrick.live_id_ok(req.id.clone()) { continue }
+        host.heard_ns = now_ns
         let resp = live_answer(mut host, mut s, req, now_ms)
         if host.pending is .Some(_) {
             changed = true
@@ -562,6 +612,31 @@ priv fn fit_png(b: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// Is it time for the picture an agent asked for? While the view is still being drawn it waits
+/// a little, so an agent never sees a rough or old one.
+pub fn live_capture_due(mut host: LiveHost, settled: bool, now_ns: u64) -> bool {
+    let .Some(p) = host.pending else { return false }
+    if p.since_ns == 0u64 {
+        host.pending = .Some(PendingShot { id: p.id.clone(), payload: p.payload.clone(), tries: p.tries, since_ns: now_ns })
+        return settled
+    }
+    settled || now_ns >= p.since_ns + SHOT_WAIT_NS
+}
+
+/// Opens a hidden window with what the person sees, drawn once more. On Linux what is on the screen
+/// cannot be read back, and nothing is drawn there while the window is covered.
+/// `pixels` are those of the view, `w` by `h`. Scrolled panels show from their top.
+pub fn live_twin(s: State, plan: Option<PlanShot>, pixels: [u8], w: u64, h: u64, vp_w: f32, vp_h: f32) -> ui.Window needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let twin = ui.Window.open(vp_w, vp_h, "Bloodbrick", T, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !twin.is_open() { return twin }
+    load_faces(mut twin)
+    let id = if w > 0u64 && h > 0u64 && pixels.len() == w * h * 4u64 { twin.upload_image(pixels, w, h) } else { ui.ImageId.none() }
+    let scene = ui.Scene.new<Msg>(vp_w, vp_h)
+    let _ = scene.step_host_with(s, mut twin) { q, mut v => draw_with_plan(q, id, plan, mut v) }
+    let _ = twin.present(mut scene, ui.engine.FrameKind.Paint, false)
+    twin
+}
+
 /// Saves the pending screenshot of the window as it is now and answers that request.
 pub fn live_capture(mut host: LiveHost, sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
     if !host.enabled { return false }
@@ -569,6 +644,7 @@ pub fn live_capture(mut host: LiveHost, sh: ui.Window) -> bool needs { ui.Window
     let id = p.id.clone()
     let payload = p.payload.clone()
     let tries = p.tries
+    let since_ns = p.since_ns
     let tmp = std.path.join(host.dir.clone(), "shot-${id}.png")
     if sh.screenshot(tmp.clone()) {
         let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tmp.clone())?) } catch { _ => .None }
@@ -591,7 +667,7 @@ pub fn live_capture(mut host: LiveHost, sh: ui.Window) -> bool needs { ui.Window
         let _ = try bloodbrick.write_live_response(host.dir.clone(), resp)
         false
     } else {
-        host.pending = .Some(PendingShot { id, payload, tries: tries + 1u64 })
+        host.pending = .Some(PendingShot { id, payload, tries: tries + 1u64, since_ns })
         true
     }
 }

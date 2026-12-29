@@ -1,6 +1,8 @@
 // End-to-end test of the live link: the desktop app in a hidden display, and an MCP server
 // that opens its house, edits it, looks at it and takes a picture of the window.
 //   node scripts/test-live.mjs build/bloodbrick-app build/bloodbrick [screenshot.png]
+// With LIVE_WINDOW=1 the app opens a real window on the display of the session instead: a hidden
+// one can always be photographed, a real one is what people have.
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,10 +29,10 @@ const env = {
   XDG_CONFIG_HOME: join(home, '.config'),
   XDG_STATE_HOME: join(home, '.state'),
 }
-delete env.DISPLAY
-delete env.WAYLAND_DISPLAY
+const real = process.env.LIVE_WINDOW === '1'
+if (!real) { delete env.DISPLAY; delete env.WAYLAND_DISPLAY }
 
-const app = spawn(appBin, [housePath, '--headless-daemon', '--show', 'exterior', '--size', '1280x800'], { env, stdio: ['ignore', 'ignore', 'ignore'] })
+const app = spawn(appBin, [housePath, ...(real ? [] : ['--headless-daemon']), '--show', 'exterior', '--size', '1280x800'], { env, stdio: ['ignore', 'ignore', 'ignore'] })
 let mcp
 let waiting = new Map(), nextId = 0
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -120,7 +122,9 @@ try {
   assert.ok(!r.isError, r.content?.[0]?.text)
 
   // The picture of the window as it is now, with the 3D view.
+  const asked = Date.now()
   r = await use('app', {})
+  const took = Date.now() - asked
   assert.ok(!r.isError, r.content?.[0]?.text)
   const img = r.content.find(c => c.type === 'image')
   assert.ok(img && img.mimeType === 'image/png')
@@ -144,7 +148,19 @@ try {
   r = await use('read')
   house = JSON.parse(r.content[0].text)
   assert.notEqual(house.levels[0].rooms.find(q => q.id === 'bath').floor, 'porcelain_tile')
-  console.log('LIVE OK', shotOut)
+
+  // A tool that works out a whole house gives it to the app, and saving goes through the app.
+  r = await use('structure', { action: 'propose', material: 'concrete' })
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  r = await use('app', { picture: false })
+  assert.equal(r.structuredContent.unsaved, true)
+  r = await use('save')
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  assert.ok(JSON.parse(readFileSync(housePath, 'utf8')).structure, 'the app did not save the structure')
+  await sleep(1200)
+  r = await use('app', { picture: false })
+  assert.equal(r.structuredContent.unsaved, false)
+  console.log('LIVE OK', shotOut, `picture in ${took} ms`)
 } finally {
   if (mcp) { mcp.stdin.end(); await close(mcp) }
   await close(app)

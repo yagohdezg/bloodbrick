@@ -180,6 +180,75 @@ test "live app: poll answers open, remembers the app folder, and shows the conne
     }
 }
 
+test "live app: an agent edits while the person looks around in Walk, and hears what is pinned" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        s.mode = .Walk
+        s.enter_walk()
+        s.mouse_held = true
+        s.walk_hovered = .Some(bloodbrick.PickHit {
+            tag_index: 0u32,
+            tag: bloodbrick.SurfaceTag { kind: .Roof, level: "house".clone(), id: "south".clone(), room: "exterior".clone(), side: "".clone(), name: "roof south".clone() },
+            dist: 1.0, point: bloodbrick.v3(2.0, 2.0, 5.0), normal: bloodbrick.v3(0.0, 0.0, 1.0), height_above_floor: 0.0,
+        })
+        let edit = l_req("e1", "edit", r#"{"changes":[{"op":"set","type":"house","data":{"name":"Now"}}]}"#.clone(), 9000i64, true, s.path.clone(), s.opened, "c".clone())
+        let r = live_answer(mut host, mut s, edit, 1000i64)
+        assert r.ok && s.ws.house.name == "Now" && s.mode == .Walk
+        s.pin_walk()
+        let st = app_state(host, s)
+        assert st.looking_at is .Some(_) && st.pins.len() == 1
+    }
+}
+
+test "live app: a house worked out by a tool goes in only if nothing changed meanwhile" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let next = s.ws.house.clone()
+        next.name = "Adopted"
+        let args = bloodbrick.AdoptArgs { house: std.json.encode(next), rev: s.rev + 1, message: "Structure" }
+        let late = live_answer(mut host, mut s, l_req("a1", "adopt", std.json.encode(args), 9000i64, true, s.path.clone(), s.opened, "c".clone()), 1000i64)
+        assert !late.ok && late.error.contains("Nothing was changed") && s.ws.house.name != "Adopted"
+        args.rev = s.rev
+        let r = live_answer(mut host, mut s, l_req("a2", "adopt", std.json.encode(args), 9000i64, true, s.path.clone(), s.opened, "c".clone()), 1000i64)
+        assert r.ok && s.ws.house.name == "Adopted" && s.dirty
+        assert s.versions.list[s.versions.list.len() - 1].author == .Agent
+        let _ = s.ws.undo()?
+        assert s.ws.house.name != "Adopted" && !s.ws.can_undo()
+    }
+}
+
+test "live app: saving for an agent leaves nothing unsaved and is not taken for a change from outside" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        s.dirty = true
+        let r = live_answer(mut host, mut s, l_req("s1", "save", "{}".clone(), 9000i64, true, s.path.clone(), s.opened, "c".clone()), 1000i64)
+        assert r.ok && !s.dirty && !s.disk_changed && s.disk_mtime_ns is .Some(_)
+        assert read_house_on(s.path, s.today)?.house.name == s.ws.house.name
+    }
+}
+
+test "live app: the chip goes away when an agent has been quiet for long" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        bloodbrick.write_live_request(host.dir.clone(), l_req("q1", "open", "{}".clone(), 9000i64, false, "".clone(), 0u64, "c".clone()))?
+        assert live_poll(mut host, mut s, 1_000_000_000u64, 1000i64) && s.live_agent
+        assert !live_poll(mut host, mut s, 60_000_000_000u64, 1000i64) && s.live_agent
+        assert live_poll(mut host, mut s, 302_000_000_000u64, 1000i64) && !s.live_agent
+    }
+}
+
+test "live app: a picture waits until the view is drawn in full, but not for long" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        assert !live_capture_due(mut host, true, 5u64)
+        let _ = live_answer(mut host, mut s, l_req("p1", "app", "{}".clone(), 9000i64, false, "".clone(), 0u64, "c".clone()), 1000i64)
+        assert !live_capture_due(mut host, false, 1_000_000_000u64)
+        assert !live_capture_due(mut host, false, 2_000_000_000u64)
+        assert live_capture_due(mut host, true, 2_000_000_000u64)
+        assert live_capture_due(mut host, false, 2_600_000_000u64)
+    }
+}
+
 test "live app: stopping removes its live folder" {
     provide { std.sys.MemFs } {
         let (s, host) = l_open()?
