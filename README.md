@@ -60,6 +60,8 @@ Or in the flake of the system:
 
 `MESA: error: failed to connect to vdrm backend` in the terminal is harmless: it is the driver of Mesa for Arm Mali cards finding that the card is not one of its own.
 
+If the 3D is slow, start the app with `BLOODBRICK_TIMINGS=1`: it names the graphics card and tells once a second how long each picture takes. With `BLOODBRICK_NO_CARD=1` it draws with the processor.
+
 The versions come from `scripts/blood` and `package.lock`. After changing `package.lock`, `nix build` fails and says the new hash: put it in `nix/blood.nix`.
 
 ## Using it from an agent
