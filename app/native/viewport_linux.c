@@ -2084,25 +2084,8 @@ int32_t bb_gpu_copy(uint8_t *out, size_t len) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Mouse, keys and Windows path stubs: not available on Linux.
+// Windows path stubs. The mouse and the keys are in mouse_linux.c.
 // ---------------------------------------------------------------------------------------------------------------------
-int32_t bb_mouse_available(void) { return 0; }
-
-int32_t bb_mouse_set_capture(int32_t on, double x, double y) {
-    (void)on; (void)x; (void)y;
-    return 0;
-}
-
-int32_t bb_mouse_poll_delta(double *out) {
-    if (out) out[0] = out[1] = 0.0;
-    return 0;
-}
-
-int32_t bb_key_held(int32_t vk) {
-    (void)vk;
-    return 0;
-}
-
 int32_t bb_win_own_path(uint8_t *out, size_t out_len) {
     (void)out; (void)out_len;
     return 0;
