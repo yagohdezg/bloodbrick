@@ -105,6 +105,10 @@ pub struct Gpu3d {
     sky_key: Option<SkyKey> = .None
     /// The off-screen picture, reused between frames (Linux).
     pix: Vec<u8> = []
+    /// Off screen, how sharp what moves is.
+    pub pace: Pace = Pace {}
+    /// The part of the whole size that the last picture has.
+    pub part: f64 = 1.0
 }
 
 @derive(Copy, Eq)
@@ -302,6 +306,8 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
         g.open = true
     }
     let sent = true
+    // A door on its way moves the picture as much as the camera does.
+    let door_moves = false
     let tag: u32 = 0
     let shot: Vec<f32> = []
     let look = s.view_look()
@@ -331,6 +337,7 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
             g.last = []
         }
         if sent && g.doors != p.door_key {
+            door_moves = g.doors is .Some(_)
             sent = p.walk_mesh is .Some(m) && Gpu3d.send(mut g, 1, p.door_tris, m.palette, m.tags, s.ws.c)
             g.doors = p.door_key
             g.last = []
@@ -384,7 +391,13 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     shot.push(interior_code.to_f32())
     shot.push(sky_code.to_f32())
     shot.push(tone_code.to_f32())
-    for q in [x * scale, y * scale, w * scale, h * scale, sun.x, sun.y, sun.z] { shot.push(q.to_f32()) }
+    let sun_floats: Vec<f32> = [sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32()]
+    // The whole picture has to be copied to the window: while it moves it is drawn as sharp as the machine can.
+    let part = if Gpu.offscreen() == 1 { g.pace.part(door_moves || g.last.len() > 0 && !(same_floats(cam, g.last_camera()) && same_floats(sun_floats, g.last_sun()))) } else { 1.0 }
+    g.part = part
+    let scale = scale * part
+    for q in [x * scale, y * scale, w * scale, h * scale] { shot.push(q.to_f32()) }
+    for q in sun_floats { shot.push(q) }
     if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
     Gpu.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
     match Gpu.frame(cam, tag, look_code, interior_code, sky_code, tone_code, x * scale, y * scale, w * scale, h * scale) {
@@ -446,6 +459,13 @@ pub fn Gpu3d.upload(mut g: Gpu3d, mut p: Picture, mut sh: ui.Window) -> bool nee
 priv fn Gpu3d.last_camera(g: Gpu3d) -> Vec<f32> {
     let v: Vec<f32> = []
     for i in 0..std.num.min(g.last.len(), CAM_FLOATS) { v.push(g.last[i]) }
+    v
+}
+
+priv fn Gpu3d.last_sun(g: Gpu3d) -> Vec<f32> {
+    let v: Vec<f32> = []
+    if g.last.len() < 3 { return v }
+    for i in g.last.len() - 3..g.last.len() { v.push(g.last[i]) }
     v
 }
 

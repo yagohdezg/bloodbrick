@@ -1,0 +1,83 @@
+/// How sharp the 3D is while it moves: as sharp as this machine can draw without stumbling, and whole again when it stops.
+namespace bloodbrick_app
+
+/// What a picture may cost while it moves, in milliseconds: near 60 a second.
+priv const PACE_MS: f64 = 15.0
+/// How many pictures it looks at before it changes the size.
+priv const PACE_SEEN: u64 = 5
+/// How long after the last movement the picture is drawn whole.
+priv const REST_NS: u64 = 120_000_000
+/// The sizes of a moving picture, as parts of the whole one along each side.
+priv const PACE_SIZES: [f64; 6] = [1.0, 0.8, 0.65, 0.5, 0.4, 0.3]
+
+@derive(Copy)
+pub struct Pace {
+    /// The clock of the main loop.
+    pub now: u64 = 0
+    /// Place in `PACE_SIZES` of the pictures that move.
+    pub at: u64 = 0
+    until: u64 = 0
+    /// The part that the last picture had, zero before any.
+    last: f64 = 0.0
+    /// What a whole picture costs, in milliseconds, and how many have been looked at since the size changed.
+    whole: f64 = 0.0
+    seen: u64 = 0
+}
+
+/// Whether something has moved a moment ago, so that the picture may be waiting to be drawn whole.
+pub fn Pace.moving(q: Pace) -> bool { q.now < q.until }
+
+/// The part of the whole size to draw now.
+pub fn Pace.part(mut q: Pace, moved: bool) -> f64 {
+    if moved { q.until = q.now + REST_NS }
+    if q.moving() { PACE_SIZES[q.at] } else { 1.0 }
+}
+
+/// What a picture of one of `PACE_SIZES` costs, in milliseconds.
+priv fn Pace.cost(q: Pace, i: u64) -> f64 { q.whole * PACE_SIZES[i] * PACE_SIZES[i] }
+
+/// Learns from what a picture of that part of the whole size has cost. The first one of each size also pays for its memory, and does not count.
+pub fn Pace.learn(mut q: Pace, part: f64, ms: f64) {
+    let same = q.last == part
+    q.last = part
+    if !same || part <= 0.0 { return }
+    // The cost goes with the number of pixels. One slow picture alone does not count for much.
+    let whole = ms / (part * part)
+    q.whole = if q.seen == 0 { whole } else { q.whole + (whole.min(q.whole * 3.0) - q.whole) * 0.15 }
+    q.seen += 1
+    if q.seen < PACE_SEEN { return }
+    let to = q.at
+    while to + 1 < PACE_SIZES.len() && q.cost(to) > PACE_MS { to += 1 }
+    // Sharper only with room to spare, or it would go back and forth.
+    if to == q.at && to > 0 && q.cost(to - 1) <= PACE_MS * 0.75 { to -= 1 }
+    if to != q.at {
+        q.at = to
+        q.seen = 1
+    }
+}
+
+/// What each part of a turn of the main loop costs, told once a second to who starts the app with `BLOODBRICK_TIMINGS=1`.
+pub struct Timings {
+    pub on: bool = false
+    since: u64 = 0
+    n: u64 = 0
+    sums: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    worst: f64 = 0.0
+}
+
+/// Adds a turn: the milliseconds of the card, of the copy to the window, of the processor and of the interface. Gives the line to tell, if it is time.
+pub fn Timings.add(mut t: Timings, now: u64, ms: [f64; 4], size: str) -> Option<str> {
+    t.n += 1
+    let total = 0.0
+    for i in 0..4u64 { t.sums[i] += ms[i]; total += ms[i] }
+    if total > t.worst { t.worst = total }
+    if t.since == 0 { t.since = now }
+    if now - t.since < 1_000_000_000 { return .None }
+    let n = t.n.to_f64()
+    let line = "${t.n} pictures in ${num_text((now - t.since).to_f64() / 1_000_000_000.0, 1)} s · each: card ${num_text(t.sums[0] / n, 1)} ms, copy ${num_text(t.sums[1] / n, 1)} ms, processor ${num_text(t.sums[2] / n, 1)} ms, interface ${num_text(t.sums[3] / n, 1)} ms · worst ${num_text(t.worst, 1)} ms · $size"
+    t.since = now
+    t.n = 0
+    t.sums = [0.0, 0.0, 0.0, 0.0]
+    t.worst = 0.0
+    .Some(line)
+}

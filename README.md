@@ -58,6 +58,8 @@ Or in the flake of the system:
 
 `nix flake update bloodbrick` brings the newest version. To work on it, `nix develop` has everything that `scripts/blood` needs, also to build and test the window without the container.
 
+If the 3D is slow, start the app with `BLOODBRICK_TIMINGS=1`: it names the graphics card and tells once a second how long each picture takes. With `BLOODBRICK_NO_CARD=1` it draws with the processor.
+
 The versions come from `scripts/blood` and `package.lock`. After changing `package.lock`, `nix build` fails and says the new hash: put it in `nix/blood.nix`.
 
 ## Using it from an agent
