@@ -547,6 +547,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     let w = ui.Scene.new<Msg>(win_w.to_f32(), win_h.to_f32())
     let p = Picture {}
     let gpu = Gpu3d {}
+    let timings = Timings { on: (std.sys.Env.var("BLOODBRICK_TIMINGS") ?? "") != "" }
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
     let agent: Option<Agent> = .None
@@ -600,17 +601,23 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         let photo_active = app.s.photo.active
         if !photo_active { Picture.release_photo(mut p) }
         let gpu_scale = if GpuFfi.offscreen() == 1 { picture_scale(if sh.window_display() is .Some(d) { d.scale.to_f64() } else { 1.0 }, ui_scale, app.s.area.x, app.s.area.y) } else { ui_scale }
+        if live { gpu.pace.now = now }
+        let t0 = std.perf.now_ns()
         let drawn = if (live || shot_gpu) && !photo_active { gpu.update(mut app.s, mut p, gpu_scale) } else { Drawn.Off }
         let uploaded = false
+        let t1 = std.perf.now_ns()
         if drawn == .Picture {
             if gpu.upload(mut p, mut sh) { uploaded = true } else { drawn = .Off }
         }
+        let t2 = std.perf.now_ns()
+        if uploaded && live { gpu.pace.learn(gpu.part, (t2 - t0).to_f64() / 1_000_000.0) }
         let gpu_owns = drawn != .Off
         let native = drawn is .Shown || drawn is .Unseen
         let hud = gpu_owns && gpu.hud_due(now)
         let painted = native != app.s.native || hud
         app.s.native = native
         if !gpu_owns && p.update_par(mut app.s, mut sh, 1.0) { painted = true }
+        let t3 = std.perf.now_ns()
         app.id = p.id
         app.plan = p.plan_rendered
         let id = app.id
@@ -620,6 +627,11 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         if !(kind is ui.engine.FrameKind.Idle) || uploaded {
             let show_kind = if kind is ui.engine.FrameKind.Idle { ui.engine.FrameKind.Paint } else { kind }
             let _ = sh.present(mut w, show_kind, w.wants_frame())
+        }
+        if timings.on && (uploaded || painted) {
+            let ms = [(t1 - t0).to_f64() / 1_000_000.0, (t2 - t1).to_f64() / 1_000_000.0, (t3 - t2).to_f64() / 1_000_000.0, (std.perf.now_ns() - t3).to_f64() / 1_000_000.0]
+            let size = "view of ${num_text(app.s.area.x * gpu_scale, 0)}x${num_text(app.s.area.y * gpu_scale, 0)} pixels, drawn at ${num_text(gpu.part * 100.0, 0)}%"
+            if timings.add(now, ms, size) is .Some(line) { std.sys.Stdio.eprintln(line) }
         }
         // Take the swatches the worker has finished and ask it for the ones now on the screen.
         let swatched = false
@@ -667,8 +679,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
             // Showing it has already waited for the screen.
             0
         } else if app.s.mode == .Walk {
-            if app.s.walk_moving() || app.s.walk_animating() { if gpu_owns { 2 } else { 8 } } else if active { 16 } else if gpu_owns && gpu.hud_waits() { 30 } else { 250 }
-        } else if active || swatches_pending(app.s) || (!gpu_owns && (p.rough || p.plan_settling)) { 16 } else { 250 }
+            if app.s.walk_moving() || app.s.walk_animating() { if gpu_owns { 2 } else { 8 } } else if active || gpu.pace.moving() { 16 } else if gpu_owns && gpu.hud_waits() { 30 } else { 250 }
+        } else if active || gpu.pace.moving() || swatches_pending(app.s) || (!gpu_owns && (p.rough || p.plan_settling)) { 16 } else { 250 }
         if updater is .Some(_) && wait > 50 { wait = 50 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()

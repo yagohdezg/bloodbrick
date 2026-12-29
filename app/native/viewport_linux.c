@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1184,6 +1185,8 @@ static bool is_software_adapter(WGPUAdapter a) {
 
 int32_t bb_gpu_open(void) {
     if (g.dev) return 1;
+    // To try the drawing of the processor on a machine with a card.
+    if (getenv("BLOODBRICK_NO_CARD")) return 0;
     memset(&g, 0, sizeof g);
     atomic_init(&g.lost, false);
     atomic_init(&g.error, false);
@@ -1200,6 +1203,11 @@ int32_t bb_gpu_open(void) {
     for (int i = 0; i < 1000 && !ar.done; i++) wgpuInstanceProcessEvents(g.inst);
     if (!ar.a) { bb_gpu_close(); return 0; }
     if (is_software_adapter(ar.a)) { wgpuAdapterRelease(ar.a); bb_gpu_close(); return 0; }
+    if (getenv("BLOODBRICK_TIMINGS")) {
+        WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+        if (wgpuAdapterGetInfo(ar.a, &info) == WGPUStatus_Success)
+            fprintf(stderr, "graphics card: %.*s, %.*s\n", (int)info.device.length, info.device.data ? info.device.data : "", (int)info.description.length, info.description.data ? info.description.data : "");
+    }
     g.adapter = ar.a;
     DeviceReq dr = { NULL, false };
     WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
