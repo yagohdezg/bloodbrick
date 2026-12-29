@@ -62,6 +62,8 @@ Or in the flake of the system:
 
 If the 3D is slow, start the app with `BLOODBRICK_TIMINGS=1`: it names the graphics card and tells once a second how long each picture takes. With `BLOODBRICK_NO_CARD=1` it draws with the processor.
 
+With a touchpad, most desktops ignore it while a key is held, so in Walk one could not look and walk at the same time. Turn off "Disable touchpad while typing" in the settings of the desktop.
+
 The versions come from `scripts/blood` and `package.lock`. After changing `package.lock`, `nix build` fails and says the new hash: put it in `nix/blood.nix`.
 
 ## Using it from an agent
