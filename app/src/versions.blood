@@ -1,0 +1,299 @@
+/// House versions kept beside the house file, and the conversation with the agent.
+namespace bloodbrick_app
+
+/// Who made a version.
+@derive(Copy, Eq, std.Json)
+pub enum Author { Person, Agent }
+
+/// One entry of the history: a whole house, or just an answer of the agent when it changed nothing.
+@derive(Eq, std.Json)
+pub struct Version {
+    pub id: u64
+    pub parent: u64
+    pub time_ms: i64
+    pub author: Author
+    pub message: str
+    pub request: str
+    pub reply: str
+    pub changed: bool
+    pub failed: bool
+    pub file: str
+}
+
+/// The versions of one house and the version the open house is at.
+@derive(Eq, std.Json)
+pub struct Versions { pub list: Vec<Version>, pub at: u64 }
+
+/// Milliseconds for a version entry; the app adds its wall clock offset.
+pub fn version_time_ms() -> i64 { (std.perf.now_ns() / 1_000_000u64).to_i64() }
+
+/// Wall clock milliseconds since the Unix epoch, for the app to place version times.
+pub fn wall_time_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
+
+/// Folder of the versions of the house at `house_path`: `.bloodbrick/<name>/` beside it.
+pub fn versions_dir(house_path: str) -> str {
+    if house_path.is_empty() { return "" }
+    let parent = std.path.parent(house_path) ?? "."
+    let stem = version_stem(house_path)
+    std.path.join(std.path.join(parent, ".bloodbrick"), stem)
+}
+
+/// File name of a house without the folder and `.json`.
+pub fn version_stem(path: str) -> str {
+    let parts = std.text.split(path.replace("\\", "/"), "/")
+    let leaf = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { path.clone() }
+    if leaf.ends_with(".json") { leaf[0..leaf.len() - 5].clone() } else { leaf }
+}
+
+/// The index file of the versions of `house_path`.
+pub fn versions_index_path(house_path: str) -> str { std.path.join(versions_dir(house_path), "index.json") }
+
+/// The entry with `id`, as a copy.
+pub fn Versions.get(v: Versions, id: u64) -> Option<Version> {
+    for item in v.list { if item.id == id { return .Some(item.clone()) } }
+    .None
+}
+
+/// Position of the entry with `id` in the list.
+pub fn Versions.index_of(v: Versions, id: u64) -> Option<u64> {
+    for i in 0..v.list.len() { if v.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The conversation of the agent on the way to `at`, oldest first.
+pub fn Versions.turns_at(v: Versions) -> Vec<ChatTurn> { v.turns(v.at) }
+
+/// The conversation of the agent on the way to `id`, oldest first.
+pub fn Versions.turns(v: Versions, id: u64) -> Vec<ChatTurn> {
+    let chain: Vec<Version> = []
+    let current = id
+    let guard = 0u64
+    while current != 0u64 && guard <= v.list.len() {
+        let .Some(item) = v.get(current) else { break }
+        chain.push(item.clone())
+        current = item.parent
+        guard += 1u64
+    }
+    let out: Vec<ChatTurn> = []
+    let i = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let item = chain[i]
+        if !item.request.is_empty() || !item.reply.is_empty() {
+            out.push(ChatTurn { user: item.request.clone(), assistant: item.reply.clone(), changed: item.changed })
+        }
+    }
+    out
+}
+
+/// Reads the index of a house. Never stops opening the house: damaged or missing starts a new history.
+pub fn load_versions_noted(house_path: str) -> (Versions, str) needs { std.sys.Fs } {
+    let empty = Versions { list: [], at: 0u64 }
+    if house_path.is_empty() { return (empty, "") }
+    let dir = versions_dir(house_path)
+    let dir_exists = std.sys.Fs.exists(dir) catch { _ => false }
+    if !dir_exists { return (empty, "") }
+    let index = std.path.join(dir, "index.json")
+    let index_exists = std.sys.Fs.exists(index) catch { _ => false }
+    if !index_exists {
+        let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+        let has_files = match entries { .Some(es) => es.len() > 0, .None => true }
+        if has_files {
+            return (empty, "The versions index of this house is missing; a new history was started and the files were kept.")
+        }
+        return (empty, "")
+    }
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(index)?) } catch { _ => .None }
+    let .Some(raw) = text else {
+        return (empty, "The versions index of this house cannot be read; a new history was started and the files were kept.")
+    }
+    let decoded: Option<Versions> = try { .Some(std.json.decode<Versions>(raw)?) } catch { _ => .None }
+    let .Some(v) = decoded else {
+        return (empty, "The versions index of this house is damaged; a new history was started and the files were kept.")
+    }
+    if v.at != 0u64 && v.get(v.at) is .None {
+        return (empty, "The versions index of this house is damaged; a new history was started and the files were kept.")
+    }
+    (v, "")
+}
+
+/// Reads the index, starting an empty history when it is missing or damaged.
+pub fn load_versions(house_path: str) -> Versions needs { std.sys.Fs } {
+    let (v, _) = load_versions_noted(house_path)
+    v
+}
+
+/// Writes the index atomically. Returns what went wrong, or "".
+pub fn write_versions_index(house_path: str, v: Versions) -> str needs { std.sys.Fs } {
+    if house_path.is_empty() { return "" }
+    let dir = versions_dir(house_path)
+    std.sys.Fs.make_dir_all(dir) catch { _ => return "Cannot create $dir for the versions" }
+    let raw = std.json.encode(v)
+    let text = std.json.format_pretty(raw) catch { _ => raw }
+    std.sys.Fs.write_atomic(std.path.join(dir, "index.json"), text) catch { _ => return "Cannot write the versions index in $dir" }
+    ""
+}
+
+/// Writes the whole house of version `id` atomically. Returns what went wrong, or "".
+pub fn write_version_file(house_path: str, id: u64, house_text: str) -> str needs { std.sys.Fs } {
+    if house_path.is_empty() { return "" }
+    let dir = versions_dir(house_path)
+    std.sys.Fs.make_dir_all(dir) catch { _ => return "Cannot create $dir for the versions" }
+    let path = std.path.join(dir, "${id}.json")
+    std.sys.Fs.write_atomic(path, house_text) catch { _ => return "Cannot write the version file $path" }
+    ""
+}
+
+/// Reads the whole house of a version. Returns the text and what went wrong.
+pub fn read_version_file(house_path: str, file: str) -> (Option<str>, str) needs { std.sys.Fs } {
+    if house_path.is_empty() || file.is_empty() { return (.None, "") }
+    if file.contains("/") || file.contains("\\") || file.contains("..") || file.contains(":") {
+        return (.None, "The version file name \"$file\" is not valid.")
+    }
+    let path = std.path.join(versions_dir(house_path), file)
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    match text {
+        .Some(t) => (.Some(t), "")
+        .None => (.None, "Cannot read the version file $file"),
+    }
+}
+
+/// Canonical form of a house text for comparing two snapshots.
+pub fn canonical_house(text: str) -> Option<str> {
+    let h: Option<bloodbrick.House> = try { .Some(std.json.decode<bloodbrick.House>(text)?) } catch { _ => .None }
+    match h {
+        .Some(house) => .Some(std.json.encode(house)),
+        .None => .None,
+    }
+}
+
+/// Serializes a house the same way the house file is written.
+pub fn house_text(h: bloodbrick.House) -> str {
+    let raw = std.json.encode(h)
+    std.json.format_pretty(raw) catch { _ => raw }
+}
+
+/// Next id, above the entries and above any old file left by a damaged index.
+pub fn next_version_id(house_path: str, v: Versions) -> u64 needs { std.sys.Fs } {
+    let most = 0u64
+    for item in v.list { if item.id > most { most = item.id } }
+    if !house_path.is_empty() {
+        let dir = versions_dir(house_path)
+        let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+        if entries is .Some(es) {
+            for e in es {
+                if e.kind != .File || e.name == "index.json" || !e.name.ends_with(".json") { continue }
+                let stem = e.name[0..e.name.len() - 5]
+                let n: Option<u64> = try { .Some(std.num.parse_u64(stem)?) } catch { _ => .None }
+                if n is .Some(x) && x > most { most = x }
+            }
+        }
+    }
+    most + 1u64
+}
+
+/// Removes the oldest house files over 200, keeping the first one and `at`. Entries stay.
+pub fn prune_versions(mut v: Versions, house_path: str) -> str needs { std.sys.Fs } {
+    if house_path.is_empty() { return "" }
+    let total = 0u64
+    for item in v.list { if !item.file.is_empty() { total += 1u64 } }
+    if total <= 200u64 { return "" }
+    let dir = versions_dir(house_path)
+    let first_house_id = 0u64
+    let found_first = false
+    for item in v.list {
+        if !found_first && !item.file.is_empty() { first_house_id = item.id; found_first = true }
+    }
+    let remaining = total - 200u64
+    let removed = 0u64
+    let warn = ""
+    let i = 0u64
+    while i < v.list.len() && removed < remaining {
+        let id = v.list[i].id
+        let file = v.list[i].file.clone()
+        let skip = file.is_empty() || (found_first && id == first_house_id) || id == v.at
+        if !skip {
+            let path = std.path.join(dir, file.clone())
+            let exists = std.sys.Fs.exists(path.clone()) catch { _ => false }
+            let ok = true
+            if exists {
+                let readable: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path.clone())?) } catch { _ => .None }
+                if readable is .None {
+                    ok = false
+                    warn = join_warnings(warn, "Cannot read the old version file $file; it was kept")
+                }
+            }
+            if ok {
+                let gone = true
+                if exists {
+                    gone = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+                }
+                if gone {
+                    v.list[i].file = "".clone()
+                    removed += 1u64
+                } else {
+                    warn = join_warnings(warn, "Cannot remove the old version file $file; it was kept")
+                }
+            }
+        }
+        i += 1u64
+    }
+    warn
+}
+
+/// Removes a house's versions folder, unless something in it cannot be read.
+pub fn delete_versions(house_path: str) -> str needs { std.sys.Fs } {
+    if house_path.is_empty() { return "" }
+    let dir = versions_dir(house_path)
+    let exists = std.sys.Fs.exists(dir.clone()) catch { _ => false }
+    if !exists { return "" }
+    let readable = versions_folder_readable(dir)
+    if !readable.is_empty() { return readable }
+    std.sys.Fs.remove_tree(dir) catch { _ => return "Cannot delete the versions of the house" }
+    ""
+}
+
+/// Says whether every file in a versions folder can be read before deleting it.
+priv fn versions_folder_readable(dir: str) -> str needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    let .Some(list) = entries else { return "Cannot read the versions folder $dir" }
+    for e in list {
+        if e.kind != .File { return "The versions folder holds something that is not a file: ${e.name}" }
+        let path = std.path.join(dir, e.name.clone())
+        let ok = try { let _ = std.sys.Fs.read(path.clone())?; true } catch { _ => false }
+        if !ok { return "Cannot read the version file ${e.name}; it was kept" }
+    }
+    ""
+}
+
+/// Adds `extra` to a warning already said, keeping it short.
+pub fn join_warnings(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    "${a} · ${b}"
+}
+
+/// Puts away, under a name that nothing uses, an index that cannot be used, so that the new one does not write over it.
+pub fn put_index_away(house_path: str) needs { std.sys.Fs } {
+    let dir = versions_dir(house_path)
+    let index = std.path.join(dir, "index.json")
+    if !(std.sys.Fs.exists(index) catch { _ => false }) { return }
+    for i in 1..1000u64 {
+        let to = std.path.join(dir, "index.damaged-$i.json")
+        if std.sys.Fs.exists(to) catch { _ => true } { continue }
+        std.sys.Fs.rename(index, to) catch { _ => () }
+        return
+    }
+}
+
+/// Puts away the versions that another house with the same file name left, before a new house takes that name.
+pub fn put_versions_away(house_path: str) needs { std.sys.Fs } {
+    let dir = versions_dir(house_path)
+    if !(std.sys.Fs.exists(dir) catch { _ => false }) { return }
+    for i in 1..1000u64 {
+        let to = "$dir.old-$i"
+        if std.sys.Fs.exists(to) catch { _ => true } { continue }
+        std.sys.Fs.rename(dir, to) catch { _ => () }
+        return
+    }
+}

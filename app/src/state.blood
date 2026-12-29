@@ -89,6 +89,7 @@ pub enum Msg {
     Open(Tab)
     Undo
     Redo
+    GoToVersion(u64)
     Save
     ToggleLeft
     ConnectClaudeDesktop
@@ -256,11 +257,27 @@ pub struct PhotoUi {
     pub target: u64 = 24u64
 }
 
+/// A version house kept in memory because the house has no file yet or the file could not be written.
+priv struct MemoryHouse { id: u64, house: str }
+
 pub struct State {
     pub ws: bloodbrick.Workspace
     /// File the house is saved in. Empty while it has none.
     pub path: str = ""
     pub folder: str = ""
+    /// Versions of the open house and where the open house stands in them.
+    pub versions: Versions = Versions { list: [], at: 0u64 }
+    version_memory: Vec<MemoryHouse> = []
+    /// Request of the working agent and the house it was asked from.
+    pub asked_request: str = ""
+    asked_house_path: str = ""
+    asked_opened: u64 = 0u64
+    /// Version warning to show with the next answer or stop.
+    version_warning: str = ""
+    /// Undo steps after going back to a version, and where `versions.at` was before.
+    version_back_at: Vec<(u64, u64)> = []
+    /// Wall clock minus the monotonic clock, so version times are dates of the day.
+    version_clock_offset_ms: i64 = 0i64
     pub files: Vec<str> = []
     /// Files in the folder that can hold a land survey.
     pub surveys: Vec<str> = []
@@ -1134,6 +1151,289 @@ pub fn State.record_disk(mut s: State) needs { std.sys.Fs } {
     s.disk_len = st.len
 }
 
+/// Loads the versions of the open house file, or empties them when it has none.
+pub fn State.reload_versions(mut s: State) -> str needs { std.sys.Fs } {
+    let (v, warning) = load_versions_noted(s.path)
+    if !warning.is_empty() { put_index_away(s.path) }
+    s.versions = v
+    s.version_memory = []
+    s.version_back_at = []
+    warning
+}
+
+pub fn State.take_version_warning(mut s: State) -> str {
+    let warning = s.version_warning.clone()
+    s.version_warning = ""
+    warning
+}
+
+/// Conversation of the agent on the way to the current version.
+pub fn State.turns(s: State) -> Vec<ChatTurn> { s.versions.turns_at() }
+
+priv fn memory_index(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.version_memory.len() { if s.version_memory[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn memory_has(s: State, id: u64) -> bool { memory_index(s, id) is .Some(_) }
+
+priv fn memory_get(s: State, id: u64) -> Option<str> {
+    let .Some(i) = memory_index(s, id) else { return .None }
+    .Some(s.version_memory[i].house.clone())
+}
+
+priv fn memory_set(mut s: State, id: u64, house: str) {
+    let .Some(i) = memory_index(s, id) else {
+        s.version_memory.push(MemoryHouse { id, house: house.clone() })
+        return
+    }
+    s.version_memory[i].house = house.clone()
+}
+
+priv fn memory_remove(mut s: State, id: u64) {
+    let kept: Vec<MemoryHouse> = []
+    for m in s.version_memory {
+        if m.id != id { kept.push(MemoryHouse { id: m.id, house: m.house.clone() }) }
+    }
+    s.version_memory = kept
+}
+
+/// House text of a version, from memory or from its file beside the house.
+priv fn version_text(s: State, id: u64) -> (Option<str>, str) needs { std.sys.Fs } {
+    match memory_get(s, id) {
+        .Some(t) => return (.Some(t), ""),
+        .None => (),
+    }
+    let .Some(item) = s.versions.get(id) else { return (.None, "") }
+    if item.file.is_empty() || s.path.is_empty() { return (.None, "") }
+    read_version_file(s.path, item.file)
+}
+
+/// The nearest version with a house on the way to `at`, so equal snapshots are not stored twice.
+priv fn last_house_version(s: State) -> Option<Version> {
+    let current = s.versions.at
+    let guard = 0u64
+    while current != 0u64 && guard <= s.versions.list.len() {
+        let .Some(item) = s.versions.get(current) else { break }
+        if !item.file.is_empty() || memory_has(s, current) { return .Some(item) }
+        current = item.parent
+        guard += 1u64
+    }
+    .None
+}
+
+/// Drops the oldest house contents of an unsaved house over 200, keeping the first and `at`.
+priv fn prune_memory_versions(mut s: State) {
+    let total = 0u64
+    for item in s.versions.list { if !item.file.is_empty() || memory_has(s, item.id) { total += 1u64 } }
+    if total <= 200u64 { return }
+    let first_id = 0u64
+    let found = false
+    for item in s.versions.list {
+        if !found && (!item.file.is_empty() || memory_has(s, item.id)) { first_id = item.id; found = true }
+    }
+    let remaining = total - 200u64
+    let dropped = 0u64
+    for item in s.versions.list {
+        if dropped >= remaining { break }
+        if item.id == first_id || item.id == s.versions.at { continue }
+        if memory_has(s, item.id) {
+            memory_remove(mut s, item.id)
+            dropped += 1u64
+        }
+    }
+}
+
+/// Writes the in-memory version houses to the open house file's versions folder.
+pub fn State.flush_version_memory(mut s: State) -> str needs { std.sys.Fs } {
+    if s.path.is_empty() || s.version_memory.len() == 0 { return "" }
+    let ids: Vec<u64> = []
+    for m in s.version_memory {
+        if !ids.contains(m.id) { ids.push(m.id) }
+    }
+    let warning = ""
+    for id in ids {
+        let .Some(text) = memory_get(s, id) else { continue }
+        let w = write_version_file(s.path, id, text)
+        if w.is_empty() {
+            for i in 0..s.versions.list.len() {
+                if s.versions.list[i].id == id { s.versions.list[i].file = "${id}.json" }
+            }
+            memory_remove(mut s, id)
+        } else {
+            warning = join_warnings(warning, w)
+        }
+    }
+    let pw = prune_versions(mut s.versions, s.path.clone())
+    warning = join_warnings(warning, pw)
+    let iw = write_versions_index(s.path, s.versions)
+    join_warnings(warning, iw)
+}
+
+/// Adds one entry to the history, storing the house when it has one.
+/// Returns whether an entry was added and what went wrong with the files.
+pub fn State.record_version(mut s: State, author: Author, message: str, request: str, reply: str, changed: bool, failed: bool, house: Option<bloodbrick.House>, dedupe: bool) -> (bool, str) needs { std.sys.Fs } {
+    let warning = ""
+    let has_house = false
+    let text = ""
+    let is_changed = changed
+    let msg = message.clone()
+    match house {
+        .Some(h) => {
+            has_house = true
+            text = house_text(h)
+        },
+        .None => (),
+    }
+    if has_house && dedupe {
+        let previous = last_house_version(s)
+        if previous is .Some(prev) {
+            let (ptext, pw) = version_text(s, prev.id)
+            warning = join_warnings(warning, pw)
+            if ptext is .Some(raw) {
+                let a = canonical_house(text)
+                let b = canonical_house(raw)
+                if a is .Some(x) && b is .Some(y) && x == y {
+                    if author == .Person { return (false, warning) }
+                    has_house = false
+                    is_changed = false
+                    msg = "No change".clone()
+                }
+            }
+        }
+    }
+    let parent = s.versions.at
+    let parent_id = if parent != 0u64 && s.versions.get(parent) is .Some(_) { parent } else { 0u64 }
+    let id = next_version_id(s.path, s.versions)
+    let file = ""
+    if has_house {
+        if s.path.is_empty() {
+            memory_set(mut s, id, text.clone())
+        } else {
+            let w = write_version_file(s.path, id, text.clone())
+            if w.is_empty() {
+                file = "${id}.json"
+            } else {
+                memory_set(mut s, id, text.clone())
+                warning = join_warnings(warning, w)
+            }
+        }
+    }
+    s.versions.list.push(Version {
+        id
+        parent: parent_id
+        time_ms: version_time_ms() + s.version_clock_offset_ms
+        author
+        message: msg.clone()
+        request: request.clone()
+        reply: reply.clone()
+        changed: is_changed
+        failed
+        file: file.clone()
+    })
+    s.versions.at = id
+    if s.path.is_empty() {
+        prune_memory_versions(mut s)
+    } else {
+        let pw = prune_versions(mut s.versions, s.path.clone())
+        warning = join_warnings(warning, pw)
+        let iw = write_versions_index(s.path, s.versions)
+        warning = join_warnings(warning, iw)
+    }
+    (true, warning)
+}
+
+/// Records the house as it is, unless the last version is already the same: before a request, so that the version of the agent
+/// has only what the agent did, and before going back, so that nothing is lost. It is not only for unsaved changes: a house
+/// without versions needs the first one, or there would be nothing to go back to.
+pub fn State.record_as_is(mut s: State, message: str) -> str needs { std.sys.Fs } {
+    let first = last_house_version(s) is .None
+    let (_, w) = s.record_version(.Person, if first { "The house at the start" } else { message.clone() }, "", "", !first, false, .Some(s.ws.house.clone()), true)
+    w
+}
+
+/// Starts the bookkeeping of an agent request before its process is launched.
+pub fn State.begin_agent_request(mut s: State, request: str) -> str needs { std.sys.Fs } {
+    let w = s.record_as_is("Before your request")
+    s.version_warning = join_warnings(s.version_warning.clone(), w)
+    s.asked_request = request.clone()
+    s.asked_house_path = s.path.clone()
+    s.asked_opened = s.opened
+    s.version_warning.clone()
+}
+
+/// Records the person's save as a version, flushing in-memory versions when the house gets its file.
+pub fn State.record_save_version(mut s: State) -> str needs { std.sys.Fs } {
+    let warning = s.flush_version_memory()
+    let (_, w) = s.record_version(.Person, "Saved", "", "", true, false, .Some(s.ws.house.clone()), true)
+    let all = join_warnings(warning, w)
+    if !all.is_empty() { s.note = join_warnings(s.note.clone(), all.clone()) }
+    all
+}
+
+/// Records a stopped agent request without a house.
+pub fn State.record_stopped(mut s: State, said: str) -> str needs { std.sys.Fs } {
+    let request = s.asked_request.clone()
+    s.asked_request = ""
+    s.asked_house_path = ""
+    let (_, w) = s.record_version(.Agent, "Stopped", request, said, false, true, .None, false)
+    let pending = s.take_version_warning()
+    join_warnings(pending, w)
+}
+
+/// The house of a version, when it has one that can be read.
+pub fn State.version_house(s: State, id: u64) -> Option<bloodbrick.House> needs { std.sys.Fs } {
+    let (text, _) = version_text(s, id)
+    let .Some(raw) = text else { return .None }
+    let ws: Option<bloodbrick.Workspace> = try { .Some(parse_house_on(raw, s.today)?) } catch { _ => .None }
+    match ws {
+        .Some(w) => .Some(w.house.clone()),
+        .None => .None,
+    }
+}
+
+/// Whether a version can be gone back to: it has a house that can be read.
+pub fn State.can_go_to_version(s: State, id: u64) -> bool needs { std.sys.Fs } {
+    s.version_house(id) is .Some(_)
+}
+
+/// Goes back to an earlier version as one edit, so undo still works, and moves `at`.
+pub fn State.go_to_version(mut s: State, id: u64) needs { std.sys.Fs } {
+    let .Some(_) = s.versions.get(id) else {
+        s.say("That version is not in the history.", true)
+        return
+    }
+    let (text, rw) = version_text(s, id)
+    let .Some(raw) = text else {
+        let msg = if rw.is_empty() { "That version has no house to go back to." } else { rw }
+        s.say(msg, true)
+        return
+    }
+    let parsed: Option<bloodbrick.Workspace> = try { .Some(parse_house_on(raw, s.today)?) } catch { _ => .None }
+    let .Some(workspace) = parsed else {
+        s.say("That version of the house cannot be read.", true)
+        return
+    }
+    let house = workspace.house.clone()
+    s.ws.today = s.today
+    let kept = s.record_as_is("Before going back")
+    let before_at = s.versions.at
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    let .Some(q) = r else { return }
+    s.review = false
+    s.drafts = []
+    s.menu = ""
+    s.csv_preview = .None
+    s.mat_delete = ""
+    s.mat_delete_replace = ""
+    s.versions.at = id
+    s.version_back_at.push((q.undo_steps, before_at))
+    let iw = if s.path.is_empty() { "" } else { write_versions_index(s.path, s.versions) }
+    s.changed(q, "Went back to an earlier version")
+    let warning = join_warnings(kept, iw)
+    if !warning.is_empty() { s.note = join_warnings(s.note.clone(), warning) }
+}
+
 /// Takes in a house read from the open file, preserving undo history.
 /// When there are unsaved edits and `force` is false, keeps them and marks the file changed on disk instead.
 pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool) -> bool {
@@ -1166,9 +1466,11 @@ pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool
 }
 
 /// Opens another house.
-pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
+pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs { std.sys.Fs } {
     s.ws = ws
     s.path = path.clone()
+    let vwarn = s.reload_versions()
+    s.version_warning = ""
     s.disk_changed = false
     s.disk_mtime_ns = .None
     s.disk_len = 0u64
@@ -1218,7 +1520,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) {
     s.photo.active = false
     s.photo.running = false
     if s.mode == .Walk { s.mode = .Exterior }
-    s.say("", false)
+    s.say(vwarn, false)
 }
 
 priv fn listed_house(s: State, name: str) -> bool {
@@ -1236,12 +1538,14 @@ pub fn State.delete_saved_house(mut s: State, name: str) needs { std.sys.Fs } fa
     }
     s.confirm_delete = ""
     let open = s.open_file()
+    let version_warning = ""
     let deleted = try {
-        delete_house(s.folder, name)?
+        version_warning = delete_house_with_versions(s.folder, name)?
         true
     } catch { bloodbrick.Invalid { message } => { s.say(message, true); false } }
     if !deleted { return }
     s.files = houses_in(s.folder)
+    let enter_note = ""
     if name == open {
         if s.files.len() > 0 {
             let path = std.path.join(s.folder, s.files[0])
@@ -1253,9 +1557,11 @@ pub fn State.delete_saved_house(mut s: State, name: str) needs { std.sys.Fs } fa
         } else {
             s.enter(parse_house_on(bloodbrick.EXAMPLE, s.today)?, "")
         }
+        enter_note = s.note.clone()
         s.record_disk()
     }
-    s.say("Deleted $name", false)
+    let note = join_warnings(join_warnings("Deleted $name", version_warning), enter_note)
+    s.say(note, false)
 }
 
 /// The field id of the command box in `view.draw`, so Walk dictation can focus it.
@@ -1270,29 +1576,69 @@ pub fn claude_needs_login(said: str) -> bool {
     low.contains("not logged in") || low.contains("please run /login") || low.contains("claude auth login")
 }
 
-pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) {
+pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) needs { std.sys.Fs } {
+    let request = s.asked_request.clone()
+    let origin = s.asked_house_path.clone()
+    let pending = s.take_version_warning()
+    let tracking = !request.is_empty() || !origin.is_empty()
+    let other_house = (!origin.is_empty() && origin != s.path) || (tracking && s.asked_opened != s.opened)
+    if other_house {
+        s.asked_request = ""
+        s.asked_house_path = ""
+        // Opening another house stops the agent, so this is only for an answer that was already on its way.
+        s.say(join_warnings("The agent finished for a house that is no longer open, so its answer was not used.", pending), false)
+        return
+    }
+    s.asked_request = ""
+    s.asked_house_path = ""
     if failed {
+        let (_, w) = s.record_version(.Agent, "Failed", request, said, false, true, .None, false)
+        let extra = join_warnings(pending, w)
         if claude_needs_login(said) {
             s.claude_login_needed = true
-            s.say("Claude Code is not signed in yet. Click \"Sign in to Claude\" below (or use the Claude Desktop app).", true)
+            let msg = "Claude Code is not signed in yet. Click \"Sign in to Claude\" below (or use the Claude Desktop app)."
+            s.say(join_warnings(msg, extra), true)
         } else {
-            s.say(said, true)
+            s.say(join_warnings(said, extra), true)
         }
         return
     }
     s.claude_login_needed = false
     s.command = ui.TextField {}
-    let .Some(text) = house else { s.say(said, false); return }
-    if s.asked != s.rev { s.say("You changed the house while the agent was working, so its version was not used. Ask again.", true); return }
+    let .Some(text) = house else {
+        let (_, w) = s.record_version(.Agent, "No change", request, said, false, false, .None, false)
+        s.say(join_warnings(said, join_warnings(pending, w)), false)
+        return
+    }
+    if s.asked != s.rev {
+        let (_, w) = s.record_version(.Agent, "Not used: the house changed meanwhile", request, said, false, false, .None, false)
+        let msg = "You changed the house while the agent was working, so its version was not used. Ask again."
+        s.say(join_warnings(msg, join_warnings(pending, w)), true)
+        return
+    }
     let h: Option<bloodbrick.House> = try std.json.decode<bloodbrick.House>(text)
-    let .Some(new) = h else { s.say("The agent left a house that cannot be read.", true); return }
+    let .Some(new) = h else {
+        let (_, w) = s.record_version(.Agent, "Unreadable answer", request, said, false, true, .None, false)
+        s.say(join_warnings("The agent left a house that cannot be read.", join_warnings(pending, w)), true)
+        return
+    }
     s.sync_today()
-    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(new)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(new)?) } catch {
+        bloodbrick.Invalid { message } => {
+            let (_, w) = s.record_version(.Agent, "Not used: the house could not be read", request, said, false, true, .None, false)
+            s.say(join_warnings(message, join_warnings(pending, w)), true)
+            .None
+        }
+    }
     if r is .Some(q) {
         drop_place_drafts(mut s)
         s.changed(q, "The agent changed the house")
         s.reply = said.clone()
         s.review = true
+        let adopted = s.ws.house.clone()
+        let (_, w) = s.record_version(.Agent, "The agent changed the house", request, said, true, false, .Some(adopted), true)
+        let extra = join_warnings(pending, w)
+        if !extra.is_empty() { s.note = join_warnings(s.note.clone(), extra) }
     }
 }
 
@@ -2148,9 +2494,21 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.csv_preview = .None
                 s.mat_delete = ""
                 s.mat_delete_replace = ""
+                let back_warning = ""
+                if s.version_back_at.len() > 0 {
+                    let at = s.version_back_at.len() - 1u64
+                    let (steps, before_at) = s.version_back_at[at]
+                    if steps == q.undo_steps + 1u64 {
+                        s.versions.at = before_at
+                        let _ = s.version_back_at.pop() catch { _ => (0u64, 0u64) }
+                        if !s.path.is_empty() { back_warning = write_versions_index(s.path, s.versions) }
+                    }
+                }
                 s.changed(q, "Undone")
+                if !back_warning.is_empty() { s.note = join_warnings(s.note.clone(), back_warning) }
             }
         }
+        .GoToVersion(id) => s.go_to_version(id)
         .Redo => {
             let r: Option<bloodbrick.Summary> = try { .Some(s.ws.redo()?) } catch { bloodbrick.Invalid { message } => { s.say(message, false); .None } }
             if r is .Some(q) {
