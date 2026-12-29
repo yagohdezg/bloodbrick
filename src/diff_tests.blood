@@ -1,0 +1,435 @@
+namespace bloodbrick
+
+/// A small house with a kitchen, a bedroom, a bathroom and one of each other piece.
+priv const DIFF_BOX: str = r##"{
+  "name": "Diff box",
+  "plot": { "outline": [[-5,-5],[15,-5],[15,15],[-5,15]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "name": "Ground floor", "z": 0.0, "height": 2.5,
+    "outline": [[0, 0, 10, 8]],
+    "rooms": [
+      { "id": "kitchen", "name": "Kitchen", "use": "kitchen", "r": [0.3, 0.3, 5, 7.7] },
+      { "id": "bed", "name": "Bedroom", "use": "double", "r": [5.1, 0.3, 9.7, 4] },
+      { "id": "bath", "name": "Bathroom", "use": "bathroom", "r": [5.1, 4.1, 9.7, 7.7], "floor": "floor_oak" }
+    ],
+    "openings": [
+      { "id": "w1", "type": "window", "at": [2.5, 0.15], "dir": "x", "width": 1.4, "height": 1.1, "base": 1.0 },
+      { "id": "d1", "type": "door", "at": [5.05, 1.5], "dir": "y", "width": 0.9 },
+      { "id": "d2", "type": "door", "at": [5.05, 5.5], "dir": "y", "width": 0.9 },
+      { "id": "entrance", "type": "entrance", "at": [7.5, 0.15], "dir": "x", "width": 1.0 }
+    ],
+    "furniture": [{ "id": "sofa", "t": "sofa", "x": 1, "y": 1, "f": "S" }],
+    "roof_planes": [{ "id": "roof", "r": [-0.4, -0.4, 10.4, 8.4], "p": [2.8, 0, 0.1] }]
+  }]
+}"##
+
+priv fn d_box() -> Workspace fails { Invalid, std.json.Bad } { Workspace.open(std.json.decode<House>(DIFF_BOX)?)? }
+
+priv fn d_edited(changes: str) -> HouseDiff fails { Invalid, std.json.Bad } {
+    let before = d_box()?
+    let after = d_box()?
+    let _ = after.edit(std.json.decode<Vec<Change>>(changes)?)?
+    diff_houses(before, after)
+}
+
+priv fn d_one(a: House, b: House) -> u64 fails { Invalid } {
+    let wa = Workspace.open(a.clone())?
+    let wb = Workspace.open(b.clone())?
+    diff_houses(wa, wb).items.len()
+}
+
+priv fn d_has(hd: HouseDiff, what: str) -> bool {
+    for x in hd.items { if x.what == what { return true } }
+    false
+}
+
+priv fn d_text(hd: HouseDiff, needle: str) -> bool {
+    for x in hd.items { if x.text.contains(needle) { return true } }
+    false
+}
+
+priv fn d_index(hd: HouseDiff, what: str) -> i64 {
+    for i in 0..hd.items.len() { if hd.items[i].what == what { return i.to_i64() } }
+    -1
+}
+
+test "diff: equal houses give nothing" {
+    let before = d_box()?
+    let after = d_box()?
+    let d = diff_houses(before, after)
+    assert d.items.len() == 0
+    assert d.built_before == d.built_after && d.usable_before == d.usable_after
+    assert d.price_before == d.price_after && d.errors_before == d.errors_after
+    assert d.to_text().contains("No differences.")
+}
+
+test "diff: tiny differences under a millimeter are none" {
+    let base = std.json.decode<House>(DIFF_BOX)?
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].z += 0.0004
+    b.levels[0].furniture[0].x += 0.0004
+    b.levels[0].rooms[0].r.rs[0].x0 += 0.0004
+    let d = diff_houses(Workspace.open(a)?, Workspace.open(b)?)
+    assert d.items.len() == 0
+}
+
+test "diff: one item for each kind of element" {
+    // Level.
+    let d = d_edited(r#"[{"op":"set","type":"level","id":"basement","data":{"z":-2.5,"outline":[[0,0,10,8]]}}]"#)?
+    assert d_has(d, "level") && d_text(d, "Level Basement added")
+    // Room.
+    let d = d_edited(r#"[{"op":"set","type":"room","id":"bath","data":{"name":"Main bathroom"}}]"#)?
+    assert d_has(d, "room") && d_text(d, "Main bathroom")
+    // Walls.
+    let d = d_edited(r#"[{"op":"set","type":"level","id":"g","data":{"outline":[[0,0,10,8.2]]}}]"#)?
+    assert d_has(d, "walls")
+    // Opening.
+    let d = d_edited(r#"[{"op":"set","type":"opening","id":"w2","data":{"type":"window","at":[2.5,7.85],"dir":"x","width":1.0}}]"#)?
+    assert d_has(d, "opening") && d_text(d, "Window added in Kitchen")
+    // Furniture.
+    let d = d_edited(r#"[{"op":"move","type":"furniture","id":"sofa","dx":0.2}]"#)?
+    assert d_has(d, "furniture") && d_text(d, "Sofa")
+    // Roof.
+    let d = d_edited(r#"[{"op":"set","type":"roof_plane","id":"roof","data":{"hidden":true}}]"#)?
+    assert d_has(d, "roof")
+    // Stair.
+    let d = d_edited(r#"[{"op":"set","type":"stair","id":"s1","data":{"from":"g","to":"g","flights":[{"r":[8,0,9,2],"up":"+y","n":14}]}}]"#)?
+    assert d_has(d, "stair")
+    // Structure.
+    let d = d_edited(r#"[{"op":"set","type":"beam","id":"b1","data":{"level":"g","a":[1,1],"b":[1,5],"section":"IPE 240"}}]"#)?
+    assert d_has(d, "structure") && d_text(d, "Beam b1 added")
+    // Systems.
+    let d = d_edited(r#"[{"op":"set","type":"system_group","id":"cg","data":{"kind":"cold_water"}}]"#)?
+    assert d_has(d, "system")
+    // Plants.
+    let d = d_edited(r#"[{"op":"set","type":"plant","id":"tree1","data":{"kind":"tree","x":0,"y":0,"height":5,"width":3}}]"#)?
+    assert d_has(d, "plant")
+    // Streets.
+    let d = d_edited(r#"[{"op":"set","type":"street","id":"st1","data":{"name":"Main street","path":[[-4,-1],[4,-1]],"width":6}}]"#)?
+    assert d_has(d, "street") && d_text(d, "Main street")
+    // Neighbors.
+    let d = d_edited(r#"[{"op":"set","type":"neighbor","id":"n1","data":{"name":"Next door","r":[11,0,14,5],"height":6}}]"#)?
+    assert d_has(d, "neighbor") && d_text(d, "Next door")
+    // Materials.
+    let d = d_edited(r#"[{"op":"set","type":"material","id":"oak_x","data":{"name":"Oak X","category":"floor","unit":"m²"}}]"#)?
+    assert d_has(d, "material") && d_text(d, "Oak X")
+    // Settings of the house.
+    let d = d_edited(r#"[{"op":"set","type":"house","data":{"rules":{"setback":4}}}]"#)?
+    assert d_has(d, "rules")
+}
+
+test "diff: plain words for a room, finish, window and furniture" {
+    let t = d_edited(r#"[{"op":"set","type":"room","id":"bath","data":{"floor":"porcelain_tile"}}]"#)?
+    assert t.items.len() == 1
+    assert t.items[0].kind == DiffKind.Changed
+    assert t.items[0].text == "Floor of Bathroom: oak → porcelain tile"
+    assert !t.items[0].text.contains("floor_oak")
+    let p = d_edited(r#"[{"op":"stretch","type":"room","id":"kitchen","side":"E","by":0.2}]"#)?
+    assert p.items.len() >= 1 && p.items[0].what == "room"
+    assert p.items[0].text.contains("Kitchen:") && p.items[0].text.contains("m²")
+    let w = d_edited(r#"[{"op":"set","type":"opening","id":"w2","data":{"type":"window","at":[2.5,7.85],"dir":"x","width":1.0}}]"#)?
+    assert w_text(w, "Window added in Kitchen")
+    let f = d_edited(r#"[{"op":"move","type":"furniture","id":"sofa","dx":0.4}]"#)?
+    assert f_text(f, "Sofa moved 0.40 m")
+}
+
+priv fn w_text(hd: HouseDiff, needle: str) -> bool { d_text(hd, needle) }
+priv fn f_text(hd: HouseDiff, needle: str) -> bool { d_text(hd, needle) }
+
+test "diff: a room moved whole with its furniture is one item" {
+    let d = d_edited(r#"[
+      {"op":"move","type":"room","id":"kitchen","dx":0.2},
+      {"op":"move","type":"furniture","id":"sofa","dx":0.2}
+    ]"#)?
+    assert d.items.len() == 1
+    assert d.items[0].what == "room" && d.items[0].text.contains("moved 0.20 m")
+}
+
+test "diff: a change with no special rule is always told" {
+    let base = std.json.decode<House>(DIFF_BOX)?
+
+    let a = base.clone()
+    let b = base.clone()
+    b.name = "Other box".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.excess_reason = "steep plot".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.plot.terrain.dx = 0.01
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.plot.terrain.step = 2.0
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    let ol: Vec<Vec<f64>> = [[-6.0, -5.0], [15.0, -5.0], [15.0, 15.0], [-5.0, 15.0]]
+    b.plot.outline = ol
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.plot.survey = .Some(Survey { source: "test.csv".clone() })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.site.x = 1.0
+    assert d_one(a, b)? >= 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.site.rotation = 5.0
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.rules.floor_area = 120.0
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.rules.grade_change = 2.0
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.budget.quality = "high".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.budget.cap = 500000.0
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.budget.items.push(Item { text: "Fence".clone(), amount: 2000.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.budget.price_table = [PriceEntry { id: "p1".clone(), material: "facade".clone(), unit: "m²".clone(), price: 100.0, covers: "installed".clone() }]
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.start = [2.0, 2.0]
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.railing_style = "glass".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.materials = .Some(HouseMaterials { floor: "floor_oak".clone() })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.location = .Some(Location { lat: 41.0, lon: 2.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.ground = .Some(Ground { boreholes: [Borehole { id: "b1".clone(), layers: [Layer { soil: "firm_clay".clone() }] }] })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.boundary = .Some(Boundary { style: "mesh".clone(), height: 1.8 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.structure = .Some(Structure { slab: 5.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    let s = Structure {}
+    s.beams.push(Beam { level: "g".clone(), a: [1.0, 1.0], b: [1.0, 5.0], section: "IPE 240".clone() })
+    b.structure = .Some(s)
+    assert d_one(a, b)? >= 1
+
+    let a = base.clone()
+    let b = base.clone()
+    let s = Systems {}
+    s.groups.push(SystemGroup { id: "g1".clone(), kind: "cold_water".clone() })
+    s.nodes.push(SystemNode { id: "n1".clone(), system: "g1".clone(), kind: "light".clone(), level: "g".clone(), at: [1.0, 1.0] })
+    b.systems = .Some(s)
+    assert d_one(a, b)? >= 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.materials_catalog.push(MaterialSpec { id: "m1".clone(), name: "Custom".clone(), category: "floor".clone(), unit: "m²".clone() })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.assemblies.push(Assembly { id: "a1".clone(), applies_to: "partition".clone() })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.plants.push(Plant { id: "tree1".clone(), kind: "tree".clone(), x: 0.0, y: 0.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    let c = SiteContext {}
+    c.streets.push(Street { id: "st1".clone(), name: "Street".clone(), path: [[-4.0, -4.0], [4.0, -4.0]] })
+    b.context = .Some(c)
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    let c = SiteContext {}
+    c.neighbors.push(NeighborBuilding { id: "n1".clone(), name: "Next".clone(), r: .Some(rect(11.0, 0.0, 14.0, 5.0)) })
+    b.context = .Some(c)
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.stairs.push(Stair { id: "s1".clone(), from: "g".clone(), to: "g".clone(), flights: [Flight { r: rect(8.0, 0.0, 9.0, 2.0), up: "+y".clone(), n: 14 }] })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.platforms.push(Platform { id: "p1".clone(), r: rect(-4.0, -4.0, 0.0, -1.0), z: 0.2 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.terraces.push(Terrace { id: "t1".clone(), r: rect(1.0, 8.0, 3.0, 9.0), z: 0.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.obstacles.push(Obstacle { id: "o1".clone(), r: rect(1.0, 9.0, 3.0, 9.5), z0: 0.0, z1: 1.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.ground_patches.push(GroundPatch { id: "gp1".clone(), kind: "gravel".clone(), r: .Some(rect(-4.0, -4.0, -1.0, -1.0)) })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.paths.push(GardenPath { id: "pa1".clone(), points: [[-4.0, -4.0], [-1.0, -1.0]] })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.railings.push(Railing { id: "r1".clone(), from: [-4.0, -4.0], to: [-1.0, -4.0] })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.outdoor.push(Furniture { id: "o1".clone(), t: "table".clone(), x: 11.0, y: 1.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].rooms[1].floor = "porcelain_tile".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].openings[0].glass = "glass_frosted".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].furniture[0].material = "oak_wood".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].roof_planes[0].material = "roof".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].low_walls.push(LowWall { r: rect(1.0, 7.5, 4.0, 7.8), height: 1.0 })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].materials = .Some(HouseMaterials { floor: "porcelain_tile".clone() })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].underground = true
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].height = 2.7
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].rooms[0].wall_faces.push(WallFaceFinish { side: "N".clone(), material: "matte_paint".clone() })
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].openings[0].hinge = "+".clone()
+    assert d_one(a, b)? == 1
+
+    let a = base.clone()
+    let b = base.clone()
+    b.levels[0].furniture[0].parts.push(FurniturePart { part: "fabric".clone(), material: "wool_fabric".clone() })
+    assert d_one(a, b)? == 1
+}
+
+test "diff: order puts rooms, walls and openings first" {
+    let d = d_edited(r#"[
+      {"op":"set","type":"house","data":{"name":"Changed name"}},
+      {"op":"set","type":"material","id":"m1","data":{"name":"Custom","category":"floor","unit":"m²"}},
+      {"op":"set","type":"roof_plane","id":"roof","data":{"hidden":true}},
+      {"op":"move","type":"furniture","id":"sofa","dx":0.2},
+      {"op":"set","type":"opening","id":"w1","data":{"width":1.6}},
+      {"op":"set","type":"room","id":"bath","data":{"floor":"porcelain_tile"}}
+    ]"#)?
+    let room = d_index(d, "room")
+    let opening = d_index(d, "opening")
+    let furniture = d_index(d, "furniture")
+    let roof = d_index(d, "roof")
+    let material = d_index(d, "material")
+    let house = d_index(d, "house")
+    assert room >= 0 && opening >= 0 && furniture >= 0 && roof >= 0 && material >= 0 && house >= 0
+    assert room < opening && opening < furniture && furniture < roof && roof < material && material < house
+}
+
+@tag("alone")
+test "diff: the largest example house takes under 20 ms" {
+    let before = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let after = Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+    let _ = after.edit(std.json.decode<Vec<Change>>(r#"[{"op":"set","type":"room","id":"bath","data":{"floor":"porcelain_tile"}},{"op":"move","type":"furniture","id":"sofa","dx":0.2}]"#)?)?
+    let _ = diff_houses(before, after)
+    let best: f64 = 1.0e9
+    for _ in 0..5u64 {
+        let t0 = std.perf.now_ns()
+        let d = diff_houses(before, after)
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / 1_000_000.0
+        best = best.min(ms)
+        assert d.items.len() >= 2
+    }
+    dbg(best)
+    assert best < 20.0
+}

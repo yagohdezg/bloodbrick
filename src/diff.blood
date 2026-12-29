@@ -1,0 +1,1568 @@
+/// What differs between two houses, in words a person can read.
+namespace bloodbrick
+
+@derive(std.Json, Eq)
+pub enum DiffKind { Added, Removed, Changed }
+
+@derive(std.Json)
+pub struct FieldDiff {
+    pub field: str,
+    pub before: str,
+    pub after: str,
+}
+
+@derive(std.Json)
+pub struct DiffItem {
+    pub kind: DiffKind,
+    pub what: str,
+    pub level: str,
+    pub id: str,
+    pub name: str,
+    pub text: str,
+    pub fields: Vec<FieldDiff>,
+}
+
+@derive(std.Json)
+pub struct HouseDiff {
+    pub items: Vec<DiffItem>,
+    pub built_before: f64,
+    pub built_after: f64,
+    pub usable_before: f64,
+    pub usable_after: f64,
+    pub price_before: f64,
+    pub price_after: f64,
+    pub errors_before: u64,
+    pub errors_after: u64,
+}
+
+priv struct DiffElem {
+    pub id: str,
+    pub name: str,
+    pub level: str,
+    pub place: str,
+    pub json: str,
+}
+
+priv struct DiffRoomMove {
+    pub level: str,
+    pub rects: Vec<Rect>,
+    pub dx: f64,
+    pub dy: f64,
+}
+
+priv fn df_near(a: f64, b: f64) -> bool { (a - b).abs() < 0.001 }
+
+priv fn df_fmt1(x: f64) -> str { std.text.fmt_f64_fixed(x, 1) }
+priv fn df_fmt2(x: f64) -> str { std.text.fmt_f64_fixed(x, 2) }
+
+priv fn df_cap(s: str) -> str {
+    if s.is_empty() { return "".clone() }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let c = b[0]
+    if c >= 97u8 && c <= 122u8 { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+    out.push_bytes(b[1..])
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn df_humanize(s: str) -> str { s.replace("_", " ") }
+
+priv fn df_clip(s: str) -> str {
+    let b: [u8] = s
+    if b.len() <= 56 { return s.clone() }
+    let cut = s.floor_char_boundary(52)
+    "${std.text.from_utf8_slice(b[0..cut]) catch { _ => s.clone() }}..."
+}
+
+priv fn df_parse_json(s: str) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(s) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn df_fmt_json_value(v: std.json.Value) -> str {
+    if v is .Str { value } { return value.clone() }
+    if v is .Number { value } { return value.text.clone() }
+    if v is .Bool { value } { return if value { "yes".clone() } else { "no".clone() } }
+    if v is .Null { return "".clone() }
+    v.encode()
+}
+
+/// Numbers closer than a millimeter are the same measurement.
+priv fn df_same_json_value(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Null { return b.is_null() }
+    if a is .Bool { value: x } {
+        if b is .Bool { value: y } { return x == y }
+        return false
+    }
+    if a is .Number { value: x } {
+        if b is .Number { value: y } {
+            let fx = std.num.parse_f64(x.text) catch { _ => return x.text == y.text }
+            let fy = std.num.parse_f64(y.text) catch { _ => return false }
+            return (fx - fy).abs() < 0.001
+        }
+        return false
+    }
+    if a is .Str { value: x } {
+        if b is .Str { value: y } { return x == y }
+        return false
+    }
+    if a is .List { items: xs } {
+        if b is .List { items: ys } {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !df_same_json_value(xs.get(i).clone(), ys.get(i).clone()) { return false }
+            }
+            return true
+        }
+        return false
+    }
+    if a is .Object { keys: ak, values: av } {
+        if b is .Object { keys: bk, values: bv } {
+            if ak.len() != bk.len() { return false }
+            for i in 0..ak.len() {
+                let key = ak.get(i)
+                let found = false
+                for j in 0..bk.len() {
+                    if bk.get(j) == key {
+                        found = true
+                        if !df_same_json_value(av.get(i).clone(), bv.get(j).clone()) { return false }
+                        break
+                    }
+                }
+                if !found { return false }
+            }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Changed fields at the top level of two JSON objects.
+priv fn df_json_diff(before: str, after: str) -> Vec<FieldDiff> {
+    let out: Vec<FieldDiff> = []
+    if before == after { return out }
+    let .Some(bv) = df_parse_json(before) else {
+        out.push(FieldDiff { field: "value".clone(), before: df_clip(before), after: df_clip(after) })
+        return out
+    }
+    let .Some(av) = df_parse_json(after) else {
+        out.push(FieldDiff { field: "value".clone(), before: df_clip(before), after: df_clip(after) })
+        return out
+    }
+    if bv is .Object { keys: bk, values: bvv } {
+        if av is .Object { keys: ak, values: avv } {
+            for i in 0..bk.len() {
+                let key = bk.get(i).clone()
+                let found = false
+                for j in 0..ak.len() {
+                    if ak.get(j) == key {
+                        found = true
+                        let vb = bvv.get(i).clone()
+                        let va = avv.get(j).clone()
+                        if !df_same_json_value(vb.clone(), va.clone()) {
+                            out.push(FieldDiff { field: key.clone(), before: df_fmt_json_value(vb), after: df_fmt_json_value(va) })
+                        }
+                        break
+                    }
+                }
+                if !found {
+                    out.push(FieldDiff { field: key.clone(), before: df_fmt_json_value(bvv.get(i).clone()), after: "".clone() })
+                }
+            }
+            for j in 0..ak.len() {
+                let key = ak.get(j)
+                let found = false
+                for i in 0..bk.len() {
+                    if bk.get(i) == key { found = true; break }
+                }
+                if !found {
+                    out.push(FieldDiff { field: key.clone(), before: "".clone(), after: df_fmt_json_value(avv.get(j).clone()) })
+                }
+            }
+            return out
+        }
+    }
+    if !df_same_json_value(bv.clone(), av.clone()) {
+        out.push(FieldDiff { field: "value".clone(), before: df_fmt_json_value(bv), after: df_fmt_json_value(av) })
+    }
+    out
+}
+
+priv fn df_collect_json_diff(prefix: str, bv: std.json.Value, av: std.json.Value, mut out: Vec<FieldDiff>) {
+    if df_same_json_value(bv.clone(), av.clone()) { return }
+    if bv is .Object { keys: bk, values: bvv } {
+        if av is .Object { keys: ak, values: avv } {
+            for i in 0..bk.len() {
+                let key = bk.get(i).clone()
+                let found = false
+                for j in 0..ak.len() {
+                    if ak.get(j) == key {
+                        found = true
+                        df_collect_json_diff("${prefix}.${key}", bvv.get(i).clone(), avv.get(j).clone(), mut out)
+                        break
+                    }
+                }
+                if !found {
+                    out.push(FieldDiff { field: "${prefix}.${key}", before: df_fmt_json_value(bvv.get(i).clone()), after: "".clone() })
+                }
+            }
+            for j in 0..ak.len() {
+                let key = ak.get(j)
+                let found = false
+                for i in 0..bk.len() {
+                    if bk.get(i) == key { found = true; break }
+                }
+                if !found {
+                    out.push(FieldDiff { field: "${prefix}.${key}", before: "".clone(), after: df_fmt_json_value(avv.get(j).clone()) })
+                }
+            }
+            return
+        }
+    }
+    if bv is .List { items: bs } {
+        if av is .List { items: as_ } {
+            if bs.len() == as_.len() {
+                for i in 0..bs.len() {
+                    df_collect_json_diff("${prefix}.$i", bs.get(i).clone(), as_.get(i).clone(), mut out)
+                }
+                return
+            }
+        }
+    }
+    out.push(FieldDiff { field: prefix.clone(), before: df_fmt_json_value(bv), after: df_fmt_json_value(av) })
+}
+
+/// Field differences down to the leaf, so a nested value reads by its own name.
+priv fn df_flat_diff(prefix: str, before: str, after: str) -> Vec<FieldDiff> {
+    let out: Vec<FieldDiff> = []
+    if before == after { return out }
+    let .Some(bv) = df_parse_json(before) else {
+        out.push(FieldDiff { field: prefix.clone(), before: df_clip(before), after: df_clip(after) })
+        return out
+    }
+    let .Some(av) = df_parse_json(after) else {
+        out.push(FieldDiff { field: prefix.clone(), before: df_clip(before), after: df_clip(after) })
+        return out
+    }
+    df_collect_json_diff(prefix, bv, av, mut out)
+    out
+}
+
+priv fn df_last_part(s: str) -> str {
+    let parts = s.split(".")
+    if parts.len() == 0 { return s.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn df_field_words(raw: str) -> str {
+    let k = df_last_part(raw)
+    let b: [u8] = k
+    let digits = b.len() > 0
+    for i in 0..b.len() { if b[i] < 48u8 || b[i] > 57u8 { digits = false } }
+    if digits { return "value".clone() }
+    match k {
+        "r" => "shape".clone(),
+        "rs" => "shape".clone(),
+        "at" => "position".clone(),
+        "x" => "east-west position".clone(),
+        "y" => "north-south position".clone(),
+        "z" => "height".clone(),
+        "dx" => "east-west slope".clone(),
+        "dy" => "north-south slope".clone(),
+        "p" => "roof slope".clone(),
+        "w" => "width".clone(),
+        "d" => "depth".clone(),
+        "t" => "type".clone(),
+        "f" => "facing".clone(),
+        "id" => "identifier".clone(),
+        "name" => "name".clone(),
+        "floor" => "floor finish".clone(),
+        "ceiling" => "ceiling finish".clone(),
+        "walls" => "wall finish".clone(),
+        "wall_faces" => "wall finishes".clone(),
+        "color" => "colour".clone(),
+        "base" => "sill height".clone(),
+        "opens" => "opening direction".clone(),
+        "hinge" => "hinge side".clone(),
+        "wide" => "wide opening".clone(),
+        "variant" => "wardrobe type".clone(),
+        "parts" => "part finishes".clone(),
+        "floor_area" => "maximum floor area".clone(),
+        "footprint" => "maximum footprint".clone(),
+        "setback" => "setback".clone(),
+        "eave_height" => "maximum eave height".clone(),
+        "clear_height" => "minimum clear height".clone(),
+        "roof_pitch" => "minimum roof pitch".clone(),
+        "grade_change" => "maximum change in ground level".clone(),
+        "df_cap" => "price limit".clone(),
+        "timber_roof" => "timber roof".clone(),
+        "unfinished" => "unfinished levels".clone(),
+        "flat_roof" => "flat roof".clone(),
+        "retaining_wall" => "retaining wall".clone(),
+        "items" => "extra work".clone(),
+        "extras" => "extras".clone(),
+        "own_building_engineer" => "own building engineer".clone(),
+        "prices" => "prices".clone(),
+        "price_table" => "price table".clone(),
+        "outline" => "outline".clone(),
+        "terrain" => "ground".clone(),
+        "survey" => "survey".clone(),
+        "rotation" => "rotation".clone(),
+        "facades" => "exterior walls carry load".clone(),
+        "leaf" => "wall leaf thickness".clone(),
+        "loads" => "loads".clone(),
+        "slab" => "floor slab load".clone(),
+        "finish" => "floor finish load".clone(),
+        "partitions" => "partition load".clone(),
+        "roof" => "roof load".clone(),
+        "max_span" => "longest slab span".clone(),
+        "snow" => "snow load".clone(),
+        "altitude" => "altitude".clone(),
+        "snow_zone" => "snow zone".clone(),
+        "soil" => "ground bearing strength".clone(),
+        "masonry" => "masonry strength".clone(),
+        "double_height" => "double-height area".clone(),
+        "ensuite" => "ensuite".clone(),
+        "void" => "open to below".clone(),
+        "bank_slope" => "bank slope".clone(),
+        "plot_axes" => "plot axes".clone(),
+        "points" => "shape".clone(),
+        "path" => "route".clone(),
+        "layer" => "layer".clone(),
+        "layers" => "layers".clone(),
+        "thickness" => "thickness".clone(),
+        "material" => "material".clone(),
+        "pack_size" => "pack size".clone(),
+        "unit" => "unit".clone(),
+        "kind" => "kind".clone(),
+        "style" => "style".clone(),
+        "width" => "width".clone(),
+        "height" => "height".clone(),
+        "depth" => "depth".clone(),
+        "rooms" => "rooms".clone(),
+        "flights" => "flights".clone(),
+        "gates" => "gates".clone(),
+        "components" => "parts".clone(),
+        "density" => "density".clone(),
+        "weight" => "weight".clone(),
+        "weight_source" => "weight source".clone(),
+        "nominal_thickness" => "nominal thickness".clone(),
+        "consumption_per_m2" => "use per square meter".clone(),
+        "ref_material" => "material price".clone(),
+        "ref_labor" => "labour price".clone(),
+        "default_vat" => "VAT rate".clone(),
+        "roughness" => "roughness".clone(),
+        "pattern" => "pattern".clone(),
+        "texture" => "texture".clone(),
+        "category" => "category".clone(),
+        "applies_to" => "applies to".clone(),
+        "deduct_openings_over_m2" => "opening deduction".clone(),
+        "weight_incomplete" => "partial weight".clone(),
+        "span" => "span".clone(),
+        "rise" => "rise".clone(),
+        "from" => "start".clone(),
+        "to" => "end".clone(),
+        "n" => "number of steps".clone(),
+        "landing" => "landing".clone(),
+        "seating" => "seating".clone(),
+        "z0" => "bottom height".clone(),
+        "z1" => "top height".clone(),
+        "radius" => "radius".clone(),
+        "center" => "center".clone(),
+        "hidden" => "hidden".clone(),
+        "section" => "section".clone(),
+        "beam" => "beam".clone(),
+        "beams" => "beams".clone(),
+        "columns" => "columns".clone(),
+        "spacing" => "spacing".clone(),
+        "system" => "system".clone(),
+        "groups" => "groups".clone(),
+        "nodes" => "points".clone(),
+        "runs" => "runs".clone(),
+        "circuit_type" => "circuit type".clone(),
+        "breaker_a" => "breaker size".clone(),
+        "section_mm2" => "cable size".clone(),
+        "conduit_mm" => "conduit size".clone(),
+        "dn_mm" => "pipe size".clone(),
+        "buried" => "buried".clone(),
+        "slope" => "slope".clone(),
+        "ud" => "drainage units".clone(),
+        "controls" => "controls".clone(),
+        "fixture" => "fixture".clone(),
+        "circuit" => "circuit".clone(),
+        _ => df_humanize(k),
+    }
+}
+
+priv fn df_change_note(c: FieldDiff) -> str {
+    let name = df_field_words(c.field)
+    if c.before.is_empty() && !c.after.is_empty() { return "${name} set to ${df_clip(c.after)}" }
+    if !c.before.is_empty() && c.after.is_empty() { return "${name} cleared" }
+    if c.before == c.after { return "${name} changed" }
+    "${name} ${df_clip(c.before)} → ${df_clip(c.after)}"
+}
+
+priv fn df_has_field(fs: [FieldDiff], f: str) -> bool {
+    for x in fs { if x.field == f { return true } }
+    false
+}
+
+/// Anything a specific rule did not name is still told, in plain words.
+priv fn df_add_residual(changes: Vec<FieldDiff>, handled: [str], mut fields: Vec<FieldDiff>, mut notes: Vec<str>) {
+    for c in changes {
+        if includes(handled, c.field) { continue }
+        let parts = df_flat_diff(c.field.clone(), c.before.clone(), c.after.clone())
+        for p in parts {
+            if df_has_field(fields, p.field) { continue }
+            notes.push(df_change_note(p.clone()))
+            fields.push(p.clone())
+        }
+    }
+}
+
+priv fn df_level_label(l: Level) -> str {
+    if !l.name.is_empty() { return l.name.clone() }
+    if !l.id.is_empty() { return df_cap(df_humanize(l.id)) }
+    "Level".clone()
+}
+
+priv fn df_level_name(h: House, id: str) -> str {
+    for l in h.levels { if l.id == id { return df_level_label(l) } }
+    id.clone()
+}
+
+priv fn df_use_label(u: str) -> str {
+    match u {
+        "living" => "living room".clone(),
+        "double" => "double bedroom".clone(),
+        "single" => "single bedroom".clone(),
+        "stair" => "stairwell".clone(),
+        "utility" => "utility room".clone(),
+        "cinema" => "cinema room".clone(),
+        _ => df_humanize(u),
+    }
+}
+
+priv fn df_room_label(r: Room) -> str {
+    if !r.name.is_empty() { return r.name.clone() }
+    if !r.id.is_empty() { return df_cap(df_humanize(r.id)) }
+    df_cap(df_use_label(r.use))
+}
+
+priv fn df_opening_type_label(t: str) -> str {
+    match t {
+        "door" => "Door".clone(),
+        "sliding" => "Sliding door".clone(),
+        "passage" => "Passage".clone(),
+        "entrance" => "Entrance door".clone(),
+        "garage" => "Garage door".clone(),
+        "patio_door" => "Patio door".clone(),
+        "window" => "Window".clone(),
+        _ => df_cap(df_humanize(t)),
+    }
+}
+
+priv fn df_furniture_label(t: str) -> str {
+    match t {
+        "bed90" => "Bed 90".clone(),
+        "bed135" => "Bed 135".clone(),
+        "bed150" => "Bed 150".clone(),
+        "tv" => "TV".clone(),
+        "wc" => "WC".clone(),
+        "cinema_tv" => "Cinema TV".clone(),
+        "cinema_screen" => "Cinema screen".clone(),
+        "hot_tub" => "Hot tub".clone(),
+        "office_desk" => "Office desk".clone(),
+        "coffee_table" => "Coffee table".clone(),
+        "shoe_cabinet" => "Shoe cabinet".clone(),
+        "umbrella_stand" => "Umbrella stand".clone(),
+        "large_mirror" => "Large mirror".clone(),
+        "tall_unit" => "Tall unit".clone(),
+        "heat_pump" => "Heat pump".clone(),
+        "cinema_sofa" => "Cinema sofa".clone(),
+        _ => df_cap(df_humanize(t)),
+    }
+}
+
+priv fn df_direction_word(f: str) -> str {
+    match f {
+        "N" => "north".clone(),
+        "S" => "south".clone(),
+        "E" => "east".clone(),
+        "W" => "west".clone(),
+        _ => f.clone(),
+    }
+}
+
+priv fn df_material_label(h: House, id: str) -> str {
+    if id.is_empty() { return "default".clone() }
+    for m in h.materials_catalog { if m.id == id && !m.name.is_empty() { return m.name.clone() } }
+    if id.starts_with("floor_") { return df_humanize(id.replace("floor_", "")) }
+    df_humanize(id)
+}
+
+priv fn df_plant_label(p: Plant) -> str {
+    let k = match p.kind {
+        "tree" => "Tree".clone(),
+        "bush" => "Bush".clone(),
+        "hedge" => "Hedge".clone(),
+        "olive" => "Olive tree".clone(),
+        "" => "Plant".clone(),
+        _ => df_cap(df_humanize(p.kind)),
+    }
+    if p.id.is_empty() { k } else { "${k} ${p.id}" }
+}
+
+priv fn df_system_group_label(g: SystemGroup) -> str {
+    let k = match g.kind {
+        "cold_water" => "Cold water".clone(),
+        "hot_water" => "Hot water".clone(),
+        "drainage" => "Drainage".clone(),
+        "vent" => "Vent".clone(),
+        "electricity" => "Electricity".clone(),
+        "heating" => "Heating".clone(),
+        "ventilation" => "Ventilation".clone(),
+        "structure" => "Structure".clone(),
+        _ => df_cap(df_humanize(g.kind)),
+    }
+    if !g.circuit_type.is_empty() { return "${k} circuit ${g.circuit_type}" }
+    if g.id.is_empty() { k } else { "${k} ${g.id}" }
+}
+
+priv fn df_system_node_label(n: SystemNode) -> str {
+    let k = df_cap(df_humanize(n.kind))
+    if n.id.is_empty() { k } else { "${k} ${n.id}" }
+}
+
+priv fn df_system_run_label(sys: Systems, r: SystemRun) -> str {
+    let kind = ""
+    for g in sys.groups { if g.id == r.system { kind = g.kind.clone() } }
+    let base = if kind == "electricity" { "Cable run".clone() }
+        else if kind == "drainage" { "Drain run".clone() }
+        else if kind == "vent" { "Vent pipe".clone() }
+        else if kind.is_empty() { "System run".clone() }
+        else { "Pipe run".clone() }
+    if r.id.is_empty() { base } else { "${base} ${r.id}" }
+}
+
+priv fn df_node_place(h: House, n: SystemNode) -> str {
+    for l in h.levels {
+        if l.id == n.level {
+            if !n.room.is_empty() {
+                for r in l.rooms { if r.id == n.room { return df_room_label(r) } }
+            }
+            return df_level_label(l)
+        }
+    }
+    if !n.level.is_empty() { n.level.clone() } else { "".clone() }
+}
+
+priv fn df_material_name(m: MaterialSpec) -> str {
+    if !m.name.is_empty() { return m.name.clone() }
+    if m.id.is_empty() { "Material".clone() } else { df_cap(df_humanize(m.id)) }
+}
+
+priv fn df_assembly_name(a: Assembly) -> str {
+    if !a.name.is_empty() { return a.name.clone() }
+    if a.id.is_empty() { "Assembly".clone() } else { df_cap(df_humanize(a.id)) }
+}
+
+priv fn df_find_level(xs: [Level], id: str) -> Option<Level> {
+    for l in xs { if l.id == id { return .Some(l.clone()) } }
+    .None
+}
+
+priv fn df_room_m2(ws: Workspace, level: str, id: str) -> Option<f64> {
+    for n in ws.measures.levels {
+        if n.id == level {
+            for e in n.rooms { if e.id == id { return .Some(e.m2) } }
+        }
+    }
+    .None
+}
+
+priv fn df_zone_area(z: Zone) -> f64 {
+    let s: f64 = 0.0
+    for r in z.rs { s += r.area() }
+    s
+}
+
+priv fn df_room_at_point(n: Level, x: f64, y: f64) -> Option<Room> {
+    let best: Option<Room> = .None
+    let best_d: f64 = 1.0e30
+    for r in n.rooms {
+        for q in r.r.rs {
+            let dx = if x < q.x0 { q.x0 - x } else if x > q.x1 { x - q.x1 } else { 0.0 }
+            let dy = if y < q.y0 { q.y0 - y } else if y > q.y1 { y - q.y1 } else { 0.0 }
+            let d = (dx * dx + dy * dy).sqrt()
+            if d < best_d {
+                best_d = d
+                best = .Some(r.clone())
+            }
+        }
+    }
+    if best is .Some(r) && best_d <= 0.5 { return .Some(r) }
+    .None
+}
+
+priv fn df_room_at_rect(n: Level, r: Rect) -> Option<Room> {
+    df_room_at_point(n, r.cx(), r.cy())
+}
+
+priv fn df_zone_shift(b: Zone, a: Zone) -> Option<(f64, f64)> {
+    if b.rs.len() != a.rs.len() || b.rs.len() == 0 { return .None }
+    let dx = a.rs[0].x0 - b.rs[0].x0
+    let dy = a.rs[0].y0 - b.rs[0].y0
+    for i in 0..b.rs.len() {
+        if !df_near(a.rs[i].x0 - b.rs[i].x0, dx) || !df_near(a.rs[i].x1 - b.rs[i].x1, dx) { return .None }
+        if !df_near(a.rs[i].y0 - b.rs[i].y0, dy) || !df_near(a.rs[i].y1 - b.rs[i].y1, dy) { return .None }
+    }
+    .Some((dx, dy))
+}
+
+priv fn df_point_in_rects(rs: [Rect], x: f64, y: f64, pad: f64) -> bool {
+    for r in rs {
+        if x >= r.x0 - pad && x <= r.x1 + pad && y >= r.y0 - pad && y <= r.y1 + pad { return true }
+    }
+    false
+}
+
+priv fn df_only_fields(changes: [FieldDiff], allowed: [str]) -> bool {
+    if changes.len() == 0 { return false }
+    for c in changes { if !includes(allowed, c.field) { return false } }
+    true
+}
+
+priv fn df_moved_with_room(moves: [DiffRoomMove], level: str, b: Rect, a: Rect, pad: f64) -> bool {
+    let dx = a.x0 - b.x0
+    let dy = a.y0 - b.y0
+    if dx.abs() < 0.001 && dy.abs() < 0.001 { return false }
+    if !df_near((a.x1 - a.x0), (b.x1 - b.x0)) || !df_near((a.y1 - a.y0), (b.y1 - b.y0)) { return false }
+    for m in moves {
+        if m.level != level { continue }
+        if df_near(dx, m.dx) && df_near(dy, m.dy) && df_point_in_rects(m.rects, b.cx(), b.cy(), pad) { return true }
+    }
+    false
+}
+
+priv fn df_item(kind: DiffKind, what: str, level: str, id: str, name: str, text: str, fields: Vec<FieldDiff>) -> DiffItem {
+    DiffItem { kind: kind.clone(), what: what.clone(), level: level.clone(), id: id.clone(), name: name.clone(), text: text.clone(), fields: fields.clone() }
+}
+
+priv fn df_diff_plain(mut out: Vec<DiffItem>, what: str, level: str, place: str, before: Vec<DiffElem>, after: Vec<DiffElem>) {
+    let used: Vec<bool> = []
+    for _ in 0..after.len() { used.push(false) }
+    for b in before {
+        let found: Option<u64> = .None
+        for j in 0..after.len() {
+            if used[j] { continue }
+            if b.id == after[j].id {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(j) {
+            used[j] = true
+            let a = after[j].clone()
+            let changes = df_json_diff(b.json.clone(), a.json.clone())
+            if changes.len() > 0 {
+                let lv = if a.level.is_empty() { level.clone() } else { a.level.clone() }
+                let label = if !a.name.is_empty() { a.name.clone() } else if !b.name.is_empty() { b.name.clone() } else { what.clone() }
+                let notes: Vec<str> = []
+                for c in changes { notes.push(df_change_note(c.clone())) }
+                out.push(df_item(.Changed, what.clone(), lv, a.id.clone(), label.clone(), "${label}: ${std.text.join(notes, ", ")}", changes))
+            }
+        } else {
+            let lv = if b.level.is_empty() { level.clone() } else { b.level.clone() }
+            let pl = if b.place.is_empty() { place.clone() } else { b.place.clone() }
+            let label = if !b.name.is_empty() { b.name.clone() } else { what.clone() }
+            let text = if pl.is_empty() { "${label} removed" } else { "${label} removed from ${pl}" }
+            out.push(df_item(.Removed, what.clone(), lv, b.id.clone(), label, text, []))
+        }
+    }
+    for j in 0..after.len() {
+        if used[j] { continue }
+        let a = after[j].clone()
+        let lv = if a.level.is_empty() { level.clone() } else { a.level.clone() }
+        let pl = if a.place.is_empty() { place.clone() } else { a.place.clone() }
+        let label = if !a.name.is_empty() { a.name.clone() } else { what.clone() }
+        let text = if pl.is_empty() { "${label} added" } else { "${label} added in ${pl}" }
+        out.push(df_item(.Added, what.clone(), lv, a.id.clone(), label, text, []))
+    }
+}
+
+priv fn df_diff_rooms(mut out: Vec<DiffItem>, mut moves: Vec<DiffRoomMove>, before: Workspace, after: Workspace, bl: Level, al: Level) {
+    let used: Vec<bool> = []
+    for _ in 0..al.rooms.len() { used.push(false) }
+    let lv = df_level_label(al)
+    let lid = al.id.clone()
+    for br in bl.rooms {
+        let found: Option<u64> = .None
+        for j in 0..al.rooms.len() {
+            if used[j] { continue }
+            if br.id == al.rooms[j].id {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(j) {
+            used[j] = true
+            let ar = al.rooms[j].clone()
+            let changes = df_json_diff(std.json.encode(br), std.json.encode(ar))
+            if changes.len() == 0 { continue }
+            let subject = df_room_label(ar)
+            let fields: Vec<FieldDiff> = []
+            let notes: Vec<str> = []
+            let sentences: Vec<str> = []
+            let handled: Vec<str> = []
+            if br.name != ar.name {
+                handled.push("name".clone())
+                fields.push(FieldDiff { field: "name".clone(), before: br.name.clone(), after: ar.name.clone() })
+                sentences.push("${df_room_label(br)} renamed to ${subject}")
+            }
+            if !df_same_json_value(df_parse_json(std.json.encode(br.r)) ?? std.json.Value.Null, df_parse_json(std.json.encode(ar.r)) ?? std.json.Value.Null) {
+                handled.push("r".clone())
+                let mb = df_room_m2(before, bl.id, br.id) ?? df_zone_area(br.r)
+                let ma = df_room_m2(after, al.id, ar.id) ?? df_zone_area(ar.r)
+                if !df_near(mb, ma) {
+                    fields.push(FieldDiff { field: "area".clone(), before: "${df_fmt1(mb)} m²", after: "${df_fmt1(ma)} m²" })
+                    notes.push("${df_fmt1(mb)} → ${df_fmt1(ma)} m²")
+                } else {
+                    if df_zone_shift(br.r, ar.r) is .Some((dx, dy)) {
+                        if dx.abs() >= 0.001 || dy.abs() >= 0.001 {
+                            let dist = (dx * dx + dy * dy).sqrt()
+                            fields.push(FieldDiff { field: "position".clone(), before: "(${df_fmt2(br.r.rs[0].cx())}, ${df_fmt2(br.r.rs[0].cy())})", after: "(${df_fmt2(ar.r.rs[0].cx())}, ${df_fmt2(ar.r.rs[0].cy())})" })
+                            notes.push("moved ${df_fmt2(dist)} m")
+                            moves.push(DiffRoomMove { level: bl.id.clone(), rects: br.r.rs.clone(), dx, dy })
+                        } else {
+                            notes.push("shape changed")
+                            fields.push(FieldDiff { field: "r".clone(), before: df_clip(std.json.encode(br.r)), after: df_clip(std.json.encode(ar.r)) })
+                        }
+                    } else {
+                        notes.push("shape changed")
+                        fields.push(FieldDiff { field: "r".clone(), before: df_clip(std.json.encode(br.r)), after: df_clip(std.json.encode(ar.r)) })
+                    }
+                }
+            }
+            if br.use != ar.use {
+                handled.push("use".clone())
+                fields.push(FieldDiff { field: "use".clone(), before: df_use_label(br.use), after: df_use_label(ar.use) })
+                notes.push("${df_use_label(br.use)} → ${df_use_label(ar.use)}")
+            }
+            if br.void != ar.void {
+                handled.push("void".clone())
+                fields.push(FieldDiff { field: "void".clone(), before: if br.void { "yes".clone() } else { "no".clone() }, after: if ar.void { "yes".clone() } else { "no".clone() } })
+                notes.push(if ar.void { "now open to below" } else { "now has a floor" })
+            }
+            if !df_near(br.double_height, ar.double_height) {
+                handled.push("double_height".clone())
+                fields.push(FieldDiff { field: "double_height".clone(), before: "${df_fmt1(br.double_height)} m²", after: "${df_fmt1(ar.double_height)} m²" })
+                notes.push("double-height area ${df_fmt1(br.double_height)} → ${df_fmt1(ar.double_height)} m²")
+            }
+            if br.ensuite != ar.ensuite {
+                handled.push("ensuite".clone())
+                fields.push(FieldDiff { field: "ensuite".clone(), before: if br.ensuite { "yes".clone() } else { "no".clone() }, after: if ar.ensuite { "yes".clone() } else { "no".clone() } })
+                notes.push(if ar.ensuite { "now has its own bathroom" } else { "no longer has its own bathroom" })
+            }
+            if br.floor != ar.floor {
+                handled.push("floor".clone())
+                let old = df_material_label(before.house, br.floor)
+                let new = df_material_label(after.house, ar.floor)
+                fields.push(FieldDiff { field: "floor".clone(), before: old.clone(), after: new.clone() })
+                sentences.push("Floor of ${subject}: ${old} → ${new}")
+            }
+            if br.ceiling != ar.ceiling {
+                handled.push("ceiling".clone())
+                let old = df_material_label(before.house, br.ceiling)
+                let new = df_material_label(after.house, ar.ceiling)
+                fields.push(FieldDiff { field: "ceiling".clone(), before: old.clone(), after: new.clone() })
+                sentences.push("Ceiling of ${subject}: ${old} → ${new}")
+            }
+            if br.walls != ar.walls {
+                handled.push("walls".clone())
+                let old = df_material_label(before.house, br.walls)
+                let new = df_material_label(after.house, ar.walls)
+                fields.push(FieldDiff { field: "walls".clone(), before: old.clone(), after: new.clone() })
+                sentences.push("Walls of ${subject}: ${old} → ${new}")
+            }
+            if !df_same_json_value(df_parse_json(std.json.encode(br.wall_faces)) ?? std.json.Value.Null, df_parse_json(std.json.encode(ar.wall_faces)) ?? std.json.Value.Null) {
+                handled.push("wall_faces".clone())
+                fields.push(FieldDiff { field: "wall_faces".clone(), before: df_clip(std.json.encode(br.wall_faces)), after: df_clip(std.json.encode(ar.wall_faces)) })
+                sentences.push("Wall finishes of ${subject} changed")
+            }
+            df_add_residual(changes, handled, mut fields, mut notes)
+            let text = ""
+            if notes.len() > 0 {
+                if subject.is_empty() { text = std.text.join(notes, "; ") }
+                else { text = "${subject}: ${std.text.join(notes, "; ")}" }
+            }
+            if sentences.len() > 0 {
+                let s = std.text.join(sentences, "; ")
+                if text.is_empty() { text = s } else { text = "${text}; ${s}" }
+            }
+            if text.is_empty() { text = "${subject} changed" }
+            out.push(df_item(.Changed, "room".clone(), lid.clone(), ar.id.clone(), subject, text, fields))
+        } else {
+            let label = df_room_label(br)
+            out.push(df_item(.Removed, "room".clone(), bl.id.clone(), br.id.clone(), label.clone(), "${label} removed", []))
+        }
+    }
+    for j in 0..al.rooms.len() {
+        if used[j] { continue }
+        let ar = al.rooms[j].clone()
+        let label = df_room_label(ar)
+        out.push(df_item(.Added, "room".clone(), lid.clone(), ar.id.clone(), label.clone(), "${label} added", []))
+    }
+}
+
+priv fn df_diff_walls(mut out: Vec<DiffItem>, bl: Level, al: Level) {
+    let lv = df_level_label(al)
+    let bo = std.json.encode(bl.outline)
+    let ao = std.json.encode(al.outline)
+    let oc = df_json_diff(bo.clone(), ao.clone())
+    if oc.len() > 0 {
+        let fields: Vec<FieldDiff> = [FieldDiff { field: "outline".clone(), before: df_clip(bo), after: df_clip(ao) }]
+        out.push(df_item(.Changed, "walls".clone(), al.id.clone(), al.id.clone(), "Exterior walls", "Exterior walls of ${lv} changed", fields))
+    }
+    let bw = std.json.encode(bl.low_walls)
+    let aw = std.json.encode(al.low_walls)
+    if df_json_diff(bw.clone(), aw.clone()).len() > 0 {
+        let fields: Vec<FieldDiff> = [FieldDiff { field: "low_walls".clone(), before: df_clip(bw), after: df_clip(aw) }]
+        let text = if bl.low_walls.len() == 0 && al.low_walls.len() > 0 { "Low wall added in ${lv}" }
+            else if bl.low_walls.len() > 0 && al.low_walls.len() == 0 { "Low wall removed from ${lv}" }
+            else { "Low walls of ${lv} changed" }
+        out.push(df_item(.Changed, "walls".clone(), al.id.clone(), al.id.clone(), "Low walls", text, fields))
+    }
+}
+
+priv fn df_opt_m(a: Option<f64>) -> str {
+    match a { .Some(x) => "${df_fmt2(x)} m", .None => "default".clone() }
+}
+
+priv fn df_diff_openings(mut out: Vec<DiffItem>, moves: [DiffRoomMove], before: House, after: House, bl: Level, al: Level) {
+    let used: Vec<bool> = []
+    for _ in 0..al.openings.len() { used.push(false) }
+    let lv = df_level_label(al)
+    let lid = al.id.clone()
+    for bh in bl.openings {
+        let found: Option<u64> = .None
+        for j in 0..al.openings.len() {
+            if used[j] { continue }
+            if bh.id == al.openings[j].id {
+                found = .Some(j)
+                break
+            }
+        }
+        let loc = match df_room_at_point(al, bh.at[0], bh.at[1]) { .Some(r) => df_room_label(r), .None => lv.clone() }
+        if found is .Some(j) {
+            used[j] = true
+            let ah = al.openings[j].clone()
+            let changes = df_json_diff(std.json.encode(bh), std.json.encode(ah))
+            if changes.len() == 0 { continue }
+            // An opening that follows its room is part of the room move.
+            if df_only_fields(changes, ["at"]) && bh.at.len() == 2 && ah.at.len() == 2 {
+                let r0 = rect(bh.at[0], bh.at[1], bh.at[0], bh.at[1])
+                let r1 = rect(ah.at[0], ah.at[1], ah.at[0], ah.at[1])
+                if df_moved_with_room(moves, bl.id, r0, r1, 0.35) { continue }
+            }
+            let aloc = match df_room_at_point(al, ah.at[0], ah.at[1]) { .Some(r) => df_room_label(r), .None => lv.clone() }
+            let subject = "${df_opening_type_label(ah.type)} in ${aloc}"
+            let fields: Vec<FieldDiff> = []
+            let notes: Vec<str> = []
+            let handled: Vec<str> = []
+            if bh.type != ah.type {
+                handled.push("type".clone())
+                let old = df_opening_type_label(bh.type)
+                let new = df_opening_type_label(ah.type)
+                fields.push(FieldDiff { field: "type".clone(), before: old.clone(), after: new.clone() })
+                notes.push("changed from ${std.text.lower(old)} to ${std.text.lower(new)}")
+            }
+            if bh.at.len() == 2 && ah.at.len() == 2 && (!df_near(bh.at[0], ah.at[0]) || !df_near(bh.at[1], ah.at[1])) {
+                handled.push("at".clone())
+                let dx = ah.at[0] - bh.at[0]
+                let dy = ah.at[1] - bh.at[1]
+                let d = (dx * dx + dy * dy).sqrt()
+                fields.push(FieldDiff { field: "at".clone(), before: "(${df_fmt2(bh.at[0])}, ${df_fmt2(bh.at[1])})", after: "(${df_fmt2(ah.at[0])}, ${df_fmt2(ah.at[1])})" })
+                notes.push("moved ${df_fmt2(d)} m")
+            }
+            if bh.dir != ah.dir {
+                handled.push("dir".clone())
+                let old = if bh.dir == "x" { "east-west".clone() } else { "north-south".clone() }
+                let new = if ah.dir == "x" { "east-west".clone() } else { "north-south".clone() }
+                fields.push(FieldDiff { field: "dir".clone(), before: old.clone(), after: new.clone() })
+                notes.push("now runs ${new}")
+            }
+            if !df_near(bh.width, ah.width) {
+                handled.push("width".clone())
+                fields.push(FieldDiff { field: "width".clone(), before: "${df_fmt2(bh.width)} m", after: "${df_fmt2(ah.width)} m" })
+                notes.push("width ${df_fmt2(bh.width)} → ${df_fmt2(ah.width)} m")
+            }
+            if !df_opt_near(bh.height, ah.height) {
+                handled.push("height".clone())
+                fields.push(FieldDiff { field: "height".clone(), before: df_opt_m(bh.height), after: df_opt_m(ah.height) })
+                notes.push("height ${df_opt_m(bh.height)} → ${df_opt_m(ah.height)}")
+            }
+            if !df_opt_near(bh.base, ah.base) {
+                handled.push("base".clone())
+                fields.push(FieldDiff { field: "base".clone(), before: df_opt_m(bh.base), after: df_opt_m(ah.base) })
+                notes.push("sill height ${df_opt_m(bh.base)} → ${df_opt_m(ah.base)}")
+            }
+            if bh.opens != ah.opens {
+                handled.push("opens".clone())
+                fields.push(FieldDiff { field: "opens".clone(), before: bh.opens.clone(), after: ah.opens.clone() })
+                notes.push("opens the other way")
+            }
+            if bh.hinge != ah.hinge {
+                handled.push("hinge".clone())
+                fields.push(FieldDiff { field: "hinge".clone(), before: bh.hinge.clone(), after: ah.hinge.clone() })
+                notes.push("hinge moved to the other end")
+            }
+            if bh.interior != ah.interior {
+                handled.push("interior".clone())
+                fields.push(FieldDiff { field: "interior".clone(), before: if bh.interior { "yes".clone() } else { "no".clone() }, after: if ah.interior { "yes".clone() } else { "no".clone() } })
+                notes.push(if ah.interior { "now an interior opening" } else { "no longer interior" })
+            }
+            if !df_opt_u_near(bh.exterior, ah.exterior) {
+                handled.push("exterior".clone())
+                fields.push(FieldDiff { field: "exterior".clone(), before: df_opt_u(bh.exterior), after: df_opt_u(ah.exterior) })
+                notes.push("exterior side changed")
+            }
+            if bh.wide != ah.wide {
+                handled.push("wide".clone())
+                fields.push(FieldDiff { field: "wide".clone(), before: if bh.wide { "yes".clone() } else { "no".clone() }, after: if ah.wide { "yes".clone() } else { "no".clone() } })
+                notes.push(if ah.wide { "now a wide opening" } else { "no longer wide" })
+            }
+            if bh.material != ah.material {
+                handled.push("material".clone())
+                let old = df_material_label(before, bh.material)
+                let new = df_material_label(after, ah.material)
+                fields.push(FieldDiff { field: "material".clone(), before: old.clone(), after: new.clone() })
+                notes.push("material ${old} → ${new}")
+            }
+            if bh.frame != ah.frame {
+                handled.push("frame".clone())
+                let old = df_material_label(before, bh.frame)
+                let new = df_material_label(after, ah.frame)
+                fields.push(FieldDiff { field: "frame".clone(), before: old.clone(), after: new.clone() })
+                notes.push("frame ${old} → ${new}")
+            }
+            if bh.glass != ah.glass {
+                handled.push("glass".clone())
+                let old = df_material_label(before, bh.glass)
+                let new = df_material_label(after, ah.glass)
+                fields.push(FieldDiff { field: "glass".clone(), before: old.clone(), after: new.clone() })
+                notes.push("glass ${old} → ${new}")
+            }
+            df_add_residual(changes, handled, mut fields, mut notes)
+            let text = if notes.len() > 0 { "${subject}: ${std.text.join(notes, "; ")}" } else { "${subject} changed" }
+            out.push(df_item(.Changed, "opening".clone(), lid.clone(), ah.id.clone(), df_opening_type_label(ah.type), text, fields))
+        } else {
+            out.push(df_item(.Removed, "opening".clone(), bl.id.clone(), bh.id.clone(), df_opening_type_label(bh.type), "${df_opening_type_label(bh.type)} removed from ${loc}", []))
+        }
+    }
+    for j in 0..al.openings.len() {
+        if used[j] { continue }
+        let ah = al.openings[j].clone()
+        let loc = match df_room_at_point(al, ah.at[0], ah.at[1]) { .Some(r) => df_room_label(r), .None => lv.clone() }
+        out.push(df_item(.Added, "opening".clone(), lid.clone(), ah.id.clone(), df_opening_type_label(ah.type), "${df_opening_type_label(ah.type)} added in ${loc}", []))
+    }
+}
+
+priv fn df_opt_near(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => df_near(x, y),
+        _ => false,
+    }
+}
+
+priv fn df_opt_u(a: Option<u64>) -> str {
+    match a { .Some(x) => "$x", .None => "none".clone() }
+}
+
+priv fn df_opt_u_near(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn df_diff_furniture(mut out: Vec<DiffItem>, moves: [DiffRoomMove], before: House, after: House, bl: Option<Level>, al: Option<Level>, lv: str, level_id: str, bf: Vec<Furniture>, af: Vec<Furniture>, outdoor: bool) {
+    let used: Vec<bool> = []
+    for _ in 0..af.len() { used.push(false) }
+    for bm in bf {
+        let found: Option<u64> = .None
+        for j in 0..af.len() {
+            if used[j] { continue }
+            if bm.id == af[j].id {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(j) {
+            used[j] = true
+            let am = af[j].clone()
+            let changes = df_json_diff(std.json.encode(bm), std.json.encode(am))
+            if changes.len() == 0 { continue }
+            // Furniture that goes with its room is part of the room move, not a second change.
+            if !outdoor && df_only_fields(changes, ["x", "y"]) && df_moved_with_room(moves, level_id, bm.r(), am.r(), 0.05) { continue }
+            let subject = df_furniture_label(am.t)
+            let fields: Vec<FieldDiff> = []
+            let notes: Vec<str> = []
+            let handled: Vec<str> = []
+            if bm.t != am.t {
+                handled.push("t".clone())
+                let old = df_furniture_label(bm.t)
+                let new = df_furniture_label(am.t)
+                fields.push(FieldDiff { field: "t".clone(), before: old.clone(), after: new.clone() })
+                notes.push("now a ${std.text.lower(new)}")
+            }
+            if !df_near(bm.x, am.x) || !df_near(bm.y, am.y) {
+                handled.push("x".clone())
+                handled.push("y".clone())
+                let dx = am.x - bm.x
+                let dy = am.y - bm.y
+                let d = (dx * dx + dy * dy).sqrt()
+                fields.push(FieldDiff { field: "position".clone(), before: "(${df_fmt2(bm.x)}, ${df_fmt2(bm.y)})", after: "(${df_fmt2(am.x)}, ${df_fmt2(am.y)})" })
+                notes.push("moved ${df_fmt2(d)} m")
+            }
+            if bm.f != am.f {
+                handled.push("f".clone())
+                fields.push(FieldDiff { field: "f".clone(), before: df_direction_word(bm.f), after: df_direction_word(am.f) })
+                notes.push("now faces ${df_direction_word(am.f)}")
+            }
+            if !df_opt_near(bm.w, am.w) {
+                handled.push("w".clone())
+                fields.push(FieldDiff { field: "w".clone(), before: df_opt_m(bm.w), after: df_opt_m(am.w) })
+                notes.push("width ${df_opt_m(bm.w)} → ${df_opt_m(am.w)}")
+            }
+            if !df_opt_near(bm.d, am.d) {
+                handled.push("d".clone())
+                fields.push(FieldDiff { field: "d".clone(), before: df_opt_m(bm.d), after: df_opt_m(am.d) })
+                notes.push("depth ${df_opt_m(bm.d)} → ${df_opt_m(am.d)}")
+            }
+            if bm.material != am.material {
+                handled.push("material".clone())
+                let old = df_material_label(after, bm.material)
+                let new = df_material_label(after, am.material)
+                fields.push(FieldDiff { field: "material".clone(), before: old.clone(), after: new.clone() })
+                notes.push("material ${old} → ${new}")
+            }
+            let bp = std.json.encode(bm.parts)
+            let ap = std.json.encode(am.parts)
+            if df_json_diff(bp.clone(), ap.clone()).len() > 0 {
+                handled.push("parts".clone())
+                fields.push(FieldDiff { field: "parts".clone(), before: df_clip(bp), after: df_clip(ap) })
+                let pn = df_part_notes(before, after, bm.parts, am.parts)
+                if pn.is_empty() { notes.push("part finishes changed") } else { notes.push(std.text.join(pn, "; ")) }
+            }
+            if bm.variant != am.variant {
+                handled.push("variant".clone())
+                let old = if bm.variant.is_empty() { "plain".clone() } else { bm.variant.clone() }
+                let new = if am.variant.is_empty() { "plain".clone() } else { am.variant.clone() }
+                fields.push(FieldDiff { field: "variant".clone(), before: old.clone(), after: new.clone() })
+                notes.push("wardrobe type ${old} → ${new}")
+            }
+            df_add_residual(changes, handled, mut fields, mut notes)
+            let text = if notes.len() > 0 { "${subject} ${std.text.join(notes, "; ")}" } else { "${subject} changed" }
+            out.push(df_item(.Changed, "furniture".clone(), level_id.clone(), am.id.clone(), subject, text, fields))
+        } else {
+            let label = df_furniture_label(bm.t)
+            let loc = df_furniture_location(before, bl, bm, lv.clone(), outdoor)
+            out.push(df_item(.Removed, "furniture".clone(), level_id.clone(), bm.id.clone(), label.clone(), "${label} removed from ${loc}", []))
+        }
+    }
+    for j in 0..af.len() {
+        if used[j] { continue }
+        let am = af[j].clone()
+        let label = df_furniture_label(am.t)
+        let loc = df_furniture_location(after, al, am, lv.clone(), outdoor)
+        out.push(df_item(.Added, "furniture".clone(), level_id.clone(), am.id.clone(), label.clone(), "${label} added in ${loc}", []))
+    }
+}
+
+priv fn df_furniture_location(h: House, lvl: Option<Level>, m: Furniture, fallback: str, outdoor: bool) -> str {
+    if outdoor { return "the garden".clone() }
+    if lvl is .Some(n) {
+        if df_room_at_rect(n, m.r()) is .Some(r) { return df_room_label(r) }
+        return df_level_label(n)
+    }
+    fallback.clone()
+}
+
+priv fn df_part_notes(before: House, after: House, bp: Vec<FurniturePart>, ap: Vec<FurniturePart>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in bp {
+        let found = false
+        for a in ap {
+            if a.part == b.part {
+                found = true
+                if a.material != b.material {
+                    let old = df_material_label(before, b.material)
+                    let new = df_material_label(after, a.material)
+                    out.push("${df_humanize(b.part)} ${old} → ${new}")
+                }
+            }
+        }
+        if !found { out.push("${df_humanize(b.part)} finish removed") }
+    }
+    for a in ap {
+        let seen = false
+        for b in bp { if b.part == a.part { seen = true } }
+        if !seen { out.push("${df_humanize(a.part)} finish ${df_material_label(after, a.material)}") }
+    }
+    out
+}
+
+priv fn df_elems_roofs(xs: [RoofPlane]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Roof".clone() } else { "Roof ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_stairs(xs: [Stair]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Stair".clone() } else { "Stair ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_beams(h: House, xs: [Beam]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Beam".clone() } else { "Beam ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: x.level.clone(), place: df_level_name(h, x.level), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_columns(h: House, xs: [Column]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Column".clone() } else { "Column ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: x.level.clone(), place: df_level_name(h, x.level), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_bearing_walls(h: House, xs: [BearingWall]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Bearing wall".clone() } else { "Bearing wall ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: x.level.clone(), place: df_level_name(h, x.level), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_groups(xs: [SystemGroup]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        v.push(DiffElem { id: x.id.clone(), name: df_system_group_label(x), level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_nodes(h: House, xs: [SystemNode]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        v.push(DiffElem { id: x.id.clone(), name: df_system_node_label(x), level: x.level.clone(), place: df_node_place(h, x), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_runs(sys: Systems, xs: [SystemRun]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        v.push(DiffElem { id: x.id.clone(), name: df_system_run_label(sys, x), level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_plants(xs: [Plant]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        v.push(DiffElem { id: x.id.clone(), name: df_plant_label(x), level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_streets(xs: [Street]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if !x.name.is_empty() { x.name.clone() } else if x.id.is_empty() { "Street".clone() } else { "Street ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_neighbors(xs: [NeighborBuilding]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if !x.name.is_empty() { x.name.clone() } else if x.id.is_empty() { "Neighbor".clone() } else { "Neighbor ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_materials(xs: [MaterialSpec]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        v.push(DiffElem { id: x.id.clone(), name: df_material_name(x), level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_assemblies(xs: [Assembly]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        v.push(DiffElem { id: x.id.clone(), name: df_assembly_name(x), level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_platforms(xs: [Platform]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Platform".clone() } else { "Platform ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_terraces(xs: [Terrace]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Terrace".clone() } else { "Terrace ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_obstacles(xs: [Obstacle]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let base = if x.kind.is_empty() { "Obstacle".clone() } else { df_cap(df_humanize(x.kind)) }
+        let name = if x.id.is_empty() { base } else { "${base} ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_patches(xs: [GroundPatch]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Ground patch".clone() } else { "Ground patch ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_paths(xs: [GardenPath]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Path".clone() } else { "Path ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_railings(xs: [Railing]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Railing".clone() } else { "Railing ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_elems_gates(xs: [Gate]) -> Vec<DiffElem> {
+    let v: Vec<DiffElem> = []
+    for x in xs {
+        let name = if x.id.is_empty() { "Gate".clone() } else { "Gate ${x.id}" }
+        v.push(DiffElem { id: x.id.clone(), name, level: "".clone(), place: "".clone(), json: std.json.encode(x) })
+    }
+    v
+}
+
+priv fn df_add_house_field(mut out: Vec<DiffItem>, what: str, label: str, key: str, before: str, after: str) {
+    let ds = df_flat_diff(key, before, after)
+    if ds.len() == 0 { return }
+    let notes: Vec<str> = []
+    for c in ds { notes.push(df_change_note(c.clone())) }
+    out.push(df_item(.Changed, what.clone(), "".clone(), "".clone(), label.clone(), "${label}: ${std.text.join(notes, ", ")}", ds))
+}
+
+priv fn df_diff_structure(mut out: Vec<DiffItem>, before: House, after: House) {
+    let bs: Option<Structure> = match before.structure { .Some(s) => .Some(s.clone()), .None => .None }
+    let as_: Option<Structure> = match after.structure { .Some(s) => .Some(s.clone()), .None => .None }
+    if bs is .None && as_ is .None { return }
+    if bs is .Some(_) && as_ is .None {
+        out.push(df_item(.Removed, "structure".clone(), "".clone(), "".clone(), "Structure".clone(), "Structure removed", []))
+        return
+    }
+    let before_count = out.len()
+    let empty = Structure {}
+    let sb = match bs { .Some(s) => s.clone(), .None => empty.clone() }
+    let sa = match as_ { .Some(s) => s.clone(), .None => empty.clone() }
+    df_diff_plain(mut out, "structure".clone(), "".clone(), "".clone(), df_elems_beams(before, sb.beams), df_elems_beams(after, sa.beams))
+    df_diff_plain(mut out, "structure".clone(), "".clone(), "".clone(), df_elems_columns(before, sb.columns), df_elems_columns(after, sa.columns))
+    df_diff_plain(mut out, "structure".clone(), "".clone(), "".clone(), df_elems_bearing_walls(before, sb.walls), df_elems_bearing_walls(after, sa.walls))
+    let sb0 = df_strip_structure(sb)
+    let sa0 = df_strip_structure(sa)
+    let changes = df_json_diff(std.json.encode(sb0), std.json.encode(sa0))
+    if changes.len() > 0 {
+        let notes: Vec<str> = []
+        for c in changes { notes.push(df_change_note(c.clone())) }
+        let kind = if bs is .None { DiffKind.Added } else { DiffKind.Changed }
+        let verb = if bs is .None { "Structure added" } else { "Structure" }
+        out.push(df_item(kind, "structure".clone(), "".clone(), "".clone(), "Structure".clone(), "${verb}: ${std.text.join(notes, ", ")}", changes))
+    }
+    if out.len() == before_count && bs is .None && as_ is .Some(_) {
+        out.push(df_item(.Added, "structure".clone(), "".clone(), "".clone(), "Structure".clone(), "Structure added", []))
+    }
+}
+
+priv fn df_strip_structure(s: Structure) -> Structure {
+    let c = s.clone()
+    c.beams = []
+    c.columns = []
+    c.walls = []
+    c
+}
+
+priv fn df_diff_systems(mut out: Vec<DiffItem>, before: House, after: House) {
+    let bs: Option<Systems> = match before.systems { .Some(s) => .Some(s.clone()), .None => .None }
+    let as_: Option<Systems> = match after.systems { .Some(s) => .Some(s.clone()), .None => .None }
+    if bs is .None && as_ is .None { return }
+    let empty = Systems {}
+    let sb = match bs { .Some(s) => s.clone(), .None => empty.clone() }
+    let sa = match as_ { .Some(s) => s.clone(), .None => empty.clone() }
+    let had_el = sb.groups.len() + sb.nodes.len() + sb.runs.len() > 0
+    let has_el = sa.groups.len() + sa.nodes.len() + sa.runs.len() > 0
+    if bs is .None && as_ is .Some(_) && !has_el {
+        out.push(df_item(.Added, "system".clone(), "".clone(), "".clone(), "Systems".clone(), "MEP systems added", []))
+        return
+    }
+    if bs is .Some(_) && as_ is .None && !had_el {
+        out.push(df_item(.Removed, "system".clone(), "".clone(), "".clone(), "Systems".clone(), "MEP systems removed", []))
+        return
+    }
+    df_diff_plain(mut out, "system".clone(), "".clone(), "".clone(), df_elems_groups(sb.groups), df_elems_groups(sa.groups))
+    df_diff_plain(mut out, "system".clone(), "".clone(), "".clone(), df_elems_nodes(before, sb.nodes), df_elems_nodes(after, sa.nodes))
+    df_diff_plain(mut out, "system".clone(), "".clone(), "".clone(), df_elems_runs(sb, sb.runs), df_elems_runs(sa, sa.runs))
+}
+
+priv fn df_diff_boundary(mut out: Vec<DiffItem>, before: House, after: House) {
+    let bb: Option<Boundary> = match before.boundary { .Some(b) => .Some(b.clone()), .None => .None }
+    let ab: Option<Boundary> = match after.boundary { .Some(b) => .Some(b.clone()), .None => .None }
+    if bb is .None && ab is .None { return }
+    if bb is .None && ab is .Some(_) {
+        out.push(df_item(.Added, "boundary".clone(), "".clone(), "".clone(), "Plot boundary".clone(), "Plot boundary added", []))
+        return
+    }
+    if bb is .Some(_) && ab is .None {
+        out.push(df_item(.Removed, "boundary".clone(), "".clone(), "".clone(), "Plot boundary".clone(), "Plot boundary removed", []))
+        return
+    }
+    let b = match bb { .Some(x) => x.clone(), .None => Boundary {} }
+    let a = match ab { .Some(x) => x.clone(), .None => Boundary {} }
+    let b0 = b.clone()
+    b0.gates = []
+    let a0 = a.clone()
+    a0.gates = []
+    let changes = df_json_diff(std.json.encode(b0), std.json.encode(a0))
+    if changes.len() > 0 {
+        let notes: Vec<str> = []
+        for c in changes { notes.push(df_change_note(c.clone())) }
+        out.push(df_item(.Changed, "boundary".clone(), "".clone(), "".clone(), "Plot boundary".clone(), "Plot boundary: ${std.text.join(notes, ", ")}", changes))
+    }
+    df_diff_plain(mut out, "gate".clone(), "".clone(), "".clone(), df_elems_gates(b.gates), df_elems_gates(a.gates))
+}
+
+priv fn df_diff_context(mut out: Vec<DiffItem>, before: House, after: House) {
+    let bc: Option<SiteContext> = match before.context { .Some(x) => .Some(x.clone()), .None => .None }
+    let ac: Option<SiteContext> = match after.context { .Some(x) => .Some(x.clone()), .None => .None }
+    if bc is .None && ac is .None { return }
+    let empty = SiteContext {}
+    let b = match bc { .Some(x) => x.clone(), .None => empty.clone() }
+    let a = match ac { .Some(x) => x.clone(), .None => empty.clone() }
+    let had_el = b.streets.len() + b.neighbors.len() > 0
+    let has_el = a.streets.len() + a.neighbors.len() > 0
+    if bc is .None && ac is .Some(_) && !has_el {
+        out.push(df_item(.Added, "context".clone(), "".clone(), "".clone(), "Surroundings".clone(), "Surroundings added", []))
+        return
+    }
+    if bc is .Some(_) && ac is .None && !had_el {
+        out.push(df_item(.Removed, "context".clone(), "".clone(), "".clone(), "Surroundings".clone(), "Surroundings removed", []))
+        return
+    }
+    df_diff_plain(mut out, "street".clone(), "".clone(), "".clone(), df_elems_streets(b.streets), df_elems_streets(a.streets))
+    df_diff_plain(mut out, "neighbor".clone(), "".clone(), "".clone(), df_elems_neighbors(b.neighbors), df_elems_neighbors(a.neighbors))
+}
+
+priv fn df_diff_site(mut out: Vec<DiffItem>, bs: Site, as_: Site) {
+    let dx = as_.x - bs.x
+    let dy = as_.y - bs.y
+    let moved = dx.abs() >= 0.001 || dy.abs() >= 0.001
+    let turned = (as_.rotation - bs.rotation).abs() >= 0.001
+    if !moved && !turned { return }
+    let fields: Vec<FieldDiff> = []
+    let notes: Vec<str> = []
+    if moved {
+        let d = (dx * dx + dy * dy).sqrt()
+        fields.push(FieldDiff { field: "x".clone(), before: df_fmt2(bs.x), after: df_fmt2(as_.x) })
+        fields.push(FieldDiff { field: "y".clone(), before: df_fmt2(bs.y), after: df_fmt2(as_.y) })
+        notes.push("moved ${df_fmt2(d)} m")
+    }
+    if turned {
+        fields.push(FieldDiff { field: "rotation".clone(), before: "${df_fmt1(bs.rotation)}°", after: "${df_fmt1(as_.rotation)}°" })
+        notes.push("turned to ${df_fmt1(as_.rotation)}°")
+    }
+    out.push(df_item(.Changed, "site".clone(), "".clone(), "".clone(), "House position".clone(), "House position: ${std.text.join(notes, ", ")}", fields))
+}
+
+/// What differs between two open houses.
+pub fn diff_houses(before: Workspace, after: Workspace) -> HouseDiff {
+    let out: Vec<DiffItem> = []
+    let moves: Vec<DiffRoomMove> = []
+
+    // Rooms, walls and openings first, then the rest.
+    for bl in before.house.levels {
+        if df_find_level(after.house.levels, bl.id) is .Some(al) {
+            df_diff_rooms(mut out, mut moves, before, after, bl, al)
+        }
+    }
+    for bl in before.house.levels {
+        if df_find_level(after.house.levels, bl.id) is .Some(al) {
+            df_diff_walls(mut out, bl, al)
+        }
+    }
+    for bl in before.house.levels {
+        if df_find_level(after.house.levels, bl.id) is .Some(al) {
+            df_diff_openings(mut out, moves, before.house, after.house, bl, al)
+        }
+    }
+    for bl in before.house.levels {
+        if df_find_level(after.house.levels, bl.id) is .Some(al) {
+            let lv = df_level_label(al)
+            df_diff_furniture(mut out, moves, before.house, after.house, .Some(bl.clone()), .Some(al.clone()), lv, bl.id.clone(), bl.furniture, al.furniture, false)
+        }
+    }
+    for bl in before.house.levels {
+        if df_find_level(after.house.levels, bl.id) is .Some(al) {
+            let lv = df_level_label(al)
+            df_diff_plain(mut out, "roof".clone(), al.id.clone(), lv, df_elems_roofs(bl.roof_planes), df_elems_roofs(al.roof_planes))
+        }
+    }
+    for bl in before.house.levels {
+        if df_find_level(after.house.levels, bl.id) is .Some(al) {
+            let lv_label = df_level_label(al)
+            let changes = df_json_diff(std.json.encode(bl), std.json.encode(al))
+            let skip = ["id", "outline", "rooms", "openings", "furniture", "roof_planes", "low_walls"]
+            let fields: Vec<FieldDiff> = []
+            let notes: Vec<str> = []
+            for c in changes {
+                if includes(skip, c.field) { continue }
+                let parts = df_flat_diff(c.field.clone(), c.before.clone(), c.after.clone())
+                for p in parts {
+                    if df_has_field(fields, p.field) { continue }
+                    fields.push(p.clone())
+                    notes.push(df_change_note(p))
+                }
+            }
+            if fields.len() > 0 {
+                let s = std.text.join(notes, "; ")
+                out.push(df_item(.Changed, "level".clone(), al.id.clone(), al.id.clone(), lv_label.clone(), "${lv_label}: ${s}", fields))
+            }
+        }
+    }
+    for bl in before.house.levels {
+        if df_find_level(after.house.levels, bl.id) is .None {
+            let label = df_level_label(bl)
+            out.push(df_item(.Removed, "level".clone(), bl.id.clone(), bl.id.clone(), label.clone(), "Level ${label} removed", []))
+        }
+    }
+    for al in after.house.levels {
+        if df_find_level(before.house.levels, al.id) is .None {
+            let label = df_level_label(al)
+            out.push(df_item(.Added, "level".clone(), al.id.clone(), al.id.clone(), label.clone(), "Level ${label} added", []))
+        }
+    }
+
+    df_diff_plain(mut out, "stair".clone(), "".clone(), "".clone(), df_elems_stairs(before.house.stairs), df_elems_stairs(after.house.stairs))
+    df_diff_structure(mut out, before.house, after.house)
+    df_diff_systems(mut out, before.house, after.house)
+    df_diff_plain(mut out, "material".clone(), "".clone(), "".clone(), df_elems_materials(before.house.materials_catalog), df_elems_materials(after.house.materials_catalog))
+    df_diff_plain(mut out, "assembly".clone(), "".clone(), "".clone(), df_elems_assemblies(before.house.assemblies), df_elems_assemblies(after.house.assemblies))
+
+    df_diff_plain(mut out, "platform".clone(), "".clone(), "".clone(), df_elems_platforms(before.house.platforms), df_elems_platforms(after.house.platforms))
+    df_diff_plain(mut out, "terrace".clone(), "".clone(), "".clone(), df_elems_terraces(before.house.terraces), df_elems_terraces(after.house.terraces))
+    df_diff_plain(mut out, "obstacle".clone(), "".clone(), "".clone(), df_elems_obstacles(before.house.obstacles), df_elems_obstacles(after.house.obstacles))
+    df_diff_plain(mut out, "ground_patch".clone(), "".clone(), "".clone(), df_elems_patches(before.house.ground_patches), df_elems_patches(after.house.ground_patches))
+    df_diff_plain(mut out, "path".clone(), "".clone(), "".clone(), df_elems_paths(before.house.paths), df_elems_paths(after.house.paths))
+    df_diff_plain(mut out, "railing".clone(), "".clone(), "".clone(), df_elems_railings(before.house.railings), df_elems_railings(after.house.railings))
+    df_diff_furniture(mut out, [], before.house, after.house, .None, .None, "the garden".clone(), "".clone(), before.house.outdoor, after.house.outdoor, true)
+    df_diff_boundary(mut out, before.house, after.house)
+    df_diff_plain(mut out, "plant".clone(), "".clone(), "".clone(), df_elems_plants(before.house.plants), df_elems_plants(after.house.plants))
+    df_diff_context(mut out, before.house, after.house)
+
+    // Settings of the house itself. Every field not shown by an element is caught here.
+    if before.house.name != after.house.name {
+        let old = before.house.name.clone()
+        let new = after.house.name.clone()
+        let text = if old.is_empty() { "House named ${new}" }
+            else if new.is_empty() { "House name cleared" }
+            else { "House renamed from ${old} to ${new}" }
+        let fields: Vec<FieldDiff> = [FieldDiff { field: "name".clone(), before: old, after: new.clone() }]
+        out.push(df_item(.Changed, "house".clone(), "".clone(), "".clone(), new, text, fields))
+    }
+    df_add_house_field(mut out, "plot".clone(), "Plot".clone(), "plot", std.json.encode(before.house.plot), std.json.encode(after.house.plot))
+    df_diff_site(mut out, before.house.site, after.house.site)
+    df_add_house_field(mut out, "rules".clone(), "Building rules".clone(), "rules", std.json.encode(before.house.rules), std.json.encode(after.house.rules))
+    df_add_house_field(mut out, "house".clone(), "Reason for extra area".clone(), "excess_reason", std.json.encode(before.house.excess_reason), std.json.encode(after.house.excess_reason))
+    df_add_house_field(mut out, "budget".clone(), "Budget".clone(), "budget", std.json.encode(before.house.budget), std.json.encode(after.house.budget))
+    df_add_house_field(mut out, "ground".clone(), "Ground description".clone(), "ground", std.json.encode(before.house.ground), std.json.encode(after.house.ground))
+    df_add_house_field(mut out, "house".clone(), "Entrance point".clone(), "start", std.json.encode(before.house.start), std.json.encode(after.house.start))
+    df_add_house_field(mut out, "house".clone(), "Railing style".clone(), "railing_style", std.json.encode(before.house.railing_style), std.json.encode(after.house.railing_style))
+    df_add_house_field(mut out, "materials".clone(), "House materials".clone(), "materials", std.json.encode(before.house.materials), std.json.encode(after.house.materials))
+    df_add_house_field(mut out, "location".clone(), "House location".clone(), "location", std.json.encode(before.house.location), std.json.encode(after.house.location))
+
+    let mb = before.measures.rounded()
+    let ma = after.measures.rounded()
+    HouseDiff {
+        items: out,
+        built_before: mb.built, built_after: ma.built,
+        usable_before: mb.usable, usable_after: ma.usable,
+        price_before: before.report.estimate.all_in, price_after: after.report.estimate.all_in,
+        errors_before: before.report.errors(), errors_after: after.report.errors(),
+    }
+}
+
+/// A readable account of a difference, for a person.
+pub fn HouseDiff.to_text(d: HouseDiff) -> str {
+    let lines: Vec<str> = []
+    if d.items.len() == 0 { lines.push("No differences.".clone()) }
+    for x in d.items {
+        let mark = match x.kind {
+            .Added => "+",
+            .Removed => "-",
+            .Changed => "~",
+        }
+        lines.push("${mark} ${x.text}")
+    }
+    if lines.len() > 0 { lines.push("".clone()) }
+    lines.push("Built area: ${df_fmt1(d.built_before)} → ${df_fmt1(d.built_after)} m²")
+    lines.push("Usable area: ${df_fmt1(d.usable_before)} → ${df_fmt1(d.usable_after)} m²")
+    lines.push("All-in price: €${df_fmt0(d.price_before)} → €${df_fmt0(d.price_after)}")
+    lines.push("Errors: ${d.errors_before} → ${d.errors_after}")
+    std.text.join(lines, "\n")
+}
+
+priv fn df_fmt0(x: f64) -> str { std.text.fmt_f64_fixed(x, 0) }

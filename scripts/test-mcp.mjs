@@ -16,7 +16,7 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'diff', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
   const none = await use('check'); assert.ok(none.isError); assert.match(none.content[0].text, /create/)
   // A survey opens the bare plot; a house can be put on it and dug.
   const field = []; for (let x = 0; x <= 30; x += 3) for (let y = 0; y <= 24; y += 3) field.push([440000 + x, 4470000 + y, 650 + x * 0.1].join(';'))
@@ -83,6 +83,11 @@ try {
   assert.ok(j.bufferViews.every(v => v.byteOffset % 4 === 0 && v.byteOffset + v.byteLength <= j.buffers[0].byteLength))
   r = await use('open', { file: 'house.json' }); assert.equal(r.structuredContent.errors, 0)
   r = await use('measure'); assert.equal(r.structuredContent.built, 102)
+  // Diff says what changed since the file was saved, and gives nothing for the same house.
+  r = await use('diff', { file: 'house.json' }); assert.ok(!r.isError, r.content?.[0]?.text); assert.equal(r.structuredContent.items.length, 0)
+  r = await use('edit', { changes: [{ op: 'set', type: 'room', id: 'bath', data: { floor: 'porcelain_tile' } }] }); assert.ok(!r.isError, r.content?.[0]?.text)
+  r = await use('diff', { file: 'house.json' }); assert.ok(!r.isError, r.content?.[0]?.text); assert.ok(r.structuredContent.items.some(x => /Floor of Bathroom:.*porcelain tile/.test(x.text)))
+  await use('undo')
   r = await use('budget'); const q = r.structuredContent, sum = v => v.reduce((s, f) => s + f.amount, 0)
   assert.equal(sum(q.rows), q.subtotal); assert.equal(q.construction + sum(q.fees) + sum(q.extras), q.all_in)
   // Going over the cap is an error, and each edit says how much the price changes.
