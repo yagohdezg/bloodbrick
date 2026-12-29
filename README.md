@@ -58,6 +58,8 @@ Or in the flake of the system:
 
 `nix flake update bloodbrick` brings the newest version. To work on it, `nix develop` has everything that `scripts/blood` needs, also to build and test the window without the container.
 
+`MESA: error: failed to connect to vdrm backend` in the terminal is harmless: it is the driver of Mesa for Arm Mali cards finding that the card is not one of its own.
+
 The versions come from `scripts/blood` and `package.lock`. After changing `package.lock`, `nix build` fails and says the new hash: put it in `nix/blood.nix`.
 
 ## Using it from an agent
