@@ -255,6 +255,7 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
                 if !note.is_empty() { s.say(note, false) }
             }
             .DeleteHouse(name) => s.delete_saved_house(name)?,
+            .RenameHouse { file, name } => s.rename_house(file, name)?,
             .Survey(name) => {
                 let text = std.sys.Fs.read_text(std.path.join(s.folder, name)) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $name as text" } }
                 s.lay(name, text)
@@ -507,11 +508,17 @@ priv fn focus_view(s: State, sh: ui.Window) needs { ui.WindowHost } {
 
 /// Gives the keyboard to the command box by clicking its center, ready for Hex dictation or typing.
 priv fn focus_command(w: ui.Scene<Msg>, sh: ui.Window) needs { ui.WindowHost } {
-    let .Some(r) = w.rect_of(command_field_id()) else { return }
+    let _ = click_field(w, sh, command_field_id())
+}
+
+/// Clicks the center of a box to type in. Says no while it is not on the screen yet.
+priv fn click_field(w: ui.Scene<Msg>, sh: ui.Window, id: ui.Id) -> bool needs { ui.WindowHost } {
+    let .Some(r) = w.rect_of(id) else { return false }
     let x = r.x + r.w / 2.0
     let y = r.y + r.h / 2.0
     // Pointer down and up, in sixteenths of a point.
     for kind in [4u32, 5u32] { let _ = sh.post_event(kind, 0, (x * 16.0).round().to_i32(), (y * 16.0).round().to_i32()) }
+    true
 }
 
 /// Draws swatches one by one on a worker thread, so opening the tab or scrolling never waits for a texture.
@@ -776,6 +783,14 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
                 remember_tone(app.s.tone_look)
             }
             if !same { w.invalidate() }
+        }
+        if app.s.focus_rename {
+            let done = match rename_field_id(app.s) { .Some(id) => click_field(w, sh, id), .None => true }
+            if done {
+                app.s.focus_rename = false
+                // Ctrl+A, so that typing replaces the old name.
+                let _ = sh.post_event(ui.engine.EV_KEY, 1u32, 97, 0)
+            } else { w.invalidate() }
         }
         if app.s.focus_command {
             app.s.focus_command = false

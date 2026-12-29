@@ -1229,6 +1229,76 @@ test "a house that cannot be deleted keeps the open house and its unsaved edits"
     }
 }
 
+test "renaming a house changes its file, its name and its versions" {
+    provide { std.sys.MemFs } {
+        let s = two_houses()?
+        let _ = s.record_as_is("First")
+        assert file_exists("/h/.bloodbrick/One/index.json")
+        s.rename_house("One.json", "  Casa Montaña 2 ")?
+        assert s.open_file() == "Casa Montaña 2.json" && s.ws.house.name == "Casa Montaña 2" && !s.dirty && s.renaming is .None
+        assert !file_exists("/h/One.json") && read_house("/h/Casa Montaña 2.json")?.house.name == "Casa Montaña 2"
+        assert !file_exists("/h/.bloodbrick/One") && load_versions(s.path).list.len() == s.versions.list.len()
+        // The one that is not open changes without touching the open one.
+        s.rename_house("Two.json", "Beach")?
+        assert s.ws.house.name == "Casa Montaña 2" && read_house("/h/Beach.json")?.house.name == "Beach"
+        assert s.files.len() == 2
+    }
+}
+
+test "renaming keeps what is not saved unsaved, and never replaces another house" {
+    provide { std.sys.MemFs } {
+        let s = two_houses()?
+        let rooms = s.ws.house.levels[0].rooms.len()
+        s.apply([bloodbrick.Change { op: "set".clone(), type: "house".clone(), data: "{\"railing_style\":\"glass\"}".clone() }], "Railings")
+        assert s.dirty
+        let refused = try { s.rename_house("One.json", "Two")?; false } catch { bloodbrick.Invalid { message } => message.contains("already") }
+        assert refused && file_exists("/h/One.json") && read_house("/h/Two.json")?.house.name == "Two"
+        s.rename_house("One.json", "Three")?
+        assert s.dirty && s.ws.house.railing_style == "glass" && s.ws.house.levels[0].rooms.len() == rooms
+        let disk = read_house("/h/Three.json")?
+        assert disk.house.name == "Three" && disk.house.railing_style != "glass"
+        for bad in ["", "  ", "a/b", "a\\b", ".hidden", "what?", "nul", "a:b"] {
+            let no = try { s.rename_house("Three.json", bad)?; false } catch { bloodbrick.Invalid { .. } => true }
+            assert no && s.open_file() == "Three.json"
+        }
+        // Only the capitals.
+        s.rename_house("Three.json", "THREE")?
+        assert s.open_file() == "THREE.json" && s.files.len() == 2
+    }
+}
+
+test "a house that is not saved yet gets the name it will be saved with" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.folder = "/h"
+        s.path = ""
+        s.rename_house("", "Lake house")?
+        assert s.ws.house.name == "Lake house" && s.dirty && s.path.is_empty()
+    }
+}
+
+test "the pencil opens a box in the row, and escape closes it" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = two_houses()?
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let list = ui.key("page_stack").child("root").child("body").child("houses").child("list")
+        click_app(mut s, mut w, mut sh, list.child("file_1").child("rename"))
+        assert s.renaming == .Some("Two.json") && s.rename_text == "Two" && s.job is .None && s.open_file() == "One.json"
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        if rename_field_id(s) is .Some(id) { assert w.rect_of(id) is .Some(_) } else { assert false }
+        send(mut s, .Clear)
+        w.invalidate()
+        assert s.renaming is .None
+        click_app(mut s, mut w, mut sh, list.child("file_1").child("rename"))
+        send(mut s, .TypeHouseName("Beach".clone()))
+        w.invalidate()
+        click_app(mut s, mut w, mut sh, list.child("file_1").child("acts").child("confirm"))
+        if s.job is .Some(.RenameHouse { file, name }) { assert file == "Two.json" && name == "Beach" } else { assert false }
+    }
+}
+
 test "delete_house only accepts a plain house file name" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?

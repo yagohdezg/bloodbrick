@@ -79,7 +79,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk, DeleteHouse(str), SavePhoto }
+pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -101,6 +101,11 @@ pub enum Msg {
     RequestDeleteHouse(str)
     ConfirmDeleteHouse
     CancelDeleteHouse
+    /// Changing the name of a house. An empty file is the open house that has not been saved yet.
+    RequestRenameHouse(str)
+    TypeHouseName(str)
+    ConfirmRenameHouse
+    CancelRenameHouse
     Press { x: f32, y: f32 }
     PlanPan { x: f32, y: f32 }
     PlanWheel { x: f32, y: f32, dy: f32 }
@@ -296,6 +301,11 @@ pub struct State {
     pub left_open: bool = true
     /// Name of the saved house whose inline delete confirmation is open, or "".
     pub confirm_delete: str = ""
+    /// The file of the house whose name is being changed, and what has been typed.
+    pub renaming: Option<str> = .None
+    pub rename_text: str = ""
+    /// The box for the name has just appeared and has to get the keyboard.
+    pub focus_rename: bool = false
     /// It was closed because the window became narrow, and opens again with it.
     left_folded: bool = false
     /// Size of the window, in points.
@@ -1510,6 +1520,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
     s.confirm_delete = ""
+    s.renaming = .None
     s.mat_category = 0
     s.mat_query = ""
     s.mat_open = ""
@@ -1564,6 +1575,52 @@ pub fn State.delete_saved_house(mut s: State, name: str) needs { std.sys.Fs } fa
     }
     let note = join_warnings(join_warnings("Deleted $name", version_warning), enter_note)
     s.say(note, false)
+}
+
+/// Changes the name of a house: its file, its versions, and the name written in it. What is not saved stays unsaved.
+pub fn State.rename_house(mut s: State, file: str, typed: str) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    if s.busy { fail bloodbrick.Invalid { message: "Wait for the agent to finish before renaming a house." } }
+    let to = house_file_name(typed)?
+    let name = version_stem(to)
+    let open = file == s.open_file()
+    if !file.is_empty() && !listed_house(s, file) { s.renaming = .None; fail bloodbrick.Invalid { message: "That house is no longer in the folder." } }
+    let warning = ""
+    if !file.is_empty() {
+        warning = rename_house_file(s.folder, file, to)?
+        let path = std.path.join(s.folder, to)
+        // The name inside the file too. A file that cannot be read keeps what it has.
+        let _ = try {
+            let w = read_house_on(path, s.today)?
+            let h = w.house.clone()
+            if h.name != name {
+                h.name = name.clone()
+                write_house(path, h)?
+            }
+        }
+        if open { s.path = path }
+        s.files = houses_in(s.folder)
+    }
+    if open {
+        let dirty = s.dirty
+        if s.ws.house.name != name {
+            s.apply([bloodbrick.Change { op: "set".clone(), type: "house".clone(), data: "{\"name\":${std.json.encode(name)}}" }], "Renamed")
+        }
+        if !file.is_empty() {
+            s.dirty = dirty
+            s.record_disk()
+        }
+    }
+    s.renaming = .None
+    s.rename_text = ""
+    s.say(join_warnings("Renamed to $name", warning), false)
+}
+
+/// The box where the name of a house is typed, in its row of the list.
+pub fn rename_field_id(s: State) -> Option<ui.Id> {
+    let .Some(file) = s.renaming else { return .None }
+    let row = "current".clone()
+    for i in 0..s.files.len() { if s.files[i] == file { row = "file_$i" } }
+    .Some(ui.key("page_stack").child("root").child("body").child("houses").child("list").child(row).child("name"))
 }
 
 /// The field id of the command box in `view.draw`, so Walk dictation can focus it.
@@ -2531,16 +2588,27 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ConnectClaudeDesktop => s.job = .Some(.ConnectClaude)
         .ClaudeLogin => s.job = .Some(.ClaudeLogin)
         .ReloadFromDisk => if !s.busy { s.job = .Some(.ReloadDisk) }
-        .Load(i) => if i < s.files.len() { s.confirm_delete = ""; s.job = .Some(.Load(s.files[i].clone())) }
+        .Load(i) => if i < s.files.len() { s.confirm_delete = ""; s.renaming = .None; s.job = .Some(.Load(s.files[i].clone())) }
         .Example => { s.confirm_delete = ""; s.job = .Some(.Example) }
         .AddGarden => add_garden(mut s)
-        .RequestDeleteHouse(name) => if !s.busy && listed_house(s, name) { s.confirm_delete = name.clone() }
+        .RequestDeleteHouse(name) => if !s.busy && listed_house(s, name) { s.renaming = .None; s.confirm_delete = name.clone() }
         .ConfirmDeleteHouse => if !s.busy && !s.confirm_delete.is_empty() {
             let name = s.confirm_delete.clone()
             s.confirm_delete = ""
             if listed_house(s, name) { s.job = .Some(.DeleteHouse(name)) } else { s.say("That house is no longer in the folder.", true) }
         }
         .CancelDeleteHouse => s.confirm_delete = ""
+        .RequestRenameHouse(file) => if !s.busy && (file.is_empty() || listed_house(s, file)) {
+            s.confirm_delete = ""
+            s.look = false
+            if !s.left_open { s.left_open = true; s.left_folded = false; s.resize(s.window.x.to_f32(), s.window.y.to_f32()) }
+            s.rename_text = if !file.is_empty() { version_stem(file) } else { s.ws.house.name.clone() }
+            s.renaming = .Some(file.clone())
+            s.focus_rename = true
+        }
+        .TypeHouseName(t) => s.rename_text = t.clone()
+        .ConfirmRenameHouse => if s.renaming is .Some(file) { s.job = .Some(.RenameHouse { file: file.clone(), name: s.rename_text.clone() }) }
+        .CancelRenameHouse => s.renaming = .None
         .Press { x, y } => {
             s.from = Spot { x: x.to_f64(), y: y.to_f64() }
             s.to = s.from
@@ -2660,6 +2728,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if s.photo.active {
                 s.photo.active = false
                 s.photo.running = false
+            } else if s.renaming is .Some(_) {
+                s.renaming = .None
             } else if !s.confirm_delete.is_empty() {
                 s.confirm_delete = ""
             } else if s.mode == .Walk {
