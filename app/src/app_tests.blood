@@ -2118,3 +2118,437 @@ test "the sky and the colors are chosen in the Solar tab, and only the look over
         assert s.sky_look == .Physical && s.tone_look == .Neutral
     }
 }
+
+// --- Chat and history panel -------------------------------------------------
+
+priv fn chat_take(name: str) -> State needs { std.sys.Fs } fails { bloodbrick.Invalid, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/c")?
+    let path = std.path.join("/c", name)
+    let ws = parse_house(bloodbrick.EXAMPLE)?
+    write_house(path.clone(), ws.house.clone())?
+    let s = State { ws, path, folder: "/c".clone() }
+    let _ = s.reload_versions()
+    s
+}
+
+priv fn chat_turn(mut s: State, request: str, reply: str, house: bloodbrick.House) needs { std.sys.Fs } {
+    let _ = s.begin_agent_request(request.clone())
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house.clone())?) } catch { bloodbrick.Invalid { .. } => .None }
+    let .Some(q) = r else { s.say("Could not adopt the test house", true); return }
+    s.changed(q, "The agent changed the house")
+    s.reply = reply.clone()
+    s.review = true
+    let _ = s.record_version(.Agent, "The agent changed the house", request, reply, true, false, .Some(s.ws.house.clone()), true)
+    s.sync_chat()
+}
+
+priv fn chat_house_b(a: bloodbrick.House) -> bloodbrick.House {
+    let b = a.clone()
+    b.name = "After".clone()
+    b.levels[0].rooms[0].name = "Big living room".clone()
+    b
+}
+
+priv fn chat_diff_item(s: State, version: u64, what: str, id: str) -> Option<u64> {
+    let .Some(ci) = s.chat_index(version) else { return .None }
+    let .Some(d) = s.chat[ci].diff else { return .None }
+    for i in 0..d.items.len() {
+        if d.items[i].what == what && d.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn chat_scene() -> ui.Scene<Msg> { ui.Scene.open<Msg>(16384u64, 1280.0, 1000.0) }
+
+priv fn chat_side() -> ui.Id {
+    ui.key("page_stack").child("root").child("body").child("side")
+}
+
+/// Presses at the center of `id` and leaves the button down, returning the point to release at.
+priv fn chat_press(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, id: ui.Id) -> (i32, i32) needs { ui.WindowHost, std.sys.Fs } {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+    let .Some(r) = w.rect_of(id) else { assert false; return (0, 0) }
+    let ax = r.x + r.w / 2.0
+    let ay = r.y + r.h / 2.0
+    let a = (ax * 16.0).round().to_i32()
+    let b = (ay * 16.0).round().to_i32()
+    let e = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a, b, t_ns: 0u64 }
+    let _ = sh.route_event_with(e, mut w, mut s, app_see, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+    (a, b)
+}
+
+priv fn chat_release(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, at: (i32, i32)) needs { ui.WindowHost, std.sys.Fs } {
+    let e = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: at.0, b: at.1, t_ns: 0u64 }
+    let _ = sh.route_event_with(e, mut w, mut s, app_see, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+}
+
+test "chat tab: click it, and an example fills the command box" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("One.json")?
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        click_app(mut s, mut w, mut sh, side.child("tabs").child("Chat"))
+        assert s.tab == .Chat
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        click_app(mut s, mut w, mut sh, side.child("chat_scroll").child("empty").child("examples").child("example_0"))
+        assert s.command.value == "Make the living room 1 m wider"
+        assert s.job is .None
+    }
+}
+
+test "chat: asking opens the tab, and going back keeps the later versions" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("Two.json")?
+        let _ = s.record_save_version()
+        let a = s.ws.house.clone()
+        let b = chat_house_b(a.clone())
+        chat_turn(mut s, "Make the living room bigger", "Done", b)
+        let v1 = s.versions.list[0].id
+        let v2 = s.versions.list[1].id
+        let c = a.clone()
+        c.name = "Third".clone()
+        chat_turn(mut s, "Rename the house", "Renamed", c)
+        let v3 = s.versions.list[2].id
+        assert s.versions.at == v3 && s.chat_now == v3
+        assert s.version_on_path(v3) && s.version_on_path(v2) && s.version_on_path(v1)
+        // Asking opens the chat itself.
+        s.tab = .Details
+        s.command = ui.TextField { value: "Make it brighter".clone() }
+        send(mut s, .Ask)
+        assert s.tab == .Chat && s.job is .Some(.Ask("Make it brighter"))
+        s.job = .None
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        click_app(mut s, mut w, mut sh, side.child("chat_scroll").child("v$v2").child("turn").child("acts").child("go"))
+        assert s.ws.house.name == "After" && s.versions.at == v2
+        assert s.ws.house.levels[0].rooms[0].name == "Big living room"
+        assert s.versions.get(v3) is .Some(_)
+        assert !s.version_on_path(v3) && s.version_on_path(v2)
+    }
+}
+
+test "chat: a long difference opens from its more line" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("Long.json")?
+        let _ = s.record_save_version()
+        let b = s.ws.house.clone()
+        b.name = "Long house".clone()
+        for i in 0..b.levels[0].rooms.len() { b.levels[0].rooms[i].name = "Room ${i + 1}" }
+        chat_turn(mut s, "Rename every room", "Renamed them", b)
+        let v1 = s.versions.list[1].id
+        let .Some(ci) = s.chat_index(v1) else { assert false; return }
+        let .Some(d) = s.chat[ci].diff else { assert false; return }
+        assert d.items.len() > 6u64
+        s.tab = .Chat
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let d6 = side.child("chat_scroll").child("v$v1").child("turn").child("lines").child("d6")
+        assert w.rect_of(d6) is .None
+        click_app(mut s, mut w, mut sh, side.child("chat_scroll").child("v$v1").child("turn").child("more"))
+        assert s.chat_more.contains(v1)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(d6) is .Some(_)
+    }
+}
+
+test "chat: a line of a difference selects the element and changes level" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("Levels.json")?
+        let a = s.ws.house.clone()
+        let up = a.levels[0].clone()
+        up.id = "up".clone()
+        up.name = "Upper floor".clone()
+        up.z = 2.75
+        let rm = a.levels[0].rooms[0].clone()
+        rm.id = "living_up".clone()
+        rm.name = "Upstairs living".clone()
+        up.rooms = [rm]
+        up.openings = []
+        up.furniture = []
+        up.roof_planes = []
+        up.low_walls = []
+        a.levels.push(up)
+        let rbase = s.ws.adopt(a.clone())?
+        s.changed(rbase, "Upper floor")
+        let _ = s.record_save_version()
+        let b = a.clone()
+        b.levels[1].rooms[0].name = "Big upstairs living".clone()
+        chat_turn(mut s, "Make the upstairs living room bigger", "Made it bigger", b)
+        let v1 = s.versions.list[1].id
+        let .Some(ix) = chat_diff_item(s, v1, "room", "living_up") else { assert false; return }
+        s.level = 0
+        s.pick = .None
+        s.mode = .Exterior
+        s.tab = .Chat
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        click_app(mut s, mut w, mut sh, side.child("chat_scroll").child("v$v1").child("turn").child("lines").child("d$ix"))
+        assert s.level == 1 && s.pick == .Some(Pick { kind: .Room, id: "living_up" })
+        assert s.mode == .Plan
+        // A line whose element is gone does nothing.
+        s.level = 0
+        s.pick = .None
+        if s.chat_index(v1) is .Some(ci) {
+            if s.chat[ci].diff is .Some(d) {
+                let gone = false
+                for i in 0..d.items.len() {
+                    let it = d.items[i].clone()
+                    it.id = "missing".clone()
+                    if it.what == "room" { s.select_diff_item(it); gone = true; break }
+                }
+                assert gone && s.pick is .None && s.level == 0
+            }
+        }
+    }
+}
+
+test "chat: holding Before shows the earlier house and changes nothing" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("Hold.json")?
+        let _ = s.record_save_version()
+        let a = s.ws.house.clone()
+        let b = chat_house_b(a.clone())
+        chat_turn(mut s, "Make the living room bigger", "Done", b)
+        let v1 = s.versions.list[1].id
+        s.tab = .Chat
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        let house = std.json.encode(s.ws.house)
+        let versions = std.json.encode(s.versions)
+        let file = std.sys.Fs.read_text("/c/Hold.json") catch { _ => "" }
+        let rev = s.rev
+        let dirty = s.dirty
+        let undo = s.ws.can_undo()
+        let before = side.child("chat_scroll").child("v$v1").child("turn").child("acts").child("before")
+        let at = chat_press(mut s, mut w, mut sh, before)
+        assert s.chat_preview is .Some(_)
+        assert s.drawn_ws().house.name != "After"
+        assert s.drawn_rev() != s.rev
+        assert std.json.encode(s.ws.house) == house
+        assert s.ws.house.name == "After" && s.rev == rev && s.dirty == dirty && s.ws.can_undo() == undo
+        assert std.json.encode(s.versions) == versions
+        let now_file = std.sys.Fs.read_text("/c/Hold.json") catch { _ => "" }
+        assert now_file == file
+        chat_release(mut s, mut w, mut sh, at)
+        assert s.chat_preview is .None
+        assert std.json.encode(s.ws.house) == house && s.ws.house.name == "After"
+        assert s.rev == rev && s.dirty == dirty && s.ws.can_undo() == undo
+        assert std.json.encode(s.versions) == versions
+        let now_file = std.sys.Fs.read_text("/c/Hold.json") catch { _ => "" }
+        assert now_file == file
+        // Undo still steps the real edit, not the preview.
+        assert s.chat_now == v1
+        send(mut s, .Undo)
+        assert s.ws.house.name != "After"
+        let end_file = std.sys.Fs.read_text("/c/Hold.json") catch { _ => "" }
+        assert end_file == file
+        // The agent version is no longer where the house is: the panel says so.
+        assert s.versions.at == v1 && s.chat_now == s.versions.list[0].id
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(side.child("chat_scroll").child("v$v1").child("turn").child("acts").child("since")) is .Some(_)
+        assert w.rect_of(side.child("chat_scroll").child("v$v1").child("turn").child("acts").child("now")) is .None
+    }
+}
+
+test "chat: Walk has a Chat button with an unseen dot, a way back, and never takes the mouse" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("Walk.json")?
+        s.mode = .Walk
+        s.enter_walk()
+        s.mouse_look = true
+        s.look = true
+        s.asked_request = "Add a window".clone()
+        s.answer("Done", .None, false)
+        assert s.chat_unseen
+        assert !s.walk_chat_open
+        // Escape frees the mouse first.
+        send(mut s, .Clear)
+        assert !s.look
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(side.child("walk_head").child("walk_chat").child("dot")) is .Some(_)
+        click_app(mut s, mut w, mut sh, side.child("walk_head").child("walk_chat"))
+        assert s.walk_chat_open && !s.chat_unseen && s.mode == .Walk
+        assert !s.look && !s.mouse_wanted()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(side.child("walk_chat_head").child("walk_back")) is .Some(_)
+        click_app(mut s, mut w, mut sh, side.child("walk_chat_head").child("walk_back"))
+        assert !s.walk_chat_open && s.mode == .Walk && !s.look && !s.mouse_wanted()
+        // Asking in Walk does not leave it, and the answer sets the dot again.
+        click_app(mut s, mut w, mut sh, side.child("walk_head").child("walk_chat"))
+        s.command = ui.TextField { value: "Another change".clone() }
+        send(mut s, .Ask)
+        assert s.mode == .Walk && s.walk_chat_open && s.job is .Some(.Ask("Another change"))
+        s.job = .None
+        assert !s.chat_unseen
+    }
+}
+
+test "chat: a person version is a quiet line that opens its changes" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("Person.json")?
+        let _ = s.record_save_version()
+        let a = s.ws.house.clone()
+        let b = chat_house_b(a.clone())
+        chat_turn(mut s, "Make the living room bigger", "Done", b)
+        let c = b.clone()
+        c.name = "Saved after a change".clone()
+        let r = s.ws.adopt(c)?
+        s.changed(r, "Renamed")
+        let _ = s.record_save_version()
+        s.sync_chat()
+        let v2 = s.versions.list[2].id
+        assert s.versions.list[2].message == "Saved"
+        s.tab = .Chat
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(side.child("chat_scroll").child("v$v2").child("line")) is .Some(_)
+        assert w.rect_of(side.child("chat_scroll").child("v$v2").child("opened")) is .None
+        click_app(mut s, mut w, mut sh, side.child("chat_scroll").child("v$v2").child("line"))
+        assert s.chat_open.contains(v2)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(side.child("chat_scroll").child("v$v2").child("opened")) is .Some(_)
+        assert w.rect_of(side.child("chat_scroll").child("v$v2").child("opened").child("lines")) is .Some(_)
+        click_app(mut s, mut w, mut sh, side.child("chat_scroll").child("v$v2").child("line"))
+        assert !s.chat_open.contains(v2)
+    }
+}
+
+test "chat: the delete question says the versions go too" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = two_houses()?
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let list = ui.key("page_stack").child("root").child("body").child("houses").child("list")
+        click_app(mut s, mut w, mut sh, list.child("file_1").child("delete"))
+        assert w.rect_of(list.child("file_1").child("versions")) is .Some(_)
+    }
+}
+
+test "chat: a version with no house says why it cannot be gone back to" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = chat_take("Old.json")?
+        let _ = s.record_save_version()
+        let a = s.ws.house.clone()
+        let b = chat_house_b(a.clone())
+        chat_turn(mut s, "Make the living room bigger", "Done", b)
+        let v1 = s.versions.list[1].id
+        // The old house file is gone, as after pruning to the last 200.
+        s.versions.list[1].file = "".clone()
+        s.chat = []
+        s.sync_chat()
+        s.tab = .Chat
+        s.resize(1280.0, 1000.0)
+        let w = chat_scene()
+        let sh = ui.Window.headless(.Dark)
+        let side = chat_side()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(side.child("chat_scroll").child("v$v1").child("turn").child("why")) is .Some(_)
+        assert w.rect_of(side.child("chat_scroll").child("v$v1").child("turn").child("go")) is .None
+        assert w.rect_of(side.child("chat_scroll").child("v$v1").child("turn").child("acts").child("go")) is .None
+    }
+}
+
+test "agent activity reads its log twice a second in plain words" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        std.sys.Fs.make_dir_all("/ag")?
+        std.sys.write_text("/ag/mcp.log", "OK guide\nOK open\nOK edit\n")?
+        s.busy = true
+        s.agent_folder = "/ag".clone()
+        assert agent_tick(mut s, 1_000_000_000u64)
+        assert s.agent_activity == "Changing the house"
+        std.sys.write_text("/ag/mcp.log", "OK guide\nOK open\nOK edit\nOK check\n")?
+        assert !agent_tick(mut s, 1_100_000_000u64)
+        assert s.agent_activity == "Changing the house"
+        assert agent_tick(mut s, 1_600_000_000u64)
+        assert s.agent_activity == "Checking for problems"
+        assert agent_activity_words("OK read") == "Looking at the house"
+        assert agent_activity_words("OK check") == "Checking for problems"
+        assert agent_activity_words("OK edit") == "Changing the house"
+        assert agent_activity_words("OK save") == "Saving the answer"
+        assert agent_activity_words("ERR edit: bad") == "Changing the house"
+    }
+}
+
+test "chat: versions are compared apart, the newest first and the old ones when asked" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, path: "/h/a.json", folder: "/h", mode: .Exterior }
+        for i in 0..24u64 { s.ws.house.name = "N$i"; let _ = s.record_as_is("Saved") }
+        s.chat_apart = true
+        assert s.next_chat_job() is .None
+        send(mut s, .Open(.Chat))
+        assert s.chat.len() == 0
+        let last: Option<ChatBuilt> = .None
+        let want = 24u64
+        loop {
+            let .Some(job) = s.next_chat_job() else { break }
+            assert job.id == want && s.next_chat_job() is .None
+            s.chat_compared(chat_compare(job, mut last))
+            want -= 1u64
+        }
+        assert want == 4u64 && s.chat.len() == 20 && s.chat_now == 24u64
+        assert s.chat[0].diff is .Some(d) && d.items.len() == 1 && s.chat[1].diff is .Some(_)
+        send(mut s, .ChatToggle(2))
+        let .Some(job) = s.next_chat_job() else { assert false; return }
+        assert job.id == 2u64
+        // Another house opened meanwhile: what arrives is not for it.
+        s.enter(parse_house(bloodbrick.EXAMPLE)?, "")
+        s.chat_compared(chat_compare(job, mut last))
+        assert s.chat.len() == 0 && s.chat_waiting == 0u64
+    }
+}
+
+test "chat: before is drawn also when it had fewer levels" {
+    provide { std.sys.MemFs } {
+        let base = parse_house(bloodbrick.EXAMPLE)?
+        let two = base.house.clone()
+        let up = two.levels[0].clone()
+        up.id = "up"
+        up.z = 3.0
+        up.openings = []
+        up.roof_planes = []
+        two.levels[0].roof_planes = []
+        two.levels.push(up)
+        let s = State { ws: base, mode: .Plan, tab: .Chat }
+        let _ = s.record_as_is("x")
+        s.ws.house = two.clone()
+        let _ = s.record_as_is("x")
+        s.level = 1
+        s.sync_chat()
+        send(mut s, .ChatBefore { version: 2, down: true })
+        assert s.chat_preview is .Some(_) && s.level == 1 && s.drawn_level() == 0
+        send(mut s, .ChatBefore { version: 2, down: false })
+        assert s.drawn_level() == 1
+    }
+}
+
+test "chat: the time of a version says the day when it was not today" {
+    let noon = 1_766_923_500_000i64
+    assert chat_time(noon, noon + 60_000i64) == "12:05"
+    assert chat_time(noon, noon + 86_400_000i64) == "28 Dec 12:05"
+}

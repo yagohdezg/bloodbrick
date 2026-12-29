@@ -223,7 +223,7 @@ priv fn toolpill_st(mut v: ui.View<Msg>, bg: u32, edge: u32, text_first: bool) -
 priv fn field_st(mut v: ui.View<Msg>, empty: bool) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(PT_BODY, FACE_TEXT)
-        pad: ui.Insets.xy(SP_8, 4.0)
+        pad: ui.Insets.xy(SP_8, SP_4)
         radius: R_CONTROL
         bg: .Some(c(BG_RAIL))
         border_w: LINE
@@ -430,14 +430,29 @@ priv fn chip(mut v: ui.View<Msg>, key: str, text: str, bg: u32, ink: u32) {
 }
 
 /// A choice among a few: a rail with the chosen one raised. `height` is the total rail height: `H_CONTROL`, or `H_CONTROL_SM` inside a card.
+/// Small pills as wide as their word needs, for a rail where equal ones would cut the long words.
+priv fn pills_by_text(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, pick: |u64| -> Msg) {
+    // About three letters of room around each word.
+    let all: f32 = 0.0
+    for l in labels { all += l.len().to_f32() + 3.0 }
+    let room = width - 2.0 * SP_2 - SP_2 * (labels.len() - 1).to_f32()
+    pills_sized(mut v, key, labels, choice, width, H_CONTROL_SM, |i| room * (labels[i].len().to_f32() + 3.0) / all, pick)
+}
+
 priv fn pills_h(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, height: f32, pick: |u64| -> Msg) {
+    let n = labels.len()
+    if n == 0 { return }
+    let item_w = (width - 2.0 * SP_2 - SP_2 * (n - 1).to_f32()) / n.to_f32()
+    pills_sized(mut v, key, labels, choice, width, height, |_i| item_w, pick)
+}
+
+priv fn pills_sized(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width: f32, height: f32, item_w: |u64| -> f32, pick: |u64| -> Msg) {
     let n = labels.len()
     if n == 0 || width <= 4.0 { return }
     let small = height < H_CONTROL
     let item_h = height - 2.0 * SP_2
     // The label is set from the top of the pad: this keeps it in the middle of the height.
     let pady: f32 = if small { 2.0 } else { 3.0 }
-    let item_w = (width - 2.0 * SP_2 - SP_2 * (n - 1).to_f32()) / n.to_f32()
     let pt: f32 = if small { PT_SMALL } else { PT_BODY }
     // The corner of the rail is the corner of a pill plus the space between them, so that they run parallel.
     let rail = v.style(ui.Style { bg: .Some(c(BG_RAIL)), radius: R_CARD, pad: ui.Insets.all(SP_2) })
@@ -455,7 +470,7 @@ priv fn pills_h(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, width
                 border_w: if on { LINE } else { 0.0 }
                 border: if on { .Some(c(BORDER_STRONG)) } else { .None }
             })
-            v.button_box(labels[i], labels[i], ui.Sizing.Fixed { pt: item_w }, .Fixed { pt: item_h }, st, pick(i))
+            v.button_box(labels[i], labels[i], ui.Sizing.Fixed { pt: item_w(i) }, .Fixed { pt: item_h }, st, pick(i))
         }
     })
 }
@@ -596,7 +611,7 @@ pub fn draw_with_plan(s: State, p: ui.ImageId, plan: Option<PlanShot>, mut v: ui
                 }
                 v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: SP_8, style: side }) { mut v =>
                     hairline(mut v, 0.0, 0.0, LINE, s.area.y.to_f32() + SUBBAR + BOTTOM)
-                    if s.mode == .Walk { if s.mat_walk_open { materials_walk_panel(mut v, s, k) } else { walk_panel(mut v, s, k) } }
+                    if s.mode == .Walk { if s.walk_chat_open { walk_chat_panel(mut v, s, k) } else if s.mat_walk_open { materials_walk_panel(mut v, s, k) } else { walk_panel(mut v, s, k) } }
                     else if s.mode == .Frame { structure(mut v, s, k) }
                     else if s.mode == .Ground { ground(mut v, s, k) }
                     else if s.mode == .Prices { prices_side(mut v, s, k) }
@@ -1287,7 +1302,7 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
     }
     v.row("note", ui.Box { gap: SP_8, align: .Center }) { mut v =>
         if s.busy { ui.kit.spinner(mut v, "wait", 14.0, c(ACCENT)) }
-        let text = if s.busy { "The agent is working on a copy of the house…" } else if s.mode == .Walk && s.review { "" } else if s.review && !s.reply.is_empty() { s.reply.clone() } else { s.note.clone() }
+        let text = if s.busy { if s.agent_activity.is_empty() { "The agent is working on a copy of the house…".clone() } else { s.agent_activity.clone() } } else if s.mode == .Walk && s.review { "" } else if s.review && !s.reply.is_empty() { s.reply.clone() } else { s.note.clone() }
         // Long answers scroll instead of being cut.
         v.scroll("said", ui.Box { w: .Fill, h: .Hug, max_h: H_NOTE }) { mut v =>
             if text.is_empty() { v.text_box("say", idle_hint(s), .Fill, .Hug, k.faint) }
@@ -1309,11 +1324,224 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
+
+/// A time in figures and the faint ink used for what is only read.
+priv fn chat_time_st(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c(FAINT)), font: ui.Font.sized(PT_SMALL, FACE_FIGURES) })
+}
+
+/// A button that shows the house of a version before it while held.
+priv fn hold_button(mut v: ui.View<Msg>, key: str, text: str, version: u64) {
+    let font = ui.Font.aligned(PT_SMALL, FACE_TEXT_MEDIUM, .Center)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(c(BG_CARD))
+        hover_bg: .Some(c(HOVER))
+        pressed_bg: .Some(c(PRESSED))
+        color: .Some(c(INK))
+        border_w: LINE
+        border: .Some(c(BORDER_STRONG))
+        radius: R_CONTROL
+        pad: ui.Insets.xy(SP_8, SP_4)
+    })
+    v.button_box(key, text, .Hug, .Fixed { pt: H_CONTROL_SM }, st, .Nop)
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        match ev.kind {
+            .Start => .Some(.ChatBefore { version, down: true }),
+            .End | .Cancel => .Some(.ChatBefore { version, down: false }),
+            .Move => .None,
+        }
+    })
+}
+
+/// The Chips of a request: how much area and price it changed.
+priv fn chat_chips(mut v: ui.View<Msg>, d: bloodbrick.HouseDiff) {
+    // Only what has changed.
+    let (area, price) = (chat_area_delta(d), chat_price_delta(d))
+    if area == "0 m²" && price == "€0" { return }
+    v.row("chips", ui.Box { gap: SP_4, align: .Center, h: .Hug, w: .Fill }) { mut v =>
+        if area != "0 m²" { chip(mut v, "area", "Area $area", BG_RAIL, SOFT) }
+        if price != "€0" { chip(mut v, "price", "Price $price", BG_RAIL, SOFT) }
+    }
+}
+
+/// One line of a difference; clicking selects the element while it is still in the house.
+priv fn chat_diff_line(mut v: ui.View<Msg>, key: str, text: str, version: u64, item: u64, k: Look) {
+    let st = v.style(ui.Style { hover_bg: .Some(c(HOVER)), radius: R_CONTROL })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Start, pad: ui.Insets.xy(0.0, SP_2), style: st }) { mut v =>
+        v.on_click(.ChatPick { version, item })
+        v.text_box("t", text, .Fill, .Hug, k.soft)
+    }
+}
+
+/// The changes of a version, with its chips and the lines of its difference.
+priv fn chat_changes(mut v: ui.View<Msg>, s: State, k: Look, id: u64) {
+    let .Some(ci) = s.chat_index(id) else {
+        if s.versions.get(id) is .Some(ver) && ver.changed {
+            if s.chat_wanted(id) { v.text("comparing", "Looking at what changed…", k.faint) }
+            else { small_button(mut v, "compare", "Show what changed", .Ghost, false, .ChatToggle(id)) }
+        }
+        return
+    }
+    if s.chat[ci].diff is .Some(d) {
+        chat_chips(mut v, d)
+        let n = d.items.len()
+        let all = s.chat_more.contains(id)
+        let shown = if all { n } else { std.num.min(n, 6u64) }
+        v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+            for j in 0..shown {
+                chat_diff_line(mut v, "d$j", d.items[j].text.clone(), id, j, k)
+            }
+        }
+        if !all && n > 6u64 {
+            let more = n - 6u64
+            let st = v.style(ui.Style { hover_bg: .Some(c(HOVER)), radius: R_CONTROL })
+            v.row("more", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(0.0, SP_2), style: st }) { mut v =>
+                v.on_click(.ChatMore(id))
+                v.text_box("t", "and $more more", .Fill, .Hug, k.small)
+            }
+        }
+    }
+}
+
+/// What can be done with a version: see it before while held, go back to it, or why not.
+priv fn chat_actions(mut v: ui.View<Msg>, s: State, k: Look, id: u64) {
+    let .Some(ci) = s.chat_index(id) else { return }
+    let now = s.chat_now == id
+    let readable = s.chat[ci].readable
+    let kept = s.chat[ci].kept
+    let has_before = s.chat[ci].before_house is .Some(_)
+    if !readable {
+        if now || s.versions.at == id {
+            v.row("state", ui.Box { w: .Fill, h: .Hug, gap: SP_4, align: .Center }) { mut v =>
+                if now { chip(mut v, "now", "Now", ACCENT_SOFT, ACCENT) }
+                else { chip(mut v, "since", "Changed since", WARN_SOFT, WARN) }
+            }
+        }
+        let why = if !kept { "Its house is no longer kept: only the last 200 versions keep one, so it cannot be gone back to." }
+            else { "Its house cannot be read, so it cannot be gone back to." }
+        v.text_box("why", why, .Fill, .Hug, k.small)
+        return
+    }
+    if (now || s.versions.at == id) || has_before || !now {
+        v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+            if now { chip(mut v, "now", "Now", ACCENT_SOFT, ACCENT) }
+            else if s.versions.at == id { chip(mut v, "since", "Changed since", WARN_SOFT, WARN) }
+            if has_before { hold_button(mut v, "before", "Before", id) }
+            if !now { small_button(mut v, "go", "Go back to here", .Secondary, false, .GoToVersion(id)) }
+        }
+    }
+}
+
+/// One version of the timeline. Person versions are a quiet line that opens; agent turns always show.
+priv fn chat_version(mut v: ui.View<Msg>, s: State, k: Look, ver: Version) {
+    let dim = !s.version_on_path(ver.id)
+    let wrap = v.style(ui.Style { opacity: if dim { 0.5 } else { 1.0 } })
+    v.col("v${ver.id}", ui.Box { w: .Fill, h: .Hug, gap: SP_4, style: wrap }) { mut v =>
+        let ci = s.chat_index(ver.id)
+        if ver.author == .Person {
+            let open = s.chat_open.contains(ver.id)
+            let changes = if ci is .Some(j) {
+                if s.chat[j].diff is .Some(d) { d.items.len() } else { 0u64 }
+            } else { 0u64 }
+            let line_st = v.style(ui.Style { hover_bg: .Some(c(HOVER)), radius: R_CONTROL })
+            let time_st = chat_time_st(mut v)
+            v.row("line", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center, pad: ui.Insets.xy(0.0, SP_4), style: line_st }) { mut v =>
+                v.on_click(.ChatToggle(ver.id))
+                v.text("label", if ver.message.is_empty() { "Version".clone() } else { ver.message.clone() }, k.soft)
+                v.space()
+                v.text("time", chat_time(ver.time_ms + s.local_offset_ms, s.local_ms()), time_st)
+                if changes > 0u64 { v.text("count", chat_change_count(changes), k.faint) }
+                sign_mark(mut v, "open", if open { .Minus } else { .Plus }, SP_12, 0.75, c(FAINT))
+            }
+            if open {
+                v.col("opened", ui.Box { w: .Fill, h: .Hug, gap: SP_4, pad: ui.Insets { left: SP_8, right: 0.0, top: SP_4, bottom: SP_8 } }) { mut v =>
+                    chat_changes(mut v, s, k, ver.id)
+                    chat_actions(mut v, s, k, ver.id)
+                }
+            }
+        } else {
+            v.col("turn", ui.Box { w: .Fill, h: .Hug, gap: SP_4, pad: ui.Insets { top: SP_4, bottom: SP_8 } }) { mut v =>
+                if !ver.request.is_empty() { v.text_box("ask", ver.request.clone(), .Fill, .Hug, k.strong) }
+                if !ver.reply.is_empty() {
+                    v.text_box("reply", ver.reply.clone(), .Fill, .Hug, if ver.failed { k.red } else { k.soft })
+                }
+                if !ver.message.is_empty() && ver.message != "The agent changed the house" {
+                    v.text_box("status", ver.message.clone(), .Fill, .Hug, k.faint)
+                }
+                chat_changes(mut v, s, k, ver.id)
+                if ci is .Some(j) {
+                    if s.chat[j].readable || ver.changed { chat_actions(mut v, s, k, ver.id) }
+                }
+            }
+        }
+    }
+}
+
+/// The conversation and the history of the house, oldest first.
+priv fn chat_body(mut v: ui.View<Msg>, s: State, k: Look) {
+    if s.chat_empty() {
+        v.col("empty", ui.Box { gap: SP_8, pad: ui.Insets { top: SP_4 } }) { mut v =>
+            v.text_box("intro", "Ask for a change below; here you will see what the agent did, what changed, and every version of the house.", .Fill, .Hug, k.soft)
+            v.col("examples", ui.Box { gap: SP_4 }) { mut v =>
+                for i in 0..CHAT_EXAMPLES.len() {
+                    wide_button(mut v, "example_$i", CHAT_EXAMPLES[i].clone(), .Secondary, false, .ChatExample(i))
+                }
+            }
+        }
+    } else {
+        for i in 0..s.versions.list.len() {
+            let ver = s.versions.list[i]
+            chat_version(mut v, s, k, ver)
+        }
+    }
+    if s.busy {
+        v.row("working", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center, pad: ui.Insets { top: SP_8, bottom: SP_4 } }) { mut v =>
+            ui.kit.spinner(mut v, "wait", 14.0, c(ACCENT))
+            let what = if s.agent_activity.is_empty() { "The agent is working on a copy of the house…".clone() } else { s.agent_activity.clone() }
+            v.text_box("what", what, .Fill, .Hug, k.soft)
+        }
+    }
+}
+
+/// The Chat button of Walk, with a dot while an answer has not been seen.
+priv fn walk_chat_button(mut v: ui.View<Msg>, s: State, k: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(c(BG_CARD))
+        hover_bg: .Some(c(HOVER))
+        pressed_bg: .Some(c(PRESSED))
+        border_w: LINE
+        border: .Some(c(BORDER_STRONG))
+        radius: R_CONTROL
+        pad: ui.Insets.xy(SP_8, SP_4)
+    })
+    let tx = v.style(ui.Style { color: .Some(c(INK)), font: ui.Font.sized(PT_SMALL, FACE_TEXT_MEDIUM) })
+    v.row("walk_chat", ui.Box { w: .Hug, h: .Fixed { pt: H_CONTROL_SM }, gap: SP_4, align: .Center, style: st }) { mut v =>
+        v.on_click(.WalkChat(true))
+        v.describe_click_label("Chat")
+        v.text("label", "Chat", tx)
+        if s.chat_unseen {
+            v.rect("dot", ui.Box { w: .Fixed { pt: DOT }, h: .Fixed { pt: DOT }, style: v.style(ui.Style { bg: .Some(c(ACCENT)), corners: .Circle }) })
+        }
+    }
+}
+
+/// The Walk panel for the chat, with the way back to walking.
+priv fn walk_chat_panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.row("walk_chat_head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+        v.text("title", "Chat", k.title)
+        v.space()
+        small_button(mut v, "walk_back", "Back to walk", .Secondary, false, .WalkChat(false))
+    }
+    v.scroll("chat_scroll", ui.Box { h: .Fill, gap: SP_8 }) { mut v => chat_body(mut v, s, k) }
+}
+
 priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     v.row("walk_head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
         v.text("title", "Walk mode", k.title)
         v.space()
         if !s.photo.active { small_button(mut v, "walk_materials", "Materials", .Secondary, false, .WalkMaterials(true)) }
+        if !s.photo.active { walk_chat_button(mut v, s, k) }
         if !s.photo.active { small_button(mut v, "photo", "Photo", .Secondary, false, .Photo) }
     }
     let st = card(mut v)
@@ -1412,6 +1640,7 @@ priv fn confirm_delete_row(mut v: ui.View<Msg>, key: str, name: str, warn: bool,
         // The whole name, in as many lines as it needs: houses with similar names must not be mistaken here.
         v.text_box("q", "Delete $name?", .Fill, .Hug, k.strong)
         if warn { v.text_box("warn", "Unsaved changes will be lost.", .Fill, .Hug, k.red) }
+        v.text_box("versions", "Its versions go too.", .Fill, .Hug, k.small)
         v.row("acts", ui.Box { h: .Hug, gap: SP_8, align: .Center }) { mut v =>
             small_button(mut v, "confirm", "Delete", .Danger, busy, .ConfirmDeleteHouse)
             small_button(mut v, "cancel", "Cancel", .Secondary, false, .CancelDeleteHouse)
@@ -1521,13 +1750,15 @@ priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
             stat_tile(mut v, "usable", "${bloodbrick.dec(m.usable)} m²", "Usable", k)
         }
     }
-    let at: u64 = match s.tab { .Details => 0, .Problems => 1, .Price => 2, .Solar => 3, .Materials => 4 }
-    pills(mut v, "tabs", ["Details", "Problems", "Price", "Solar", "Materials"], at, SIDE_INNER, |i| .Open(match i { 0 => .Details, 1 => .Problems, 2 => .Price, 3 => .Solar, _ => .Materials }))
+    let at: u64 = match s.tab { .Details => 0, .Problems => 1, .Price => 2, .Solar => 3, .Materials => 4, .Chat => 5 }
+    pills_by_text(mut v, "tabs", ["Details", "Problems", "Price", "Solar", "Materials", "Chat"], at, SIDE_INNER, |i| .Open(match i { 0 => .Details, 1 => .Problems, 2 => .Price, 3 => .Solar, 4 => .Materials, _ => .Chat }))
     if s.tab == .Materials {
         materials_content(mut v, s, k)
+    } else if s.tab == .Chat {
+        v.scroll("chat_scroll", ui.Box { h: .Fill, gap: SP_8 }) { mut v => chat_body(mut v, s, k) }
     } else {
         v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
-            match s.tab { .Details => details(mut v, s, k), .Problems => problems(mut v, s, k), .Price => price(mut v, s, k), .Solar => solar(mut v, s, k), .Materials => () }
+            match s.tab { .Details => details(mut v, s, k), .Problems => problems(mut v, s, k), .Price => price(mut v, s, k), .Solar => solar(mut v, s, k), .Materials => (), .Chat => () }
         }
     }
 }

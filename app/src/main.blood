@@ -3,7 +3,8 @@ namespace bloodbrick_app
 
 /// Command line options: a file to open, and for tests and screenshots which view and selection to start with.
 /// `--houses closed` hides the list on the left, and `--sun 355,16.5` lights the 3D with the sun of that day of the year and hour.
-struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", discipline: str = "", houses: str = "", sun: str = "", look: str = "", sky: str = "", tone: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", colour: str = "", simulate: str = "", sim_room: str = "", sim_soil: f64 = 0.5, sim_step: i64 = 0, headless: bool = false, gpu: bool = false }
+/// `--shot-busy` takes a screenshot while the agent works; `--chat-more` opens every long difference.
+struct Options { file: str = "", show: str = "", tab: str = "", pick: str = "", ask: str = "", shot: str = "", shot_busy: bool = false, discipline: str = "", houses: str = "", sun: str = "", look: str = "", sky: str = "", tone: str = "", material: str = "", mat_category: str = "", mat_query: str = "", mat_field: str = "", mat_where: str = "", size: str = "", colour: str = "", simulate: str = "", sim_room: str = "", sim_soil: f64 = 0.5, sim_step: i64 = 0, headless: bool = false, gpu: bool = false, chat_more: bool = false }
 
 priv fn options(a: [str]) -> Options {
     let o = Options {}
@@ -14,6 +15,8 @@ priv fn options(a: [str]) -> Options {
             "--show" => { o.show = next; i += 1 }
             "--tab" => { o.tab = next; i += 1 }
             "--shot" => { o.shot = next; i += 1 }
+            "--shot-busy" => { o.shot_busy = true }
+            "--chat-more" => { o.chat_more = true }
             "--discipline" => { o.discipline = next; i += 1 }
             "--houses" => { o.houses = next; i += 1 }
             "--sun" => { o.sun = next; i += 1 }
@@ -102,6 +105,8 @@ priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.
     let folder = if o.file.is_empty() { home_folder() } else { std.path.parent(o.file) ?? "." }
     let s = State { ws, path: o.file.clone(), files: houses_in(folder), surveys: surveys_in(folder), csv_files: csvs_in(folder), folder, today }
     s.version_clock_offset_ms = wall_time_ms() - version_time_ms()
+    s.local_offset_ms = WinFfi.local_offset().to_i64() * 1000i64
+    s.chat_apart = true
     let vwarn = s.reload_versions()
     if !vwarn.is_empty() { s.say(vwarn, false) }
     let program = own_path() ?? ""
@@ -125,7 +130,7 @@ priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.
     s.record_disk()
     if !s.has_house() { s.mode = .Ground }
     match o.show { "plan" => s.mode = .Plan, "cutaway" => s.mode = .Cutaway, "plot" => s.mode = .Plot, "prices" => s.mode = .Prices, "structure" => s.mode = .Frame, "structure-plan" => { s.mode = .Frame; s.flat = true }, "contours" => s.mode = .Ground, "dig" => { s.mode = .Ground; s.chart = .Dig }, "footings" => { s.mode = .Ground; s.chart = .Footings }, "section" => { s.mode = .Ground; s.chart = .Section }, "walk" => s.mode = .Walk, _ => () }
-    match o.tab { "price" => s.tab = .Price, "problems" => s.tab = .Problems, "solar" => s.tab = .Solar, "materials" => s.tab = .Materials, _ => () }
+    match o.tab { "price" => s.tab = .Price, "problems" => s.tab = .Problems, "solar" => s.tab = .Solar, "materials" => s.tab = .Materials, "chat" => s.tab = .Chat, _ => () }
     if !o.material.is_empty() { s.tab = .Materials; s.mat_open = o.material.clone() }
     if !o.mat_category.is_empty() {
         s.tab = .Materials
@@ -212,7 +217,21 @@ priv fn start(o: Options) -> State needs { Machine, WinFfi } fails { bloodbrick.
         }
     }
     if s.mode == .Walk { s.enter_walk() }
-    if !o.ask.is_empty() { s.job = .Some(.Ask(o.ask.clone())) }
+    if s.tab == .Chat && s.mode == .Walk && s.has_house() {
+        s.walk_chat_open = true
+        s.look = false
+    }
+    if s.tab == .Chat || s.walk_chat_open || o.chat_more {
+        s.sync_chat()
+        s.chat_scroll_pending = 3u64
+    }
+    if o.chat_more {
+        for v in s.versions.list { s.chat_more.push(v.id) }
+    }
+    if !o.ask.is_empty() {
+        if s.mode != .Walk { s.tab = .Chat; s.sync_chat() }
+        s.job = .Some(.Ask(o.ask.clone()))
+    }
     s
 }
 
@@ -317,10 +336,14 @@ priv fn work(mut s: State, mut agent: Option<Agent>, mut updater: Option<Updater
                     }
                 }
                 let .Some(a) = started else { return }
+                s.agent_folder = a.folder.clone()
                 if std.mem.replace(mut agent, .Some(move a)) is .Some(old) { old.stop() }
                 s.busy = true
                 s.asked = s.rev
                 s.reply = ""
+                s.agent_activity = ""
+                s.agent_log_ns = 0u64
+                if s.mode != .Walk { s.tab = .Chat; s.chat_scroll_pending = 3u64 }
             }
             .Stop => {
                 let (_, vwarn) = stop_agent(mut s, mut agent, "Stopped.")
@@ -529,6 +552,28 @@ priv fn sim_worker(jobs: std.sync.Channel<SimJob>, results: std.sync.Channel<Sim
 }
 
 /// Passes a pending request to the worker and takes in any finished result.
+/// Compares the versions of the chat away from the window.
+priv fn chat_worker(jobs: std.sync.Channel<ChatJob>, results: std.sync.Channel<ChatDone>) needs { std.tasks.Tasks } {
+    let last: Option<ChatBuilt> = .None
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let _ = results.send(chat_compare(job, mut last))
+    }
+}
+
+/// Asks for the next version to compare and takes the one that is ready. Says whether there is something new to draw.
+priv fn chat_tick(mut s: State, jobs: std.sync.Channel<ChatJob>, results: std.sync.Channel<ChatDone>) -> bool needs { std.sys.Fs } {
+    let fresh = false
+    loop {
+        match results.try_recv() {
+            .Ok(done) => { s.chat_compared(done); fresh = true },
+            .Err(_) => break,
+        }
+    }
+    if s.next_chat_job() is .Some(job) { if jobs.try_send(job) is .Err(_) { s.chat_waiting = 0u64 } }
+    fresh
+}
+
 priv fn sim_tick(mut s: State, jobs: std.sync.Channel<SimJob>, results: std.sync.Channel<SimDone>) {
     let req = std.mem.replace(mut s.sim_req, .None)
     if req is .Some(r) {
@@ -560,6 +605,8 @@ pub fn fit_window(mut s: State, mut w: ui.Scene<Msg>) {
     s.resize(size.w, size.h)
     if s.window.x != was.x || s.window.y != was.y { w.invalidate() }
 }
+
+priv fn main_see(s: State, mut v: ui.View<Msg>) { draw(s, ui.ImageId.none(), mut v) }
 
 priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, MouseFfi, WinFfi, std.tasks.Tasks } {
     let s0 = try { start(o)? } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 2 } }
@@ -612,9 +659,12 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     let swatch_seq = 0u64
     let sim_jobs = std.sync.Channel.new<SimJob>(8)
     let sim_results = std.sync.Channel.new<SimDone>(8)
+    let chat_jobs = std.sync.Channel.new<ChatJob>(2)
+    let chat_results = std.sync.Channel.new<ChatDone>(2)
     scope {
     let swatch_task = fork { swatch_worker(swatch_jobs, swatch_results) }
     let sim_task = fork { sim_worker(sim_jobs, sim_results) }
+    let chat_task = fork { chat_worker(chat_jobs, chat_results) }
     let last_ns = std.perf.now_ns()
     loop {
         let before = (app.s.rev, app.s.busy, app.s.note.clone(), app.s.focus_command, app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.walk_paste_send, app.s.claude_connected, app.s.disk_changed, app.s.claude_login_needed, app.s.sim.ver)
@@ -634,6 +684,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         if app.s.mode == .Walk && !app.s.photo.active { app.s.walk_tick(dt, now) }
         work(mut app.s, mut agent, mut updater, mut p)
         collect(mut app.s, mut agent)
+        let activity = agent_tick(mut app.s, now)
+        if chat_tick(mut app.s, chat_jobs, chat_results) { activity = true }
         sim_tick(mut app.s, sim_jobs, sim_results)
         if update_tick(mut app.s, mut updater) { break }
         let watched = false
@@ -665,7 +717,15 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         app.plan = p.plan_rendered
         let id = app.id
         let plan = app.plan
-        if watched || painted || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send || before.9 != app.s.claude_connected || before.10 != app.s.disk_changed || before.11 != app.s.claude_login_needed || before.12 != app.s.sim.ver { w.invalidate() }
+        let scrolled = false
+        if app.s.chat_scroll_pending > 0u64 && app.s.chat_visible() {
+            let cx = (app.s.window.x - SIDE.to_f64() / 2.0).to_f32()
+            let cy = (app.s.window.y - 64.0).to_f32()
+            w.input_with(mut app.s, ui.Input.Wheel { x: cx, y: cy, dy: 10_000_000.0 }, main_see, on)
+            app.s.chat_scroll_pending -= 1u64
+            scrolled = true
+        }
+        if watched || painted || scrolled || activity || before.0 != app.s.rev || before.1 != app.s.busy || before.2 != app.s.note || before.3 != app.s.focus_command || before.4 != app.s.mouse_held || before.5 != app.s.update_available.is_some() || before.6 != app.s.updating || before.7 != app.s.update_dismissed || before.8 != app.s.walk_paste_send || before.9 != app.s.claude_connected || before.10 != app.s.disk_changed || before.11 != app.s.claude_login_needed || before.12 != app.s.sim.ver { w.invalidate() }
         let kind = w.step_host_with(app.s, mut sh) { q, mut v => draw_with_plan(q, id, plan, mut v) }
         if !(kind is ui.engine.FrameKind.Idle) || uploaded {
             let show_kind = if kind is ui.engine.FrameKind.Idle { ui.engine.FrameKind.Paint } else { kind }
@@ -707,7 +767,9 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         turns += 1
         if !o.shot.is_empty() {
             // For screenshots: no input, and once the agent is done the frame goes to a file.
-            if turns < 4 || app.s.busy || app.s.sim.running || swatched { continue }
+            if o.shot_busy {
+                if turns < 4 || !app.s.busy || app.s.agent_activity.is_empty() || swatched { continue }
+            } else if turns < 4 || app.s.busy || app.s.sim.running || swatched || app.s.chat_waiting != 0u64 || app.s.chat_scroll_pending > 0u64 && app.s.chat_visible() { continue }
             if swatches_pending(app.s) {
                 std.tasks.sleep(std.time.millis(1)) catch { _ => () }
                 continue
@@ -717,7 +779,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
             break
         }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
-        let active = app.s.busy || app.s.photo.running || app.s.sim.running || w.wants_frame()
+        let active = app.s.busy || app.s.chat_waiting != 0u64 || app.s.photo.running || app.s.sim.running || w.wants_frame()
         let wait: u64 = if drawn == .Unseen { 100 } else if drawn == .Shown {
             // Showing it has already waited for the screen.
             0
@@ -764,11 +826,16 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     swatch_task.join_ok()
     std.sync.Channel.close(swatch_results)
     std.sync.Channel.close(sim_jobs)
+    std.sync.Channel.close(chat_jobs)
+    chat_task.join_ok()
+    std.sync.Channel.close(chat_results)
     sim_task.join_ok()
     std.sync.Channel.close(sim_results)
     }
     std.sync.Channel.release(move swatch_jobs)
     std.sync.Channel.release(move swatch_results)
+    std.sync.Channel.release(move chat_jobs)
+    std.sync.Channel.release(move chat_results)
     std.sync.Channel.release(move sim_jobs)
     std.sync.Channel.release(move sim_results)
     let _ = MouseFfi.set_capture(0, 0.0, 0.0)

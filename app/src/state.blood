@@ -4,7 +4,7 @@ namespace bloodbrick_app
 @derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices, Walk }
 /// What the ground view shows.
 @derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
-@derive(Copy, Eq) pub enum Tab { Details, Problems, Price, Solar, Materials }
+@derive(Copy, Eq) pub enum Tab { Details, Problems, Price, Solar, Materials, Chat }
 @derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
 
 /// Width of the list of houses on the left, and how wide the window has to be to open it by itself.
@@ -90,6 +90,13 @@ pub enum Msg {
     Undo
     Redo
     GoToVersion(u64)
+    /// Chat: open a person version's changes, a long difference, a line, a hold on Before, an example.
+    ChatToggle(u64)
+    ChatMore(u64)
+    ChatPick { version: u64, item: u64 }
+    ChatBefore { version: u64, down: bool }
+    ChatExample(u64)
+    WalkChat(bool)
     Save
     ToggleLeft
     ConnectClaudeDesktop
@@ -278,6 +285,27 @@ pub struct State {
     version_back_at: Vec<(u64, u64)> = []
     /// Wall clock minus the monotonic clock, so version times are dates of the day.
     version_clock_offset_ms: i64 = 0i64
+    /// Chat panel: one computed entry per version, opened lines, shown long differences and the version of the house.
+    pub chat: Vec<ChatVersion> = []
+    pub chat_open: Vec<u64> = []
+    /// The versions are compared in a thread apart: which one is there now, and whether the panel stays at the newest meanwhile.
+    pub chat_apart: bool = false
+    pub chat_waiting: u64 = 0u64
+    pub chat_follow: bool = false
+    /// Local time minus universal time.
+    pub local_offset_ms: i64 = 0i64
+    pub chat_more: Vec<u64> = []
+    pub chat_unseen: bool = false
+    pub chat_now: u64 = 0u64
+    pub chat_preview: Option<ChatPreview> = .None
+    preview_serial: u64 = 0u64
+    /// Frames left to scroll the chat to the newest entry after a change.
+    pub chat_scroll_pending: u64 = 0u64
+    pub walk_chat_open: bool = false
+    /// What the working agent last did, in plain words from its mcp.log.
+    pub agent_activity: str = ""
+    agent_folder: str = ""
+    agent_log_ns: u64 = 0u64
     pub files: Vec<str> = []
     /// Files in the folder that can hold a land survey.
     pub surveys: Vec<str> = []
@@ -773,7 +801,7 @@ pub fn State.enter_walk(mut s: State) {
 }
 
 /// Whether the mouse should be captured now.
-pub fn State.mouse_wanted(s: State) -> bool { s.mode == .Walk && s.look && s.csv_preview is .None && !s.photo.active }
+pub fn State.mouse_wanted(s: State) -> bool { s.mode == .Walk && s.look && s.csv_preview is .None && !s.photo.active && !s.walk_chat_open }
 
 /// The mouse has been captured.
 pub fn State.mouse_taken(mut s: State) {
@@ -1136,6 +1164,7 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     if r.difference.abs() >= 1.0 { t.push(" · ${signed(r.difference)}") }
     if r.introduced.len() > 0 { t.push(" · ${r.introduced[0].message}") } else if r.resolved.len() > 0 { t.push(" · ${r.resolved.len()} fixed") }
     s.say(t, r.introduced.len() > 0)
+    s.refresh_chat_now()
 }
 
 /// Records the current stat of the open file so Bloodbrick's own load or save is not seen as external.
@@ -1158,6 +1187,11 @@ pub fn State.reload_versions(mut s: State) -> str needs { std.sys.Fs } {
     s.versions = v
     s.version_memory = []
     s.version_back_at = []
+    s.chat = []
+    s.chat_open = []
+    s.chat_more = []
+    s.chat_now = 0u64
+    s.chat_preview = .None
     warning
 }
 
@@ -1340,6 +1374,10 @@ pub fn State.record_version(mut s: State, author: Author, message: str, request:
         let iw = write_versions_index(s.path, s.versions)
         warning = join_warnings(warning, iw)
     }
+    if s.chat_visible() {
+        s.sync_chat()
+        s.chat_scroll_pending = 3u64
+    }
     (true, warning)
 }
 
@@ -1414,6 +1452,7 @@ pub fn State.go_to_version(mut s: State, id: u64) needs { std.sys.Fs } {
         s.say("That version of the house cannot be read.", true)
         return
     }
+    s.chat_preview_off()
     let house = workspace.house.clone()
     s.ws.today = s.today
     let kept = s.record_as_is("Before going back")
@@ -1460,6 +1499,7 @@ pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool
     s.footing = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.shape().len() == 0 { s.pick = .None }
+    s.refresh_chat_now()
     let t = "Reloaded changes from disk"
     if q.introduced.len() > 0 { s.say("$t · ${q.introduced[0].message}", true) } else if q.resolved.len() > 0 { s.say("$t · ${q.resolved.len()} fixed", false) } else { s.say(t, false) }
     true
@@ -1517,6 +1557,13 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.mat_delete_replace = ""
     s.mat_walk_open = false
     s.mat_scroll = 0.0
+    s.walk_chat_open = false
+    s.chat_unseen = false
+    s.chat_scroll_pending = 0u64
+    s.agent_activity = ""
+    s.agent_folder = ""
+    s.agent_log_ns = 0u64
+    s.chat_preview = .None
     s.photo.active = false
     s.photo.running = false
     if s.mode == .Walk { s.mode = .Exterior }
@@ -1591,6 +1638,7 @@ pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) n
     }
     s.asked_request = ""
     s.asked_house_path = ""
+    if s.mode == .Walk && !s.walk_chat_open { s.chat_unseen = true }
     if failed {
         let (_, w) = s.record_version(.Agent, "Failed", request, said, false, true, .None, false)
         let extra = join_warnings(pending, w)
@@ -2462,14 +2510,18 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Show(m) => {
             s.photo.active = false
             s.photo.running = false
+            s.chat_preview_off()
             if m == .Walk && s.has_house() {
             if s.mode == .Walk { s.clear_walk() }
             s.mode = .Walk
             s.menu = ""
+            s.walk_chat_open = false
+            s.mat_walk_open = false
             s.enter_walk()
         } else if m != .Walk && (s.has_house() || m == .Exterior || m == .Plot || m == .Ground || m == .Prices) {
             if s.mode == .Walk { s.clear_walk() }
             s.mat_walk_open = false
+            s.walk_chat_open = false
             s.mode = m
             s.menu = ""
             if m != .Plan { s.plan_panning = false }
@@ -2484,7 +2536,42 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.pick = .None
             if s.mode == .Exterior || s.mode == .Plot { s.mode = .Plan }
         }
-        .Open(t) => s.tab = t
+        .Open(t) => {
+            s.tab = t
+            if t == .Chat {
+                s.sync_chat()
+                s.chat_unseen = false
+                s.chat_scroll_pending = 3u64
+            }
+        }
+        .ChatToggle(id) => s.chat_toggle(id)
+        .ChatMore(id) => s.chat_more(id)
+        .ChatPick { version, item } => {
+            if s.chat_index(version) is .Some(ci) {
+                if s.chat[ci].diff is .Some(d) && item < d.items.len() {
+                    let it = d.items[item].clone()
+                    s.select_diff_item(it)
+                }
+            }
+        }
+        .ChatBefore { version, down } => s.chat_before(version, down)
+        .ChatExample(i) => {
+            if i < CHAT_EXAMPLES.len() {
+                s.command = ui.TextField { value: CHAT_EXAMPLES[i].clone() }
+                cmds.focus(command_field_id())
+            }
+        }
+        .WalkChat(on) => {
+            s.walk_chat_open = on
+            if on {
+                s.mat_walk_open = false
+                s.chat_unseen = false
+                s.chat_preview_off()
+                s.release_capture()
+                s.sync_chat()
+                s.chat_scroll_pending = 3u64
+            }
+        }
         .Undo => {
             let r: Option<bloodbrick.Summary> = try { .Some(s.ws.undo()?) } catch { bloodbrick.Invalid { message } => { s.say(message, false); .None } }
             if r is .Some(q) {
@@ -2664,6 +2751,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 // The first Escape only frees the mouse.
                 if s.look || s.mouse_held { s.look = false }
                 else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
+            } else {
+                s.chat_preview_off()
             }
         }
         .Type(c) => {
@@ -2691,6 +2780,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     s.command = ui.TextField {}
                     s.job = .Some(.ClaudeLogin)
                 } else {
+                    if s.mode != .Walk {
+                        s.tab = .Chat
+                        s.sync_chat()
+                        s.chat_scroll_pending = 3u64
+                    } else {
+                        s.chat_unseen = false
+                    }
                     s.job = .Some(.Ask(t))
                 }
             }
@@ -2816,6 +2912,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .WalkMaterials(on) => {
             s.mat_walk_open = on
             if on {
+                s.walk_chat_open = false
                 s.drafts = []
                 s.menu = ""
                 s.mat_delete = ""

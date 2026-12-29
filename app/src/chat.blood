@@ -1,0 +1,386 @@
+/// The conversation and the history of a house: every version, what it changed.
+namespace bloodbrick_app
+
+/// Three requests a person can try from an empty chat.
+pub const CHAT_EXAMPLES: [str; 3] = [
+    "Make the living room 1 m wider",
+    "Add a window to the main bedroom",
+    "Change the roof to dark tiles",
+]
+
+/// What the chat panel shows for one version: its house, and its difference from the house before it.
+pub struct ChatVersion {
+    pub id: u64
+    pub before_id: u64 = 0u64
+    /// The version file is still kept (or was never written because the house has no file).
+    pub kept: bool = false
+    pub readable: bool = false
+    pub canon: str = ""
+    pub before_house: Option<bloodbrick.House> = .None
+    pub diff: Option<bloodbrick.HouseDiff> = .None
+}
+
+/// A house shown while a version's Before button is held. It never touches the open house.
+pub struct ChatPreview {
+    pub version: u64
+    pub ws: bloodbrick.Workspace
+}
+
+/// The workspace the view should draw: the open house, or the one being held to see "Before".
+pub fn State.drawn_ws(s: State) -> view bloodbrick.Workspace {
+    if s.chat_preview is .Some(p) { return p.ws }
+    s.ws
+}
+
+/// The revision of the picture: another one while a version's house is shown.
+pub fn State.drawn_rev(s: State) -> u64 {
+    if s.chat_preview is .Some(_) { return PREVIEW_REV + s.preview_serial }
+    s.rev
+}
+
+pub const PREVIEW_REV: u64 = 1_000_000_000_000u64
+
+/// Index of the cached chat entry of version `id`.
+pub fn State.chat_index(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.chat.len() { if s.chat[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether version `id` is on the path of parents from the version the house is at.
+pub fn State.version_on_path(s: State, id: u64) -> bool {
+    let current = s.versions.at
+    let guard = 0u64
+    while current != 0u64 && guard <= s.versions.list.len() {
+        if current == id { return true }
+        let .Some(v) = s.versions.get(current) else { break }
+        current = v.parent
+        guard += 1u64
+    }
+    false
+}
+
+/// Whether the chat panel is the one on the right now.
+pub fn State.chat_visible(s: State) -> bool {
+    if s.mode == .Walk { return s.walk_chat_open }
+    s.shows_tabs() && s.discipline == .House && s.tab == .Chat
+}
+
+/// Whether a conversation has started: no requests and no saved versions yet.
+pub fn State.chat_empty(s: State) -> bool { s.versions.list.len() == 0 }
+
+/// The nearest earlier version with a house on the parent path, or 0.
+priv fn State.before_house_id(s: State, id: u64) -> u64 {
+    let .Some(v) = s.versions.get(id) else { return 0u64 }
+    let current = v.parent
+    let guard = 0u64
+    while current != 0u64 && guard <= s.versions.list.len() {
+        let .Some(item) = s.versions.get(current) else { break }
+        if !item.file.is_empty() || memory_has(s, item.id) { return item.id }
+        current = item.parent
+        guard += 1u64
+    }
+    0u64
+}
+
+/// How many of the last versions are compared by themselves. Of the older ones, only those that are asked for.
+priv const CHAT_LAST: u64 = 20
+
+/// A version to compare with the house before it. Each takes a quarter of a second in a big house, because both are built and
+/// checked whole, so the window leaves it to a thread of its own.
+pub struct ChatJob { pub opened: u64, pub id: u64, pub kept: bool, pub text: str, pub before_id: u64, pub before_text: str, pub today: Option<std.time.Date> }
+/// `opened` says for which house it was: another one can be open by the time it is done.
+pub struct ChatDone { pub opened: u64, pub entry: ChatVersion }
+/// The last house that was built. Going from the newest to the oldest, the one before a version is the next to be compared.
+pub struct ChatBuilt { pub opened: u64, pub id: u64, pub ws: bloodbrick.Workspace }
+
+priv fn chat_build(text: str, today: Option<std.time.Date>) -> Option<bloodbrick.Workspace> {
+    if text.is_empty() { return .None }
+    try { .Some(parse_house_on(text, today)?) } catch { _ => .None }
+}
+
+pub fn chat_compare(job: ChatJob, mut last: Option<ChatBuilt>) -> ChatDone {
+    let entry = ChatVersion { id: job.id, kept: job.kept }
+    let had = std.mem.replace(mut last, .None)
+    let ws: Option<bloodbrick.Workspace> = match move had {
+        .Some(h) => if h.opened == job.opened && h.id == job.id { .Some(h.ws) } else { chat_build(job.text, job.today) },
+        .None => chat_build(job.text, job.today),
+    }
+    if ws is .Some(now) {
+        entry.readable = true
+        entry.canon = std.json.encode(now.house)
+        entry.before_id = job.before_id
+        if chat_build(job.before_text, job.today) is .Some(before) {
+            entry.before_house = .Some(before.house.clone())
+            entry.diff = .Some(bloodbrick.diff_houses(before, now))
+            last = .Some(ChatBuilt { opened: job.opened, id: job.before_id, ws: before })
+        }
+    }
+    ChatDone { opened: job.opened, entry }
+}
+
+priv fn State.chat_job(s: State, id: u64) -> ChatJob needs { std.sys.Fs } {
+    let kept = s.versions.get(id) is .Some(v) && (!v.file.is_empty() || memory_has(s, id))
+    let (text, _) = if kept { version_text(s, id) } else { (Option<str>.None, "") }
+    let before_id = s.before_house_id(id)
+    let (before, _) = if before_id != 0u64 { version_text(s, before_id) } else { (Option<str>.None, "") }
+    ChatJob { opened: s.opened, id, kept, text: text ?? "", before_id, before_text: before ?? "", today: s.today }
+}
+
+/// Whether a version is compared without asking for it.
+pub fn State.chat_wanted(s: State, id: u64) -> bool {
+    if id == s.versions.at || s.chat_open.contains(id) { return true }
+    let n = s.versions.list.len()
+    let from = if n > CHAT_LAST { n - CHAT_LAST } else { 0u64 }
+    for i in from..n { if s.versions.list[i].id == id { return true } }
+    false
+}
+
+/// The next version to compare while the chat is seen, from the newest: one at a time.
+pub fn State.next_chat_job(mut s: State) -> Option<ChatJob> needs { std.sys.Fs } {
+    if s.chat_waiting != 0u64 || !s.chat_visible() { return .None }
+    let i = s.versions.list.len()
+    while i > 0u64 {
+        i -= 1u64
+        let id = s.versions.list[i].id
+        if s.chat_wanted(id) && s.chat_index(id) is .None {
+            s.chat_waiting = id
+            return .Some(s.chat_job(id))
+        }
+    }
+    s.chat_follow = false
+    .None
+}
+
+pub fn State.chat_compared(mut s: State, move done: ChatDone) {
+    s.chat_waiting = 0u64
+    if done.opened != s.opened || s.versions.get(done.entry.id) is .None || s.chat_index(done.entry.id) is .Some(_) { return }
+    s.chat.push(done.entry)
+    // What arrives makes the panel longer above: it stays at the newest until the person does something in it.
+    if s.chat_follow { s.chat_scroll_pending = 3u64 }
+    s.refresh_chat_now()
+}
+
+/// Compares every version that is missing. In the window it only marks where the house is, and `next_chat_job` does the rest.
+pub fn State.sync_chat(mut s: State) needs { std.sys.Fs } {
+    s.chat_follow = true
+    if !s.chat_apart {
+        let last: Option<ChatBuilt> = .None
+        let i = s.versions.list.len()
+        while i > 0u64 {
+            i -= 1u64
+            let id = s.versions.list[i].id
+            if s.chat_index(id) is .None {
+                let done = chat_compare(s.chat_job(id), mut last)
+                s.chat.push(done.entry.clone())
+            }
+        }
+    }
+    s.refresh_chat_now()
+}
+
+/// The level that is drawn: the house of before can have fewer than the open one.
+pub fn State.drawn_level(s: State) -> u64 {
+    let n = s.drawn_ws().house.levels.len()
+    if n == 0u64 { 0u64 } else { std.num.min(s.level, n - 1u64) }
+}
+
+/// Marks the version whose house is the open house: the same house, or what the person changed since.
+pub fn State.refresh_chat_now(mut s: State) {
+    let cur = std.json.encode(s.ws.house)
+    let found = 0u64
+    let at = s.versions.at
+    for i in 0..s.chat.len() {
+        let e = s.chat[i]
+        if e.id == at && e.readable && e.canon == cur { found = e.id; break }
+    }
+    if found == 0u64 {
+        for i in 0..s.chat.len() {
+            let k = s.chat.len() - 1u64 - i
+            let e = s.chat[k]
+            if e.readable && e.canon == cur { found = e.id; break }
+        }
+    }
+    s.chat_now = found
+}
+
+/// Opens or closes a person version's changes.
+pub fn State.chat_toggle(mut s: State, id: u64) {
+    s.chat_follow = false
+    if s.chat_open.contains(id) {
+        let kept: Vec<u64> = []
+        for x in s.chat_open { if x != id { kept.push(x) } }
+        s.chat_open = kept
+    } else {
+        s.chat_open.push(id)
+    }
+}
+
+/// Opens the rest of a long difference.
+pub fn State.chat_more(mut s: State, id: u64) {
+    s.chat_follow = false
+    if !s.chat_more.contains(id) { s.chat_more.push(id) }
+}
+
+/// Holds or lets go of the Before button of version `id`.
+pub fn State.chat_before(mut s: State, id: u64, down: bool) needs { std.sys.Fs } {
+    if !down {
+        if s.chat_preview is .Some(p) && p.version == id { s.chat_preview = .None }
+        return
+    }
+    if s.chat_preview is .Some(p) && p.version == id { return }
+    let .Some(ci) = s.chat_index(id) else { return }
+    let .Some(bh) = s.chat[ci].before_house.clone() else { return }
+    let parsed: Option<bloodbrick.Workspace> = try { .Some(bloodbrick.Workspace.open_on(bh, s.today)?) } catch { _ => .None }
+    let .Some(ws) = parsed else { return }
+    if ws.house.levels.len() == 0u64 && s.mode != .Exterior && s.mode != .Plot {
+        s.say("There was no house yet. It can be seen in Exterior.", false)
+        return
+    }
+    s.preview_serial += 1u64
+    s.chat_preview = .Some(ChatPreview { version: id, ws })
+}
+
+pub fn State.chat_preview_off(mut s: State) {
+    s.chat_preview = .None
+}
+
+/// The version's house when it can be gone back to, and why not when it cannot.
+pub fn State.chat_can_go(s: State, id: u64) -> bool {
+    let .Some(ci) = s.chat_index(id) else { return false }
+    s.chat[ci].readable
+}
+
+/// Selects the element of a difference and goes to its level, when it is still in the house.
+pub fn State.select_diff_item(mut s: State, item: bloodbrick.DiffItem) {
+    let house = s.ws.house.clone()
+    let li: Option<u64> = .None
+    for i in 0..house.levels.len() { if house.levels[i].id == item.level { li = .Some(i); break } }
+    if item.level.is_empty() && item.what == "level" {
+        for i in 0..house.levels.len() { if house.levels[i].id == item.id { li = .Some(i); break } }
+    }
+    let .Some(k) = li else { return }
+    let level = house.levels[k]
+    let what = item.what.clone()
+    if what == "level" || what == "walls" || what == "roof" || what == "stair" || what == "structure" {
+        s.level = k
+        s.pick = .None
+        if s.mode == .Walk { s.clear_walk(); s.walk_chat_open = false; s.mat_walk_open = false }
+        s.mode = .Plan
+        return
+    }
+    // Kinds are the three things the plan can select.
+    s.pick = match what {
+        "room" => {
+            let found = false
+            for r in level.rooms { if r.id == item.id { found = true } }
+            if found { .Some(Pick { kind: .Room, id: item.id.clone() }) } else { return }
+        },
+        "opening" => {
+            let found = false
+            for o in level.openings { if o.id == item.id { found = true } }
+            if found { .Some(Pick { kind: .Opening, id: item.id.clone() }) } else { return }
+        },
+        "furniture" => {
+            let found = false
+            for f in level.furniture { if f.id == item.id { found = true } }
+            if found { .Some(Pick { kind: .Furniture, id: item.id.clone() }) } else { return }
+        },
+        _ => return,
+    }
+    s.level = k
+    if s.mode == .Walk { s.clear_walk(); s.walk_chat_open = false; s.mat_walk_open = false }
+    s.mode = .Plan
+    s.photo.active = false
+    s.photo.running = false
+}
+
+/// What the last line of `mcp.log` says in plain words.
+pub fn agent_activity_words(line: str) -> str {
+    let t = line.trim()
+    if t.is_empty() { return "".clone() }
+    let rest: str = if t.starts_with("OK ") { t[3..].clone() } else if t.starts_with("ERR ") { t[4..].clone() } else { t.clone() }
+    let colon = rest.split(":")
+    let head = colon[0].trim()
+    let words = std.text.split(head, " ")
+    if words.len() == 0 { return "Working on the house".clone() }
+    match words[0] {
+        "open" | "read" | "view" => "Looking at the house".clone(),
+        "edit" => "Changing the house".clone(),
+        "check" => "Checking for problems".clone(),
+        "save" => "Saving the answer".clone(),
+        "create" => "Preparing the house".clone(),
+        "undo" => "Undoing a change".clone(),
+        "measure" => "Measuring the house".clone(),
+        "budget" => "Working out the price".clone(),
+        "prices" => "Reading the prices".clone(),
+        "structure" => "Checking the structure".clone(),
+        "survey" => "Reading the ground".clone(),
+        "ground" => "Looking at the ground".clone(),
+        "diff" => "Comparing the houses".clone(),
+        "solar" => "Checking the sun".clone(),
+        "export" => "Exporting the house".clone(),
+        "guide" => "Reading how to change the house".clone(),
+        _ => "Working on the house".clone(),
+    }
+}
+
+/// The last line of mcp.log in `s.agent_folder`, read at most twice a second while the agent works.
+pub fn agent_tick(mut s: State, now: u64) -> bool needs { std.sys.Fs } {
+    if !s.busy || s.agent_folder.is_empty() { return false }
+    if now < s.agent_log_ns + 500_000_000u64 { return false }
+    s.agent_log_ns = now
+    let path = std.path.join(s.agent_folder.clone(), "mcp.log")
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    let .Some(raw) = text else { return false }
+    let lines = raw.lines()
+    let last = ""
+    for line in lines {
+        let t = line.trim()
+        if !t.is_empty() { last = t }
+    }
+    let words = agent_activity_words(last)
+    if words.is_empty() || words == s.agent_activity { return false }
+    s.agent_activity = words
+    true
+}
+
+priv fn two_figures(x: i64) -> str { if x < 10i64 { "0$x" } else { "$x" } }
+
+/// When a version was made, in local milliseconds: `14:05` if it was today, `21 Jun 14:05` if not.
+pub fn chat_time(ms: i64, now: i64) -> str {
+    let day = 86_400_000i64
+    let mins = ms % day / 60_000i64
+    let clock = "${two_figures(mins / 60i64)}:${two_figures(mins % 60i64)}"
+    if ms / day == now / day { return clock }
+    let date = std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns: ms * 1_000_000i64 }))
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m = std.num.parse_u64(date[5..7]) catch { _ => return clock }
+    let d = std.num.parse_u64(date[8..10]) catch { _ => return clock }
+    if m < 1 || m > 12 { return clock }
+    "$d ${months[m - 1]} $clock"
+}
+
+/// The time now, as `chat_time` takes it.
+pub fn State.local_ms(s: State) -> i64 { version_time_ms() + s.version_clock_offset_ms + s.local_offset_ms }
+
+/// `3 changes`, `1 change`.
+pub fn chat_change_count(n: u64) -> str {
+    if n == 1u64 { "1 change".clone() } else { "${n} changes" }
+}
+
+/// Change of usable area for a chip, as `+12.4 m²`.
+pub fn chat_area_delta(d: bloodbrick.HouseDiff) -> str {
+    let x = d.usable_after - d.usable_before
+    let r = (x * 10.0).round() / 10.0
+    if r.abs() < 0.05 { return "0 m²".clone() }
+    let sign = if r > 0.0 { "+" } else { "-" }
+    "${sign}${std.text.fmt_f64_fixed(r.abs(), 1)} m²"
+}
+
+/// Change of price for a chip, as `+€12,340`.
+pub fn chat_price_delta(d: bloodbrick.HouseDiff) -> str {
+    let x = (d.price_after - d.price_before).round()
+    if x.abs() < 0.5 { return "€0".clone() }
+    let sign = if x > 0.0 { "+" } else { "-" }
+    "${sign}€${thousands(x.abs())}"
+}

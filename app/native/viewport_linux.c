@@ -3,6 +3,9 @@
 // The picture is copied back as RGBA8 into a buffer of the caller and shown as an ordinary `ui` image.
 // The light, the materials and the background match src/render.blood, as in the Direct3D version.
 #define _POSIX_C_SOURCE 200809L
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 #include <math.h>
@@ -13,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #if defined(__x86_64__)
 #include <smmintrin.h>
 #endif
@@ -2086,6 +2090,12 @@ int32_t bb_gpu_copy(uint8_t *out, size_t len) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Windows path stubs. The mouse and the keys are in mouse_linux.c.
 // ---------------------------------------------------------------------------------------------------------------------
+int32_t bb_win_local_offset(void) {
+    time_t now = time(NULL);
+    struct tm t;
+    return localtime_r(&now, &t) ? (int32_t)t.tm_gmtoff : 0;
+}
+
 int32_t bb_win_own_path(uint8_t *out, size_t out_len) {
     (void)out; (void)out_len;
     return 0;

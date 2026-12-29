@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wchar.h>
 
 #define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
@@ -1914,6 +1915,13 @@ static int spawn_post_exit_swap(
     return 1;
 }
 
+int32_t bb_win_local_offset(void) {
+    __time64_t now = _time64(NULL);
+    struct tm t;
+    if (_localtime64_s(&t, &now) != 0) return 0;
+    return (int32_t)(_mkgmtime64(&t) - now);
+}
+
 int32_t bb_win_own_path(uint8_t *out, size_t out_len) {
     if (!out || out_len == 0) return 0;
     wchar_t buf[4096];
@@ -1976,6 +1984,7 @@ int32_t bb_win_replace_exe(
 
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 int32_t bb_gpu_open(void) { return 0; }
 
@@ -2066,6 +2075,12 @@ int32_t bb_mouse_poll_delta(double *out) {
 int32_t bb_key_held(int32_t vk) {
     (void)vk;
     return 0;
+}
+
+int32_t bb_win_local_offset(void) {
+    time_t now = time(NULL);
+    struct tm t;
+    return localtime_r(&now, &t) ? (int32_t)t.tm_gmtoff : 0;
 }
 
 int32_t bb_win_own_path(uint8_t *out, size_t out_len) {
