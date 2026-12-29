@@ -1,0 +1,427 @@
+namespace bloodbrick_app
+
+priv fn v_file(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn v_open(name: str) -> State needs { std.sys.Fs } fails { bloodbrick.Invalid, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/h")?
+    let base = parse_house(bloodbrick.EXAMPLE)?
+    let house = base.house.clone()
+    let path = std.path.join("/h", name)
+    write_house(path.clone(), house)?
+    let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, path, folder: "/h".clone(), mode: .Plan }
+    let _ = s.reload_versions()
+    s
+}
+
+priv fn v_edit(mut s: State, name: str) {
+    s.ws.house.name = name.clone()
+    s.rev += 1u64
+    s.dirty = true
+}
+
+priv fn v_save(mut s: State) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    write_house(s.path, s.ws.house)?
+    s.dirty = false
+    let _ = s.record_save_version()
+    s.record_disk()
+}
+
+priv fn v_send(mut s: State, move msg: Msg) needs { std.sys.Fs } {
+    let _ = on(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn v_json_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    if entries is .Some(es) {
+        for e in es { if e.kind == .File && e.name.ends_with(".json") && e.name != "index.json" { n += 1u64 } }
+    }
+    n
+}
+
+test "versions record beside the house and reload" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        assert s.versions.list.len() == 0 && s.versions.at == 0u64
+        let warning = s.record_save_version()
+        assert warning.is_empty()
+        assert s.versions.list.len() == 1 && s.versions.at == s.versions.list[0].id
+        let v = s.versions.list[0]
+        assert v.author == .Person && v.message == "Saved" && v.changed && !v.failed
+        assert v.parent == 0u64 && !v.file.is_empty()
+        let dir = versions_dir("/h/One.json")
+        assert dir == std.path.join(std.path.join("/h", ".bloodbrick"), "One")
+        assert v_file(std.path.join(dir.clone(), "index.json"))
+        assert v_file(std.path.join(dir, v.file.clone()))
+        let (loaded, w) = load_versions_noted("/h/One.json")
+        assert w.is_empty() && loaded.list.len() == 1 && loaded.at == s.versions.at
+        assert read_house(std.path.join(versions_dir("/h/One.json"), v.file))?.house.name == "Example house"
+        // The versions folder is not a house in the list.
+        let listed = houses_in("/h")
+        assert listed.len() == 1 && listed[0] == "One.json"
+        // Saving the same house twice in a row is not stored again.
+        let again = s.record_save_version()
+        assert again.is_empty() && s.versions.list.len() == 1
+    }
+}
+
+test "going back to a version is one edit and undo still works" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        v_edit(mut s, "First")
+        v_save(mut s)?
+        let v1 = s.versions.list[0].id
+        v_edit(mut s, "Second")
+        v_save(mut s)?
+        let v2 = s.versions.list[1].id
+        assert s.versions.list.len() == 2 && s.versions.at == v2
+
+        let step = s.record_save_version()
+        assert step.is_empty() && s.versions.at == v2
+
+        s.go_to_version(v1)
+        assert s.ws.house.name == "First"
+        assert s.versions.at == v1 && s.ws.can_undo() && s.dirty && !s.bad
+
+        v_send(mut s, .Undo)
+        assert s.ws.house.name == "Second" && s.versions.at == v2
+    }
+}
+
+test "a change made from an old version has it as parent and later versions stay" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        v_edit(mut s, "First")
+        v_save(mut s)?
+        let v1 = s.versions.list[0].id
+        v_edit(mut s, "Second")
+        v_save(mut s)?
+        let v2 = s.versions.list[1].id
+
+        s.go_to_version(v1)
+        assert s.ws.house.name == "First"
+        v_edit(mut s, "Branch")
+        v_save(mut s)?
+        assert s.versions.list.len() == 3
+        let branch = s.versions.list[2]
+        assert branch.parent == v1 && branch.changed && branch.author == .Person
+        assert s.versions.at == branch.id
+        let .Some(old_v2) = s.versions.get(v2) else { assert false; return }
+        assert v_file(std.path.join(versions_dir("/h/One.json"), old_v2.file))
+        assert s.version_house(v2) is .Some(_)
+        if s.version_house(v2) is .Some(h) { assert h.name == "Second" }
+    }
+}
+
+test "the oldest versions lose their house file after 200 and entries stay" {
+    provide { std.sys.MemFs } {
+        let s = v_open("Many.json")?
+        for i in 1..=205u64 {
+            v_edit(mut s, "House $i")
+            let warning = s.record_save_version()
+            assert warning.is_empty()
+        }
+        assert s.versions.list.len() == 205
+        assert s.versions.at == s.versions.list[204].id
+        let first = s.versions.list[0]
+        let second = s.versions.list[1]
+        assert !first.file.is_empty()
+        assert second.file.is_empty()
+        assert !v_file(std.path.join(versions_dir("/h/Many.json"), "${second.id}.json"))
+        assert v_file(std.path.join(versions_dir("/h/Many.json"), first.file))
+        assert v_file(std.path.join(versions_dir("/h/Many.json"), s.versions.list[204].file))
+        assert v_json_files(versions_dir("/h/Many.json")) == 200u64
+    }
+}
+
+test "a damaged index starts a new history without deleting old version files" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        v_edit(mut s, "First")
+        v_save(mut s)?
+        v_edit(mut s, "Second")
+        v_save(mut s)?
+        let dir = versions_dir("/h/One.json")
+        let index = std.path.join(dir.clone(), "index.json")
+        std.sys.write_text(index, "{ not json")?
+        let (loaded, warning) = load_versions_noted("/h/One.json")
+        assert !warning.is_empty() && warning.contains("index")
+        assert loaded.list.len() == 0 && loaded.at == 0u64
+        assert v_file(std.path.join(dir.clone(), "1.json"))
+        assert v_file(std.path.join(dir.clone(), "2.json"))
+
+        // A missing index is treated the same way.
+        std.sys.Fs.remove(index.clone())?
+        let (missing, mw) = load_versions_noted("/h/One.json")
+        assert !mw.is_empty() && missing.list.len() == 0
+        assert v_file(std.path.join(dir.clone(), "1.json"))
+        std.sys.write_text(index, "{ not json")?
+
+        let next = State { ws: parse_house(bloodbrick.EXAMPLE)?, folder: "/h".clone(), mode: .Plan }
+        next.enter(parse_house(bloodbrick.EXAMPLE)?, "/h/One.json")
+        assert next.note.contains("versions") && next.versions.list.len() == 0
+        v_edit(mut next, "New")
+        let w = next.record_save_version()
+        assert w.is_empty() && next.versions.list.len() == 1
+        let fresh = next.versions.list[0]
+        assert fresh.id > 2u64 && !fresh.file.is_empty()
+        assert v_file(std.path.join(dir.clone(), "1.json"))
+        assert v_file(std.path.join(dir.clone(), "2.json"))
+        assert v_file(std.path.join(dir.clone(), fresh.file))
+    }
+}
+
+test "rename, duplicate and delete carry the versions along" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        v_edit(mut s, "First")
+        v_save(mut s)?
+        v_edit(mut s, "Second")
+        v_save(mut s)?
+        let old_dir = versions_dir("/h/One.json")
+
+        let w = rename_house("/h", "One.json", "Uno.json")?
+        assert w.is_empty() && v_file("/h/Uno.json") && !v_file("/h/One.json")
+        assert !v_file(old_dir)
+        let moved = load_versions_noted("/h/Uno.json").0
+        assert moved.list.len() == 2
+        assert v_file(std.path.join(versions_dir("/h/Uno.json"), moved.list[1].file))
+
+        let cw = duplicate_house("/h", "Uno.json", "Dos.json")?
+        assert cw.is_empty() && v_file("/h/Dos.json")
+        let copied = load_versions_noted("/h/Dos.json").0
+        assert copied.list.len() == 2
+        assert v_file(std.path.join(versions_dir("/h/Dos.json"), copied.list[0].file))
+        assert load_versions_noted("/h/Uno.json").0.list.len() == 2
+        assert houses_in("/h").len() == 2
+
+        let dw = delete_house_with_versions("/h", "Dos.json")?
+        assert dw.is_empty() && !v_file("/h/Dos.json")
+        assert !v_file(versions_dir("/h/Dos.json"))
+        assert load_versions_noted("/h/Uno.json").0.list.len() == 2
+
+        // Deleting a house in the list deletes its versions too.
+        let st = v_open("Other.json")?
+        v_edit(mut st, "Other")
+        v_save(mut st)?
+        st.folder = "/h".clone()
+        st.files = houses_in("/h")
+        st.enter(parse_house(bloodbrick.EXAMPLE)?, "/h/Other.json")
+        assert load_versions_noted("/h/Other.json").0.list.len() == 1
+        st.delete_saved_house("Other.json")?
+        assert !v_file("/h/Other.json") && !v_file(versions_dir("/h/Other.json"))
+        assert !st.note.contains("versions")
+    }
+}
+
+test "unsaved edits before an agent turn give two versions and the next prompt keeps the exchange" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        v_edit(mut s, "Mine")
+        s.begin_agent_request("Make it bigger")
+        assert s.versions.list.len() == 1
+        let person = s.versions.list[0].clone()
+        assert person.author == .Person && person.changed && !person.file.is_empty()
+        assert s.versions.at == person.id
+
+        let next = s.ws.house.clone()
+        next.name = "Agent".clone()
+        s.asked = s.rev
+        s.answer("Changed the name", .Some(std.json.encode(next)), false)
+        assert s.versions.list.len() == 2
+        let agent = s.versions.list[1].clone()
+        assert agent.author == .Agent && agent.changed && !agent.failed
+        assert agent.parent == person.id && agent.request == "Make it bigger" && agent.reply == "Changed the name"
+        assert agent.file != person.file && s.versions.at == agent.id
+        assert v_file(std.path.join(versions_dir("/h/One.json"), agent.file))
+
+        // Saving the house the agent made does not store it twice.
+        v_save(mut s)?
+        assert s.versions.list.len() == 2 && s.versions.at == agent.id
+
+        let turns = s.versions.turns_at()
+        assert turns.len() == 1 && turns[0].user == "Make it bigger"
+        assert turns[0].assistant == "Changed the name" && turns[0].changed
+        let prompt = format_conversation_prompt("Level house.", turns, "Make it smaller")
+        assert prompt.contains("Person: Make it bigger")
+        assert prompt.contains("Assistant: Changed the name")
+        assert prompt.contains("(This turn changed the house.)")
+
+        // A second request with no change is an entry without a house.
+        s.begin_agent_request("Make it smaller")
+        s.asked = s.rev
+        s.answer("No change", .None, false)
+        assert s.versions.list.len() == 3
+        let answer = s.versions.list[2]
+        assert answer.author == .Agent && !answer.changed && answer.file.is_empty()
+        assert answer.request == "Make it smaller" && answer.reply == "No change"
+        assert s.versions.at == answer.id
+        assert s.versions.turns_at().len() == 2
+    }
+}
+
+test "a house changed while the agent works keeps the person's house and records the exchange without a house" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        let original = s.ws.house.clone()
+        s.begin_agent_request("Change it")
+        s.asked = s.rev
+        v_edit(mut s, "Mine")
+        let agent_house = original.clone()
+        agent_house.name = "Agent".clone()
+        s.answer("Done", .Some(std.json.encode(agent_house)), false)
+        assert s.ws.house.name == "Mine" && s.dirty && !s.review
+        assert s.bad && s.note.contains("changed the house")
+        assert s.versions.list.len() == 1
+        let v = s.versions.list[0]
+        assert v.author == .Agent && !v.changed && !v.failed && v.file.is_empty()
+        assert v.request == "Change it" && v.reply == "Done" && s.versions.at == v.id
+    }
+}
+
+test "failed and stopped requests become entries without a house" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        s.begin_agent_request("Do it")
+        s.asked = s.rev
+        let sw = s.record_stopped("Stopped.")
+        assert sw.is_empty()
+        assert s.versions.list.len() == 1
+        let stopped = s.versions.list[0]
+        assert stopped.author == .Agent && stopped.failed && !stopped.changed && stopped.file.is_empty()
+        assert stopped.request == "Do it" && stopped.reply == "Stopped."
+
+        s.begin_agent_request("Do it again")
+        s.asked = s.rev
+        s.answer("The agent stopped without an answer.", .None, true)
+        assert s.versions.list.len() == 2
+        let failed = s.versions.list[1]
+        assert failed.failed && !failed.changed && failed.file.is_empty()
+        assert failed.request == "Do it again" && failed.reply == "The agent stopped without an answer."
+        assert s.versions.at == failed.id && s.bad && s.note.contains("The agent stopped")
+    }
+}
+
+test "an answer for a house opened away from is kept in the old house history" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        let two = parse_house(bloodbrick.EXAMPLE)?.house.clone()
+        two.name = "Two".clone()
+        write_house("/h/Two.json", two)?
+        let one_house = read_house("/h/One.json")?.house.clone()
+        s.begin_agent_request("Change One")
+        s.asked = s.rev
+        let two_ws = parse_house(bloodbrick.EXAMPLE)?
+        s.enter(two_ws, "/h/Two.json")
+        let before = std.json.encode(s.ws.house)
+        let agent_house = one_house.clone()
+        agent_house.name = "Agent One".clone()
+        s.answer("Done", .Some(std.json.encode(agent_house)), false)
+        assert std.json.encode(s.ws.house) == before
+        assert s.versions.list.len() == 0 && s.note.contains("another house")
+        let old = load_versions_noted("/h/One.json").0
+        assert old.list.len() == 1 && old.list[0].author == .Agent && old.list[0].changed
+        assert !old.list[0].file.is_empty()
+        let saved = read_house(std.path.join(versions_dir("/h/One.json"), old.list[0].file))?.house
+        assert saved.name == "Agent One"
+    }
+}
+
+test "a failed version write does not stop saving or the answer and is said in the note" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        std.sys.write_text("/h/.bloodbrick", "blocked")?
+        let w = s.record_save_version()
+        assert !w.is_empty() && s.versions.list.len() == 1
+        assert s.versions.list[0].file.is_empty() && s.versions.list[0].changed
+        assert s.version_house(s.versions.list[0].id) is .Some(_)
+
+        s.begin_agent_request("Change it")
+        s.asked = s.rev
+        let next = s.ws.house.clone()
+        next.name = "Agent".clone()
+        s.answer("Done", .Some(std.json.encode(next)), false)
+        assert s.ws.house.name == "Agent" && s.review
+        assert s.reply == "Done" && s.note.contains("versions")
+    }
+}
+
+test "a house never saved keeps its versions in memory until it has a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, folder: "/h".clone(), mode: .Plan }
+        v_edit(mut s, "Mine")
+        s.begin_agent_request("Make it nice")
+        let next = s.ws.house.clone()
+        next.name = "Done".clone()
+        s.asked = s.rev
+        s.answer("Changed", .Some(std.json.encode(next)), false)
+        assert s.versions.list.len() == 2
+        let first = s.versions.list[0].clone()
+        let second = s.versions.list[1].clone()
+        assert first.file.is_empty() && second.file.is_empty()
+        assert !v_file("/h/.bloodbrick")
+        assert s.version_house(first.id) is .Some(_)
+        s.go_to_version(first.id)
+        assert s.ws.house.name == "Mine" && s.versions.at == first.id
+        s.path = "/h/New.json".clone()
+        write_house(s.path, s.ws.house)?
+        let w = s.record_save_version()
+        assert w.is_empty()
+        assert v_file(versions_index_path("/h/New.json"))
+        let (loaded, lw) = load_versions_noted("/h/New.json")
+        assert lw.is_empty() && loaded.list.len() == 2
+        assert !loaded.list[0].file.is_empty() && !loaded.list[1].file.is_empty()
+        assert s.version_house(second.id) is .Some(_)
+    }
+}
+
+test "missing or unreadable version files leave the house alone and say so" {
+    provide { std.sys.MemFs } {
+        let s = v_open("One.json")?
+        v_edit(mut s, "First")
+        v_save(mut s)?
+        let v1 = s.versions.list[0].id
+        v_edit(mut s, "Second")
+        v_save(mut s)?
+        let v2 = s.versions.list[1].id
+        let dir = versions_dir("/h/One.json")
+        let .Some(first_version) = s.versions.get(v1) else { assert false; return }
+        std.sys.Fs.remove(std.path.join(dir.clone(), first_version.file))?
+
+        s.go_to_version(v1)
+        assert s.ws.house.name == "Second" && s.versions.at == v2
+        assert s.bad && s.note.contains("version")
+
+        // A folder inside the versions directory stops deletion, and says why.
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "locked"))?
+        let w = delete_versions("/h/One.json")
+        assert !w.is_empty() && v_file(dir)
+        let dw = delete_house_with_versions("/h", "One.json")?
+        assert !dw.is_empty() && !v_file("/h/One.json") && v_file(dir)
+    }
+}
+
+test "settings of a person who never opened them keep the same agent program" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("APPDATA", "/cfg")
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
+        std.sys.Env.Test.set("PATH", "")
+        std.sys.Env.Test.set("Path", "")
+        let loaded = load_settings()
+        let defaults = AppSettings {}
+        assert loaded.provider == defaults.provider && loaded.custom_binary == defaults.custom_binary
+        assert parse_provider(loaded.provider) == .Claude
+        assert provider_command(parse_provider(loaded.provider), loaded.custom_binary) == provider_command(.Claude, "")
+        assert !v_file("/cfg/bloodbrick/settings.json")
+        // A settings file written before the provider choice still uses Claude.
+        std.sys.Fs.make_dir_all("/cfg/bloodbrick")?
+        std.sys.write_text("/cfg/bloodbrick/settings.json", "{\"look\":\"drawing\"}")?
+        let old = load_settings()
+        assert old.provider == "claude" && old.look == "drawing"
+    }
+}

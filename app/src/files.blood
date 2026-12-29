@@ -31,7 +31,9 @@ pub fn write_house(path: str, h: bloodbrick.House) needs { std.sys.Fs } fails { 
 pub fn houses_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
     let v: Vec<str> = []
     let found = std.sys.Fs.list(folder) catch { _ => return v }
-    for e in found { if e.kind == .File && !e.hidden && e.name.ends_with(".json") && !e.name.starts_with(".") { v.push(e.name.clone()) } }
+    for e in found {
+        if e.kind == .File && !e.hidden && e.name != ".bloodbrick" && e.name.ends_with(".json") && !e.name.starts_with(".") { v.push(e.name.clone()) }
+    }
     v.sort_by { a, b => std.Ord.cmp(a, b) }
     v
 }
@@ -62,11 +64,52 @@ pub fn csvs_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// Deletes a saved house directly inside `folder`. Accepts only a plain file name ending in `.json`.
 pub fn delete_house(folder: str, name: str) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    let _warning = delete_house_with_versions(folder, name)?
+}
+
+/// Deletes a saved house and its versions. Says what went wrong with the versions, or "".
+pub fn delete_house_with_versions(folder: str, name: str) -> str needs { std.sys.Fs } fails { bloodbrick.Invalid } {
     let plain = !name.is_empty() && name.ends_with(".json") && !name.starts_with(".")
         && !name.contains("/") && !name.contains("\\") && !name.contains(":") && !name.contains("..") && !name.contains("\0")
     if !plain { fail bloodbrick.Invalid { message: "Cannot delete \"$name\": not a house file name" } }
     let path = std.path.join(folder, name)
     std.sys.Fs.remove(path) catch { _ => fail bloodbrick.Invalid { message: "Cannot delete $name" } }
+    delete_versions(path)
+}
+
+/// Moves a saved house and its versions to another plain name in `folder`.
+pub fn rename_house(folder: str, from: str, to: str) -> str needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    if !plain_house_name(from) { fail bloodbrick.Invalid { message: "Cannot rename \"$from\": not a house file name" } }
+    if !plain_house_name(to) { fail bloodbrick.Invalid { message: "Cannot rename to \"$to\": not a house file name" } }
+    let old_path = std.path.join(folder, from)
+    let new_path = std.path.join(folder, to)
+    if !(std.sys.Fs.exists(old_path.clone()) catch { _ => false }) { fail bloodbrick.Invalid { message: "Cannot rename $from: it is not there" } }
+    if to != from && (std.sys.Fs.exists(new_path.clone()) catch { _ => false }) { fail bloodbrick.Invalid { message: "Cannot rename $from: $to already exists" } }
+    if to != from {
+        std.sys.Fs.rename(old_path, new_path.clone()) catch { _ => fail bloodbrick.Invalid { message: "Cannot rename $from" } }
+    }
+    if to == from { return "" }
+    rename_versions(std.path.join(folder, from), new_path)
+}
+
+/// Copies a saved house and its versions to another plain name in `folder`.
+pub fn duplicate_house(folder: str, from: str, to: str) -> str needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    if !plain_house_name(from) { fail bloodbrick.Invalid { message: "Cannot copy \"$from\": not a house file name" } }
+    if !plain_house_name(to) { fail bloodbrick.Invalid { message: "Cannot copy to \"$to\": not a house file name" } }
+    let old_path = std.path.join(folder, from)
+    let new_path = std.path.join(folder, to)
+    if from == to { fail bloodbrick.Invalid { message: "Cannot copy $from onto itself" } }
+    if !(std.sys.Fs.exists(old_path.clone()) catch { _ => false }) { fail bloodbrick.Invalid { message: "Cannot copy $from: it is not there" } }
+    if std.sys.Fs.exists(new_path.clone()) catch { _ => false } { fail bloodbrick.Invalid { message: "Cannot copy $from: $to already exists" } }
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(old_path)?) } catch { _ => .None }
+    let .Some(body) = text else { fail bloodbrick.Invalid { message: "Cannot read $from" } }
+    std.sys.Fs.write_atomic(new_path.clone(), body) catch { _ => fail bloodbrick.Invalid { message: "Cannot write $to" } }
+    duplicate_versions(old_path, new_path)
+}
+
+priv fn plain_house_name(name: str) -> bool {
+    !name.is_empty() && name.ends_with(".json") && !name.starts_with(".")
+        && !name.contains("/") && !name.contains("\\") && !name.contains(":") && !name.contains("..") && !name.contains("\0")
 }
 
 /// Saves changes that would be lost when leaving a house, in a file of their own. Says where, or "" if there was nothing to save.
