@@ -80,6 +80,7 @@ It is an MCP server over standard input and output. The folder is the only one i
 | `create`, `open`, `save`, `read` | The open house |
 | `edit` | Batch of changes, all or none. Says which findings appear and which go away |
 | `undo` | Up to 50 steps |
+| `diff` | Compares the open house with another house file in the folder, in plain words |
 | `check` | Each finding with its code, ids, measured value, limit, point and fix |
 | `measure` | Areas, facade, windows, roof and earthworks |
 | `budget` | Itemized price, with VAT, fees and taxes. `edit` says how much it goes up or down |
@@ -95,6 +96,7 @@ It is an MCP server over standard input and output. The folder is the only one i
 build/bloodbrick example > house.json
 build/bloodbrick check house.json
 build/bloodbrick budget house.json
+build/bloodbrick diff before.json after.json  # what differs between two houses
 build/bloodbrick view house.json plan.png
 build/bloodbrick view house.json outside.png '{"view":"exterior","rotation":40}'
 build/bloodbrick structure house.json concrete with-structure.json
@@ -164,6 +166,6 @@ It has no rules for cinemas, hot tubs, privacy from neighbors, cars, trees or ga
 
 ## Code
 
-`rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `stretch` moving walls · `sections`, `beam`, `structure` load paths, `design` checks, `propose` layouts and `frame` views of the structure · `soils` layers, `survey` import, `excavation` dig, `footings` and `ground_view` maps · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
+`rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `diff` differences between houses · `stretch` moving walls · `sections`, `beam`, `structure` load paths, `design` checks, `propose` layouts and `frame` views of the structure · `soils` layers, `survey` import, `excavation` dig, `footings` and `ground_view` maps · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
 
 The desktop app is in `app/`: `state` what each action does · `view` how it looks · `picture` the house image · `agent` · `run` other programs · `files` · `main` window loop
