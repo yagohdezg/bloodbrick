@@ -45,12 +45,6 @@ pub fn version_stem(path: str) -> str {
     if leaf.ends_with(".json") { leaf[0..leaf.len() - 5].clone() } else { leaf }
 }
 
-/// Folder used when a house is called `folder/name` in the list.
-pub fn versions_folder(folder: str, name: str) -> str {
-    let stem = if name.ends_with(".json") { name[0..name.len() - 5].clone() } else { name.clone() }
-    std.path.join(std.path.join(folder, ".bloodbrick"), stem)
-}
-
 /// The index file of the versions of `house_path`.
 pub fn versions_index_path(house_path: str) -> str { std.path.join(versions_dir(house_path), "index.json") }
 
@@ -259,14 +253,6 @@ pub fn delete_versions(house_path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-/// Removes a house's versions folder by name in `folder`.
-pub fn delete_versions_in(folder: str, name: str) -> str needs { std.sys.Fs } {
-    delete_versions(std.path.join(folder, name))
-}
-
-/// Alias for `delete_versions`.
-pub fn remove_versions(house_path: str) -> str needs { std.sys.Fs } { delete_versions(house_path) }
-
 /// Says whether every file in a versions folder can be read before deleting it.
 priv fn versions_folder_readable(dir: str) -> str needs { std.sys.Fs } {
     let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
@@ -280,141 +266,34 @@ priv fn versions_folder_readable(dir: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-/// Moves a house's versions when the house is renamed. Returns what went wrong, or "".
-pub fn rename_versions(old_house_path: str, new_house_path: str) -> str needs { std.sys.Fs } {
-    if old_house_path == new_house_path { return "" }
-    if old_house_path.is_empty() || new_house_path.is_empty() { return "" }
-    let from = versions_dir(old_house_path)
-    let to = versions_dir(new_house_path)
-    let has_from = std.sys.Fs.exists(from.clone()) catch { _ => false }
-    if !has_from { return "" }
-    let has_to = std.sys.Fs.exists(to.clone()) catch { _ => false }
-    if has_to { return "Cannot move the versions: the new versions folder already exists" }
-    let parent = std.path.parent(to.clone()) ?? "."
-    std.sys.Fs.make_dir_all(parent) catch { _ => return "Cannot create the versions folder for the renamed house" }
-    let ok = try { std.sys.Fs.rename(from, to.clone())?; true } catch { _ => false }
-    if !ok { return "Cannot move the versions to the renamed house" }
-    ""
-}
-
-/// Alias for `rename_versions`.
-pub fn move_versions(old_house_path: str, new_house_path: str) -> str needs { std.sys.Fs } {
-    rename_versions(old_house_path, new_house_path)
-}
-
-/// Copies a house's versions when the house is duplicated. Returns what went wrong, or "".
-pub fn duplicate_versions(from_house_path: str, to_house_path: str) -> str needs { std.sys.Fs } {
-    if from_house_path == to_house_path { return "" }
-    if from_house_path.is_empty() || to_house_path.is_empty() { return "" }
-    let from = versions_dir(from_house_path)
-    let has_from = std.sys.Fs.exists(from.clone()) catch { _ => false }
-    if !has_from { return "" }
-    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(from.clone())?) } catch { _ => .None }
-    let .Some(list) = entries else { return "Cannot read the versions folder $from" }
-    // Read them all first, so an unreadable file leaves the copy untouched.
-    for e in list {
-        if e.kind != .File { return "The versions folder holds something that is not a file: ${e.name}" }
-        let path = std.path.join(from.clone(), e.name.clone())
-        let ok = try { let _ = std.sys.Fs.read(path)?; true } catch { _ => false }
-        if !ok { return "Cannot read the version file ${e.name}; nothing was copied" }
-    }
-    let to = versions_dir(to_house_path)
-    let has_to = std.sys.Fs.exists(to.clone()) catch { _ => false }
-    if has_to { return "Cannot copy the versions: the new versions folder already exists" }
-    std.sys.Fs.make_dir_all(to.clone()) catch { _ => return "Cannot create the versions folder for the copy" }
-    for e in list {
-        let src = std.path.join(from.clone(), e.name.clone())
-        let dst = std.path.join(to.clone(), e.name.clone())
-        let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(src)?) } catch { _ => .None }
-        let .Some(data) = bytes else { return "Cannot read the version file ${e.name}" }
-        std.sys.Fs.write_atomic(dst, data) catch { _ => return "Cannot write the copied version file ${e.name}" }
-    }
-    ""
-}
-
-/// Alias for `duplicate_versions`.
-pub fn copy_versions(from_house_path: str, to_house_path: str) -> str needs { std.sys.Fs } {
-    duplicate_versions(from_house_path, to_house_path)
-}
-
-/// Keeps an agent answer in the history of the house it was asked from, when another house is open.
-pub fn record_exchange_on_disk(house_path: str, request: str, reply: str, house_text: Option<str>, failed: bool) -> str needs { std.sys.Fs } {
-    if house_path.is_empty() { return "" }
-    let (loaded, load_warning) = load_versions_noted(house_path)
-    let versions = loaded
-    let warning = load_warning
-    let has_house = false
-    let text = ""
-    match house_text {
-        .Some(t) => {
-            if !failed {
-                has_house = true
-                text = t.clone()
-            }
-        },
-        .None => (),
-    }
-    if has_house {
-        let current = versions.at
-        let guard = 0u64
-        let previous = ""
-        let found = false
-        while current != 0u64 && guard <= versions.list.len() {
-            let .Some(item) = versions.get(current) else { break }
-            if !item.file.is_empty() {
-                let (pt, _) = read_version_file(house_path, item.file)
-                if pt is .Some(raw) {
-                    previous = raw
-                    found = true
-                }
-                break
-            }
-            current = item.parent
-            guard += 1u64
-        }
-        if found {
-            let a = canonical_house(text)
-            let b = canonical_house(previous)
-            if a is .Some(x) && b is .Some(y) && x == y { has_house = false }
-        }
-    }
-    let parent = if versions.at != 0u64 && versions.get(versions.at) is .Some(_) { versions.at } else { 0u64 }
-    let id = next_version_id(house_path, versions)
-    let file = ""
-    if has_house {
-        let w = write_version_file(house_path, id, text)
-        if w.is_empty() {
-            file = "${id}.json"
-        } else {
-            has_house = false
-            warning = join_warnings(warning, w)
-        }
-    }
-    let message = if failed { "Failed" } else if has_house { "The agent changed the house" } else { "No change" }
-    versions.list.push(Version {
-        id
-        parent
-        time_ms: version_time_ms()
-        author: .Agent
-        message: message.clone()
-        request: request.clone()
-        reply: reply.clone()
-        changed: has_house
-        failed
-        file: file.clone()
-    })
-    versions.at = id
-    if !file.is_empty() {
-        let pw = prune_versions(mut versions, house_path)
-        warning = join_warnings(warning, pw)
-    }
-    let iw = write_versions_index(house_path, versions)
-    join_warnings(warning, iw)
-}
-
 /// Adds `extra` to a warning already said, keeping it short.
 pub fn join_warnings(a: str, b: str) -> str {
     if a.is_empty() { return b.clone() }
     if b.is_empty() { return a.clone() }
     "${a} · ${b}"
+}
+
+/// Puts away, under a name that nothing uses, an index that cannot be used, so that the new one does not write over it.
+pub fn put_index_away(house_path: str) needs { std.sys.Fs } {
+    let dir = versions_dir(house_path)
+    let index = std.path.join(dir, "index.json")
+    if !(std.sys.Fs.exists(index) catch { _ => false }) { return }
+    for i in 1..1000u64 {
+        let to = std.path.join(dir, "index.damaged-$i.json")
+        if std.sys.Fs.exists(to) catch { _ => true } { continue }
+        std.sys.Fs.rename(index, to) catch { _ => () }
+        return
+    }
+}
+
+/// Puts away the versions that another house with the same file name left, before a new house takes that name.
+pub fn put_versions_away(house_path: str) needs { std.sys.Fs } {
+    let dir = versions_dir(house_path)
+    if !(std.sys.Fs.exists(dir) catch { _ => false }) { return }
+    for i in 1..1000u64 {
+        let to = "$dir.old-$i"
+        if std.sys.Fs.exists(to) catch { _ => true } { continue }
+        std.sys.Fs.rename(dir, to) catch { _ => () }
+        return
+    }
 }

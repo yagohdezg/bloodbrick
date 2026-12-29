@@ -1154,6 +1154,7 @@ pub fn State.record_disk(mut s: State) needs { std.sys.Fs } {
 /// Loads the versions of the open house file, or empties them when it has none.
 pub fn State.reload_versions(mut s: State) -> str needs { std.sys.Fs } {
     let (v, warning) = load_versions_noted(s.path)
+    if !warning.is_empty() { put_index_away(s.path) }
     s.versions = v
     s.version_memory = []
     s.version_back_at = []
@@ -1342,16 +1343,18 @@ pub fn State.record_version(mut s: State, author: Author, message: str, request:
     (true, warning)
 }
 
-/// Records unsaved person changes before a request, so the agent's version is only its own.
-pub fn State.record_before_request(mut s: State) -> str needs { std.sys.Fs } {
-    if !s.dirty { return "" }
-    let (_, w) = s.record_version(.Person, "Before your request", "", "", true, false, .Some(s.ws.house.clone()), true)
+/// Records the house as it is, unless the last version is already the same: before a request, so that the version of the agent
+/// has only what the agent did, and before going back, so that nothing is lost. It is not only for unsaved changes: a house
+/// without versions needs the first one, or there would be nothing to go back to.
+pub fn State.record_as_is(mut s: State, message: str) -> str needs { std.sys.Fs } {
+    let first = last_house_version(s) is .None
+    let (_, w) = s.record_version(.Person, if first { "The house at the start" } else { message.clone() }, "", "", !first, false, .Some(s.ws.house.clone()), true)
     w
 }
 
 /// Starts the bookkeeping of an agent request before its process is launched.
 pub fn State.begin_agent_request(mut s: State, request: str) -> str needs { std.sys.Fs } {
-    let w = s.record_before_request()
+    let w = s.record_as_is("Before your request")
     s.version_warning = join_warnings(s.version_warning.clone(), w)
     s.asked_request = request.clone()
     s.asked_house_path = s.path.clone()
@@ -1413,6 +1416,7 @@ pub fn State.go_to_version(mut s: State, id: u64) needs { std.sys.Fs } {
     }
     let house = workspace.house.clone()
     s.ws.today = s.today
+    let kept = s.record_as_is("Before going back")
     let before_at = s.versions.at
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     let .Some(q) = r else { return }
@@ -1426,7 +1430,8 @@ pub fn State.go_to_version(mut s: State, id: u64) needs { std.sys.Fs } {
     s.version_back_at.push((q.undo_steps, before_at))
     let iw = if s.path.is_empty() { "" } else { write_versions_index(s.path, s.versions) }
     s.changed(q, "Went back to an earlier version")
-    if !iw.is_empty() { s.note = join_warnings(s.note.clone(), iw) }
+    let warning = join_warnings(kept, iw)
+    if !warning.is_empty() { s.note = join_warnings(s.note.clone(), warning) }
 }
 
 /// Takes in a house read from the open file, preserving undo history.
@@ -1580,19 +1585,8 @@ pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) n
     if other_house {
         s.asked_request = ""
         s.asked_house_path = ""
-        let w = if origin.is_empty() {
-            ""
-        } else if failed {
-            record_exchange_on_disk(origin, request, said, .None, true)
-        } else {
-            record_exchange_on_disk(origin, request, said, house, false)
-        }
-        let msg = if origin.is_empty() {
-            "The agent finished for a house that is no longer open; its answer was not used."
-        } else {
-            "The agent finished for another house; its answer was kept in that house's history."
-        }
-        s.say(join_warnings(msg, join_warnings(pending, w)), false)
+        // Opening another house stops the agent, so this is only for an answer that was already on its way.
+        s.say(join_warnings("The agent finished for a house that is no longer open, so its answer was not used.", pending), false)
         return
     }
     s.asked_request = ""
