@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__)
+#include <smmintrin.h>
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Shaders. Ported from the HLSL in viewport_win.c. The light, the materials and the background match src/render.blood.
@@ -2037,6 +2040,31 @@ uint64_t bb_gpu_picture_size(void) {
     return ((uint64_t)g.pic_w << 32) | (uint64_t)g.pic_h;
 }
 
+/// Reads what the card has written. Cards without a cache shared with the processor (Intel laptops since Meteor Lake) give memory
+/// that is not cached: an ordinary copy of a whole picture takes a quarter of a second there, and these reads a few milliseconds.
+#if defined(__x86_64__)
+__attribute__((target("sse4.1")))
+static void read_card(uint8_t *to, const uint8_t *from, size_t n) {
+    size_t head = (16u - ((uintptr_t)from & 15u)) & 15u;
+    if (head > n) head = n;
+    memcpy(to, from, head);
+    to += head; from += head; n -= head;
+    for (; n >= 64u; n -= 64u, to += 64, from += 64) {
+        __m128i a = _mm_stream_load_si128((__m128i *)(uintptr_t)from);
+        __m128i b = _mm_stream_load_si128((__m128i *)(uintptr_t)(from + 16));
+        __m128i c = _mm_stream_load_si128((__m128i *)(uintptr_t)(from + 32));
+        __m128i d = _mm_stream_load_si128((__m128i *)(uintptr_t)(from + 48));
+        _mm_storeu_si128((__m128i *)to, a);
+        _mm_storeu_si128((__m128i *)(to + 16), b);
+        _mm_storeu_si128((__m128i *)(to + 32), c);
+        _mm_storeu_si128((__m128i *)(to + 48), d);
+    }
+    memcpy(to, from, n);
+}
+#else
+static void read_card(uint8_t *to, const uint8_t *from, size_t n) { memcpy(to, from, n); }
+#endif
+
 int32_t bb_gpu_copy(uint8_t *out, size_t len) {
     if (!g.dev || !g.pic_valid || !g.mapped || !out || !g.readback) return 0;
     uint64_t need = (uint64_t)g.pic_w * (uint64_t)g.pic_h * 4u;
@@ -2044,7 +2072,10 @@ int32_t bb_gpu_copy(uint8_t *out, size_t len) {
     const uint8_t *src = (const uint8_t *)wgpuBufferGetConstMappedRange(g.readback, 0u, (size_t)g.bpr * g.h);
     if (!src) return 0;
     size_t row = (size_t)g.pic_w * 4u;
-    for (uint32_t y = 0u; y < g.pic_h; y++) memcpy(out + (size_t)y * row, src + (size_t)y * g.bpr, row);
+#if defined(__x86_64__)
+    _mm_mfence();
+#endif
+    for (uint32_t y = 0u; y < g.pic_h; y++) read_card(out + (size_t)y * row, src + (size_t)y * g.bpr, row);
     wgpuBufferUnmap(g.readback);
     g.mapped = false;
     g.pic_valid = false;
