@@ -38,8 +38,11 @@ pub struct AppSettings {
     pub open_chat_on_ask: bool = true
     /// Live 3D look: `realistic` or `drawing`.
     pub look: str = "realistic"
-    /// Sky of the realistic live and photo views: `gradient` or `physical`.
-    pub sky: str = "gradient"
+    /// Sky of the realistic live and photo views, when the person chose one: `gradient` or `physical`.
+    /// Empty means no choice, so the default (physical) applies.
+    @std.Json(omit_empty) pub sky: str = ""
+    /// Whether `sky` is a real choice. Older settings wrote `gradient` even when something else changed.
+    pub sky_chosen: bool = false
     /// Tone mapping of the realistic live and photo views: `neutral` or `agx`.
     pub tone: str = "neutral"
 }
@@ -75,12 +78,39 @@ pub fn settings_path() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+/// Drops a sky value that was never chosen. An older version wrote the old default with every save,
+/// so `gradient` without the marker is not a choice; `physical` could only have been chosen.
+pub fn chosen_settings(s: AppSettings) -> AppSettings {
+    let out = s.clone()
+    if !out.sky_chosen {
+        if std.text.lower(out.sky.trim()) == "physical" {
+            out.sky = "physical".clone()
+            out.sky_chosen = true
+        } else {
+            out.sky = ""
+            out.sky_chosen = false
+        }
+    } else {
+        let t = std.text.lower(out.sky.trim())
+        if t == "gradient" {
+            out.sky = "gradient".clone()
+        } else if t == "physical" {
+            out.sky = "physical".clone()
+        } else {
+            out.sky = ""
+            out.sky_chosen = false
+        }
+    }
+    out
+}
+
 /// Loads the settings file, or returns the defaults when it is missing or invalid.
 pub fn load_settings() -> AppSettings needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = settings_path() else { return AppSettings {} }
     if !(std.sys.Fs.exists(path) catch { _ => false }) { return AppSettings {} }
     let text = std.sys.Fs.read_text(path) catch { _ => return AppSettings {} }
-    std.json.decode<AppSettings>(text) catch { _ => AppSettings {} }
+    let s = std.json.decode<AppSettings>(text) catch { _ => return AppSettings {} }
+    chosen_settings(s)
 }
 
 /// Saves the settings file atomically, creating its folder when needed.
@@ -104,7 +134,7 @@ pub fn remember_look(l: bloodbrick.RenderLook) needs { std.sys.Fs, std.sys.Env }
 /// Saves the sky chosen in the app, keeping the other settings.
 pub fn remember_sky(k: bloodbrick.SkyLook) needs { std.sys.Fs, std.sys.Env } {
     let s = load_settings()
-    let next = AppSettings { sky: bloodbrick.sky_id(k), ..s }
+    let next = AppSettings { sky: bloodbrick.sky_id(k), sky_chosen: true, ..s }
     let _ = try { save_settings(next)?; true } catch { _ => false }
 }
 

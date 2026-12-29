@@ -33,9 +33,25 @@ priv fn gpu_linux_upload(m: bloodbrick.TaggedMesh, look: bloodbrick.RenderLook, 
     Gpu.mesh(1, [], [], 0u64) == 1
 }
 
+priv fn gpu_linux_sky(sun: bloodbrick.V3, sky: bloodbrick.SkyLook) -> bool needs { Gpu } {
+    if sky != .Physical { return true }
+    let eff = bloodbrick.effective_sun_dir(sun)
+    let (env, map) = bloodbrick.live_env_with_sky(eff, false, bloodbrick.RenderStyle { sky: .Physical })
+    let texels = bloodbrick.sky_gpu_texels(map)
+    let envf: Vec<f32> = Vec.with_capacity<f32>(9u64)
+    for c in [env.sky_top, env.sky_hor, env.sky_gnd] {
+        envf.push(c.x.to_f32()); envf.push(c.y.to_f32()); envf.push(c.z.to_f32())
+    }
+    Gpu.sky(map.n, texels, envf) == 1
+}
+
 priv fn gpu_linux_frame(cam: bloodbrick.Camera, w: f64, h: f64, look: u32, highlight: u32) -> Option<Vec<u8>> needs { Gpu } {
+    gpu_linux_frame_style(cam, w, h, look, highlight, 1u32, 0u32)
+}
+
+priv fn gpu_linux_frame_style(cam: bloodbrick.Camera, w: f64, h: f64, look: u32, highlight: u32, sky: u32, tone: u32) -> Option<Vec<u8>> needs { Gpu } {
     let cf = orbit_cam_floats(cam)
-    if Gpu.frame(cf, highlight, look, 0u32, 0.0, 0.0, w, h) != 3 { return .None }
+    if Gpu.frame(cf, highlight, look, 0u32, sky, tone, 0.0, 0.0, w, h) != 3 { return .None }
     let packed = Gpu.picture_size()
     if (packed >> 32u64).to_f64() != w || (packed & 0xffffffffu64).to_f64() != h { return .None }
     let n = w.to_u64() * h.to_u64() * 4u64
@@ -54,6 +70,7 @@ test "gpu linux: open, draw, copy, resize, close and open again" {
         if Gpu.open() == 1 {
             assert Gpu.offscreen() == 1
             assert gpu_linux_upload(m.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(s.ws.c))
+            assert gpu_linux_sky(s.sun_dir(), s.sky_look)
             let first = gpu_linux_frame(cam, 376.0, 316.0, 1u32, 0u32)
             if first is .Some(px) {
                 assert px.len() == 376u64 * 316u64 * 4u64
@@ -70,6 +87,7 @@ test "gpu linux: open, draw, copy, resize, close and open again" {
             // Closing and opening again starts from a clean card.
             assert Gpu.open() == 1
             assert gpu_linux_upload(scene_mesh(s), .Realistic, bloodbrick.PenumbraSet.from_compiled(s.ws.c))
+            assert gpu_linux_sky(s.sun_dir(), s.sky_look)
             assert gpu_linux_frame(cam, 376.0, 316.0, 1u32, 0u32) is .Some(_)
         } else {
             // Only a software driver (or no adapter at all): opening refuses it again.
@@ -113,6 +131,7 @@ test "gpu linux: wall, roof and sky colours agree with the processor" {
             let cam = scene_camera(s, 376.0 / 316.0)
             let m = scene_mesh(s)
             assert gpu_linux_upload(m.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(s.ws.c))
+            assert gpu_linux_sky(s.sun_dir(), s.sky_look)
             let gpu = match gpu_linux_frame(cam, 376.0, 316.0, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
             let stage = bloodbrick.Stage.from_tagged_with(m, s.ws.c)
             let cpu = stage.paint_look(cam, w, h, 1u64, .Realistic)
@@ -130,6 +149,7 @@ test "gpu linux: wall, roof and sky colours agree with the processor" {
             let cm: bloodbrick.TaggedMesh = scene_mesh(cut)
             let ccam = scene_camera(cut, 376.0 / 316.0)
             assert gpu_linux_upload(cm.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(cut.ws.c))
+            assert gpu_linux_sky(cut.sun_dir(), cut.sky_look)
             let gsky = match gpu_linux_frame(ccam, 376.0, 316.0, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
             let cstage = bloodbrick.Stage.from_tagged_with(cm, cut.ws.c)
             let cimg = cstage.paint_look(ccam, w, h, 1u64, .Realistic)
@@ -167,6 +187,7 @@ test "gpu linux: the highlighted object has its outline" {
             let tag = gpu_most_common_tag(m)
             assert tag != 0u32
             assert gpu_linux_upload(m.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(s.ws.c))
+            assert gpu_linux_sky(s.sun_dir(), s.sky_look)
             let px = match gpu_linux_frame(cam, 376.0, 316.0, 1u32, tag) { .Some(x) => x, .None => { assert false; return } }
             // The outline is (1, 205/255, 32/255), mixed over the scene: look for its bright warm edge.
             let found = false
@@ -177,6 +198,98 @@ test "gpu linux: the highlighted object has its outline" {
                 }
             }
             assert found
+        } else {
+            assert Gpu.open() == 0
+        }
+    }
+}
+
+
+@target(os: "linux")
+test "gpu linux: physical sky and AgX sample within the margin across the day" {
+    let w: u64 = 240u64
+    let h: u64 = 200u64
+    let loc = bloodbrick.Location { lat: 40.4168, lon: -3.7038, elevation_m: 0.0, north_deg: 0.0, tz_offset: 1.0 }
+    let style = bloodbrick.RenderStyle { sky: .Physical, tone: .Neutral }
+    provide { GpuFfi, Gpu.Live } {
+        defer Gpu.close()
+        if Gpu.open() == 1 {
+            let cut = State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Cutaway, area: Spot { x: 240.0, y: 200.0 } }
+            let cm: bloodbrick.TaggedMesh = scene_mesh(cut)
+            let ccam = scene_camera(cut, 240.0 / 200.0)
+            assert gpu_linux_upload(cm.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(cut.ws.c))
+            for hour in [9.0f64, 13.0f64, 19.0f64] {
+                let dir = bloodbrick.sun_position(loc, 172u64, hour).dir
+                assert gpu_linux_sky(dir, .Physical)
+                Gpu.set_sun(dir.x.to_f32(), dir.y.to_f32(), dir.z.to_f32())
+                let gsky = match gpu_linux_frame_style(ccam, 240.0, 200.0, 1u32, 0u32, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
+                let stage = bloodbrick.Stage.from_tagged_with(cm.clone(), cut.ws.c)
+                stage.set_sun(dir)
+                let cimg = stage.paint_style(ccam, w, h, 1u64, .Realistic, style)
+                let pts: [(f64, f64); 4] = [(0.50, 0.06), (0.25, 0.10), (0.75, 0.10), (0.50, 0.18)]
+                for p in pts {
+                    let gs = rgb_avg(gsky, w, h, p.0, p.1, 2u64)
+                    let cs = rgb_avg(cimg.pixels, w, h, p.0, p.1, 2u64)
+                    assert rgb_near(gs, cs, GPU_COLOR_MARGIN)
+                }
+            }
+            let agx = bloodbrick.RenderStyle { sky: .Physical, tone: .Agx }
+            let dir = bloodbrick.sun_position(loc, 172u64, 13.0).dir
+            assert gpu_linux_sky(dir, .Physical)
+            Gpu.set_sun(dir.x.to_f32(), dir.y.to_f32(), dir.z.to_f32())
+            let gimg = match gpu_linux_frame_style(ccam, 240.0, 200.0, 1u32, 0u32, 1u32, 1u32) { .Some(px) => px, .None => { assert false; return } }
+            let stage = bloodbrick.Stage.from_tagged_with(cm, cut.ws.c)
+            stage.set_sun(dir)
+            let cimg = stage.paint_style(ccam, w, h, 1u64, .Realistic, agx)
+            let pts2: [(f64, f64); 3] = [(0.50, 0.06), (0.50, 0.45), (0.50, 0.55)]
+            for p in pts2 {
+                let gs = rgb_avg(gimg, w, h, p.0, p.1, 2u64)
+                let cs = rgb_avg(cimg.pixels, w, h, p.0, p.1, 2u64)
+                assert rgb_near(gs, cs, GPU_COLOR_MARGIN)
+            }
+        } else {
+            assert Gpu.open() == 0
+        }
+    }
+}
+
+@target(os: "linux")
+test "gpu linux: the leaves of a tree have the colour of the processor" {
+    let w: u64 = 376u64
+    let h: u64 = 316u64
+    let bare = State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Exterior, area: Spot { x: 376.0, y: 316.0 } }
+    let house = bare.ws.house.clone()
+    house.plants.push(bloodbrick.Plant { id: "t1", kind: "tree", x: 3.0, y: 3.0, height: 5.0, width: 3.2 })
+    let s = State { ws: bloodbrick.Workspace.open(move house)?, mode: .Exterior, area: Spot { x: 376.0, y: 316.0 } }
+    provide { GpuFfi, Gpu.Live } {
+        defer Gpu.close()
+        if Gpu.open() == 1 {
+            let cam = scene_camera(bare, 376.0 / 316.0)
+            let m = scene_mesh(s)
+            assert gpu_linux_upload(m.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(s.ws.c))
+            assert gpu_linux_sky(s.sun_dir(), s.sky_look)
+            let gpu = match gpu_linux_frame(cam, 376.0, 316.0, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
+            let with_stage = bloodbrick.Stage.from_tagged_with(m, s.ws.c)
+            let with = with_stage.paint_look(cam, w, h, 1u64, .Realistic)
+            let bare_stage = bloodbrick.Stage.from_tagged_with(scene_mesh(bare), bare.ws.c)
+            let without = bare_stage.paint_look(cam, w, h, 1u64, .Realistic)
+            // The pixels that the tree changes, in the mean: the edge of each leaf falls somewhere else.
+            let g: [f64; 3] = [0.0; 3]
+            let c: [f64; 3] = [0.0; 3]
+            let n: f64 = 0.0
+            for i in 0..w * h {
+                let d: f64 = 0.0
+                for k in 0..3u64 { d += (with.pixels[i * 4 + k].to_f64() - without.pixels[i * 4 + k].to_f64()).abs() }
+                if d < 40.0 { continue }
+                n += 1.0
+                for k in 0..3u64 {
+                    g[k] += gpu[i * 4 + k].to_f64()
+                    c[k] += with.pixels[i * 4 + k].to_f64()
+                }
+            }
+            assert n > 500.0
+            // 1.5 apart as it is, and 11 if the edges of the leaves are drawn as glass.
+            assert rgb_near((g[0] / n, g[1] / n, g[2] / n), (c[0] / n, c[1] / n, c[2] / n), GPU_COLOR_MARGIN)
         } else {
             assert Gpu.open() == 0
         }

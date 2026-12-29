@@ -93,6 +93,7 @@ static const char SHADERS[] =
     "  float4 pen_out[16]; // x: floor z, y: wall top z of each level\n"
     "  float4 terrain_bounds; // x0, y0, x1, y1\n"
     "  float4 land;           // rgb: light from the land around the plot, w: its height\n"
+    "  float4 grade;          // x: AgX on, y: physical sky asked, z: map ready, w: map side\n"
     "};\n"
     "Texture2D<float> shadow_map : register(t0);\n"
     "Texture2D<float> mask : register(t1);\n"
@@ -100,6 +101,7 @@ static const char SHADERS[] =
     "Texture2DArray<float> tex_height : register(t3);\n"
     "Texture2DArray<float4> pen_map : register(t4);\n"
     "Texture2D<float4> hdr : register(t5);\n"
+    "Texture2D<float4> sky_tex : register(t6);\n"
     "SamplerComparisonState shadow_cmp : register(s0);\n"
     "SamplerState bilinear : register(s1);\n"
     "SamplerState aniso : register(s2);\n"
@@ -165,6 +167,7 @@ static const char SHADERS[] =
     "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
     "    float slice = (float)(texid - 1u);\n"
     "    float4 s = tex_color.SampleGrad(aniso, float3(uv, slice), gx, gy);\n"
+    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
     "    if (s.a < 0.5) discard;\n"
     "    float det = du.x * dv.y - dv.x * du.y;\n"
     "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
@@ -176,7 +179,6 @@ static const char SHADERS[] =
     "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
     "    }\n"
     "    base *= s.rgb * float3(ti.y, ti.z, ti.w);\n"
-    "    a *= s.a;\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  float ndl = saturate(dot(n, sun.xyz)) * tone.w;\n"
@@ -203,7 +205,101 @@ static const char SHADERS[] =
     "float srgb_lin1(float x) { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4); }\n"
     "float3 srgb_lin3(float3 c) { return float3(srgb_lin1(c.r), srgb_lin1(c.g), srgb_lin1(c.b)); }\n"
     "float live_fresnel(float c, float f0) { float m = 1.0 - saturate(c); float m2 = m * m; return f0 + (1.0 - f0) * m2 * m2 * m; }\n"
+    "float3 sky_at_card(float3 d) {\n"
+    "  float ax = abs(d.x); float ay = abs(d.y); float az = abs(d.z);\n"
+    "  int face = 0; float cu = 0.0; float cv = 0.0;\n"
+    "  if (az >= ax && az >= ay) { face = d.z >= 0.0 ? 4 : 5; cu = d.x / az; cv = d.y / az; }\n"
+    "  else if (ax >= ay) { face = d.x >= 0.0 ? 0 : 1; cu = d.y / ax; cv = d.z / ax; }\n"
+    "  else { face = d.y >= 0.0 ? 2 : 3; cu = d.x / ay; cv = d.z / ay; }\n"
+    "  float nf = grade.w; int ni = (int)grade.w;\n"
+    "  float fx = (cu * 0.5 + 0.5) * nf - 0.5;\n"
+    "  float fy = (cv * 0.5 + 0.5) * nf - 0.5;\n"
+    "  float x0 = clamp(floor(fx), 0.0, nf - 1.0);\n"
+    "  float y0 = clamp(floor(fy), 0.0, nf - 1.0);\n"
+    "  float x1 = min(x0 + 1.0, nf - 1.0);\n"
+    "  float y1 = min(y0 + 1.0, nf - 1.0);\n"
+    "  float tx = clamp(fx - x0, 0.0, 1.0);\n"
+    "  float ty = clamp(fy - y0, 0.0, 1.0);\n"
+    "  int bx = face * ni; int ix0 = (int)x0; int ix1 = (int)x1; int iy0 = (int)y0; int iy1 = (int)y1;\n"
+    "  float3 c00 = sky_tex.Load(int3(bx + ix0, iy0, 0)).rgb;\n"
+    "  float3 c10 = sky_tex.Load(int3(bx + ix1, iy0, 0)).rgb;\n"
+    "  float3 c01 = sky_tex.Load(int3(bx + ix0, iy1, 0)).rgb;\n"
+    "  float3 c11 = sky_tex.Load(int3(bx + ix1, iy1, 0)).rgb;\n"
+    "  return c00 * ((1.0 - tx) * (1.0 - ty)) + c10 * (tx * (1.0 - ty)) + c01 * ((1.0 - tx) * ty) + c11 * (tx * ty);\n"
+    "}\n"
+    "float3 live_sky_physical(float3 d) {\n"
+    "  float3 c = sky_at_card(d);\n"
+    "  if (real_sun.w > 0.5) {\n"
+    "    float s = max(dot(d, real_sun.xyz), 0.0);\n"
+    "    c += smoothstep(0.9994, 0.9998, s);\n"
+    "  }\n"
+    "  return c;\n"
+    "}\n"
+    "float agx_hue(float3 c) {\n"
+    "  float mx = max(c.x, max(c.y, c.z));\n"
+    "  float mn = min(c.x, min(c.y, c.z));\n"
+    "  float d = mx - mn;\n"
+    "  if (d <= 0.0) return 0.0;\n"
+    "  float raw = mx == c.x ? (c.y - c.z) / d : (mx == c.y ? (c.z - c.x) / d + 2.0 : (c.x - c.y) / d + 4.0);\n"
+    "  float h = raw / 6.0;\n"
+    "  return h < 0.0 ? h + 1.0 : h;\n"
+    "}\n"
+    "float agx_curve(float x) {\n"
+    "  float xp = 0.6060606; float yp = 0.4894371;\n"
+    "  float s = x < xp ? -0.5656756 : 0.7151983;\n"
+    "  float t = clamp(2.4 * (x - xp) / s, 0.0, 1.0e12);\n"
+    "  return s * (t / pow(1.0 + t * sqrt(t), 0.6666667)) + yp;\n"
+    "}\n"
+    "float agx_ch(float v, float slope) {\n"
+    "  float safe = v > 1.0e-10 ? v : 1.0e-10;\n"
+    "  float l0 = (log2(safe) + 12.473931) / 16.5;\n"
+    "  float pivot = 10.0 / 16.5;\n"
+    "  float lv = slope != 1.0 ? (l0 - pivot) * slope + pivot : l0;\n"
+    "  float l = clamp(lv, -10.0, 10.0);\n"
+    "  float s = agx_curve(l);\n"
+    "  return s > 0.0 ? pow(s, 2.4) : 0.0;\n"
+    "}\n"
+    "float agx_tri(float h6, float off) {\n"
+    "  float m = (h6 + off) - floor((h6 + off) / 6.0) * 6.0;\n"
+    "  return clamp(abs(m - 3.0) - 1.0, 0.0, 1.0);\n"
+    "}\n"
+    "float3 agx_mat(float3 a, float3 b, float3 c, float3 x) {\n"
+    "  return a * x.x + b * x.y + c * x.z;\n"
+    "}\n"
+    "float3 agx_forward(float3 x) {\n"
+    "  float3 pos = max(x, 0.0);\n"
+    "  float3 c = agx_mat(float3(0.544812996, 0.140415538, 0.088811903), float3(0.373796137, 0.754143246, 0.178885106), float3(0.081390866, 0.105441215, 0.732302991), pos);\n"
+    "  float pre_h = agx_hue(c);\n"
+    "  float3 y = float3(agx_ch(c.x, 1.0), agx_ch(c.y, 1.0), agx_ch(c.z, 1.0));\n"
+    "  float mx = max(y.x, max(y.y, y.z));\n"
+    "  float mn = min(y.x, min(y.y, y.z));\n"
+    "  float d = mx - mn;\n"
+    "  if (d > 1.0e-12 && mx > 0.0) {\n"
+    "    float post_h = agx_hue(y);\n"
+    "    float dh = post_h - pre_h;\n"
+    "    if (dh > 0.5) post_h -= 1.0; else if (dh < -0.5) post_h += 1.0;\n"
+    "    float hm = pre_h + 0.4 * (post_h - pre_h);\n"
+    "    float h6 = (hm - floor(hm)) * 6.0;\n"
+    "    y = float3(mn + agx_tri(h6, 0.0) * d, mn + agx_tri(h6, 4.0) * d, mn + agx_tri(h6, 2.0) * d);\n"
+    "  }\n"
+    "  float3 outs = agx_mat(float3(1.964894029, -0.299309079, -0.164356444), float3(-0.856007909, 1.326391892, -0.238207402), float3(-0.108886120, -0.027082813, 1.402563846), y);\n"
+    "  float y_mn = min(outs.x, min(outs.y, outs.z));\n"
+    "  float3 fin = outs;\n"
+    "  if (y_mn < 0.0) {\n"
+    "    float yy0 = outs.x * 0.210351141 + outs.y * 0.649797770 + outs.z * 0.139851089;\n"
+    "    float a = yy0 > 0.0 ? clamp(pow(yy0, 0.08), 0.0, 1.0) : 0.0;\n"
+    "    float yy = lerp(2.0 * yy0 - y_mn, yy0, a);\n"
+    "    float3 yo = outs - y_mn;\n"
+    "    float yn0 = yo.x * 0.210351141 + yo.y * 0.649797770 + yo.z * 0.139851089;\n"
+    "    float ao = yn0 > 0.0 ? clamp(pow(yn0, 0.08), 0.0, 1.0) : 0.0;\n"
+    "    float yn = lerp(2.0 * yn0, yn0, ao);\n"
+    "    float ratio = yn > yy ? yy / max(yn, 1.0e-12) : 1.0;\n"
+    "    fin = yo * ratio;\n"
+    "  }\n"
+    "  return clamp(fin, 0.0, 1.0);\n"
+    "}\n"
     "float3 live_sky(float3 d, bool env) {\n"
+    "  if (grade.y > 0.5 && grade.z > 0.5) return live_sky_physical(d);\n"
     "  float t = saturate(sqrt(max(d.z, 0.0)));\n"
     "  float3 c = lerp(sky_hor.rgb, sky_top.rgb, t);\n"
     "  if (d.z < 0.0 && env) c = lerp(sky_hor.rgb, sky_gnd.rgb, saturate(-d.z * 3.0));\n"
@@ -215,9 +311,14 @@ static const char SHADERS[] =
     "  return c;\n"
     "}\n"
     // The land that goes on around the plot: the same patches and haze as `land_at` in src/render.blood.
+    "float hash_cell(float i, float j) {\n"
+    "  float t = i * 12.9898 + j * 78.233;\n"
+    "  float q = t * 43758.5453;\n"
+    "  return q - floor(q);\n"
+    "}\n"
     "float patch_noise(float2 p) {\n"
     "  float2 c = floor(p); float2 f = p - c; f = f * f * (3.0 - 2.0 * f);\n"
-    "  return lerp(lerp(cell(c), cell(c + float2(1, 0)), f.x), lerp(cell(c + float2(0, 1)), cell(c + float2(1, 1)), f.x), f.y);\n"
+    "  return lerp(lerp(hash_cell(c.x, c.y), hash_cell(c.x + 1.0, c.y), f.x), lerp(hash_cell(c.x, c.y + 1.0), hash_cell(c.x + 1.0, c.y + 1.0), f.x), f.y);\n"
     "}\n"
     "float3 land_at(float2 p, float dist) {\n"
     "  float k = (0.78 + 0.44 * patch_noise(p / 19.0)) * (0.86 + 0.28 * patch_noise(p / 4.7));\n"
@@ -235,11 +336,15 @@ static const char SHADERS[] =
     "}\n"
     "float4 tone_ps(Full i) : SV_Target {\n"
     "  float3 c = max(hdr.SampleLevel(bilinear, i.uv, 0.0).rgb * look.w, 0.0);\n"
-    "  float peak = max(c.r, max(c.g, c.b));\n"
-    "  if (peak >= 0.76) {\n"
-    "    float d = 0.24; float top = 1.0 - d * d / (peak + d - 0.76);\n"
-    "    float g = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0);\n"
-    "    c = lerp(c * (top / peak), float3(top, top, top), g);\n"
+    "  if (grade.x > 0.5) {\n"
+    "    c = agx_forward(c);\n"
+    "  } else {\n"
+    "    float peak = max(c.r, max(c.g, c.b));\n"
+    "    if (peak >= 0.76) {\n"
+    "      float d = 0.24; float top = 1.0 - d * d / (peak + d - 0.76);\n"
+    "      float g = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0);\n"
+    "      c = lerp(c * (top / peak), float3(top, top, top), g);\n"
+    "    }\n"
     "  }\n"
     "  float3 s = 1.055 * pow(max(c, 1e-7), 1.0 / 2.4) - 0.055;\n"
     "  s = lerp(s, 12.92 * c, step(c, float3(0.0031308, 0.0031308, 0.0031308)));\n"
@@ -263,6 +368,7 @@ static const char SHADERS[] =
     "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
     "    float slice = (float)(texid - 1u);\n"
     "    float4 s = tex_color.SampleGrad(aniso, float3(uv, slice), gx, gy);\n"
+    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
     "    if (s.a < 0.5) discard;\n"
     "    float det = du.x * dv.y - dv.x * du.y;\n"
     "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
@@ -273,7 +379,6 @@ static const char SHADERS[] =
     "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
     "    }\n"
     "    tex_mul = s.rgb * float3(ti.y, ti.z, ti.w);\n"
-    "    a *= s.a;\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  float3 base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, float3(0.0, 0.0, 0.0)), 2.2) * pat;\n"
@@ -294,6 +399,7 @@ static const char SHADERS[] =
     "  float vis = 1.0;\n"
     "  if (ndl > 0.001 && (sun_real.r + sun_real.g + sun_real.b) > 0.0) vis = sunlight(i.p, nf, ndl);\n"
     "  float ao = 1.0;\n"
+    "  float room = 0.0;\n"
     "  uint lev = (i.k.x >> 24) & 255u;\n"
     "  if (lev > 0u && lev <= (uint)(look.z + 0.5)) {\n"
     "    float2 puv = (i.p.xy - pen_bounds.xy) / pen_bounds.zw;\n"
@@ -304,6 +410,7 @@ static const char SHADERS[] =
     "    float2 pz = pen_z[li].xy;\n"
     "    float2 po = pen_out[li].xy;\n"
     "    float inner = smoothstep(0.3, 0.8, pm.g);\n"
+    "    room = inner;\n"
     "    float indoor = max(look.y, inner);\n"
     "    float foot = exp(-max(0.0, i.p.z - pz.x) / 0.22);\n"
     "    float edge = exp(-max(0.0, pz.y - i.p.z) / 0.3);\n"
@@ -333,7 +440,9 @@ static const char SHADERS[] =
     "    float3 rd = reflect(-view, nf);\n"
     "    float wb = rough * rough * 0.55;\n"
     "    float3 rb = normalize(lerp(rd, nf, wb));\n"
-    "    float3 ec = live_sky(rb, true);\n"
+    // Inside, what is reflected is the room: as bright as the sky, without its color.
+    "    float3 es = live_sky(rb, true);\n"
+    "    float3 ec = lerp(es, dot(es, float3(0.2126, 0.7152, 0.0722)).xxx, room);\n"
     "    float ek = live_fresnel(ndv, 0.04 + 0.08 * (1.0 - rough)) * LIVE_ENV_REFLECT * (1.0 - 0.45 * rough) * ao;\n"
     "    rad += ec * ek;\n"
     "  }\n"
@@ -353,8 +462,10 @@ typedef struct FrameData {
     float tex_info[32][4];
     float sun_real[4], real_sun[4], sky_top[4], sky_hor[4], sky_gnd[4], hemi_sky[4], hemi_gnd[4], look[4];
     float pen_bounds[4], pen_z[16][4], pen_out[16][4], terrain_bounds[4], land[4];
+    float grade[4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
+_Static_assert(sizeof(FrameData) == 1392u, "FrameData must match the HLSL constant buffer layout");
 
 typedef struct Vertex {
     float p[3], n[3], uv[2];
@@ -398,6 +509,11 @@ typedef struct Gpu {
     ID3D11ShaderResourceView *hdr_srv;
     ID3D11Texture2D *pen_tex;
     ID3D11ShaderResourceView *pen_srv;
+    ID3D11Texture2D *sky_tex, *sky_dummy;
+    ID3D11ShaderResourceView *sky_srv, *sky_dummy_srv;
+    uint32_t sky_n;
+    bool sky_ready, env_ready;
+    float sky_env[9];
     bool real_shaders, real_targets, pen_failed;
     uint32_t pen_count;
     float pen_bounds[4];
@@ -480,6 +596,10 @@ void bb_gpu_close(void) {
     for (int i = 0; i < 2; i++) RELEASE(g.mesh[i].buf);
     RELEASE(g.pen_srv);
     RELEASE(g.pen_tex);
+    RELEASE(g.sky_srv);
+    RELEASE(g.sky_tex);
+    RELEASE(g.sky_dummy_srv);
+    RELEASE(g.sky_dummy);
     RELEASE(g.shadow_srv);
     RELEASE(g.shadow_dsv);
     RELEASE(g.shadow);
@@ -577,6 +697,23 @@ static bool make_shaders(void) {
     }
     (void)FreeLibrary(lib);
     return ok;
+}
+
+static bool make_sky_dummy(void) {
+    D3D11_TEXTURE2D_DESC t;
+    memset(&t, 0, sizeof t);
+    t.Width = 1u; t.Height = 1u; t.MipLevels = 1u; t.ArraySize = 1u;
+    t.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    t.SampleDesc.Count = 1u;
+    t.Usage = D3D11_USAGE_DEFAULT;
+    t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(g.dev, &t, NULL, &g.sky_dummy))) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC s;
+    memset(&s, 0, sizeof s);
+    s.Format = t.Format;
+    s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    s.Texture2D.MipLevels = 1u;
+    return SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.sky_dummy, &s, &g.sky_dummy_srv));
 }
 
 static bool make_states(void) {
@@ -771,7 +908,7 @@ int32_t bb_gpu_open(void) {
     g.view = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY, VIEW_CLASS, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, (int)g.w, (int)g.h,
         parent, NULL, GetModuleHandleW(NULL), NULL);
     g.samples = best_samples();
-    if (!g.view || !make_shaders() || !make_states() || !make_shadow() || !make_chain() || !make_targets()) {
+    if (!g.view || !make_shaders() || !make_states() || !make_shadow() || !make_sky_dummy() || !make_chain() || !make_targets()) {
         bb_gpu_close();
         return 0;
     }
@@ -1204,7 +1341,7 @@ static void live_env_now(FrameData *f, bool interior) {
     f->land[3] = g.terrain_z;
 }
 
-static void render(const float *cam, uint32_t highlight, float outline, uint32_t look, uint32_t interior) {
+static void render(const float *cam, uint32_t highlight, float outline, uint32_t look, uint32_t interior, uint32_t sky_look, uint32_t tone_look) {
     // Direction of the sun and two axes across it, as in src/render.blood.
     float s[3], tone[4];
     sunlight_now(s, tone);
@@ -1239,7 +1376,19 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
     f.pick[0] = highlight;
     memcpy(f.tex_info, g.tex_info, sizeof f.tex_info);
     bool real = look != 0u && g.real_shaders && g.real_targets && !g.pen_failed;
-    if (real) live_env_now(&f, interior != 0u);
+    if (real) {
+        live_env_now(&f, interior != 0u);
+        if (g.env_ready && sky_look != 0u) {
+            memcpy(f.sky_top, g.sky_env, 3u * sizeof(float));
+            memcpy(f.sky_hor, g.sky_env + 3u, 3u * sizeof(float));
+            memcpy(f.sky_gnd, g.sky_env + 6u, 3u * sizeof(float));
+            f.sky_top[3] = f.sky_hor[3] = f.sky_gnd[3] = 0.0f;
+        }
+    }
+    f.grade[0] = tone_look != 0u ? 1.0f : 0.0f;
+    f.grade[1] = sky_look != 0u ? 1.0f : 0.0f;
+    f.grade[2] = (sky_look != 0u && g.sky_ready && g.sky_srv) ? 1.0f : 0.0f;
+    f.grade[3] = g.sky_n > 0u ? (float)g.sky_n : 32.0f;
 
     ID3D11DeviceContext *c = g.ctx;
     ID3D11DeviceContext_UpdateSubresource(c, (ID3D11Resource *)g.frame, 0u, NULL, &f, 0u, 0u);
@@ -1251,6 +1400,8 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
     ID3D11DeviceContext_PSSetShaderResources(c, 0u, 2u, none);
     ID3D11ShaderResourceView *none5 = NULL;
     ID3D11DeviceContext_PSSetShaderResources(c, 5u, 1u, &none5);
+    ID3D11ShaderResourceView *skyv = g.sky_srv ? g.sky_srv : g.sky_dummy_srv;
+    if (skyv) ID3D11DeviceContext_PSSetShaderResources(c, 6u, 1u, &skyv);
 
     if (g.shadow_stale) {
         // The shadows are only drawn again when the house, a door or the sun changes.
@@ -1362,10 +1513,69 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
     }
 }
 
+// Uploads the baked physical sky cube map, packed as 6 face columns of n rows (RGBA32F),
+// and the three sky colours used by fog and the land. n == 0 clears the map and uses the gradient.
+// Returns 0 if it cannot be uploaded; the shaders then keep drawing the gradient sky.
+int32_t bb_gpu_sky(uint32_t n, const float *texels, const float *env) {
+    if (!g.dev || !env) return 0;
+    if (n == 0u) {
+        memcpy(g.sky_env, env, 9u * sizeof(float));
+        g.env_ready = true;
+        g.sky_ready = false;
+        g.sky_n = 0u;
+        return 1;
+    }
+    if (!texels || n > 128u) {
+        g.sky_ready = false;
+        g.env_ready = false;
+        return 0;
+    }
+    uint32_t width = 6u * n;
+    D3D11_TEXTURE2D_DESC t;
+    memset(&t, 0, sizeof t);
+    t.Width = width;
+    t.Height = n;
+    t.MipLevels = 1u;
+    t.ArraySize = 1u;
+    t.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    t.SampleDesc.Count = 1u;
+    t.Usage = D3D11_USAGE_DEFAULT;
+    t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D *tex = NULL;
+    ID3D11ShaderResourceView *srv = NULL;
+    bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &t, NULL, &tex));
+    if (ok) {
+        uint32_t tight = width * 16u;
+        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)tex, 0u, NULL, texels, tight, 0u);
+        D3D11_SHADER_RESOURCE_VIEW_DESC s;
+        memset(&s, 0, sizeof s);
+        s.Format = t.Format;
+        s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        s.Texture2D.MipLevels = 1u;
+        ok = SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)tex, &s, &srv));
+    }
+    if (!ok) {
+        RELEASE(srv);
+        RELEASE(tex);
+        g.sky_ready = false;
+        g.env_ready = false;
+        return 0;
+    }
+    RELEASE(g.sky_srv);
+    RELEASE(g.sky_tex);
+    g.sky_tex = tex;
+    g.sky_srv = srv;
+    g.sky_n = n;
+    g.sky_ready = true;
+    g.env_ready = true;
+    memcpy(g.sky_env, env, 9u * sizeof(float));
+    return 1;
+}
+
 // Draws a frame over the rectangle (x, y, w, h) of the window, in points, and waits for the screen.
 // `cam`: eye, right, up and forward (3 numbers each), tangent of half the vertical field of view, near plane.
 // Returns 1 if it was shown, 2 if the window is not in sight, 0 if it failed and -1 if the card was lost: open it again.
-int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, double x, double y, double w, double h) {
+int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, int32_t sky_look, int32_t tone_look, double x, double y, double w, double h) {
     HWND parent = parent_window();
     if (!g.dev || !cam || !parent || !IsWindow(g.view)) return 0;
     if (IsIconic(parent)) return 2;
@@ -1389,7 +1599,7 @@ int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t
     if (now.left != x0 || now.top != y0 || now.right != x0 + (long)pw || now.bottom != y0 + (long)ph || !IsWindowVisible(g.view)) {
         (void)SetWindowPos(g.view, HWND_TOP, (int)x0, (int)y0, (int)pw, (int)ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
-    render(cam, highlight, (float)fmax(1.0, 1.5 * k), look > 0 ? 1u : 0u, interior != 0 ? 1u : 0u);
+    render(cam, highlight, (float)fmax(1.0, 1.5 * k), look > 0 ? 1u : 0u, interior != 0 ? 1u : 0u, sky_look > 0 ? 1u : 0u, tone_look > 0 ? 1u : 0u);
     HRESULT hr = IDXGISwapChain1_Present(g.chain, 1u, 0u);
     if (hr == DXGI_STATUS_OCCLUDED) return 2;
     if (FAILED(hr)) {
@@ -1804,11 +2014,20 @@ int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height
     return 0;
 }
 
-int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, double x, double y, double w, double h) {
+int32_t bb_gpu_sky(uint32_t n, const float *texels, const float *env) {
+    (void)n;
+    (void)texels;
+    (void)env;
+    return 0;
+}
+
+int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, int32_t sky_look, int32_t tone_look, double x, double y, double w, double h) {
     (void)cam;
     (void)highlight;
     (void)look;
     (void)interior;
+    (void)sky_look;
+    (void)tone_look;
     (void)x;
     (void)y;
     (void)w;

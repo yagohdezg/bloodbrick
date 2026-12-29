@@ -43,6 +43,7 @@ static const char SHADERS[] =
     "  pen_out: array<vec4<f32>, 16>,\n"
     "  terrain_bounds: vec4<f32>,\n"
     "  land: vec4<f32>,\n"
+    "  grade: vec4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Frame;\n"
     "@group(0) @binding(1) var shadow_map: texture_depth_2d;\n"
@@ -54,6 +55,7 @@ static const char SHADERS[] =
     "@group(0) @binding(7) var bilinear: sampler;\n"
     "@group(0) @binding(8) var hdr_tex: texture_2d<f32>;\n"
     "@group(0) @binding(9) var mask_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var sky_tex: texture_2d<f32>;\n"
     "struct VIn {\n"
     "  @location(0) p: vec3<f32>,\n"
     "  @location(1) n: vec3<f32>,\n"
@@ -168,6 +170,7 @@ static const char SHADERS[] =
     "    let gx = du * ti.x; let gy = dv * ti.x;\n"
     "    let slice = i32(texid - 1u);\n"
     "    let s = textureSampleGrad(tex_color, aniso, uv, slice, gx, gy);\n"
+    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
     "    if (s.a < 0.5) { discard; }\n"
     "    let det = du.x * dv.y - dv.x * du.y;\n"
     "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
@@ -179,7 +182,6 @@ static const char SHADERS[] =
     "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
     "    }\n"
     "    base = base * (s.rgb * vec3<f32>(ti.y, ti.z, ti.w));\n"
-    "    a = a * s.a;\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  let ndl = sat(dot(n, u.sun.xyz)) * u.tone.w;\n"
@@ -226,7 +228,124 @@ static const char SHADERS[] =
     "  let m2 = m * m;\n"
     "  return f0 + (1.0 - f0) * m2 * m2 * m;\n"
     "}\n"
+    "fn sky_at_card(d: vec3<f32>) -> vec3<f32> {\n"
+    "  let ax = abs(d.x); let ay = abs(d.y); let az = abs(d.z);\n"
+    "  var face: i32 = 0;\n"
+    "  var cu: f32 = 0.0; var cv: f32 = 0.0;\n"
+    "  if (az >= ax && az >= ay) {\n"
+    "    if (d.z >= 0.0) { face = 4; } else { face = 5; }\n"
+    "    cu = d.x / az; cv = d.y / az;\n"
+    "  } else if (ax >= ay) {\n"
+    "    if (d.x >= 0.0) { face = 0; } else { face = 1; }\n"
+    "    cu = d.y / ax; cv = d.z / ax;\n"
+    "  } else {\n"
+    "    if (d.y >= 0.0) { face = 2; } else { face = 3; }\n"
+    "    cu = d.x / ay; cv = d.z / ay;\n"
+    "  }\n"
+    "  let nf = u.grade.w;\n"
+    "  let ni = i32(u.grade.w);\n"
+    "  let fx = (cu * 0.5 + 0.5) * nf - 0.5;\n"
+    "  let fy = (cv * 0.5 + 0.5) * nf - 0.5;\n"
+    "  let x0 = clamp(floor(fx), 0.0, nf - 1.0);\n"
+    "  let y0 = clamp(floor(fy), 0.0, nf - 1.0);\n"
+    "  let x1 = min(x0 + 1.0, nf - 1.0);\n"
+    "  let y1 = min(y0 + 1.0, nf - 1.0);\n"
+    "  let tx = clamp(fx - x0, 0.0, 1.0);\n"
+    "  let ty = clamp(fy - y0, 0.0, 1.0);\n"
+    "  let bx = face * ni;\n"
+    "  let ix0 = i32(x0); let ix1 = i32(x1); let iy0 = i32(y0); let iy1 = i32(y1);\n"
+    "  let c00 = textureLoad(sky_tex, vec2<i32>(bx + ix0, iy0), 0).rgb;\n"
+    "  let c10 = textureLoad(sky_tex, vec2<i32>(bx + ix1, iy0), 0).rgb;\n"
+    "  let c01 = textureLoad(sky_tex, vec2<i32>(bx + ix0, iy1), 0).rgb;\n"
+    "  let c11 = textureLoad(sky_tex, vec2<i32>(bx + ix1, iy1), 0).rgb;\n"
+    "  let w00 = (1.0 - tx) * (1.0 - ty); let w10 = tx * (1.0 - ty);\n"
+    "  let w01 = (1.0 - tx) * ty; let w11 = tx * ty;\n"
+    "  return c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;\n"
+    "}\n"
+    "fn live_sky_physical(d: vec3<f32>) -> vec3<f32> {\n"
+    "  var c = sky_at_card(d);\n"
+    "  if (u.real_sun.w > 0.5) {\n"
+    "    let s = max(dot(d, u.real_sun.xyz), 0.0);\n"
+    "    c = c + vec3<f32>(sstep(0.9994, 0.9998, s));\n"
+    "  }\n"
+    "  return c;\n"
+    "}\n"
+    "fn agx_hue(c: vec3<f32>) -> f32 {\n"
+    "  let mx = max(c.x, max(c.y, c.z));\n"
+    "  let mn = min(c.x, min(c.y, c.z));\n"
+    "  let d = mx - mn;\n"
+    "  if (d <= 0.0) { return 0.0; }\n"
+    "  var raw: f32;\n"
+    "  if (mx == c.x) { raw = (c.y - c.z) / d; }\n"
+    "  else if (mx == c.y) { raw = (c.z - c.x) / d + 2.0; }\n"
+    "  else { raw = (c.x - c.y) / d + 4.0; }\n"
+    "  let h = raw / 6.0;\n"
+    "  if (h < 0.0) { return h + 1.0; }\n"
+    "  return h;\n"
+    "}\n"
+    "fn agx_curve(x: f32) -> f32 {\n"
+    "  let xp = 0.6060606;\n"
+    "  let yp = 0.4894371;\n"
+    "  let s = select(0.7151983, -0.5656756, x < xp);\n"
+    "  let t = clamp(2.4 * (x - xp) / s, 0.0, 1.0e12);\n"
+    "  return s * (t / pow(1.0 + t * sqrt(t), 0.6666667)) + yp;\n"
+    "}\n"
+    "fn agx_ch(v: f32, slope: f32) -> f32 {\n"
+    "  var safe: f32 = 1.0e-10;\n"
+    "  if (v > 1.0e-10) { safe = v; }\n"
+    "  let l0 = (log2(safe) + 12.473931) / 16.5;\n"
+    "  let pivot = 10.0 / 16.5;\n"
+    "  var lv = l0;\n"
+    "  if (slope != 1.0) { lv = (l0 - pivot) * slope + pivot; }\n"
+    "  let l = clamp(lv, -10.0, 10.0);\n"
+    "  let s = agx_curve(l);\n"
+    "  if (s > 0.0) { return pow(s, 2.4); }\n"
+    "  return 0.0;\n"
+    "}\n"
+    "fn agx_tri(h6: f32, off: f32) -> f32 {\n"
+    "  let m = (h6 + off) - floor((h6 + off) / 6.0) * 6.0;\n"
+    "  return clamp(abs(m - 3.0) - 1.0, 0.0, 1.0);\n"
+    "}\n"
+    "fn agx_mat(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, x: vec3<f32>) -> vec3<f32> {\n"
+    "  return a * x.x + b * x.y + c * x.z;\n"
+    "}\n"
+    "fn agx_forward(x: vec3<f32>) -> vec3<f32> {\n"
+    "  let pos = max(x, vec3<f32>(0.0));\n"
+    "  let c = agx_mat(vec3<f32>(0.544812996, 0.140415538, 0.088811903), vec3<f32>(0.373796137, 0.754143246, 0.178885106), vec3<f32>(0.081390866, 0.105441215, 0.732302991), pos);\n"
+    "  let pre_h = agx_hue(c);\n"
+    "  var y = vec3<f32>(agx_ch(c.x, 1.0), agx_ch(c.y, 1.0), agx_ch(c.z, 1.0));\n"
+    "  let mx = max(y.x, max(y.y, y.z));\n"
+    "  let mn = min(y.x, min(y.y, y.z));\n"
+    "  let d = mx - mn;\n"
+    "  if (d > 1.0e-12 && mx > 0.0) {\n"
+    "    var post_h = agx_hue(y);\n"
+    "    let dh = post_h - pre_h;\n"
+    "    if (dh > 0.5) { post_h = post_h - 1.0; } else if (dh < -0.5) { post_h = post_h + 1.0; }\n"
+    "    let hm = pre_h + 0.4 * (post_h - pre_h);\n"
+    "    let h6 = (hm - floor(hm)) * 6.0;\n"
+    "    y = vec3<f32>(mn + agx_tri(h6, 0.0) * d, mn + agx_tri(h6, 4.0) * d, mn + agx_tri(h6, 2.0) * d);\n"
+    "  }\n"
+    "  let out = agx_mat(vec3<f32>(1.964894029, -0.299309079, -0.164356444), vec3<f32>(-0.856007909, 1.326391892, -0.238207402), vec3<f32>(-0.108886120, -0.027082813, 1.402563846), y);\n"
+    "  let y_mn = min(out.x, min(out.y, out.z));\n"
+    "  var fin = out;\n"
+    "  if (y_mn < 0.0) {\n"
+    "    let yy0 = out.x * 0.210351141 + out.y * 0.649797770 + out.z * 0.139851089;\n"
+    "    var a = 0.0;\n"
+    "    if (yy0 > 0.0) { a = clamp(pow(yy0, 0.08), 0.0, 1.0); }\n"
+    "    let yy = mix(2.0 * yy0 - y_mn, yy0, a);\n"
+    "    let yo = out - vec3<f32>(y_mn);\n"
+    "    let yn0 = yo.x * 0.210351141 + yo.y * 0.649797770 + yo.z * 0.139851089;\n"
+    "    var ao = 0.0;\n"
+    "    if (yn0 > 0.0) { ao = clamp(pow(yn0, 0.08), 0.0, 1.0); }\n"
+    "    let yn = mix(2.0 * yn0, yn0, ao);\n"
+    "    var ratio = 1.0;\n"
+    "    if (yn > yy) { ratio = yy / max(yn, 1.0e-12); }\n"
+    "    fin = yo * ratio;\n"
+    "  }\n"
+    "  return clamp(fin, vec3<f32>(0.0), vec3<f32>(1.0));\n"
+    "}\n"
     "fn live_sky(d: vec3<f32>, env: bool) -> vec3<f32> {\n"
+    "  if (u.grade.y > 0.5 && u.grade.z > 0.5) { return live_sky_physical(d); }\n"
     "  let t = sat(sqrt(max(d.z, 0.0)));\n"
     "  var c = mix(u.sky_hor.rgb, u.sky_top.rgb, t);\n"
     "  if (d.z < 0.0 && env) { c = mix(u.sky_hor.rgb, u.sky_gnd.rgb, sat(-d.z * 3.0)); }\n"
@@ -237,11 +356,16 @@ static const char SHADERS[] =
     "  }\n"
     "  return c;\n"
     "}\n"
+    "fn hash_cell(i: f32, j: f32) -> f32 {\n"
+    "  let t = i * 12.9898 + j * 78.233;\n"
+    "  let q = t * 43758.5453;\n"
+    "  return q - floor(q);\n"
+    "}\n"
     "fn patch_noise(p: vec2<f32>) -> f32 {\n"
     "  let c = floor(p);\n"
     "  let f = p - c;\n"
     "  let fs = f * f * (3.0 - 2.0 * f);\n"
-    "  return mix(mix(cell(c), cell(c + vec2<f32>(1.0, 0.0)), fs.x), mix(cell(c + vec2<f32>(0.0, 1.0)), cell(c + vec2<f32>(1.0, 1.0)), fs.x), fs.y);\n"
+    "  return mix(mix(hash_cell(c.x, c.y), hash_cell(c.x + 1.0, c.y), fs.x), mix(hash_cell(c.x, c.y + 1.0), hash_cell(c.x + 1.0, c.y + 1.0), fs.x), fs.y);\n"
     "}\n"
     "fn land_at(p: vec2<f32>, dist: f32) -> vec3<f32> {\n"
     "  let k = (0.78 + 0.44 * patch_noise(p / 19.0)) * (0.86 + 0.28 * patch_noise(p / 4.7));\n"
@@ -261,12 +385,16 @@ static const char SHADERS[] =
     "}\n"
     "@fragment fn tone_ps(i: Full) -> @location(0) vec4<f32> {\n"
     "  var c = max(textureSampleLevel(hdr_tex, bilinear, i.uv, 0.0).rgb * u.look.w, vec3<f32>(0.0));\n"
-    "  let peak = max(c.r, max(c.g, c.b));\n"
-    "  if (peak >= 0.76) {\n"
-    "    let d = 0.24;\n"
-    "    let top = 1.0 - d * d / (peak + d - 0.76);\n"
-    "    let g = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0);\n"
-    "    c = mix(c * (top / peak), vec3<f32>(top), g);\n"
+    "  if (u.grade.x > 0.5) {\n"
+    "    c = agx_forward(c);\n"
+    "  } else {\n"
+    "    let peak = max(c.r, max(c.g, c.b));\n"
+    "    if (peak >= 0.76) {\n"
+    "      let d = 0.24;\n"
+    "      let top = 1.0 - d * d / (peak + d - 0.76);\n"
+    "      let g = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0);\n"
+    "      c = mix(c * (top / peak), vec3<f32>(top), g);\n"
+    "    }\n"
     "  }\n"
     "  var s = 1.055 * pow(max(c, vec3<f32>(1e-7)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);\n"
     "  s = select(s, 12.92 * c, c <= vec3<f32>(0.0031308));\n"
@@ -290,6 +418,7 @@ static const char SHADERS[] =
     "    let uv = i.uv * ti.x; let gx = du * ti.x; let gy = dv * ti.x;\n"
     "    let slice = i32(texid - 1u);\n"
     "    let s = textureSampleGrad(tex_color, aniso, uv, slice, gx, gy);\n"
+    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
     "    if (s.a < 0.5) { discard; }\n"
     "    let det = du.x * dv.y - dv.x * du.y;\n"
     "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
@@ -301,7 +430,6 @@ static const char SHADERS[] =
     "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
     "    }\n"
     "    tex_mul = s.rgb * vec3<f32>(ti.y, ti.z, ti.w);\n"
-    "    a = a * s.a;\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  let base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, vec3<f32>(0.0)), vec3<f32>(2.2)) * pat;\n"
@@ -323,6 +451,7 @@ static const char SHADERS[] =
     "  var vis = 1.0;\n"
     "  if (ndl > 0.001 && (u.sun_real.r + u.sun_real.g + u.sun_real.b) > 0.0) { vis = sunlight(i.p, nf, ndl); }\n"
     "  var ao = 1.0;\n"
+    "  var room = 0.0;\n"
     "  let lev = (i.k >> 24u) & 255u;\n"
     "  if (lev > 0u && lev <= u32(u.look.z + 0.5)) {\n"
     "    let puv = (i.p.xy - u.pen_bounds.xy) / u.pen_bounds.zw;\n"
@@ -333,6 +462,7 @@ static const char SHADERS[] =
     "    let pz = u.pen_z[li].xy;\n"
     "    let po = u.pen_out[li].xy;\n"
     "    let inner = sstep(0.3, 0.8, pm.g);\n"
+    "    room = inner;\n"
     "    let indoor = max(u.look.y, inner);\n"
     "    let foot = exp(-max(0.0, i.p.z - pz.x) / 0.22);\n"
     "    let edge = exp(-max(0.0, pz.y - i.p.z) / 0.3);\n"
@@ -362,7 +492,9 @@ static const char SHADERS[] =
     "    let rd = reflect(-view, nf);\n"
     "    let wb = rough * rough * 0.55;\n"
     "    let rb = normalize(mix(rd, nf, wb));\n"
-    "    let ec = live_sky(rb, true);\n"
+    // Inside, what is reflected is the room: as bright as the sky, without its color.
+    "    let es = live_sky(rb, true);\n"
+    "    let ec = mix(es, vec3<f32>(dot(es, vec3<f32>(0.2126, 0.7152, 0.0722))), room);\n"
     "    let ek = live_fresnel(ndv, 0.04 + 0.08 * (1.0 - rough)) * LIVE_ENV_REFLECT * (1.0 - 0.45 * rough) * ao;\n"
     "    rad = rad + ec * ek;\n"
     "  }\n"
@@ -382,9 +514,10 @@ typedef struct FrameData {
     float tex_info[32][4];
     float sun_real[4], real_sun[4], sky_top[4], sky_hor[4], sky_gnd[4], hemi_sky[4], hemi_gnd[4], look[4];
     float pen_bounds[4], pen_z[16][4], pen_out[16][4], terrain_bounds[4], land[4];
+    float grade[4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
-_Static_assert(sizeof(FrameData) == 1376u, "FrameData must match the WGSL uniform layout");
+_Static_assert(sizeof(FrameData) == 1392u, "FrameData must match the WGSL uniform layout");
 
 typedef struct Vertex {
     float p[3], n[3], uv[2];
@@ -461,6 +594,14 @@ typedef struct Gpu {
     float pen_bounds[4];
     float pen_z[16][4], pen_out[16][4];
     bool pen_failed;
+
+    WGPUTexture sky_dummy;
+    WGPUTextureView sky_dummy_view;
+    WGPUTexture sky_tex;
+    WGPUTextureView sky_view;
+    uint32_t sky_n;
+    bool sky_ready, env_ready;
+    float sky_env[9];
 
     float terrain[4], terrain_z;
 
@@ -595,6 +736,10 @@ void bb_gpu_close(void) {
     drop_arrays();
     if (g.dummy_array_view) { wgpuTextureViewRelease(g.dummy_array_view); g.dummy_array_view = NULL; }
     if (g.dummy_array) { wgpuTextureRelease(g.dummy_array); g.dummy_array = NULL; }
+    if (g.sky_view) { wgpuTextureViewRelease(g.sky_view); g.sky_view = NULL; }
+    if (g.sky_tex) { wgpuTextureRelease(g.sky_tex); g.sky_tex = NULL; }
+    if (g.sky_dummy_view) { wgpuTextureViewRelease(g.sky_dummy_view); g.sky_dummy_view = NULL; }
+    if (g.sky_dummy) { wgpuTextureRelease(g.sky_dummy); g.sky_dummy = NULL; }
     if (g.bg_uniform) { wgpuBindGroupRelease(g.bg_uniform); g.bg_uniform = NULL; }
     if (g.bg_scene) { wgpuBindGroupRelease(g.bg_scene); g.bg_scene = NULL; }
     if (g.bg_tone) { wgpuBindGroupRelease(g.bg_tone); g.bg_tone = NULL; }
@@ -636,11 +781,22 @@ void bb_gpu_close(void) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Pipelines and resources
 // ---------------------------------------------------------------------------------------------------------------------
-static bool make_scene_bind(void) {
-    drop_scene_bind();
-    WGPUBindGroupEntry e[8] = {
+static WGPUBindGroup build_uniform_bg(WGPUTextureView sky) {
+    WGPUBindGroupEntry e[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+    e[0].binding = 0u; e[0].buffer = g.frame_buf; e[0].size = sizeof(FrameData);
+    e[1].binding = 10u; e[1].textureView = sky ? sky : (g.sky_view ? g.sky_view : g.sky_dummy_view);
+    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    d.layout = g.lay_uniform;
+    d.entryCount = 2u;
+    d.entries = e;
+    return wgpuDeviceCreateBindGroup(g.dev, &d);
+}
+
+static WGPUBindGroup build_scene_bg(WGPUTextureView sky) {
+    WGPUBindGroupEntry e[9] = {
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT,
     };
     e[0].binding = 0u; e[0].buffer = g.frame_buf; e[0].size = sizeof(FrameData);
     e[1].binding = 1u; e[1].textureView = g.shadow_view;
@@ -650,11 +806,17 @@ static bool make_scene_bind(void) {
     e[5].binding = 5u; e[5].textureView = g.pen_view ? g.pen_view : g.dummy_array_view;
     e[6].binding = 6u; e[6].sampler = g.aniso;
     e[7].binding = 7u; e[7].sampler = g.bilinear;
+    e[8].binding = 10u; e[8].textureView = sky ? sky : (g.sky_view ? g.sky_view : g.sky_dummy_view);
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     d.layout = g.lay_scene;
-    d.entryCount = 8u;
+    d.entryCount = 9u;
     d.entries = e;
-    g.bg_scene = wgpuDeviceCreateBindGroup(g.dev, &d);
+    return wgpuDeviceCreateBindGroup(g.dev, &d);
+}
+
+static bool make_scene_bind(void) {
+    drop_scene_bind();
+    g.bg_scene = build_scene_bg(NULL);
     return g.bg_scene != NULL;
 }
 
@@ -744,12 +906,16 @@ static bool make_shadow(void) {
 static void make_dummy(void) {
     g.dummy_array = make_texture(1u, 1u, 1u, 1u, WGPUTextureFormat_RGBA8Unorm,
                                  WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
-    if (!g.dummy_array) return;
-    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    vd.dimension = WGPUTextureViewDimension_2DArray;
-    vd.baseMipLevel = 0u; vd.mipLevelCount = 1u; vd.baseArrayLayer = 0u; vd.arrayLayerCount = 1u;
-    vd.aspect = WGPUTextureAspect_All;
-    g.dummy_array_view = wgpuTextureCreateView(g.dummy_array, &vd);
+    if (g.dummy_array) {
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.dimension = WGPUTextureViewDimension_2DArray;
+        vd.baseMipLevel = 0u; vd.mipLevelCount = 1u; vd.baseArrayLayer = 0u; vd.arrayLayerCount = 1u;
+        vd.aspect = WGPUTextureAspect_All;
+        g.dummy_array_view = wgpuTextureCreateView(g.dummy_array, &vd);
+    }
+    g.sky_dummy = make_texture(1u, 1u, 1u, 1u, WGPUTextureFormat_RGBA32Float,
+                               WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
+    if (g.sky_dummy) g.sky_dummy_view = wgpuTextureCreateView(g.sky_dummy, NULL);
 }
 
 static bool make_samplers(void) {
@@ -778,11 +944,11 @@ static bool make_samplers(void) {
 }
 
 static bool make_bind_group_layouts(void) {
-    WGPUBindGroupLayoutEntry e[10] = {
+    WGPUBindGroupLayoutEntry e[11] = {
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
     };
     e[0].binding = 0u; e[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     e[0].buffer.type = WGPUBufferBindingType_Uniform;
@@ -811,11 +977,16 @@ static bool make_bind_group_layouts(void) {
     e[9].binding = 9u; e[9].visibility = WGPUShaderStage_Fragment;
     e[9].texture.sampleType = WGPUTextureSampleType_Float;
     e[9].texture.viewDimension = WGPUTextureViewDimension_2D;
+    e[10].binding = 10u; e[10].visibility = WGPUShaderStage_Fragment;
+    e[10].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+    e[10].texture.viewDimension = WGPUTextureViewDimension_2D;
 
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    ld.entryCount = 1u; ld.entries = &e[0];
+    WGPUBindGroupLayoutEntry ue[2] = { e[0], e[10] };
+    ld.entryCount = 2u; ld.entries = ue;
     g.lay_uniform = wgpuDeviceCreateBindGroupLayout(g.dev, &ld);
-    ld.entryCount = 8u; ld.entries = e;
+    WGPUBindGroupLayoutEntry se[9] = { e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[10] };
+    ld.entryCount = 9u; ld.entries = se;
     g.lay_scene = wgpuDeviceCreateBindGroupLayout(g.dev, &ld);
     WGPUBindGroupLayoutEntry te[3] = { e[0], e[7], e[8] };
     ld.entryCount = 3u; ld.entries = te;
@@ -959,11 +1130,7 @@ static bool make_frame_buffer(void) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g.frame_buf = wgpuDeviceCreateBuffer(g.dev, &bd);
     if (!g.frame_buf) return false;
-    WGPUBindGroupEntry e = WGPU_BIND_GROUP_ENTRY_INIT;
-    e.binding = 0u; e.buffer = g.frame_buf; e.size = sizeof(FrameData);
-    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    d.layout = g.lay_uniform; d.entryCount = 1u; d.entries = &e;
-    g.bg_uniform = wgpuDeviceCreateBindGroup(g.dev, &d);
+    g.bg_uniform = build_uniform_bg(NULL);
     return g.bg_uniform != NULL;
 }
 
@@ -1065,10 +1232,10 @@ int32_t bb_gpu_open(void) {
     ok = ok && make_bind_group_layouts();
     ok = ok && make_pipeline_layouts();
     ok = ok && make_samplers();
+    make_dummy();
+    ok = ok && g.dummy_array_view != NULL && g.sky_dummy_view != NULL;
     ok = ok && make_frame_buffer();
     ok = ok && make_shadow();
-    make_dummy();
-    ok = ok && g.dummy_array_view != NULL;
     ok = ok && make_scene_bind();
     ok = ok && make_pipelines();
     g.samples = MSAA;
@@ -1498,7 +1665,7 @@ static void draw_mesh(WGPURenderPassEncoder pass, const Mesh *m, uint32_t first,
     wgpuRenderPassEncoderDraw(pass, count, 1u, first, 0u);
 }
 
-static bool render(const float *cam, uint32_t highlight, float outline, uint32_t look, uint32_t interior) {
+static bool render(const float *cam, uint32_t highlight, float outline, uint32_t look, uint32_t interior, uint32_t sky_look, uint32_t tone_look) {
     float s[3], tone[4];
     sunlight_now(s, tone);
     float ul = sqrtf(s[0] * s[0] + s[1] * s[1]);
@@ -1532,7 +1699,19 @@ static bool render(const float *cam, uint32_t highlight, float outline, uint32_t
     f.pick[0] = highlight;
     memcpy(f.tex_info, g.tex_info, sizeof f.tex_info);
     bool real = look != 0u && !g.pen_failed;
-    if (real) live_env_now(&f, interior != 0u);
+    if (real) {
+        live_env_now(&f, interior != 0u);
+        if (g.env_ready && sky_look != 0u) {
+            memcpy(f.sky_top, g.sky_env, 3u * sizeof(float));
+            memcpy(f.sky_hor, g.sky_env + 3u, 3u * sizeof(float));
+            memcpy(f.sky_gnd, g.sky_env + 6u, 3u * sizeof(float));
+            f.sky_top[3] = f.sky_hor[3] = f.sky_gnd[3] = 0.0f;
+        }
+    }
+    f.grade[0] = tone_look != 0u ? 1.0f : 0.0f;
+    f.grade[1] = sky_look != 0u ? 1.0f : 0.0f;
+    f.grade[2] = (sky_look != 0u && g.sky_ready && g.sky_view) ? 1.0f : 0.0f;
+    f.grade[3] = g.sky_n > 0u ? (float)g.sky_n : 32.0f;
     wgpuQueueWriteBuffer(g.queue, g.frame_buf, 0u, &f, sizeof f);
 
     WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
@@ -1728,9 +1907,82 @@ void bb_gpu_set_sun(float dx, float dy, float dz) {
     g.shadow_stale = true;
 }
 
+// Uploads the baked physical sky cube map, packed as 6 face columns of n rows (RGBA32F),
+// and the three sky colours used by fog and the land. n == 0 clears the map and uses the gradient.
+int32_t bb_gpu_sky(uint32_t n, const float *texels, const float *env) {
+    if (!g.dev || !env) return 0;
+    if (n == 0u) {
+        memcpy(g.sky_env, env, 9u * sizeof(float));
+        g.env_ready = true;
+        g.sky_ready = false;
+        g.sky_n = 0u;
+        return 1;
+    }
+    if (!texels || n > 128u) {
+        g.sky_ready = false;
+        g.env_ready = false;
+        return 0;
+    }
+    wgpuDevicePushErrorScope(g.dev, WGPUErrorFilter_Validation);
+    uint32_t w = 6u * n;
+    WGPUTexture tex = make_texture(w, n, 1u, 1u, WGPUTextureFormat_RGBA32Float,
+                                   WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
+    WGPUTextureView view = tex ? wgpuTextureCreateView(tex, NULL) : NULL;
+    if (tex && view) {
+        uint32_t tight = w * 16u;
+        uint32_t bpr = (tight + 255u) & ~255u;
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = tex;
+        dst.mipLevel = 0u;
+        dst.origin.x = 0u; dst.origin.y = 0u; dst.origin.z = 0u;
+        dst.aspect = WGPUTextureAspect_All;
+        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        layout.offset = 0u;
+        layout.bytesPerRow = bpr;
+        layout.rowsPerImage = n;
+        WGPUExtent3D extent = { w, n, 1u };
+        const uint8_t *src = (const uint8_t *)texels;
+        if (bpr == tight) {
+            wgpuQueueWriteTexture(g.queue, &dst, src, (size_t)tight * n, &layout, &extent);
+        } else {
+            uint8_t *tmp = (uint8_t *)malloc((size_t)bpr * n);
+            if (tmp) {
+                for (uint32_t y = 0u; y < n; y++) memcpy(tmp + (size_t)y * bpr, src + (size_t)y * tight, tight);
+                wgpuQueueWriteTexture(g.queue, &dst, tmp, (size_t)bpr * n, &layout, &extent);
+                free(tmp);
+            }
+        }
+    }
+    WGPUBindGroup new_uni = (tex && view) ? build_uniform_bg(view) : NULL;
+    WGPUBindGroup new_scene = (tex && view) ? build_scene_bg(view) : NULL;
+    WGPUErrorType err = scope_pop();
+    if (err != WGPUErrorType_NoError || !tex || !view || !new_uni || !new_scene || atomic_load(&g.error)) {
+        if (new_uni) wgpuBindGroupRelease(new_uni);
+        if (new_scene) wgpuBindGroupRelease(new_scene);
+        if (view) wgpuTextureViewRelease(view);
+        if (tex) wgpuTextureRelease(tex);
+        g.sky_ready = false;
+        g.env_ready = false;
+        return 0;
+    }
+    if (g.bg_uniform) wgpuBindGroupRelease(g.bg_uniform);
+    if (g.bg_scene) wgpuBindGroupRelease(g.bg_scene);
+    if (g.sky_view) wgpuTextureViewRelease(g.sky_view);
+    if (g.sky_tex) wgpuTextureRelease(g.sky_tex);
+    g.bg_uniform = new_uni;
+    g.bg_scene = new_scene;
+    g.sky_tex = tex;
+    g.sky_view = view;
+    g.sky_n = n;
+    g.sky_ready = true;
+    g.env_ready = true;
+    memcpy(g.sky_env, env, 9u * sizeof(float));
+    return 1;
+}
+
 // Draws a frame into the off-screen target of size `w` x `h` (pixels), and leaves it ready to copy.
 // Returns 3 if the picture is ready, 0 if it failed, -1 if the card was lost.
-int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, double x, double y, double w, double h) {
+int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t interior, int32_t sky_look, int32_t tone_look, double x, double y, double w, double h) {
     if (!g.dev || !cam) return 0;
     if (atomic_load(&g.lost) || atomic_load(&g.error)) return -1;
     long x0 = lround(x), y0 = lround(y), x1 = lround(x + w), y1 = lround(y + h);
@@ -1744,7 +1996,7 @@ int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t
     g.pic_w = g.pic_h = 0u;
 
     wgpuDevicePushErrorScope(g.dev, WGPUErrorFilter_Validation);
-    if (!render(cam, highlight, (float)fmax(1.0, 1.5), look > 0 ? 1u : 0u, interior != 0 ? 1u : 0u)) {
+    if (!render(cam, highlight, (float)fmax(1.0, 1.5), look > 0 ? 1u : 0u, interior != 0 ? 1u : 0u, sky_look > 0 ? 1u : 0u, tone_look > 0 ? 1u : 0u)) {
         (void)scope_pop();
         return atomic_load(&g.lost) ? -1 : 0;
     }
