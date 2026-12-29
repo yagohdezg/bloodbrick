@@ -45,6 +45,7 @@ priv fn options(a: [str]) -> Options {
             }
             // Read by the window library.
             "--headless-render" => { o.headless = true; i += 1 }
+            "--headless-daemon" => { o.headless = true }
             "--frames" => i += 1
             _ => if !a[i].starts_with("--") { o.file = a[i].clone() }
         }
@@ -591,6 +592,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     let updater: Option<Updater> = .None
     let turns: u64 = 0
     let app = App { s: s0 }
+    let seed = std.perf.now_ns() ^ wall_time_ms().to_u64()
+    let live_link = live_start(app.s, wall_time_ms(), seed)
     // Screenshots are drawn by the processor unless `--gpu` asks for the graphics card on Linux.
     let live = o.shot.is_empty()
     let shot_gpu = o.gpu && !o.shot.is_empty() && GpuFfi.offscreen() == 1
@@ -636,8 +639,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         collect(mut app.s, mut agent)
         sim_tick(mut app.s, sim_jobs, sim_results)
         if update_tick(mut app.s, mut updater) { break }
-        let watched = false
-        if live && !app.s.busy { watched = watch_tick(mut app.s, now) }
+        let watched = live_poll(mut live_link, mut app.s, now, wall_time_ms())
+        if live && !app.s.busy { if watch_tick(mut app.s, now) { watched = true } }
         fit_window(mut app.s, mut w)
         app.s.sync_solar()
         app.s.sync_breakdown()
@@ -671,6 +674,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
             let show_kind = if kind is ui.engine.FrameKind.Idle { ui.engine.FrameKind.Paint } else { kind }
             let _ = sh.present(mut w, show_kind, w.wants_frame())
         }
+        if live_capture(mut live_link, sh) { w.invalidate() }
         if timings.on && (uploaded || painted) {
             let ms = [(t1 - t0).to_f64() / 1_000_000.0, (t2 - t1).to_f64() / 1_000_000.0, (t3 - t2).to_f64() / 1_000_000.0, (std.perf.now_ns() - t3).to_f64() / 1_000_000.0]
             let size = "view of ${num_text(app.s.area.x * gpu_scale, 0)}x${num_text(app.s.area.y * gpu_scale, 0)} pixels, drawn at ${num_text(gpu.part * 100.0, 0)}%"
@@ -724,6 +728,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         } else if app.s.mode == .Walk {
             if app.s.walk_moving() || app.s.walk_animating() { if gpu_owns { 2 } else { 8 } } else if active || gpu.pace.moving() { 16 } else if gpu_owns && gpu.hud_waits() { 30 } else { 250 }
         } else if active || gpu.pace.moving() || swatches_pending(app.s) || (!gpu_owns && (p.rough || p.plan_settling)) { 16 } else { 250 }
+        if live_link.enabled && wait > LIVE_WAIT_MS { wait = LIVE_WAIT_MS }
+        if live_link.pending is .Some(_) && wait > 10u64 { wait = 10u64 }
         // On Linux the movement of a captured mouse does not wake the window.
         if app.s.mouse_held && drawn != .Shown && wait > 5 { wait = 5 }
         if updater is .Some(_) && wait > 50 { wait = 50 }
@@ -767,6 +773,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     sim_task.join_ok()
     std.sync.Channel.close(sim_results)
     }
+    live_stop(move live_link)
     std.sync.Channel.release(move swatch_jobs)
     std.sync.Channel.release(move swatch_results)
     std.sync.Channel.release(move sim_jobs)

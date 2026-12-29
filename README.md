@@ -74,10 +74,53 @@ It is an MCP server over standard input and output. The folder is the only one i
 { "mcpServers": { "bloodbrick": { "command": "/path/to/bloodbrick", "args": ["mcp", "/path/to/my-houses"] } } }
 ```
 
+### Connect Claude Code, Codex or OpenCode
+
+Use the `bloodbrick` program (not `bloodbrick-app`) as the MCP server. With a copy in `~/.local/bin/bloodbrick` (or the path where you installed it):
+
+- **Claude Code**:
+  ```sh
+  claude mcp add bloodbrick -- /path/to/bloodbrick mcp /path/to/my-houses
+  ```
+  Or in `~/.claude.json` (or a project `.mcp.json`):
+  ```json
+  { "mcpServers": { "bloodbrick": { "command": "/path/to/bloodbrick", "args": ["mcp", "/path/to/my-houses"] } } }
+  ```
+- **Codex** in `~/.codex/config.toml`:
+  ```toml
+  [mcp_servers.bloodbrick]
+  command = "/path/to/bloodbrick"
+  args = ["mcp", "/path/to/my-houses"]
+  enabled = true
+  ```
+- **OpenCode** in `~/.config/opencode/opencode.json`:
+  ```json
+  {
+    "mcp": {
+      "bloodbrick": {
+        "type": "local",
+        "command": ["/path/to/bloodbrick", "mcp", "/path/to/my-houses"],
+        "enabled": true
+      }
+    }
+  }
+  ```
+
+From the Nix flake (`nix profile install github:yagohdezg/bloodbrick`), the package installs both `bloodbrick` (MCP server and command line) and `bloodbrick-app` (the window). Point your agent at the installed `bloodbrick` in `~/.nix-profile/bin` (or wherever the profile puts it). To try it without installing:
+```sh
+nix shell github:yagohdezg/bloodbrick -c bloodbrick mcp /path/to/my-houses
+```
+For a config file, build it in a fixed place first: `nix build github:yagohdezg/bloodbrick -o bloodbrick`, then use `/path/to/bloodbrick/bin/bloodbrick`.
+
+### Work in the running app
+
+Open the window with `bloodbrick-app`, and start your agent with Bloodbrick as its MCP server. The agent can use `app` to see what is open (house file, unsaved changes, view, level, selected element, camera, Walk pins and a PNG of the window), `app_show` to change what you see (view, level, selection, 3D or Walk camera), and `open` with `{"app": true}` to work on the house open in the window. From then on `edit` and `undo` are applied by the app to its own house as one undo step and one version by the agent, with an optional `message`; reading tools take the app's current house first, and any unsaved work you do meanwhile is kept. A small chip in the window shows when an agent is connected. When no window is open, open the wrong house, or two windows are open, the tools say what to do instead of editing something else. The built-in agent of the app keeps its private copy and never connects to the live window.
+
 | Tool | What it does |
 |---|---|
 | `guide` | House format and how to work |
-| `create`, `open`, `save`, `read` | The open house |
+| `app`, `app_show` | See the running desktop app's house, view, selection, camera and screenshot; change what it shows |
+| `create`, `open`, `save`, `read` | The open house. `open` with `app: true` connects to the running app |
 | `edit` | Batch of changes, all or none. Says which findings appear and which go away |
 | `undo` | Up to 50 steps |
 | `diff` | Compares the open house with another house file in the folder, in plain words |
@@ -145,6 +188,7 @@ The first time, `scripts/blood` downloads Blood 0.0.25, verifies its checksum an
 scripts/blood build -o build/bloodbrick
 scripts/blood test
 node scripts/test-mcp.mjs build/bloodbrick
+node scripts/test-live.mjs build/bloodbrick-app build/bloodbrick  # live link, hidden window (needs `nix develop` for the app libraries)
 node scripts/structures.mjs build/bloodbrick /path/to/houses   # designs the structure of each house and checks it
 scripts/install.sh        # builds, tests and installs ~/.local/bin/bloodbrick, the one agents use
 ```

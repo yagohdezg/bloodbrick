@@ -1,0 +1,597 @@
+/// The app side of the live link: announces the window, receives requests and answers them.
+namespace bloodbrick_app
+
+/// How long the main loop may wait between looks at the live folder.
+pub const LIVE_WAIT_MS: u64 = 100u64
+
+struct PendingShot { id: str, payload: str, tries: u64 = 0u64 }
+
+/// The live link of one running window.
+pub struct LiveHost {
+    pub enabled: bool = false,
+    pub root: str = ""
+    pub id: str = ""
+    pub dir: str = ""
+    pub client: str = ""
+    pub pending: Option<PendingShot> = .None
+    pub dirty_ui: bool = false
+    started_ms: i64 = 0i64
+    lock_raw: i32 = -1i32
+    next_poll_ns: u64 = 0u64
+    info_house: str = ""
+    info_opened: u64 = 0u64
+}
+
+priv fn live_parse<T: std.Json>(text: str) -> T fails { bloodbrick.Invalid } {
+    let raw = if text.trim().is_empty() { "{}".clone() } else { text.clone() }
+    std.json.decode<T>(raw) catch { e => fail bloodbrick.Invalid { message: bloodbrick.explain(e, raw) } }
+}
+
+priv fn pick_kind_name(k: Kind) -> str {
+    match k { .Room => "room".clone(), .Opening => "opening".clone(), .Furniture => "furniture".clone() }
+}
+
+priv fn parse_pick_kind(s: str) -> Option<Kind> {
+    match s.trim() {
+        "room" => .Some(.Room),
+        "opening" => .Some(.Opening),
+        "furniture" => .Some(.Furniture),
+        _ => .None,
+    }
+}
+
+priv fn view_name(s: State) -> str {
+    match s.mode {
+        .Exterior => "exterior".clone(),
+        .Cutaway => "cutaway".clone(),
+        .Plan => "plan".clone(),
+        .Plot => "plot".clone(),
+        .Frame => if s.flat { "structure_plan".clone() } else { "structure".clone() },
+        .Ground => "ground".clone(),
+        .Prices => "prices".clone(),
+        .Walk => "walk".clone(),
+    }
+}
+
+priv fn chart_name(c: Chart) -> str {
+    match c { .Natural => "natural".clone(), .Finished => "finished".clone(), .Dig => "dig".clone(), .Footings => "footings".clone(), .Section => "section".clone() }
+}
+
+priv fn house_label(path: str) -> str {
+    if path.is_empty() { "untitled house".clone() } else { path.clone() }
+}
+
+/// Starts a live session under `root` (the `bloodbrick/live` folder).
+pub fn live_start_at(root: str, s: State, now_ms: i64, seed: u64) -> LiveHost needs { std.sys.Fs } {
+    let id = bloodbrick.new_live_id(seed)
+    let made = false
+    let tries = 0u64
+    while tries < 8u64 && !made {
+        if bloodbrick.create_live_session(root.clone(), id.clone()) {
+            made = true
+        } else {
+            tries += 1u64
+            id = bloodbrick.new_live_id(seed.wrapping_add(tries * 6364136223846793005u64))
+        }
+    }
+    if !made { return LiveHost {} }
+    let dir = std.path.join(root.clone(), id.clone())
+    let lock_path = bloodbrick.live_lock_path(dir.clone())
+    let lock_raw = match bloodbrick.acquire_live_lock(lock_path) {
+        .Some(fd) => fd,
+        .None => {
+            std.sys.Fs.remove_tree(dir) catch { _ => () }
+            return LiveHost {}
+        },
+    }
+    let info = bloodbrick.LiveAppInfo { version: 1u64, id: id.clone(), started_ms: now_ms, house: s.path.clone(), opened: s.opened }
+    if !bloodbrick.write_live_info(dir.clone(), info) {
+        bloodbrick.release_live_lock(lock_raw)
+        std.sys.Fs.remove_tree(dir) catch { _ => () }
+        return LiveHost {}
+    }
+    LiveHost {
+        enabled: true,
+        root: root.clone(),
+        id,
+        dir,
+        started_ms: now_ms,
+        lock_raw,
+        info_house: s.path.clone(),
+        info_opened: s.opened,
+    }
+}
+
+/// Starts the live session in the user's cache folder.
+pub fn live_start(s: State, now_ms: i64, seed: u64) -> LiveHost needs { std.sys.Fs, std.sys.Env } {
+    let .Some(root) = bloodbrick.live_root() else { return LiveHost {} }
+    live_start_at(root, s, now_ms, seed)
+}
+
+/// Closes the session, releases its lock and removes its folder.
+pub fn live_stop(move host: LiveHost) needs { std.sys.Fs } {
+    if host.lock_raw >= 0i32 { bloodbrick.release_live_lock(host.lock_raw) }
+    if !host.dir.is_empty() {
+        std.sys.Fs.remove_tree(host.dir) catch { _ => () }
+    }
+}
+
+fn app_state(host: LiveHost, s: State) -> bloodbrick.LiveAppState {
+    let levels: Vec<str> = []
+    for n in s.ws.house.levels { levels.push(n.id.clone()) }
+    let level = if s.level < levels.len() { levels[s.level].clone() } else { "" .clone() }
+    let selected: Option<bloodbrick.LiveSelection> = match s.pick {
+        .Some(p) => .Some(bloodbrick.LiveSelection { kind: pick_kind_name(p.kind), id: p.id.clone() }),
+        .None => .None,
+    }
+    let walk: Option<bloodbrick.LiveWalk> = if s.mode == .Walk && s.walker is .Some(w) {
+        let e = w.eye()
+        .Some(bloodbrick.LiveWalk {
+            eye: [e.x, e.y, e.z],
+            yaw: w.yaw * 180.0 / std.f64.PI,
+            pitch: w.pitch * 180.0 / std.f64.PI,
+            eye_height: w.eye_height,
+        })
+    } else { .None }
+    let pins: Vec<bloodbrick.LivePin> = []
+    for p in s.walk_pins {
+        let t = p.hit.tag
+        let pt = p.hit.point
+        pins.push(bloodbrick.LivePin {
+            kind: surface_kind_name(t.kind),
+            id: t.id.clone(),
+            level: t.level.clone(),
+            room: t.room.clone(),
+            side: t.side.clone(),
+            point: [pt.x, pt.y, pt.z],
+            height_above_floor: p.hit.height_above_floor,
+        })
+    }
+    bloodbrick.LiveAppState {
+        running: true,
+        app: host.id.clone(),
+        path: s.path.clone(),
+        file: s.open_file(),
+        folder: s.folder.clone(),
+        unsaved: s.dirty,
+        view: view_name(s),
+        chart: chart_name(s.chart),
+        level,
+        levels,
+        selected,
+        rotation: s.rotation,
+        elevation: s.elevation,
+        zoom: s.zoom,
+        walk,
+        pins,
+        opened: s.opened,
+        rev: s.rev,
+    }
+}
+
+fn house_info(host: LiveHost, s: State) -> bloodbrick.LiveHouseInfo {
+    bloodbrick.LiveHouseInfo { app: host.id.clone(), path: s.path.clone(), opened: s.opened, rev: s.rev, dirty: s.dirty, file: s.open_file() }
+}
+
+priv fn require_house(s: State, req: bloodbrick.LiveRequest) fails { bloodbrick.Invalid } {
+    if req.house != s.path {
+        fail bloodbrick.Invalid { message: "The app now has a different house open (${house_label(s.path)}). Run `open` with {\"app\": true} to connect to it." }
+    }
+    if req.session != s.opened {
+        fail bloodbrick.Invalid { message: "The house in the app was reopened or changed. Run `open` with {\"app\": true} again." }
+    }
+}
+
+priv fn require_bound(s: State, req: bloodbrick.LiveRequest) fails { bloodbrick.Invalid } {
+    if !req.bound { return }
+    require_house(s, req)?
+}
+
+priv fn check_edit_allowed(s: State) fails { bloodbrick.Invalid } {
+    if s.busy { fail bloodbrick.Invalid { message: "The app's own agent is working. Wait for it to finish, then try again." } }
+    if s.grab != .None || s.plan_panning || s.mouse_held {
+        fail bloodbrick.Invalid { message: "The person is dragging something in the window. Try again when they let go." }
+    }
+}
+
+priv fn took_house(mut s: State) {
+    s.review = false
+    s.reply = ""
+    let kept: Vec<Draft> = []
+    for d in s.drafts { if !d.id.starts_with("@") { kept.push(d.clone()) } }
+    s.drafts = kept
+    s.menu = ""
+    s.csv_preview = .None
+    s.mat_delete = ""
+    s.mat_delete_replace = ""
+}
+
+priv fn app_edit(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64) -> bloodbrick.LiveResponse needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    require_house(s, req)?
+    check_edit_allowed(s)?
+    let p: bloodbrick.EditArgs = live_parse<bloodbrick.EditArgs>(req.args)?
+    if p.changes.len() == 0 { fail bloodbrick.Invalid { message: "`changes` is empty" } }
+    let before = s.ws.house.clone()
+    s.ws.today = s.today
+    let sum = s.ws.edit(p.changes)?
+    let before_ws = bloodbrick.Workspace.open_on(before.clone(), s.today)?
+    let d = bloodbrick.diff_houses(before_ws, s.ws)
+    let message = p.message.trim()
+    let what = "Changed by an agent".clone()
+    if !message.is_empty() {
+        what = message.clone()
+    } else if d.items.len() > 0 {
+        what = d.items[0].text.clone()
+        if d.items.len() > 1u64 { what = "${what} (+${d.items.len() - 1u64} more)" }
+    }
+    took_house(mut s)
+    let (_, base_w) = s.record_version(.Person, "Before an agent changed the house", "", "", true, false, .Some(before), true)
+    let warning = base_w
+    let ver_msg = if message.is_empty() { "Changed by an agent".clone() } else { message.clone() }
+    let (_, vw) = s.record_version(.Agent, ver_msg, "", "", true, false, .Some(s.ws.house.clone()), true)
+    warning = join_warnings(warning, vw)
+    s.changed(sum, what)
+    if !warning.is_empty() { s.note = join_warnings(s.note.clone(), warning) }
+    host.dirty_ui = true
+    bloodbrick.live_ok(req.id.clone(), std.json.encode(sum), std.json.encode(s.ws.house), "".clone(), now_ms)
+}
+
+priv fn app_undo(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64) -> bloodbrick.LiveResponse needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    require_house(s, req)?
+    check_edit_allowed(s)?
+    if !s.ws.can_undo() { fail bloodbrick.Invalid { message: "There is nothing to undo." } }
+    let warning_one = s.record_as_is("Before an agent undid a change")
+    s.ws.today = s.today
+    let sum = s.ws.undo()?
+    took_house(mut s)
+    let warning = warning_one
+    let (_, vw) = s.record_version(.Agent, "Undone by an agent", "", "", true, false, .Some(s.ws.house.clone()), true)
+    warning = join_warnings(warning, vw)
+    s.changed(sum, "Undone by an agent")
+    if !warning.is_empty() { s.note = join_warnings(s.note.clone(), warning) }
+    host.dirty_ui = true
+    bloodbrick.live_ok(req.id.clone(), std.json.encode(sum), std.json.encode(s.ws.house), "".clone(), now_ms)
+}
+
+priv fn parse_view(v: str) -> Option<(Mode, bool)> {
+    match v.trim() {
+        "exterior" => .Some((.Exterior, false)),
+        "cutaway" => .Some((.Cutaway, false)),
+        "plan" => .Some((.Plan, false)),
+        "plot" => .Some((.Plot, false)),
+        "structure" => .Some((.Frame, false)),
+        "structure_plan" => .Some((.Frame, true)),
+        "ground" => .Some((.Ground, false)),
+        "prices" => .Some((.Prices, false)),
+        "walk" => .Some((.Walk, false)),
+        _ => .None,
+    }
+}
+
+priv fn parse_selection(s: State, level: u64, id: str, kind: Option<str>) -> (Kind, str) fails { bloodbrick.Invalid } {
+    let kind_name = match kind { .Some(k) => k.clone(), .None => "".clone() }
+    let wanted = match kind_name.is_empty() { true => Option<Kind>.None, false => parse_pick_kind(kind_name.clone()) }
+    if !kind_name.is_empty() && wanted is .None { fail bloodbrick.Invalid { message: "`kind` must be room, opening or furniture" } }
+    let n = s.ws.house.levels[level].clone()
+    if wanted is .None || wanted == .Some(.Room) {
+        for q in n.rooms { if q.id == id { return (.Room, q.id.clone()) } }
+    }
+    if wanted is .None || wanted == .Some(.Opening) {
+        for q in n.openings { if q.id == id { return (.Opening, q.id.clone()) } }
+    }
+    if wanted is .None || wanted == .Some(.Furniture) {
+        for q in n.furniture { if q.id == id { return (.Furniture, q.id.clone()) } }
+    }
+    let label = if kind_name.is_empty() { "element".clone() } else { kind_name.clone() }
+    fail bloodbrick.Invalid { message: "There is no $label \"$id\" in level ${n.id}" }
+}
+
+priv fn app_show(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64) -> bloodbrick.LiveResponse fails { bloodbrick.Invalid } {
+    require_bound(s, req)?
+    let p: bloodbrick.ShowArgs = live_parse<bloodbrick.ShowArgs>(req.args)?
+    let view_arg: Option<str> = match p.view { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    let level_arg: Option<str> = match p.level { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    let select_arg: Option<str> = match p.select { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+    let kind_arg: Option<str> = match p.kind { .Some(v) => Option<str>.Some(v.clone()), .None => Option<str>.None }
+
+    let new_view: Option<(Mode, bool)> = match view_arg {
+        .Some(v) => match parse_view(v) {
+            .Some((m, flat)) => {
+                let house_ok = s.has_house()
+                let allowed = m == .Exterior || m == .Plot || m == .Ground || m == .Prices || house_ok
+                if !allowed { fail bloodbrick.Invalid { message: "There is no house yet, only its plot: use exterior, plot, ground or prices." } }
+                .Some((m, flat))
+            },
+            .None => fail bloodbrick.Invalid { message: "Unknown view \"$v\": use exterior, cutaway, plan, plot, structure, structure_plan, ground, prices or walk" },
+        },
+        .None => Option<(Mode, bool)>.None,
+    }
+    let new_level: Option<u64> = match level_arg {
+        .Some(lid) => {
+            let found: Option<u64> = .None
+            for i in 0..s.ws.house.levels.len() {
+                let n = s.ws.house.levels[i]
+                if n.id == lid || (!n.name.is_empty() && n.name == lid) { found = .Some(i) }
+            }
+            match found {
+                .Some(i) => .Some(i),
+                .None => fail bloodbrick.Invalid { message: "There is no level \"$lid\"" },
+            }
+        },
+        .None => Option<u64>.None,
+    }
+    let target_level = match new_level { .Some(i) => i, .None => s.level }
+    let selection: Option<Option<(Kind, str)>> = match select_arg {
+        .Some(sel) => {
+            if sel.is_empty() {
+                .Some(Option<(Kind, str)>.None)
+            } else {
+                let found = parse_selection(s, target_level, sel.clone(), kind_arg)?
+                let picked: Option<(Kind, str)> = .Some(found)
+                let outer: Option<Option<(Kind, str)>> = .Some(picked)
+                outer
+            }
+        },
+        .None => Option<Option<(Kind, str)>>.None,
+    }
+    // Validate numeric camera fields before changing anything.
+    let rot = 0.0
+    match p.rotation {
+        .Some(x) => {
+            if !std.f64.is_finite(x) { fail bloodbrick.Invalid { message: "`rotation` must be a number" } }
+            rot = x
+        },
+        .None => (),
+    }
+    let elev = 0.0
+    match p.elevation {
+        .Some(x) => {
+            if !std.f64.is_finite(x) { fail bloodbrick.Invalid { message: "`elevation` must be a number" } }
+            elev = x
+        },
+        .None => (),
+    }
+    let zm = 0.0
+    match p.zoom {
+        .Some(x) => {
+            if !std.f64.is_finite(x) { fail bloodbrick.Invalid { message: "`zoom` must be a number" } }
+            zm = x
+        },
+        .None => (),
+    }
+    let has_eye = p.eye.len() > 0
+    if has_eye {
+        if p.eye.len() != 3u64 { fail bloodbrick.Invalid { message: "`eye` must be [x, y, z] in house axes" } }
+        for q in p.eye { if !std.f64.is_finite(q) { fail bloodbrick.Invalid { message: "`eye` must have three numbers" } } }
+    }
+    match p.yaw {
+        .Some(x) => if !std.f64.is_finite(x) { fail bloodbrick.Invalid { message: "`yaw` must be a number in degrees" } },
+        .None => (),
+    }
+    match p.pitch {
+        .Some(x) => if !std.f64.is_finite(x) { fail bloodbrick.Invalid { message: "`pitch` must be a number in degrees" } },
+        .None => (),
+    }
+    match p.eye_height {
+        .Some(x) => if !std.f64.is_finite(x) { fail bloodbrick.Invalid { message: "`eye_height` must be a number" } },
+        .None => (),
+    }
+    let walk_cam = has_eye || p.yaw is .Some(_) || p.pitch is .Some(_) || p.eye_height is .Some(_)
+    if walk_cam {
+        let target_walk = match new_view { .Some((m, _)) => m == .Walk, .None => s.mode == .Walk }
+        if !target_walk { fail bloodbrick.Invalid { message: "The Walk camera can only be changed in Walk view. Set view to \"walk\" first." } }
+        if !s.has_house() { fail bloodbrick.Invalid { message: "There is no house to walk in yet." } }
+    }
+
+    if new_view is .Some(_) || new_level is .Some(_) {
+        s.photo.active = false
+        s.photo.running = false
+    }
+    match new_level {
+        .Some(i) => {
+            s.level = i
+            if select_arg is .None { s.pick = .None }
+            if new_view is .None && (s.mode == .Exterior || s.mode == .Plot) { s.mode = .Plan }
+        },
+        .None => (),
+    }
+    match selection {
+        .Some(.Some((kind, id))) => { s.pick = .Some(Pick { kind, id }) },
+        .Some(.None) => { s.pick = .None },
+        .None => (),
+    }
+    match new_view {
+        .Some((m, flat)) => {
+            if m == .Walk {
+                if s.mode != .Walk {
+                    s.mode = .Walk
+                    s.menu = ""
+                    s.enter_walk()
+                }
+            } else {
+                if s.mode == .Walk { s.clear_walk() }
+                s.mode = m
+                s.flat = flat
+                s.menu = ""
+                if m != .Plan { s.plan_panning = false }
+                if m == .Frame { s.sync_breakdown() }
+            }
+        },
+        .None => (),
+    }
+    match p.rotation { .Some(_) => { s.rotation = rot }, .None => () }
+    match p.elevation { .Some(_) => { s.elevation = elev.clamp(4.0, 86.0) }, .None => () }
+    match p.zoom { .Some(_) => { s.zoom = zm.clamp(0.25, 3.0) }, .None => () }
+    if walk_cam {
+        if s.walker is .None { s.enter_walk() }
+        match s.walker {
+            .Some(w0) => {
+                let w = w0.clone()
+                match p.eye_height { .Some(h) => { w = w.set_eye_height(h) }, .None => () }
+                if has_eye {
+                    w.x = p.eye[0]
+                    w.y = p.eye[1]
+                    w.z = p.eye[2] - w.eye_height
+                }
+                match p.yaw { .Some(d) => { w.yaw = d * std.f64.PI / 180.0 }, .None => () }
+                match p.pitch { .Some(d) => { w.pitch = (d * std.f64.PI / 180.0).clamp(-1.45, 1.45) }, .None => () }
+                s.walker = .Some(w)
+            },
+            .None => fail bloodbrick.Invalid { message: "There is no Walk camera in this house." },
+        }
+    }
+    host.dirty_ui = true
+    let state = app_state(host, s)
+    bloodbrick.live_ok(req.id.clone(), std.json.encode(state), "".clone(), "".clone(), now_ms)
+}
+
+pub fn live_answer(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64) -> bloodbrick.LiveResponse needs { std.sys.Fs } {
+    let id = req.id.clone()
+    if !bloodbrick.live_id_ok(id.clone()) { return bloodbrick.live_error(id, "The request id is not valid.", now_ms) }
+    if now_ms > req.expires_ms {
+        return bloodbrick.live_error(id, "The request expired before the app could answer it. Nothing was changed.", now_ms)
+    }
+    let kind = req.kind.clone()
+    if kind != "disconnect" && !req.client.is_empty() {
+        if host.client != req.client {
+            host.client = req.client.clone()
+            host.dirty_ui = true
+        }
+        if !s.live_agent {
+            s.live_agent = true
+            host.dirty_ui = true
+        }
+    }
+    try {
+        if kind == "app" {
+            let p: bloodbrick.AppArgs = live_parse<bloodbrick.AppArgs>(req.args)?
+            let state = app_state(host, s)
+            let payload = std.json.encode(state)
+            if p.picture {
+                host.pending = .Some(PendingShot { id: id.clone(), payload: payload.clone(), tries: 0u64 })
+            }
+            bloodbrick.live_ok(id, payload, "".clone(), "".clone(), now_ms)
+        } else if kind == "show" {
+            app_show(mut host, mut s, req, now_ms)?
+        } else if kind == "open" {
+            bloodbrick.live_ok(id, std.json.encode(house_info(host, s)), std.json.encode(s.ws.house), "".clone(), now_ms)
+        } else if kind == "house" {
+            require_house(s, req)?
+            bloodbrick.live_ok(id, std.json.encode(house_info(host, s)), std.json.encode(s.ws.house), "".clone(), now_ms)
+        } else if kind == "edit" {
+            app_edit(mut host, mut s, req, now_ms)?
+        } else if kind == "undo" {
+            app_undo(mut host, mut s, req, now_ms)?
+        } else if kind == "disconnect" {
+            if req.client.is_empty() || req.client == host.client {
+                host.client = ""
+                if s.live_agent {
+                    s.live_agent = false
+                    host.dirty_ui = true
+                }
+            }
+            bloodbrick.live_ok(id, "{}".clone(), "".clone(), "".clone(), now_ms)
+        } else {
+            fail bloodbrick.Invalid { message: "Unknown live request \"$kind\"." }
+        }
+    } catch {
+        bloodbrick.Invalid { message } => bloodbrick.live_error(id, message, now_ms),
+    }
+}
+
+/// Looks for requests and answers them. Returns true when the window should be redrawn.
+pub fn live_poll(mut host: LiveHost, mut s: State, now_ns: u64, now_ms: i64) -> bool needs { std.sys.Fs } {
+    if !host.enabled || host.pending is .Some(_) { return false }
+    if now_ns < host.next_poll_ns { return false }
+    host.next_poll_ns = now_ns + 50_000_000u64
+    let changed = false
+    if host.info_house != s.path || host.info_opened != s.opened {
+        host.info_house = s.path.clone()
+        host.info_opened = s.opened
+        let info = bloodbrick.LiveAppInfo { version: 1u64, id: host.id.clone(), started_ms: host.started_ms, house: s.path.clone(), opened: s.opened }
+        let _ = bloodbrick.write_live_info(host.dir.clone(), info)
+    }
+    let entries = std.sys.Fs.list(host.dir.clone()) catch { _ => return false }
+    for e in entries {
+        if e.kind != .File { continue }
+        let .Some(req_id) = bloodbrick.live_request_id_of(e.name) else { continue }
+        let path = std.path.join(host.dir.clone(), e.name.clone())
+        let text = std.sys.Fs.read_text(path.clone()) catch { _ => continue }
+        std.sys.Fs.remove(path) catch { _ => () }
+        let decoded: Option<bloodbrick.LiveRequest> = try { .Some(std.json.decode<bloodbrick.LiveRequest>(text)?) } catch { _ => .None }
+        let .Some(req) = decoded else { continue }
+        if req.id != req_id { continue }
+        if !bloodbrick.live_id_ok(req.id.clone()) { continue }
+        let resp = live_answer(mut host, mut s, req, now_ms)
+        if host.pending is .Some(_) {
+            changed = true
+            break
+        }
+        let _ = try bloodbrick.write_live_response(host.dir.clone(), resp)
+        if host.pending is .Some(_) { break }
+    }
+    if host.dirty_ui {
+        host.dirty_ui = false
+        changed = true
+    }
+    changed
+}
+
+priv fn png_side(b: [u8]) -> (u64, u64) {
+    if b.len() < 24u64 { return (0u64, 0u64) }
+    let w = (b[16].to_u64() << 24u64) | (b[17].to_u64() << 16u64) | (b[18].to_u64() << 8u64) | b[19].to_u64()
+    let h = (b[20].to_u64() << 24u64) | (b[21].to_u64() << 16u64) | (b[22].to_u64() << 8u64) | b[23].to_u64()
+    (w, h)
+}
+
+/// Keeps the window picture within the same size limits as the `view` tool (2000 by 1200).
+priv fn fit_png(b: Vec<u8>) -> Vec<u8> {
+    let (w, h) = png_side(b)
+    if w == 0u64 || h == 0u64 || (w <= 2000u64 && h <= 1200u64) { return b.clone() }
+    let decoded: Option<image.Image> = try { .Some(image.decode(b, image.Caps.default())?) } catch { _ => .None }
+    let .Some(img) = decoded else { return b.clone() }
+    let k = (2000.0 / img.w.to_f64()).min(1200.0 / img.h.to_f64())
+    let nw = (img.w.to_f64() * k).floor().max(1.0).to_u32()
+    let nh = (img.h.to_f64() * k).floor().max(1.0).to_u32()
+    let resized: Option<image.Image> = try { .Some(image.resize(img, nw, nh)?) } catch { _ => .None }
+    let .Some(small) = resized else { return b.clone() }
+    let encoded: Option<Vec<u8>> = try { .Some(image.png_encode(small)?) } catch { _ => .None }
+    match encoded {
+        .Some(out) => out,
+        .None => b.clone(),
+    }
+}
+
+/// Saves the pending screenshot of the window as it is now and answers that request.
+pub fn live_capture(mut host: LiveHost, sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if !host.enabled { return false }
+    let .Some(p) = std.mem.replace(mut host.pending, .None) else { return false }
+    let id = p.id.clone()
+    let payload = p.payload.clone()
+    let tries = p.tries
+    let tmp = std.path.join(host.dir.clone(), "shot-${id}.png")
+    if sh.screenshot(tmp.clone()) {
+        let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tmp.clone())?) } catch { _ => .None }
+        std.sys.Fs.remove(tmp) catch { _ => () }
+        match bytes {
+            .Some(b) => {
+                let bytes = fit_png(b)
+                let resp = bloodbrick.live_ok(id, payload, "".clone(), std.enc.base64_str(bytes, .Standard), 0i64)
+                let _ = try bloodbrick.write_live_response(host.dir.clone(), resp)
+            },
+            .None => {
+                let resp = bloodbrick.live_error(id, "The app could not read the picture of its window.", 0i64)
+                let _ = try bloodbrick.write_live_response(host.dir.clone(), resp)
+            },
+        }
+        false
+    } else if tries >= 8u64 {
+        std.sys.Fs.remove(tmp) catch { _ => () }
+        let resp = bloodbrick.live_error(id, "The app could not take a picture of its window.", 0i64)
+        let _ = try bloodbrick.write_live_response(host.dir.clone(), resp)
+        false
+    } else {
+        host.pending = .Some(PendingShot { id, payload, tries: tries + 1u64 })
+        true
+    }
+}

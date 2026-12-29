@@ -1,0 +1,191 @@
+namespace bloodbrick_app
+
+priv fn l_open() -> (State, LiveHost) needs { std.sys.Fs } fails { bloodbrick.Invalid, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/h")?
+    let s = State {
+        ws: parse_house(bloodbrick.EXAMPLE)?,
+        path: "/h/One.json".clone(),
+        folder: "/h".clone(),
+        mode: .Plan,
+        area: Spot { x: 900.0, y: 640.0 },
+    }
+    let host = live_start_at("/live", s, 1000i64, 17u64)
+    assert host.enabled
+    (s, host)
+}
+
+priv fn l_req(id: str, kind: str, args: str, expires: i64, bound: bool, house: str, opened: u64, client: str) -> bloodbrick.LiveRequest {
+    bloodbrick.LiveRequest {
+        id: id.clone(), expires_ms: expires, kind: kind.clone(), house: house.clone(), session: opened, bound, client: client.clone(), args: args.clone(),
+    }
+}
+
+test "live app: an expired request is never applied" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let before = std.json.encode(s.ws.house)
+        let req = l_req("oldone", "edit", r#"{"changes":[{"op":"set","type":"house","data":{"name":"Late"}}]}"#.clone(), 1000i64, true, s.path.clone(), s.opened, "client1".clone())
+        bloodbrick.write_live_request(host.dir.clone(), req)?
+        let _ = live_poll(mut host, mut s, 0u64, 2000i64)
+        assert std.json.encode(s.ws.house) == before
+        assert !s.ws.can_undo() && s.versions.list.len() == 0
+        let got = bloodbrick.take_live_response(host.dir.clone(), "oldone".clone())?
+        match got {
+            .Some(r) => assert !r.ok && r.error.contains("expired"),
+            .None => assert false,
+        }
+    }
+}
+
+test "live app: a half-written request file and a bad file name are ignored" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let before = std.json.encode(s.ws.house)
+        std.sys.write_text(std.path.join(host.dir.clone(), "req-badjson.json"), "{\"id\":\"badjson\",")?
+        std.sys.write_text(std.path.join(host.dir.clone(), "req-bad!.json"), "{\"id\":\"bad!\"}")?
+        let _ = live_poll(mut host, mut s, 0u64, 2000i64)
+        assert std.json.encode(s.ws.house) == before
+        assert !(std.sys.Fs.exists(std.path.join(host.dir.clone(), "req-badjson.json")) catch { _ => true })
+        assert bloodbrick.take_live_response(host.dir.clone(), "badjson".clone())? is .None
+    }
+}
+
+test "live app: a person's unsaved edit is kept, agent edit is one undo step and a version" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        // The person renames the house and has not saved.
+        s.apply([bloodbrick.Change { op: "set".clone(), type: "house".clone(), data: "{\"name\":\"Mine\"}".clone() }], "Renamed")
+        assert s.ws.house.name == "Mine" && s.dirty && s.ws.can_undo()
+        let original_floor = s.ws.house.levels[0].rooms[5].floor.clone()
+        let req = l_req("edit01", "edit", r#"{"changes":[{"op":"set","type":"room","id":"bath","data":{"floor":"porcelain_tile"}}],"message":"Fresh coat"}"#.clone(), 100000i64, true, s.path.clone(), s.opened, "client1".clone())
+        let resp = live_answer(mut host, mut s, req, 5000i64)
+        assert resp.ok
+        assert s.ws.house.name == "Mine" && s.dirty
+        assert s.ws.house.levels[0].rooms[5].floor == "porcelain_tile"
+        assert s.ws.can_undo() && s.note.contains("Fresh coat")
+        let found_version = false
+        for v in s.versions.list {
+            if v.author == .Agent && v.message == "Fresh coat" && v.changed && !v.failed { found_version = true }
+        }
+        assert found_version
+        // One undo by the agent brings the floor back and keeps the person's edit.
+        let undo = l_req("undo01", "undo", "{}".clone(), 100000i64, true, s.path.clone(), s.opened, "client1".clone())
+        let back = live_answer(mut host, mut s, undo, 6000i64)
+        assert back.ok
+        assert s.ws.house.name == "Mine"
+        assert s.ws.house.levels[0].rooms[5].floor == original_floor
+        let last = s.versions.list[s.versions.list.len() - 1]
+        assert last.author == .Agent && last.message == "Undone by an agent"
+    }
+}
+
+test "live app: a different house or reopened house is refused" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let before = std.json.encode(s.ws.house)
+        let args = r#"{"changes":[{"op":"set","type":"house","data":{"name":"Wrong"}}]}"#.clone()
+        let wrong_house = live_answer(mut host, mut s, l_req("edit02", "edit", args.clone(), 100000i64, true, "/h/Other.json".clone(), s.opened, "client1".clone()), 5000i64)
+        assert !wrong_house.ok && wrong_house.error.contains("different house")
+        let wrong_session = live_answer(mut host, mut s, l_req("edit03", "edit", args.clone(), 100000i64, true, s.path.clone(), s.opened + 1u64, "client1".clone()), 5000i64)
+        assert !wrong_session.ok && wrong_session.error.contains("reopened")
+        assert std.json.encode(s.ws.house) == before && !s.ws.can_undo()
+    }
+}
+
+test "live app: edits are refused during a drag and while the built-in agent works" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let before = std.json.encode(s.ws.house)
+        let args = r#"{"changes":[{"op":"set","type":"house","data":{"name":"Nope"}}]}"#.clone()
+        s.grab = .Move
+        let dragging = live_answer(mut host, mut s, l_req("edit04", "edit", args.clone(), 100000i64, true, s.path.clone(), s.opened, "client1".clone()), 5000i64)
+        assert !dragging.ok && dragging.error.contains("dragging")
+        s.grab = .None
+        s.busy = true
+        let busy = live_answer(mut host, mut s, l_req("edit05", "edit", args.clone(), 100000i64, true, s.path.clone(), s.opened, "client1".clone()), 5000i64)
+        assert !busy.ok && busy.error.contains("agent")
+        s.busy = false
+        assert std.json.encode(s.ws.house) == before && s.versions.list.len() == 0
+    }
+}
+
+test "live app: app_show changes what is seen without changing the house" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let before = std.json.encode(s.ws.house)
+        let show = live_answer(mut host, mut s, l_req("show01", "show", r#"{"view":"plan","select":"living","kind":"room"}"#.clone(), 100000i64, false, "".clone(), 0u64, "client1".clone()), 5000i64)
+        assert show.ok
+        let st: bloodbrick.LiveAppState = std.json.decode<bloodbrick.LiveAppState>(show.payload)?
+        assert st.view == "plan"
+        match st.selected {
+            .Some(sel) => assert sel.kind == "room" && sel.id == "living",
+            .None => assert false,
+        }
+        match s.pick {
+            .Some(p) => assert p.kind == .Room && p.id == "living",
+            .None => assert false,
+        }
+        assert std.json.encode(s.ws.house) == before && !s.dirty && s.rev == 0
+
+        let walk = live_answer(mut host, mut s, l_req("show02", "show", r#"{"view":"walk","eye":[5.5,1.0,1.7],"yaw":90,"pitch":0,"eye_height":1.6}"#.clone(), 100000i64, false, "".clone(), 0u64, "client1".clone()), 5000i64)
+        assert walk.ok
+        assert s.mode == .Walk && s.walker is .Some(_)
+        let wst: bloodbrick.LiveAppState = std.json.decode<bloodbrick.LiveAppState>(walk.payload)?
+        match wst.walk {
+            .Some(w) => assert (w.eye[0] - 5.5).abs() < 0.001 && (w.eye[1] - 1.0).abs() < 0.001 && (w.eye[2] - 1.7).abs() < 0.001 && (w.yaw - 90.0).abs() < 0.001,
+            .None => assert false,
+        }
+        assert std.json.encode(s.ws.house) == before && !s.dirty && s.rev == 0
+
+        // Pins and selection appear in the app state.
+        let hit = bloodbrick.PickHit {
+            tag_index: 0u32,
+            tag: bloodbrick.SurfaceTag { kind: .Wall, level: "house".clone(), id: "wall1".clone(), room: "living".clone(), side: "N".clone(), name: "Wall".clone() },
+            dist: 1.0, point: bloodbrick.v3(1.0, 2.0, 3.0), normal: bloodbrick.v3(0.0, 0.0, 1.0), height_above_floor: 1.1,
+        }
+        let cam = bloodbrick.WalkCamera { eye: bloodbrick.v3(4.0, 2.0, 1.6) }
+        s.walk_pins.push(WalkPin { hit, cam })
+        let seen = live_answer(mut host, mut s, l_req("app01", "app", r#"{"picture":false}"#.clone(), 100000i64, false, "".clone(), 0u64, "client1".clone()), 5000i64)
+        assert seen.ok
+        assert host.pending is .None
+        let st2: bloodbrick.LiveAppState = std.json.decode<bloodbrick.LiveAppState>(seen.payload)?
+        assert st2.pins.len() == 1 && st2.pins[0].kind == "wall" && st2.pins[0].id == "wall1"
+        assert (st2.pins[0].point[0] - 1.0).abs() < 0.001 && (st2.pins[0].point[2] - 3.0).abs() < 0.001
+
+        let bad = live_answer(mut host, mut s, l_req("show03", "show", r#"{"view":"nowhere"}"#.clone(), 100000i64, false, "".clone(), 0u64, "client1".clone()), 5000i64)
+        assert !bad.ok && bad.error.contains("Unknown view")
+        assert std.json.encode(s.ws.house) == before && !s.dirty && s.rev == 0
+    }
+}
+
+test "live app: poll answers open, remembers the app folder, and shows the connected chip" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let req = l_req("open01", "open", "{}".clone(), 100000i64, false, "".clone(), 0u64, "client1".clone())
+        bloodbrick.write_live_request(host.dir.clone(), req)?
+        let _ = live_poll(mut host, mut s, 0u64, 5000i64)
+        assert s.live_agent
+        let got = bloodbrick.take_live_response(host.dir.clone(), "open01".clone())?
+        match got {
+            .Some(r) => {
+                assert r.ok && r.house.contains("Example house")
+                let info: bloodbrick.LiveHouseInfo = std.json.decode<bloodbrick.LiveHouseInfo>(r.payload)?
+                assert info.app == host.id && info.path == "/h/One.json" && info.opened == s.opened
+            },
+            .None => assert false,
+        }
+        let bye = l_req("bye001", "disconnect", "{}".clone(), 100000i64, false, "".clone(), 0u64, "client1".clone())
+        let resp = live_answer(mut host, mut s, bye, 5100i64)
+        assert resp.ok && !s.live_agent
+    }
+}
+
+test "live app: stopping removes its live folder" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let dir = host.dir.clone()
+        assert std.sys.Fs.exists(dir.clone())?
+        live_stop(move host)
+        assert !(std.sys.Fs.exists(dir) catch { _ => true })
+    }
+}
