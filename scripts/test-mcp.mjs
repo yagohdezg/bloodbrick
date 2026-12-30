@@ -16,9 +16,9 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'app', 'app_show', 'create', 'open', 'save', 'read', 'edit', 'undo', 'diff', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'app', 'app_show', 'app_note', 'app_wait', 'create', 'open', 'save', 'read', 'edit', 'undo', 'diff', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
   // With no app running, the live tools explain what to do instead of hanging.
-  for (const [name, args] of [['app', {}], ['app_show', { view: 'plan' }], ['open', { app: true }]]) {
+  for (const [name, args] of [['app', {}], ['app_show', { view: 'plan' }], ['app_note', { number: 1 }], ['app_wait', { seconds: 1 }], ['open', { app: true }]]) {
     const r = await use(name, args); assert.ok(r.isError); assert.match(r.content[0].text, /app|not running/i)
   }
   const none = await use('check'); assert.ok(none.isError); assert.match(none.content[0].text, /create/)

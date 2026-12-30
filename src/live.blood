@@ -85,6 +85,22 @@ pub struct AppArgs {
     pub picture: bool = true
 }
 
+/// Arguments of the `app_note` tool.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppNoteArgs {
+    pub number: u64 = 0u64,
+    pub done: Option<bool> = .None,
+    pub answer: Option<str> = .None,
+}
+
+/// Arguments of the `app_wait` tool.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppWaitArgs {
+    pub seconds: u64 = 30u64,
+}
+
 /// What the `app_show` tool can change. Anything absent stays as it is.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -132,6 +148,19 @@ pub struct LivePin {
     pub height_above_floor: f64
 }
 
+/// One note the person made: a pin on an element, or a drawing over the view.
+@derive(std.Json)
+pub struct LiveNote {
+    pub number: u64
+    pub text: str
+    /// "pin" or "drawing".
+    pub kind: str
+    /// The element of a pin, or the elements under a drawing, without repeats.
+    pub elements: Vec<LivePin>
+    pub done: bool
+    pub answer: str = ""
+}
+
 /// The Walk camera, in house axes and degrees (yaw 0 = +x, 90 = +y; pitch up is positive).
 @derive(std.Json)
 pub struct LiveWalk {
@@ -161,7 +190,13 @@ pub struct LiveAppState {
     pub walk: Option<LiveWalk> = .None
     /// Walk mode: what the dot in the center of the view is on.
     pub looking_at: Option<LivePin> = .None
+    /// Walk pins, kept for older clients.
     pub pins: Vec<LivePin>
+    /// Every note of the open house, in number order.
+    pub notes: Vec<LiveNote> = []
+    /// For `app_wait`: "send" or "time" when it woke. Empty for other calls.
+    @std.Json(omit_empty)
+    pub woke: str = ""
     pub opened: u64
     pub rev: u64
 }
@@ -409,13 +444,13 @@ pub fn take_live_response(dir: str, req_id: str) -> Option<LiveResponse> needs {
     .Some(resp)
 }
 
-/// Sends a request and waits at most about 4.5 seconds for the answer.
-pub fn call_live(dir: str, req: LiveRequest) -> LiveResponse needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+/// Sends a request and waits at most `wait_ms` for the answer.
+pub fn call_live_for(dir: str, req: LiveRequest, wait_ms: i64) -> LiveResponse needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
     let _ = live_request_path(dir, req.id)?
     write_live_request(dir, req)?
     let request_path = live_request_path(dir, req.id)?
     let start_ns = std.perf.now_ns()
-    let wait_ns = (LIVE_TIMEOUT_MS.to_u64()) * 1_000_000u64
+    let wait_ns = (wait_ms.to_u64()) * 1_000_000u64
     loop {
         match take_live_response(dir, req.id.clone())? {
             .Some(resp) => return resp,
@@ -428,10 +463,16 @@ pub fn call_live(dir: str, req: LiveRequest) -> LiveResponse needs { std.sys.Fs,
     // No answer came. Remove the request so it cannot be acted on later even if the clock moved.
     let waiting = std.sys.Fs.exists(request_path) catch { _ => false }
     std.sys.Fs.remove(request_path) catch { _ => () }
-    if !waiting && req.kind != "app" {
+    if !waiting && req.kind != "app" && req.kind != "wait" {
         fail Invalid { message: "The Bloodbrick app took the request but has not finished, so it may still be applied. Do not repeat it: look with `app` and `read` first." }
     }
-    fail Invalid { message: "The Bloodbrick app did not answer within 5 seconds. Make sure its window is open and responsive, then try again." }
+    let seconds = if wait_ms > 5000i64 { (wait_ms / 1000i64).to_u64() } else { 5u64 }
+    fail Invalid { message: "The Bloodbrick app did not answer within $seconds seconds. Make sure its window is open and responsive, then try again." }
+}
+
+/// Sends a request and waits at most about 4.5 seconds for the answer.
+pub fn call_live(dir: str, req: LiveRequest) -> LiveResponse needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    call_live_for(dir, req, LIVE_TIMEOUT_MS)?
 }
 
 /// One live call, with the id, expiry and binding filled in.
@@ -443,4 +484,17 @@ pub fn ask_live(app_dir: str, link: Option<LiveLink>, client: str, kind: str, ar
         .None => LiveRequest { id, expires_ms: now + LIVE_TTL_MS, kind: kind.clone(), house: "".clone(), session: 0u64, bound: false, client: client.clone(), args: args.clone() },
     }
     call_live(app_dir, req)?
+}
+
+/// Asks the app to wait up to `seconds` for the person to press Send to agent.
+pub fn ask_live_wait(app_dir: str, link: Option<LiveLink>, client: str, seconds: u64) -> LiveResponse needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let now = live_now_ms()
+    let id = new_live_id(std.perf.now_ns() ^ now.to_u64())
+    let wait_ms = (seconds * 1000u64).to_i64()
+    let args = std.json.encode(AppWaitArgs { seconds })
+    let req = match link {
+        .Some(l) => LiveRequest { id, expires_ms: now + wait_ms + LIVE_TTL_MS * 2i64, kind: "wait".clone(), house: l.house.clone(), session: l.opened, bound: true, client: client.clone(), args },
+        .None => LiveRequest { id, expires_ms: now + wait_ms + LIVE_TTL_MS * 2i64, kind: "wait".clone(), house: "".clone(), session: 0u64, bound: false, client: client.clone(), args },
+    }
+    call_live_for(app_dir, req, wait_ms + LIVE_TTL_MS * 2i64)?
 }

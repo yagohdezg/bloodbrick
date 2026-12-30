@@ -139,8 +139,9 @@ test "live app: app_show changes what is seen without changing the house" {
             tag: bloodbrick.SurfaceTag { kind: .Wall, level: "house".clone(), id: "wall1".clone(), room: "living".clone(), side: "N".clone(), name: "Wall".clone() },
             dist: 1.0, point: bloodbrick.v3(1.0, 2.0, 3.0), normal: bloodbrick.v3(0.0, 0.0, 1.0), height_above_floor: 1.1,
         }
-        let cam = bloodbrick.WalkCamera { eye: bloodbrick.v3(4.0, 2.0, 1.6) }
-        s.walk_pins.push(WalkPin { hit, cam })
+        s.walker = .Some(bloodbrick.Walker { x: 4.0, y: 2.0, z: 0.0, vz: 0.0, yaw: 0.0, pitch: 0.0, eye_height: 1.6, grounded: true, doors: [] })
+        s.mode = .Walk
+        s.note_add_pin(hit, false)
         let seen = live_answer(mut host, mut s, l_req("app01", "app", r#"{"picture":false}"#.clone(), 100000i64, false, "".clone(), 0u64, "client1".clone()), 5000i64)
         assert seen.ok
         assert host.pending is .None
@@ -254,3 +255,88 @@ test "live app: stopping removes its live folder" {
         assert !(std.sys.Fs.exists(dir) catch { _ => true })
     }
 }
+
+test "live app: notes carry elements, app_note marks done and answers, and pins stay for old clients" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let hit = bloodbrick.PickHit {
+            tag_index: 0u32,
+            tag: bloodbrick.SurfaceTag { kind: .Wall, level: "house".clone(), id: "living:N".clone(), room: "living".clone(), side: "N".clone(), name: "living N wall".clone() },
+            dist: 1.0, point: bloodbrick.v3(1.0, 2.0, 3.0), normal: bloodbrick.v3(0.0, 0.0, 1.0), height_above_floor: 1.1,
+        }
+        s.note_add_pin(hit, false)
+        let seen = live_answer(mut host, mut s, l_req("n1", "app", r#"{"picture":false}"#.clone(), 9000i64, false, "".clone(), 0u64, "c".clone()), 1000i64)
+        assert seen.ok
+        let st: bloodbrick.LiveAppState = std.json.decode<bloodbrick.LiveAppState>(seen.payload)?
+        assert st.pins.len() == 1 && st.notes.len() == 1 && st.notes[0].number == 1 && st.notes[0].kind == "pin"
+        assert st.notes[0].elements.len() == 1 && st.notes[0].elements[0].id == "living:N"
+        assert !st.notes[0].done && st.notes[0].answer.is_empty()
+
+        let marked = live_answer(mut host, mut s, l_req("n2", "note", r#"{"number":1,"done":true,"answer":"Paint it oak"}"#.clone(), 9000i64, false, "".clone(), 0u64, "c".clone()), 2000i64)
+        assert marked.ok
+        assert s.notes.list[0].done && s.notes.list[0].answer == "Paint it oak"
+        let st2: bloodbrick.LiveAppState = std.json.decode<bloodbrick.LiveAppState>(marked.payload)?
+        assert st2.notes.len() == 1 && st2.notes[0].done && st2.notes[0].answer == "Paint it oak"
+        let bad = live_answer(mut host, mut s, l_req("n3", "note", r#"{"number":7,"done":true}"#.clone(), 9000i64, false, "".clone(), 0u64, "c".clone()), 3000i64)
+        assert !bad.ok && bad.error.contains("no note 7")
+        assert s.notes.list.len() == 1
+    }
+}
+
+test "live app: app_wait wakes at once on Send and at its deadline otherwise" {
+    provide { std.sys.MemFs } {
+        let (s, host) = l_open()?
+        let hit = bloodbrick.PickHit {
+            tag_index: 0u32,
+            tag: bloodbrick.SurfaceTag { kind: .Furniture, level: "house".clone(), id: "chair".clone(), room: "living".clone(), side: "".clone(), name: "chair chair".clone() },
+            dist: 1.0, point: bloodbrick.v3(1.0, 2.0, 0.5), normal: bloodbrick.v3(0.0, 0.0, 1.0), height_above_floor: 0.5,
+        }
+        s.note_add_pin(hit.clone(), false)
+        s.note_add_pin(hit.clone(), false)
+        assert s.note_apply_agent(1u64, .Some(true), .None)
+        // Send wakes a waiting agent before its deadline.
+        bloodbrick.write_live_request(host.dir.clone(), l_req("w1", "wait", r#"{"seconds":30}"#.clone(), 100000i64, false, "".clone(), 0u64, "c".clone()))?
+        assert live_poll(mut host, mut s, 1_000_000_000u64, 1000i64)
+        assert host.pending is .None
+        assert bloodbrick.take_live_response(host.dir.clone(), "w1".clone())? is .None
+        s.notes.send = true
+        assert live_poll(mut host, mut s, 1_100_000_000u64, 5000i64)
+        assert host.pending is .Some(_) && !s.notes.send
+        let payload = match host.pending { .Some(p) => p.payload.clone(), .None => "".clone() }
+        let st: bloodbrick.LiveAppState = std.json.decode<bloodbrick.LiveAppState>(payload)?
+        assert st.woke == "send" && st.notes.len() == 1 && st.notes[0].number == 2 && !st.notes[0].done
+        // Clear the pending picture for the next wait.
+        host.pending = .None
+        // Without Send it wakes at the end of the seconds.
+        bloodbrick.write_live_request(host.dir.clone(), l_req("w2", "wait", r#"{"seconds":1}"#.clone(), 100000i64, false, "".clone(), 0u64, "c".clone()))?
+        assert live_poll(mut host, mut s, 1_200_000_000u64, 6000i64)
+        assert host.pending is .None
+        assert !live_poll(mut host, mut s, 1_300_000_000u64, 6999i64)
+        assert live_poll(mut host, mut s, 1_400_000_000u64, 7000i64)
+        assert host.pending is .Some(_)
+        let payload2 = match host.pending { .Some(p) => p.payload.clone(), .None => "".clone() }
+        let st2: bloodbrick.LiveAppState = std.json.decode<bloodbrick.LiveAppState>(payload2)?
+        assert st2.woke == "time" && st2.notes.len() == 1 && st2.notes[0].number == 2
+        // A new wait takes the place of one that an interrupted agent left behind.
+        host.pending = .None
+        bloodbrick.write_live_request(host.dir.clone(), l_req("w3", "wait", r#"{"seconds":5}"#.clone(), 100000i64, false, "".clone(), 0u64, "c".clone()))?
+        assert live_poll(mut host, mut s, 1_500_000_000u64, 8000i64)
+        bloodbrick.write_live_request(host.dir.clone(), l_req("w4", "wait", r#"{"seconds":5}"#.clone(), 100000i64, false, "".clone(), 0u64, "c".clone()))?
+        let _ = live_poll(mut host, mut s, 1_600_000_000u64, 8100i64)
+        let .Some(r3) = bloodbrick.take_live_response(host.dir.clone(), "w3".clone())? else { assert false; return }
+        assert !r3.ok && r3.error.contains("took its place")
+        assert bloodbrick.take_live_response(host.dir.clone(), "w4".clone())? is .None
+        // Send with nobody waiting is not lost: the next wait gets it at once.
+        assert live_poll(mut host, mut s, 1_700_000_000u64, 20000i64) && host.pending is .Some(_)
+        host.pending = .None
+        send_note(mut s)
+        let _ = live_poll(mut host, mut s, 1_800_000_000u64, 21000i64)
+        assert s.notes.send && host.pending is .None
+        bloodbrick.write_live_request(host.dir.clone(), l_req("w5", "wait", r#"{"seconds":30}"#.clone(), 100000i64, false, "".clone(), 0u64, "c".clone()))?
+        let _ = live_poll(mut host, mut s, 1_900_000_000u64, 22000i64)
+        let _ = live_poll(mut host, mut s, 2_000_000_000u64, 22100i64)
+        assert host.pending is .Some(_) && !s.notes.send
+    }
+}
+
+fn send_note(mut s: State) { s.note_msg(.Send) }

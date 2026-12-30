@@ -19,6 +19,7 @@ It can be used as a desktop app for Linux and Windows, from any agent through MC
 - The price, the areas and the problems are updated with each change.
 - Work in the house from your own agent through MCP (see below). Its edits enter the open house as one undo step, and a small chip shows when it is connected.
 - `Connect Claude Desktop` writes the MCP setup for Claude Desktop. Other MCP agents can be connected the same way.
+- **Notes** let you point at things and say what you want. In Walk press P (or right click), and in Exterior or Cutaway right-click an element, to pin it; or use Draw to draw freehand over the view. Each note has a number, its element label, its text and, when an agent answers, the answer under it. Notes stay while you move between views, are cleared when another house is opened, and are not saved in the house or in undo. The NOTES list is in the Walk panel and in the side panel of the 3D views; N in Walk frees the mouse and opens the text box of the last pin. **Send to agent** wakes an agent waiting in `app_wait` (shown while an agent is connected), and **Copy for agent** puts the house, a saved PNG with the marks and the notes on the clipboard for any agent, keeping the last 10 pictures in the cache folder.
 
 Everything in the window works without internet.
 
@@ -114,12 +115,13 @@ For a config file, build it in a fixed place first: `nix build github:yagohdezg/
 
 ### Work in the running app
 
-Open the window with `bloodbrick-app`, and start your agent with Bloodbrick as its MCP server. The agent can use `app` to see what is open (house file, unsaved changes, view, level, selected element, camera, what you look at and have pinned in Walk, and a PNG of the window), `app_show` to change what you see (view, level, selection, 3D or Walk camera), and `open` with `{"app": true}` to work on the house open in the window. From then on `edit`, `undo` and the other tools that change the house are applied by the app to its own house as one undo step and one version by the agent, with an optional `message`; reading tools take the app's current house first, and any unsaved work you do meanwhile is kept. `save` without a name saves it in its own file. A small chip in the window shows when an agent is connected. When no window is open, another house was opened, or two windows are open, the tools say what to do instead of editing something else.
+Open the window with `bloodbrick-app`, and start your agent with Bloodbrick as its MCP server. The agent can use `app` to see what is open (house file, unsaved changes, view, level, selected element, camera, what you look at in Walk, the numbered notes with their elements and answers, and a PNG of the window with the marks), `app_show` to change what you see (view, level, selection, 3D or Walk camera), `app_wait` to wait until you press **Send to agent** or a time passes and get the notes not done with a picture, `app_note` to mark a note done and/or write an answer under it ("pin 1" means note number 1), and `open` with `{"app": true}` to work on the house open in the window. From then on `edit`, `undo` and the other tools that change the house are applied by the app to its own house as one undo step and one version by the agent, with an optional `message`; reading tools take the app's current house first, and any unsaved work you do meanwhile is kept. `save` without a name saves it in its own file. A small chip in the window shows when an agent is connected. When no window is open, another house was opened, or two windows are open, the tools say what to do instead of editing something else. The built-in agent of the app keeps its private copy and never connects to the live window.
 
 | Tool | What it does |
 |---|---|
 | `guide` | House format and how to work |
-| `app`, `app_show` | See the running desktop app's house, view, selection, camera and screenshot; change what it shows |
+| `app`, `app_show` | See the running desktop app's house, view, selection, camera, notes and screenshot; change what it shows |
+| `app_note`, `app_wait` | Answer or mark a note done; wait for the person's Send or a timeout and return the notes not done with a picture |
 | `create`, `open`, `save`, `read` | The open house. `open` with `app: true` connects to the running app |
 | `edit` | Batch of changes, all or none. Says which findings appear and which go away |
 | `undo` | Up to 50 steps |
