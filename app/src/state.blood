@@ -79,7 +79,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Ask(str), Stop, Update, ConnectClaude, ClaudeLogin, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto }
+pub enum Job { Save, Load(str), Survey(str), Example, Update, ConnectClaude, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -93,7 +93,6 @@ pub enum Msg {
     Save
     ToggleLeft
     ConnectClaudeDesktop
-    ClaudeLogin
     ReloadFromDisk
     Load(u64)
     Example
@@ -121,10 +120,6 @@ pub enum Msg {
     Turn
     Delete
     Clear
-    Type(ui.FieldChange)
-    Ask
-    Stop
-    Keep
     /// Structure: see it over the plan, design it, change its sections, and test it.
     Flat(bool)
     Propose(u64)
@@ -201,7 +196,7 @@ pub enum Msg {
     OpenSite(str)
     EditSite { kind: str, id: str, field: str, value: str }
     RemoveSite { kind: str, id: str }
-    /// Walk mode: keys, mouse look, pins and Hex dictation.
+    /// Walk mode: keys, mouse look and pins.
     WalkKey { key: WalkKey, down: bool }
     WalkLook { dx: f64, dy: f64 }
     WalkDown { x: f64, y: f64 }
@@ -209,8 +204,6 @@ pub enum Msg {
     WalkRelease
     WalkMods { shift: bool }
     WalkBlur
-    WalkFocusPrompt
-    WalkPasteSend(bool)
     Pin
     EyeUp
     EyeDown
@@ -273,12 +266,6 @@ pub struct State {
     /// Versions of the open house and where the open house stands in them.
     pub versions: Versions = Versions { list: [], at: 0u64 }
     version_memory: Vec<MemoryHouse> = []
-    /// Request of the working agent and the house it was asked from.
-    pub asked_request: str = ""
-    asked_house_path: str = ""
-    asked_opened: u64 = 0u64
-    /// Version warning to show with the next answer or stop.
-    version_warning: str = ""
     /// Undo steps after going back to a version, and where `versions.at` was before.
     version_back_at: Vec<(u64, u64)> = []
     /// Wall clock minus the monotonic clock, so version times are dates of the day.
@@ -342,19 +329,7 @@ pub struct State {
     pub to: Spot = Spot {}
     pub note: str = ""
     pub bad: bool = false
-    pub command: ui.TextField = ui.TextField {}
     pub job: Option<Job> = .None
-    /// The agent is working, and what it last said.
-    pub busy: bool = false
-    pub reply: str = ""
-    /// Version of the house the agent is working on.
-    pub asked: u64 = 0
-    /// The agent changed the house and the person has not said whether to keep it.
-    pub review: bool = false
-    /// Claude Code reported it is not signed in yet, so show a 1-click sign-in button.
-    pub claude_login_needed: bool = false
-    /// A dictation target was locked and the command box should take keyboard focus.
-    pub focus_command: bool = false
     /// The structure is shown over the plan instead of in 3D.
     pub flat: bool = false
     /// Piece of the structure whose checks are shown, by its place in the list.
@@ -390,10 +365,7 @@ pub struct State {
     pub photo: PhotoUi = PhotoUi {}
     pub walk_hovered: Option<bloodbrick.PickHit> = .None
     pub walk_pins: Vec<WalkPin> = []
-    pub walk_talk_locked: Option<WalkPin> = .None
     pub walk_keys: WalkKeyState = WalkKeyState {}
-    /// A Hex dictation paste sends the request automatically when true.
-    pub walk_paste_send: bool = true
     pub walk_interact: bool = false
     /// The mouse can be captured to look around without holding a button.
     pub mouse_look: bool = false
@@ -759,7 +731,6 @@ pub fn State.clear_walk(mut s: State) {
     s.walk_keys.dragging_look = false
     s.walk_interact = false
     s.walk_pins = []
-    s.walk_talk_locked = .None
 }
 
 /// Enters Walk mode where the person is looking: inside the selected room, or at the entrance.
@@ -778,7 +749,6 @@ pub fn State.enter_walk(mut s: State) {
     s.walker = .Some(w)
     s.walk_hovered = .None
     s.walk_pins = []
-    s.walk_talk_locked = .None
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
     s.look = s.mouse_look
@@ -855,41 +825,12 @@ pub fn State.walk_look(mut s: State, dx: f64, dy: f64) {
     }
 }
 
-/// Pins the element under the center dot, for commands such as "move this over here".
+/// Pins the element under the center dot.
 pub fn State.pin_walk(mut s: State) {
     if s.mode != .Walk { return }
     let hit = match s.walk_hovered { .Some(h) => h.clone(), .None => return }
     let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
     s.walk_pins.push(WalkPin { hit, cam })
-}
-
-priv fn State.lock_talk_target(mut s: State) {
-    let hit = match s.walk_hovered { .Some(h) => h.clone(), .None => { s.walk_talk_locked = .None; return } }
-    let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
-    s.walk_talk_locked = .Some(WalkPin { hit, cam })
-}
-
-priv fn State.release_capture(mut s: State) {
-    s.look = false
-    if s.mouse_held {
-        s.mouse_held = false
-        s.mouse_release = true
-    }
-    s.walk_keys = WalkKeyState {}
-    s.walk_interact = false
-}
-
-/// Locks the target in the center dot and prepares the command box for Hex dictation or typing.
-pub fn State.walk_focus_prompt(mut s: State) {
-    if s.mode != .Walk { return }
-    s.lock_talk_target()
-    s.release_capture()
-    s.focus_command = true
-    let text = match s.walk_talk_locked {
-        .Some(q) => "Target locked (${surface_label(q.hit.tag)}) — dictate with Hex or type, then press Enter",
-        .None => if s.walk_pins.len() > 0 { "Pinned references (${s.walk_pins.len()}) — dictate with Hex or type, then press Enter" } else { "Command ready — dictate with Hex or type, then press Enter" },
-    }
-    s.say(text, false)
 }
 
 /// A key press/release in walk mode. Action keys are throttled to ignore host auto-repeat.
@@ -955,19 +896,6 @@ pub fn State.walk_tick(mut s: State, dt: f64, now: u64) {
     s.sync_walk_world()
     let next = if s.walk_world is .Some(world) { w.step(s.ws.c, world, dt.clamp(0.001, 0.05), inp) } else { w }
     s.walker = .Some(next)
-}
-
-/// The references sent to the agent in Walk mode: pins in order, then the target locked for
-/// dictation, or the current center target if nothing was pinned.
-pub fn State.walk_targets(s: State) -> Vec<WalkPin> {
-    let v: Vec<WalkPin> = []
-    for p in s.walk_pins { v.push(WalkPin { hit: p.hit.clone(), cam: p.cam }) }
-    if s.walk_talk_locked is .Some(q) { v.push(WalkPin { hit: q.hit.clone(), cam: q.cam }) }
-    if v.len() == 0 && s.walk_hovered is .Some(h) {
-        let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
-        v.push(WalkPin { hit: h.clone(), cam })
-    }
-    v
 }
 
 /// Window lost focus: let go of keys and mouse look, but keep pinned references.
@@ -1173,15 +1101,6 @@ pub fn State.reload_versions(mut s: State) -> str needs { std.sys.Fs } {
     warning
 }
 
-pub fn State.take_version_warning(mut s: State) -> str {
-    let warning = s.version_warning.clone()
-    s.version_warning = ""
-    warning
-}
-
-/// Conversation of the agent on the way to the current version.
-pub fn State.turns(s: State) -> Vec<ChatTurn> { s.versions.turns_at() }
-
 priv fn memory_index(s: State, id: u64) -> Option<u64> {
     for i in 0..s.version_memory.len() { if s.version_memory[i].id == id { return .Some(i) } }
     .None
@@ -1284,7 +1203,7 @@ pub fn State.flush_version_memory(mut s: State) -> str needs { std.sys.Fs } {
 
 /// Adds one entry to the history, storing the house when it has one.
 /// Returns whether an entry was added and what went wrong with the files.
-pub fn State.record_version(mut s: State, author: Author, message: str, request: str, reply: str, changed: bool, failed: bool, house: Option<bloodbrick.House>, dedupe: bool) -> (bool, str) needs { std.sys.Fs } {
+pub fn State.record_version(mut s: State, author: Author, message: str, changed: bool, failed: bool, house: Option<bloodbrick.House>, dedupe: bool) -> (bool, str) needs { std.sys.Fs } {
     let warning = ""
     let has_house = false
     let text = ""
@@ -1337,8 +1256,6 @@ pub fn State.record_version(mut s: State, author: Author, message: str, request:
         time_ms: version_time_ms() + s.version_clock_offset_ms
         author
         message: msg.clone()
-        request: request.clone()
-        reply: reply.clone()
         changed: is_changed
         failed
         file: file.clone()
@@ -1355,42 +1272,22 @@ pub fn State.record_version(mut s: State, author: Author, message: str, request:
     (true, warning)
 }
 
-/// Records the house as it is, unless the last version is already the same: before a request, so that the version of the agent
-/// has only what the agent did, and before going back, so that nothing is lost. It is not only for unsaved changes: a house
+/// Records the house as it is, unless the last version is already the same: before an agent changes it,
+/// and before going back, so that nothing is lost. It is not only for unsaved changes: a house
 /// without versions needs the first one, or there would be nothing to go back to.
 pub fn State.record_as_is(mut s: State, message: str) -> str needs { std.sys.Fs } {
     let first = last_house_version(s) is .None
-    let (_, w) = s.record_version(.Person, if first { "The house at the start" } else { message.clone() }, "", "", !first, false, .Some(s.ws.house.clone()), true)
+    let (_, w) = s.record_version(.Person, if first { "The house at the start" } else { message.clone() }, !first, false, .Some(s.ws.house.clone()), true)
     w
-}
-
-/// Starts the bookkeeping of an agent request before its process is launched.
-pub fn State.begin_agent_request(mut s: State, request: str) -> str needs { std.sys.Fs } {
-    let w = s.record_as_is("Before your request")
-    s.version_warning = join_warnings(s.version_warning.clone(), w)
-    s.asked_request = request.clone()
-    s.asked_house_path = s.path.clone()
-    s.asked_opened = s.opened
-    s.version_warning.clone()
 }
 
 /// Records the person's save as a version, flushing in-memory versions when the house gets its file.
 pub fn State.record_save_version(mut s: State) -> str needs { std.sys.Fs } {
     let warning = s.flush_version_memory()
-    let (_, w) = s.record_version(.Person, "Saved", "", "", true, false, .Some(s.ws.house.clone()), true)
+    let (_, w) = s.record_version(.Person, "Saved", true, false, .Some(s.ws.house.clone()), true)
     let all = join_warnings(warning, w)
     if !all.is_empty() { s.note = join_warnings(s.note.clone(), all.clone()) }
     all
-}
-
-/// Records a stopped agent request without a house.
-pub fn State.record_stopped(mut s: State, said: str) -> str needs { std.sys.Fs } {
-    let request = s.asked_request.clone()
-    s.asked_request = ""
-    s.asked_house_path = ""
-    let (_, w) = s.record_version(.Agent, "Stopped", request, said, false, true, .None, false)
-    let pending = s.take_version_warning()
-    join_warnings(pending, w)
 }
 
 /// The house of a version, when it has one that can be read.
@@ -1432,7 +1329,6 @@ pub fn State.go_to_version(mut s: State, id: u64) needs { std.sys.Fs } {
     let before_at = s.versions.at
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     let .Some(q) = r else { return }
-    s.review = false
     s.drafts = []
     s.menu = ""
     s.csv_preview = .None
@@ -1458,8 +1354,6 @@ pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool
     let .Some(q) = r else { return false }
     s.rev += 1
     s.dirty = false
-    s.review = false
-    s.reply = ""
     s.drafts = []
     s.menu = ""
     s.csv_preview = .None
@@ -1482,7 +1376,6 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.ws = ws
     s.path = path.clone()
     let vwarn = s.reload_versions()
-    s.version_warning = ""
     s.disk_changed = false
     s.disk_mtime_ns = .None
     s.disk_len = 0u64
@@ -1495,7 +1388,6 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
-    s.review = false
     s.site_open = ""
     s.rev += 1
     s.opened = s.rev
@@ -1516,7 +1408,6 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.walk_world = .None
     s.walk_hovered = .None
     s.walk_pins = []
-    s.walk_talk_locked = .None
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
     s.confirm_delete = ""
@@ -1544,7 +1435,7 @@ priv fn listed_house(s: State, name: str) -> bool {
 /// Deletes a saved house and updates the window, or says why it could not.
 /// Without calling `rescue`, so deleting an open house never writes an unsaved copy back.
 pub fn State.delete_saved_house(mut s: State, name: str) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
-    if s.busy || !listed_house(s, name) {
+    if !listed_house(s, name) {
         s.confirm_delete = ""
         s.say("That house is no longer in the folder.", true)
         return
@@ -1579,7 +1470,6 @@ pub fn State.delete_saved_house(mut s: State, name: str) needs { std.sys.Fs } fa
 
 /// Changes the name of a house: its file, its versions, and the name written in it. What is not saved stays unsaved.
 pub fn State.rename_house(mut s: State, file: str, typed: str) needs { std.sys.Fs } fails { bloodbrick.Invalid } {
-    if s.busy { fail bloodbrick.Invalid { message: "Wait for the agent to finish before renaming a house." } }
     let to = house_file_name(typed)?
     let name = version_stem(to)
     let open = file == s.open_file()
@@ -1623,89 +1513,10 @@ pub fn rename_field_id(s: State) -> Option<ui.Id> {
     .Some(ui.key("page_stack").child("root").child("body").child("houses").child("list").child(row).child("name"))
 }
 
-/// The field id of the command box in `view.draw`, so Walk dictation can focus it.
-pub fn command_field_id() -> ui.Id {
-    ui.key("page_stack").child("root").child("body").child("left").child("ask").child("line").child("command")
-}
-
-/// What the agent said, and the house it leaves. It enters as one edit, so it can be undone.
-/// Whether Claude Code reported that it needs `/login` before answering.
-pub fn claude_needs_login(said: str) -> bool {
-    let low = std.text.lower(said)
-    low.contains("not logged in") || low.contains("please run /login") || low.contains("claude auth login")
-}
-
-pub fn State.answer(mut s: State, said: str, house: Option<str>, failed: bool) needs { std.sys.Fs } {
-    let request = s.asked_request.clone()
-    let origin = s.asked_house_path.clone()
-    let pending = s.take_version_warning()
-    let tracking = !request.is_empty() || !origin.is_empty()
-    let other_house = (!origin.is_empty() && origin != s.path) || (tracking && s.asked_opened != s.opened)
-    if other_house {
-        s.asked_request = ""
-        s.asked_house_path = ""
-        // Opening another house stops the agent, so this is only for an answer that was already on its way.
-        s.say(join_warnings("The agent finished for a house that is no longer open, so its answer was not used.", pending), false)
-        return
-    }
-    s.asked_request = ""
-    s.asked_house_path = ""
-    if failed {
-        let (_, w) = s.record_version(.Agent, "Failed", request, said, false, true, .None, false)
-        let extra = join_warnings(pending, w)
-        if claude_needs_login(said) {
-            s.claude_login_needed = true
-            let msg = "Claude Code is not signed in yet. Click \"Sign in to Claude\" below (or use the Claude Desktop app)."
-            s.say(join_warnings(msg, extra), true)
-        } else {
-            s.say(join_warnings(said, extra), true)
-        }
-        return
-    }
-    s.claude_login_needed = false
-    s.command = ui.TextField {}
-    let .Some(text) = house else {
-        let (_, w) = s.record_version(.Agent, "No change", request, said, false, false, .None, false)
-        s.say(join_warnings(said, join_warnings(pending, w)), false)
-        return
-    }
-    if s.asked != s.rev {
-        let (_, w) = s.record_version(.Agent, "Not used: the house changed meanwhile", request, said, false, false, .None, false)
-        let msg = "You changed the house while the agent was working, so its version was not used. Ask again."
-        s.say(join_warnings(msg, join_warnings(pending, w)), true)
-        return
-    }
-    let h: Option<bloodbrick.House> = try std.json.decode<bloodbrick.House>(text)
-    let .Some(new) = h else {
-        let (_, w) = s.record_version(.Agent, "Unreadable answer", request, said, false, true, .None, false)
-        s.say(join_warnings("The agent left a house that cannot be read.", join_warnings(pending, w)), true)
-        return
-    }
-    s.sync_today()
-    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(new)?) } catch {
-        bloodbrick.Invalid { message } => {
-            let (_, w) = s.record_version(.Agent, "Not used: the house could not be read", request, said, false, true, .None, false)
-            s.say(join_warnings(message, join_warnings(pending, w)), true)
-            .None
-        }
-    }
-    if r is .Some(q) {
-        drop_place_drafts(mut s)
-        s.changed(q, "The agent changed the house")
-        s.reply = said.clone()
-        s.review = true
-        let adopted = s.ws.house.clone()
-        let (_, w) = s.record_version(.Agent, "The agent changed the house", request, said, true, false, .Some(adopted), true)
-        let extra = join_warnings(pending, w)
-        if !extra.is_empty() { s.note = join_warnings(s.note.clone(), extra) }
-    }
-}
-
 pub fn State.apply(mut s: State, changes: [bloodbrick.Change], what: str) {
     s.ws.today = s.today
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.edit(changes)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     if r is .Some(q) {
-        s.review = false
         s.changed(q, what)
     }
 }
@@ -1853,7 +1664,6 @@ priv fn edit_price_field(mut s: State, id: str, field: str, value: str) {
     match r {
         .Some(q) => {
             drop_draft(mut s, id, field)
-            s.review = false
             s.changed(q, "Updated price")
         }
         .None => put_draft(mut s, id, field, value),
@@ -1888,7 +1698,6 @@ priv fn apply_typed(mut s: State, move c: bloodbrick.Change, what: str, key: str
     s.ws.today = s.today
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.edit([c])?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     if r is .Some(q) {
-        s.review = false
         s.changed(q, what)
         if typed == shown { drop_draft(mut s, key, field); return }
     }
@@ -2127,7 +1936,6 @@ priv fn confirm_csv_import(mut s: State) {
         .Some(s.ws.adopt(h)?)
     } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     if r is .Some(q) {
-        s.review = false
         s.csv_preview = .None
         s.menu = ""
         s.drafts = []
@@ -2534,7 +2342,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if m != .Plan { s.plan_panning = false }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
             if m == .Frame { s.sync_breakdown() }
-            } else { s.say("There is only a plot so far. Ask the agent for a house on it.", false) }
+            } else { s.say("There is only a plot so far. Ask your agent for a house on it.", false) }
         }
         .Level(i) => {
             s.photo.active = false
@@ -2547,7 +2355,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Undo => {
             let r: Option<bloodbrick.Summary> = try { .Some(s.ws.undo()?) } catch { bloodbrick.Invalid { message } => { s.say(message, false); .None } }
             if r is .Some(q) {
-                s.review = false
                 s.drafts = []
                 s.menu = ""
                 s.csv_preview = .None
@@ -2586,19 +2393,18 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.resize(s.window.x.to_f32(), s.window.y.to_f32())
         }
         .ConnectClaudeDesktop => s.job = .Some(.ConnectClaude)
-        .ClaudeLogin => s.job = .Some(.ClaudeLogin)
-        .ReloadFromDisk => if !s.busy { s.job = .Some(.ReloadDisk) }
+        .ReloadFromDisk => s.job = .Some(.ReloadDisk)
         .Load(i) => if i < s.files.len() { s.confirm_delete = ""; s.renaming = .None; s.job = .Some(.Load(s.files[i].clone())) }
         .Example => { s.confirm_delete = ""; s.job = .Some(.Example) }
         .AddGarden => add_garden(mut s)
-        .RequestDeleteHouse(name) => if !s.busy && listed_house(s, name) { s.renaming = .None; s.confirm_delete = name.clone() }
-        .ConfirmDeleteHouse => if !s.busy && !s.confirm_delete.is_empty() {
+        .RequestDeleteHouse(name) => if listed_house(s, name) { s.renaming = .None; s.confirm_delete = name.clone() }
+        .ConfirmDeleteHouse => if !s.confirm_delete.is_empty() {
             let name = s.confirm_delete.clone()
             s.confirm_delete = ""
             if listed_house(s, name) { s.job = .Some(.DeleteHouse(name)) } else { s.say("That house is no longer in the folder.", true) }
         }
         .CancelDeleteHouse => s.confirm_delete = ""
-        .RequestRenameHouse(file) => if !s.busy && (file.is_empty() || listed_house(s, file)) {
+        .RequestRenameHouse(file) => if file.is_empty() || listed_house(s, file) {
             s.confirm_delete = ""
             s.look = false
             if !s.left_open { s.left_open = true; s.left_folded = false; s.resize(s.window.x.to_f32(), s.window.y.to_f32()) }
@@ -2737,40 +2543,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 if s.look || s.mouse_held { s.look = false }
                 else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
             }
-        }
-        .Type(c) => {
-            s.look = false
-            let was_empty = s.command.value.trim().is_empty()
-            let old_len = s.command.value.len()
-            let _ = s.command.apply_change(c)
-            let new_len = s.command.value.len()
-            let delta_len = if new_len > old_len { new_len - old_len } else { 0u64 }
-            let text = s.command.value.trim()
-            if s.mode == .Walk && s.walk_paste_send && was_empty && delta_len >= 4u64 && !text.is_empty()
-                && (s.walk_talk_locked is .Some(_) || s.walk_pins.len() > 0) && !s.busy
-            {
-                let request = text.clone()
-                s.command = ui.TextField {}
-                s.walk_talk_locked = .None
-                s.say("", false)
-                s.job = .Some(.Ask(request))
-            }
-        }
-        .Ask => {
-            let t = s.command.value.trim()
-            if !t.is_empty() && !s.busy {
-                if std.text.lower(t) == "/login" {
-                    s.command = ui.TextField {}
-                    s.job = .Some(.ClaudeLogin)
-                } else {
-                    s.job = .Some(.Ask(t))
-                }
-            }
-        }
-        .Stop => s.job = .Some(.Stop)
-        .Keep => {
-            s.review = false
-            s.reply = ""
         }
         .Flat(x) => s.flat = x
         .Propose(i) => s.reframe(match i { 0 => "steel", 1 => "timber", _ => "concrete" })
@@ -3006,11 +2778,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.walk_keys = k
         }
         .WalkBlur => if s.mode == .Walk { s.walk_blur() }
-        .WalkFocusPrompt => {
-            s.walk_focus_prompt()
-            cmds.focus(command_field_id())
-        }
-        .WalkPasteSend(on) => s.walk_paste_send = on
         .Pin => s.pin_walk()
         .EyeUp => s.walk_eye_up()
         .EyeDown => s.walk_eye_down()
