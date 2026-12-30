@@ -1,0 +1,446 @@
+/// The live link between an MCP server and the running desktop app.
+///
+/// Both sides talk through small JSON files in a private per-user folder:
+/// `<cache>/bloodbrick/live/<app id>/`. The app holds an exclusive lock on `lock` while it runs,
+/// so leftovers of a crashed app are recognised by the missing lock and ignored. Requests and
+/// answers are written to a temporary file and renamed into place.
+namespace bloodbrick
+
+/// How long a request waits for an answer.
+pub const LIVE_TIMEOUT_MS: i64 = 4500
+/// How long after sending a request the app may still act on it.
+pub const LIVE_TTL_MS: i64 = 4000
+/// How often the server looks for an answer.
+pub const LIVE_POLL_MS: i64 = 15
+
+/// One request file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LiveRequest {
+    pub id: str
+    pub expires_ms: i64
+    pub kind: str
+    pub house: str = ""
+    pub session: u64 = 0
+    pub bound: bool = false
+    pub client: str = ""
+    pub args: str = ""
+}
+
+/// One answer file.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LiveResponse {
+    pub id: str
+    pub ok: bool
+    pub error: str = ""
+    pub house: str = ""
+    pub payload: str = ""
+    pub image_png: str = ""
+    pub now_ms: i64 = 0
+}
+
+pub fn live_error(id: str, message: str, now_ms: i64) -> LiveResponse {
+    LiveResponse { id: id.clone(), ok: false, error: message.clone(), house: "".clone(), payload: "".clone(), image_png: "".clone(), now_ms }
+}
+
+pub fn live_ok(id: str, payload: str, house: str, image_png: str, now_ms: i64) -> LiveResponse {
+    LiveResponse { id: id.clone(), ok: true, error: "".clone(), house: house.clone(), payload: payload.clone(), image_png: image_png.clone(), now_ms }
+}
+
+/// The announcement of a running window.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LiveAppInfo {
+    pub version: u64 = 1
+    pub id: str
+    pub started_ms: i64 = 0
+    pub house: str = ""
+    pub opened: u64 = 0
+}
+
+/// A live app found under the live folder.
+pub struct LiveApp {
+    pub id: str
+    pub dir: str
+    pub info: LiveAppInfo
+}
+
+/// What `open --app` and the reading refresh need.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LiveHouseInfo {
+    pub app: str
+    pub path: str
+    pub opened: u64
+    pub rev: u64
+    pub dirty: bool
+    pub file: str
+}
+
+/// Arguments of the `app` tool.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AppArgs {
+    pub picture: bool = true
+}
+
+/// What the `app_show` tool can change. Anything absent stays as it is.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShowArgs {
+    pub view: Option<str> = .None
+    pub level: Option<str> = .None
+    pub select: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub rotation: Option<f64> = .None
+    pub elevation: Option<f64> = .None
+    pub zoom: Option<f64> = .None
+    pub eye: Vec<f64> = []
+    pub yaw: Option<f64> = .None
+    pub pitch: Option<f64> = .None
+    pub eye_height: Option<f64> = .None
+}
+
+/// An edit request, with an optional message recorded as the version's note.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EditArgs {
+    pub changes: Vec<Change>
+    pub message: str = ""
+}
+
+/// A whole house that the server worked out from the house of the app at `rev`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AdoptArgs { pub house: str, pub rev: u64, pub message: str = "" }
+
+/// Who or what is selected in the plan.
+@derive(std.Json)
+pub struct LiveSelection { pub kind: str, pub id: str }
+
+/// A pinned reference in Walk mode.
+@derive(std.Json)
+pub struct LivePin {
+    pub kind: str
+    pub id: str
+    pub level: str
+    pub room: str,
+    @std.Json(omit_empty)
+    pub side: str = ""
+    pub point: Vec<f64>
+    pub height_above_floor: f64
+}
+
+/// The Walk camera, in house axes and degrees (yaw 0 = +x, 90 = +y; pitch up is positive).
+@derive(std.Json)
+pub struct LiveWalk {
+    pub eye: Vec<f64>
+    pub yaw: f64
+    pub pitch: f64
+    pub eye_height: f64
+}
+
+/// What the app tool returns.
+@derive(std.Json)
+pub struct LiveAppState {
+    pub running: bool = true
+    pub app: str
+    pub path: str
+    pub file: str
+    pub folder: str
+    pub unsaved: bool
+    pub view: str
+    pub chart: str = ""
+    pub level: str
+    pub levels: Vec<str>
+    pub selected: Option<LiveSelection> = .None
+    pub rotation: f64
+    pub elevation: f64
+    pub zoom: f64
+    pub walk: Option<LiveWalk> = .None
+    /// Walk mode: what the dot in the center of the view is on.
+    pub looking_at: Option<LivePin> = .None
+    pub pins: Vec<LivePin>
+    pub opened: u64
+    pub rev: u64
+}
+
+/// The server's binding to one running app and the house it opened.
+@derive(std.Json)
+pub struct LiveLink {
+    pub app: str,
+    pub client: str,
+    pub house: str,
+    pub opened: u64,
+    pub rev: u64 = 0
+}
+
+/// IDs are safe to use in file names: ASCII letters, digits, `-` and `_`, at most 64.
+pub fn live_id_ok(id: str) -> bool {
+    let n = id.len()
+    if n == 0 || n > 64 { return false }
+    let b: [u8] = id
+    for i in 0..n {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// A fresh random-looking identifier.
+pub fn new_live_id(seed: u64) -> str {
+    let rng = std.rand.seeded(seed)
+    let a = rng.next()
+    let b = rng.next()
+    "${std.text.fmt_hex_u64(a, 16u64)}${std.text.fmt_hex_u64(b, 16u64)}"
+}
+
+/// The folder where live sessions of this user live.
+pub fn live_root() -> Option<str> needs { std.sys.Env } {
+    match std.sys.cache_dir() {
+        .Some(c) => if c.is_empty() { .None } else { .Some(std.path.join(std.path.join(c, "bloodbrick"), "live")) },
+        .None => .None,
+    }
+}
+
+/// The folder of one app session. The id is checked first.
+pub fn live_app_dir(root: str, app_id: str) -> str fails { Invalid } {
+    if !live_id_ok(app_id) { fail Invalid { message: "The live app id is not valid." } }
+    std.path.join(root, app_id)
+}
+
+pub fn live_info_path(dir: str) -> str { std.path.join(dir, "app.json") }
+pub fn live_lock_path(dir: str) -> str { std.path.join(dir, "lock") }
+
+pub fn live_request_path(dir: str, req_id: str) -> str fails { Invalid } {
+    if !live_id_ok(req_id) { fail Invalid { message: "The live request id is not valid." } }
+    std.path.join(dir, "req-${req_id}.json")
+}
+
+pub fn live_response_path(dir: str, req_id: str) -> str fails { Invalid } {
+    if !live_id_ok(req_id) { fail Invalid { message: "The live response id is not valid." } }
+    std.path.join(dir, "res-${req_id}.json")
+}
+
+/// The request id in a file name such as `req-abc.json`, if it is valid.
+pub fn live_request_id_of(name: str) -> Option<str> {
+    if !name.starts_with("req-") || !name.ends_with(".json") || name.len() <= 9 { return .None }
+    let id = name[4..name.len() - 5].clone()
+    if !live_id_ok(id) { return .None }
+    .Some(id)
+}
+
+/// The current wall clock in milliseconds.
+pub fn live_now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
+
+pub fn write_live_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, text)?; true } catch { _ => false }
+}
+
+priv fn private_dir_ready(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if exists { return true }
+    let made = try { std.sys.Fs.create_dir_mode(path, 448u32)?; true } catch { _ => false }
+    if made { return true }
+    let now = std.sys.Fs.exists(path) catch { _ => true }
+    if now { return true }
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { _ => false }
+}
+
+/// Creates the private folder of an app session. False when it already exists or cannot be made.
+pub fn create_live_session(root: str, app_id: str) -> bool needs { std.sys.Fs } {
+    if !live_id_ok(app_id) { return false }
+    let parent = std.path.parent(root) ?? "."
+    let _ = try std.sys.Fs.make_dir_all(parent)
+    if !private_dir_ready(root) { return false }
+    let dir = std.path.join(root, app_id)
+    let made = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch { _ => false }
+    if made { return true }
+    let exists = std.sys.Fs.exists(dir) catch { _ => true }
+    if exists { return false }
+    // Some systems do not implement explicit modes for folders; create it plainly there.
+    try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+}
+
+/// Writes the app announcement.
+pub fn write_live_info(dir: str, info: LiveAppInfo) -> bool needs { std.sys.Fs } {
+    write_live_text(live_info_path(dir), std.json.encode(info))
+}
+
+pub fn read_live_info(dir: str) -> Option<LiveAppInfo> needs { std.sys.Fs } {
+    let path = live_info_path(dir)
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let info: Option<LiveAppInfo> = try { .Some(std.json.decode<LiveAppInfo>(text)?) } catch { _ => .None }
+    match info {
+        .Some(i) => if live_id_ok(i.id) { .Some(i) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Looks for the app's lock file. True while a process holds the exclusive lock.
+pub fn live_lock_held(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists { return false }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) catch { _ => return false }
+    let held = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        false
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true,
+        _ => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    held
+}
+
+/// Opens the lock file and holds an exclusive lock. The returned raw descriptor must be released.
+pub fn acquire_live_lock(path: str) -> Option<i32> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch { _ => return .None }
+    let locked = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        true
+    } catch { _ => false }
+    if !locked {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(std.os.into_raw(move fd))
+}
+
+/// Releases a descriptor returned by `acquire_live_lock`.
+pub fn release_live_lock(raw: i32) needs { std.sys.Fs } {
+    if raw < 0 { return }
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+/// All living app sessions under `root`, in id order. Crashed leftovers have no lock and are ignored.
+pub fn list_live_apps(root: str) -> Vec<LiveApp> needs { std.sys.Fs } {
+    let out: Vec<LiveApp> = []
+    let entries = std.sys.Fs.list(root) catch { _ => return out }
+    for e in entries {
+        if e.kind != .Dir { continue }
+        if !live_id_ok(e.name) { continue }
+        let dir = std.path.join(root, e.name.clone())
+        if !live_lock_held(live_lock_path(dir.clone())) { continue }
+        let .Some(info) = read_live_info(dir.clone()) else { continue }
+        if info.id != e.name { continue }
+        out.push(LiveApp { id: e.name.clone(), dir, info })
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.id, b.id) }
+    out
+}
+
+/// Removes what apps that crashed left behind, once it is a day old: a younger one may still be starting.
+pub fn clean_live_leftovers(root: str, now_ms: i64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch { _ => return }
+    for e in entries {
+        if e.kind != .Dir || !live_id_ok(e.name) { continue }
+        let dir = std.path.join(root, e.name.clone())
+        if live_lock_held(live_lock_path(dir)) { continue }
+        let .Some(info) = read_live_info(dir) else { continue }
+        if info.id != e.name || now_ms - info.started_ms < 86_400_000i64 { continue }
+        std.sys.Fs.remove_tree(dir) catch { _ => () }
+    }
+}
+
+pub fn find_live_app(root: str, app_id: str) -> Option<LiveApp> needs { std.sys.Fs } {
+    if !live_id_ok(app_id) { return .None }
+    for a in list_live_apps(root) { if a.id == app_id { return .Some(LiveApp { id: a.id.clone(), dir: a.dir.clone(), info: a.info.clone() }) } }
+    .None
+}
+
+/// Finds the one app to talk to, or fails with what to do.
+pub fn require_live_app(root: Option<str>, target: str) -> LiveApp needs { std.sys.Fs } fails { Invalid } {
+    let .Some(r) = root else {
+        fail Invalid { message: "Cannot find the per-user cache folder for the Bloodbrick app. Set XDG_CACHE_HOME or HOME and try again." }
+    }
+    if !target.is_empty() {
+        match find_live_app(r, target) {
+            .Some(a) => return a,
+            .None => fail Invalid { message: "The Bloodbrick app that was open has closed. Open the desktop app again, then run `open` with {\"app\": true}." },
+        }
+    }
+    let apps = list_live_apps(r)
+    if apps.len() == 0 {
+        fail Invalid { message: "The Bloodbrick desktop app is not running. Open Bloodbrick and try again." }
+    }
+    if apps.len() > 1 {
+        let names: Vec<str> = []
+        for a in apps { names.push(if a.info.house.is_empty() { "untitled" } else { a.info.house.clone() }) }
+        fail Invalid { message: "More than one Bloodbrick window is open (${std.text.join(names, ", ")}). Close all but one and try again." }
+    }
+    let a = apps[0]
+    LiveApp { id: a.id.clone(), dir: a.dir.clone(), info: a.info.clone() }
+}
+
+pub fn write_live_request(dir: str, req: LiveRequest) needs { std.sys.Fs } fails { Invalid } {
+    let path = live_request_path(dir, req.id)?
+    let text = std.json.encode(req)
+    if !write_live_text(path, text) {
+        fail Invalid { message: "Cannot write a live request to the Bloodbrick app." }
+    }
+}
+
+pub fn write_live_response(dir: str, resp: LiveResponse) needs { std.sys.Fs } fails { Invalid } {
+    let path = live_response_path(dir, resp.id)?
+    let text = std.json.encode(resp)
+    if !write_live_text(path, text) {
+        fail Invalid { message: "Cannot write a live answer from the Bloodbrick app." }
+    }
+}
+
+/// Reads and removes the answer for `req_id`. A damaged or half-written answer is reported.
+pub fn take_live_response(dir: str, req_id: str) -> Option<LiveResponse> needs { std.sys.Fs } fails { Invalid } {
+    let path = live_response_path(dir, req_id)?
+    let exists = std.sys.Fs.exists(path.clone()) catch { _ => false }
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(path.clone()) catch { _ => fail Invalid { message: "The Bloodbrick app's answer could not be read. Try again." } }
+    let decoded: Option<LiveResponse> = try { .Some(std.json.decode<LiveResponse>(text)?) } catch { _ => .None }
+    let .Some(resp) = decoded else {
+        std.sys.Fs.remove(path) catch { _ => () }
+        fail Invalid { message: "The Bloodbrick app wrote a damaged answer. Try again." }
+    }
+    if resp.id != req_id {
+        fail Invalid { message: "The Bloodbrick app's answer did not match the request. Try again." }
+    }
+    std.sys.Fs.remove(path) catch { _ => () }
+    .Some(resp)
+}
+
+/// Sends a request and waits at most about 4.5 seconds for the answer.
+pub fn call_live(dir: str, req: LiveRequest) -> LiveResponse needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let _ = live_request_path(dir, req.id)?
+    write_live_request(dir, req)?
+    let request_path = live_request_path(dir, req.id)?
+    let start_ns = std.perf.now_ns()
+    let wait_ns = (LIVE_TIMEOUT_MS.to_u64()) * 1_000_000u64
+    loop {
+        match take_live_response(dir, req.id.clone())? {
+            .Some(resp) => return resp,
+            .None => (),
+        }
+        let now_ns = std.perf.now_ns()
+        if now_ns - start_ns >= wait_ns { break }
+        std.time.sleep(std.time.millis(LIVE_POLL_MS))
+    }
+    // No answer came. Remove the request so it cannot be acted on later even if the clock moved.
+    let waiting = std.sys.Fs.exists(request_path) catch { _ => false }
+    std.sys.Fs.remove(request_path) catch { _ => () }
+    if !waiting && req.kind != "app" {
+        fail Invalid { message: "The Bloodbrick app took the request but has not finished, so it may still be applied. Do not repeat it: look with `app` and `read` first." }
+    }
+    fail Invalid { message: "The Bloodbrick app did not answer within 5 seconds. Make sure its window is open and responsive, then try again." }
+}
+
+/// One live call, with the id, expiry and binding filled in.
+pub fn ask_live(app_dir: str, link: Option<LiveLink>, client: str, kind: str, args: str) -> LiveResponse needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let now = live_now_ms()
+    let id = new_live_id(std.perf.now_ns() ^ now.to_u64())
+    let req = match link {
+        .Some(l) => LiveRequest { id, expires_ms: now + LIVE_TTL_MS, kind: kind.clone(), house: l.house.clone(), session: l.opened, bound: true, client: client.clone(), args: args.clone() },
+        .None => LiveRequest { id, expires_ms: now + LIVE_TTL_MS, kind: kind.clone(), house: "".clone(), session: 0u64, bound: false, client: client.clone(), args: args.clone() },
+    }
+    call_live(app_dir, req)?
+}

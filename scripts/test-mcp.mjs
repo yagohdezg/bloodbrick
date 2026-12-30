@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import assert from 'node:assert/strict'
-const dir = mkdtempSync(join(tmpdir(), 'bloodbrick-')), p = spawn(process.argv[2], ['mcp', dir], { stdio: ['pipe', 'pipe', 'inherit'] })
+const dir = mkdtempSync(join(tmpdir(), 'bloodbrick-')), p = spawn(process.argv[2], ['mcp', dir], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, XDG_CACHE_HOME: join(dir, 'cache') } })
 const waiting = new Map(); let n = 0
 createInterface({ input: p.stdout }).on('line', l => { const m = JSON.parse(l); waiting.get(m.id)?.(m); waiting.delete(m.id) })
 const send = (method, params) => new Promise((ok, fail) => { const id = ++n; const t = setTimeout(() => fail(new Error(`no reply to ${method}`)), 15000); waiting.set(id, m => { clearTimeout(t); ok(m) }); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
@@ -16,7 +16,11 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'create', 'open', 'save', 'read', 'edit', 'undo', 'diff', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'app', 'app_show', 'create', 'open', 'save', 'read', 'edit', 'undo', 'diff', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
+  // With no app running, the live tools explain what to do instead of hanging.
+  for (const [name, args] of [['app', {}], ['app_show', { view: 'plan' }], ['open', { app: true }]]) {
+    const r = await use(name, args); assert.ok(r.isError); assert.match(r.content[0].text, /app|not running/i)
+  }
   const none = await use('check'); assert.ok(none.isError); assert.match(none.content[0].text, /create/)
   // A survey opens the bare plot; a house can be put on it and dug.
   const field = []; for (let x = 0; x <= 30; x += 3) for (let y = 0; y <= 24; y += 3) field.push([440000 + x, 4470000 + y, 650 + x * 0.1].join(';'))
@@ -118,6 +122,8 @@ try {
   for (const discipline of ['house', 'plumbing', 'electricity', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
   assert.ok((await use('view', { discipline: 'gas' })).isError)
   const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.discipline.enum.length === 4)
+  assert.ok(tools.find(t => t.name === 'edit').inputSchema.properties.message)
+  assert.ok(tools.find(t => t.name === 'open').inputSchema.properties.app)
   assert.ok(inputSchema.properties.look.enum.includes('drawing') && inputSchema.properties.look.enum.includes('realistic'))
   r = await use('view', { view: 'exterior', look: 'drawing', width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
   assert.ok((await use('view', { view: 'walk_shot' })).isError)

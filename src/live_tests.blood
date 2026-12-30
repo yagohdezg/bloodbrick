@@ -1,0 +1,143 @@
+namespace bloodbrick
+
+priv fn err_text(r: mcp.Tool.Result) -> str {
+    if r.content.len() == 0u64 { return "".clone() }
+    match r.content[0] {
+        .Text { text } => text.clone(),
+        _ => "".clone(),
+    }
+}
+
+test "live protocol: bad ids never reach a path" {
+    assert live_id_ok("abc") && live_id_ok("A1_-") && live_id_ok("0123456789abcdef")
+    let bad = ["", "..", "../x", "a/b", "a\\b", "a.b", "a b", "a\0b", ".hidden"]
+    for id in bad {
+        assert !live_id_ok(id)
+        assert try { let _ = live_request_path("/live", id)?; false } catch { Invalid { .. } => true }
+        assert try { let _ = live_response_path("/live", id)?; false } catch { Invalid { .. } => true }
+        assert try { let _ = live_app_dir("/live", id)?; false } catch { Invalid { .. } => true }
+    }
+    assert live_request_id_of("req-abc.json") == .Some("abc")
+    assert live_request_id_of("req-../x.json") is .None
+    assert live_request_id_of("res-abc.json") is .None
+    assert live_request_id_of("req-.json") is .None
+}
+
+test "live protocol: a lock marks a living app and crashed folders are ignored" {
+    provide { std.sys.MemFs } {
+        let root = "/live"
+        assert create_live_session(root, "stale")
+        assert write_live_info("/live/stale", LiveAppInfo { id: "stale".clone(), house: "/h/old.json".clone() })
+        // No lock: a crashed app. Its folder is ignored.
+        assert list_live_apps(root).len() == 0
+        assert find_live_app(root, "stale") is .None
+
+        assert create_live_session(root, "alive")
+        assert write_live_info("/live/alive", LiveAppInfo { id: "alive".clone(), house: "/h/one.json".clone() })
+        let lock_raw = acquire_live_lock(live_lock_path("/live/alive"))
+        assert lock_raw is .Some(_)
+        let raw = lock_raw ?? -1i32
+        assert live_lock_held(live_lock_path("/live/alive"))
+        // A second lock cannot be taken while the app holds it.
+        assert acquire_live_lock(live_lock_path("/live/alive")) is .None
+        let apps = list_live_apps(root)
+        assert apps.len() == 1 && apps[0].id == "alive"
+
+        // A half-written announcement is ignored even with a lock.
+        assert create_live_session(root, "broken")
+        let raw_b = acquire_live_lock(live_lock_path("/live/broken")) ?? -1i32
+        std.sys.write_text("/live/broken/app.json", "{\"id\":\"brok")?
+        assert read_live_info("/live/broken") is .None
+        assert list_live_apps(root).len() == 1
+
+        // A bad folder name is ignored.
+        std.sys.Fs.make_dir_all("/live/bad!id")?
+        std.sys.write_text("/live/bad!id/app.json", "{\"id\":\"bad!id\"}")?
+        assert list_live_apps(root).len() == 1
+
+        release_live_lock(raw_b)
+        release_live_lock(raw)
+        assert list_live_apps(root).len() == 0
+    }
+}
+
+test "live protocol: two apps give a clear error and a target picks one" {
+    provide { std.sys.MemFs } {
+        let root = "/live"
+        assert create_live_session(root, "appone")
+        assert write_live_info("/live/appone", LiveAppInfo { id: "appone".clone(), house: "/h/One.json".clone() })
+        let one = acquire_live_lock(live_lock_path("/live/appone")) ?? -1i32
+        assert create_live_session(root, "apptwo")
+        assert write_live_info("/live/apptwo", LiveAppInfo { id: "apptwo".clone(), house: "/h/Two.json".clone() })
+        let two = acquire_live_lock(live_lock_path("/live/apptwo")) ?? -1i32
+        let many = try { let _ = require_live_app(.Some(root.clone()), "")?; false } catch { Invalid { message } => message.contains("More than one") }
+        assert many
+        let picked = require_live_app(.Some(root.clone()), "apptwo")?
+        assert picked.id == "apptwo" && picked.info.house == "/h/Two.json"
+        release_live_lock(two)
+        release_live_lock(one)
+        let none = try { let _ = require_live_app(.Some(root), "")?; false } catch { Invalid { message } => message.contains("not running") }
+        assert none
+    }
+}
+
+test "live protocol: half-written answers are reported and valid ones are used once" {
+    provide { std.sys.MemFs } {
+        assert create_live_session("/live", "appone")
+        std.sys.write_text("/live/appone/res-req1.json", "{\"id\":\"req1\",")?
+        let damaged = try { let _ = take_live_response("/live/appone", "req1")?; false } catch { Invalid { message } => message.contains("damaged") }
+        assert damaged
+        assert !std.sys.Fs.exists("/live/appone/res-req1.json")?
+        assert take_live_response("/live/appone", "req1")? is .None
+        let resp = live_ok("req2", "{\"a\":1}".clone(), "{\"name\":\"x\"}".clone(), "".clone(), 123i64)
+        write_live_response("/live/appone", resp)?
+        let got = take_live_response("/live/appone", "req2")?
+        match got {
+            .Some(r) => assert r.ok && r.payload == "{\"a\":1}" && r.house == "{\"name\":\"x\"}",
+            .None => assert false,
+        }
+        assert take_live_response("/live/appone", "req2")? is .None
+        assert try { let _ = take_live_response("/live/appone", "../bad")?; false } catch { Invalid { .. } => true }
+    }
+}
+
+test "live server: a private agent session does not use the live link" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        let root = "/cache/bloodbrick/live"
+        assert create_live_session(root, "appone")
+        assert write_live_info("/cache/bloodbrick/live/appone", LiveAppInfo { id: "appone".clone(), house: "/h/One.json".clone() })
+        let lock_raw = acquire_live_lock(live_lock_path("/cache/bloodbrick/live/appone")) ?? -1i32
+        assert lock_raw >= 0i32
+        std.sys.Fs.make_dir_all("/agent")?
+        let sess = ServerSession { client: "private1".clone(), allow_live: false }
+        let app_try = handle_session_with_options(mut sess, "/agent", "app", "{}", .None, "result.json", "")
+        assert app_try.is_error() && err_text(app_try).contains("private")
+        let open_try = handle_session_with_options(mut sess, "/agent", "open", r#"{"app":true}"#, .None, "result.json", "")
+        assert open_try.is_error() && err_text(open_try).contains("private")
+        assert sess.live is .None && sess.state is .None
+        // The private agent still creates and edits its own copy and auto-saves as before.
+        let made = handle_session_with_options(mut sess, "/agent", "create", r#"{"example":true}"#, .None, "result.json", "mcp.log")
+        assert !made.is_error()
+        assert std.sys.Fs.exists("/agent/result.json")?
+        let edited = handle_session_with_options(mut sess, "/agent", "edit", r#"{"changes":[{"op":"set","type":"house","data":{"name":"Private"}}]}"#, .None, "result.json", "mcp.log")
+        assert !edited.is_error()
+        assert std.sys.Fs.read_text("/agent/result.json")?.contains("Private")
+        assert std.sys.Fs.read_text("/agent/mcp.log")?.contains("OK edit")
+        release_live_lock(lock_raw)
+    }
+}
+
+@tag("alone")
+test "live protocol: an unanswered request gives up before five seconds and removes its file" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        assert create_live_session("/live", "appone")
+        let req = LiveRequest { id: "slow01".clone(), expires_ms: 999999999999i64, kind: "app".clone(), client: "c1".clone(), args: "{}".clone(), house: "".clone(), session: 0u64, bound: false }
+        let t0 = std.perf.now_ns()
+        let failed = try { let _ = call_live("/live/appone", req)?; false } catch { Invalid { message } => message.contains("did not answer") }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        assert failed
+        assert ms < 5100.0
+        assert !(std.sys.Fs.exists("/live/appone/req-slow01.json") catch { _ => true })
+    }
+}
