@@ -1,0 +1,642 @@
+/// Streets as one surface: they reach each other, sidewalks open where a roadway crosses them, corners have a rounded curb and
+/// lane marks stop before a junction. All in plot axes until the triangles are made.
+namespace bloodbrick
+
+@derive(Copy)
+struct PlanPt { pub x: f64, pub y: f64 }
+
+fn plan_pt(x: f64, y: f64) -> PlanPt { PlanPt { x, y } }
+
+@derive(Copy)
+priv struct StreetPt {
+    pub x: f64,
+    pub y: f64,
+    /// Height above the terrain under the centerline, from an explicit z.
+    pub dz: f64,
+    /// Left normal.
+    pub nx: f64,
+    pub ny: f64,
+    /// Meters from the start of the given path. Negative before it.
+    pub at: f64,
+}
+
+/// The side of a line that belongs to the end of a street: the part with `(p - m) · n >= 0`, within `reach` meters of the end.
+@derive(Copy)
+priv struct EndCut { pub first: bool, pub m: PlanPt, pub n: PlanPt, pub reach: f64 }
+
+/// A convex piece of the ground, counterclockwise, with the height above the terrain at two points to follow the slope.
+struct StreetPiece {
+    pub street: u64
+    pub poly: Vec<PlanPt>
+    pub a: PlanPt
+    pub b: PlanPt
+    pub dza: f64
+    pub dzb: f64
+}
+
+/// A vertical face of a curb between `a` and `b`, seen from the side of `out`.
+@derive(Copy)
+struct StreetFace { pub street: u64, pub a: PlanPt, pub b: PlanPt, pub za: f64, pub zb: f64, pub low: f64, pub high: f64, pub out: PlanPt }
+
+/// Everything there is to draw of the streets.
+struct StreetPlan {
+    pub road: Vec<StreetPiece> = []
+    pub walk: Vec<StreetPiece> = []
+    pub dashes: Vec<StreetPiece> = []
+    pub faces: Vec<StreetFace> = []
+}
+
+/// A street once joined to the others.
+priv struct Run {
+    pts: Vec<StreetPt> = []
+    cuts: Vec<EndCut> = []
+    /// Streets in whose middle this one ends.
+    into: Vec<u64> = []
+    half: f64 = 0.0
+    outer: f64 = 0.0
+    curb: f64 = 0.0
+    len: f64 = 0.0
+}
+
+priv struct Kerb { street: u64, a: PlanPt, b: PlanPt, za: f64, zb: f64, out: PlanPt }
+
+priv const ROAD_LIFT: f64 = 0.03
+/// Streets whose heights differ more than this where they meet pass one over the other.
+priv const SAME_HEIGHT: f64 = 1.0
+/// A street that ends this close to another one, in meters from its edge, is meant to reach it.
+priv const JOIN_GAP: f64 = 3.0
+
+// Convex polygons.
+
+priv fn area2(p: [PlanPt]) -> f64 {
+    let s = 0.0
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1) % p.len()]
+        s += a.x * b.y - b.x * a.y
+    }
+    s
+}
+
+priv fn ccw(move p: Vec<PlanPt>) -> Vec<PlanPt> {
+    if area2(p) >= 0.0 { return p }
+    let out: Vec<PlanPt> = []
+    for i in 0..p.len() { out.push(p[p.len() - 1 - i]) }
+    out
+}
+
+/// The part of a convex polygon with `(p - m) · n >= 0`.
+priv fn keep_side(p: [PlanPt], m: PlanPt, n: PlanPt) -> Vec<PlanPt> {
+    let out: Vec<PlanPt> = []
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1) % p.len()]
+        let da = (a.x - m.x) * n.x + (a.y - m.y) * n.y
+        let db = (b.x - m.x) * n.x + (b.y - m.y) * n.y
+        if da >= 0.0 { out.push(a) }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+            let f = da / (da - db)
+            out.push(plan_pt(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f))
+        }
+    }
+    out
+}
+
+priv fn polys_apart(p: [PlanPt], q: [PlanPt]) -> bool {
+    let (ax0, ay0, ax1, ay1) = box_of(p)
+    let (bx0, by0, bx1, by1) = box_of(q)
+    ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0
+}
+
+fn box_of(p: [PlanPt]) -> (f64, f64, f64, f64) {
+    let (x0, y0, x1, y1) = (UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    for q in p { x0 = x0.min(q.x); y0 = y0.min(q.y); x1 = x1.max(q.x); y1 = y1.max(q.y) }
+    (x0, y0, x1, y1)
+}
+
+/// `p` without `hole`, both convex, as convex pieces.
+priv fn minus_convex(p: Vec<PlanPt>, hole: [PlanPt]) -> Vec<Vec<PlanPt>> {
+    if polys_apart(p, hole) { return [p.clone()] }
+    let out: Vec<Vec<PlanPt>> = []
+    let rest = p.clone()
+    for i in 0..hole.len() {
+        let a = hole[i]
+        let b = hole[(i + 1) % hole.len()]
+        // Inward for a counterclockwise polygon.
+        let n = plan_pt(a.y - b.y, b.x - a.x)
+        let beyond = keep_side(rest, a, plan_pt(-n.x, -n.y))
+        if beyond.len() >= 3 && area2(beyond) > 0.00002 { out.push(beyond) }
+        rest = keep_side(rest, a, n)
+        if rest.len() < 3 || area2(rest) <= 0.00002 { return [p.clone()] }
+    }
+    out
+}
+
+fn poly_holds(p: [PlanPt], x: f64, y: f64, margin: f64) -> bool {
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1) % p.len()]
+        let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        if l < 0.000001 { continue }
+        if ((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)) / l < -margin { return false }
+    }
+    true
+}
+
+/// The part of the segment from `a` to `b` inside a convex polygon, as fractions of it. Its border counts as inside.
+priv fn span_in(p: [PlanPt], a: PlanPt, b: PlanPt) -> Option<(f64, f64)> {
+    let (t0, t1) = (0.0f64, 1.0f64)
+    for i in 0..p.len() {
+        let u = p[i]
+        let v = p[(i + 1) % p.len()]
+        let l = ((v.x - u.x) * (v.x - u.x) + (v.y - u.y) * (v.y - u.y)).sqrt()
+        if l < 0.000001 { continue }
+        let da = ((v.x - u.x) * (a.y - u.y) - (v.y - u.y) * (a.x - u.x)) / l + 0.002
+        let db = ((v.x - u.x) * (b.y - u.y) - (v.y - u.y) * (b.x - u.x)) / l + 0.002
+        if da < 0.0 && db < 0.0 { return .None }
+        if da < 0.0 { t0 = t0.max(da / (da - db)) }
+        else if db < 0.0 { t1 = t1.min(da / (da - db)) }
+    }
+    if t1 - t0 < 0.000001 { return .None }
+    .Some((t0, t1))
+}
+
+/// What is left of the unit interval after taking away `gone`.
+priv fn spans_left(gone: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let left: Vec<(f64, f64)> = [(0.0, 1.0)]
+    for g in gone {
+        let next: Vec<(f64, f64)> = []
+        for s in left {
+            if g.1 <= s.0 || g.0 >= s.1 { next.push(s); continue }
+            if g.0 > s.0 { next.push((s.0, g.0)) }
+            if g.1 < s.1 { next.push((g.1, s.1)) }
+        }
+        left = next
+    }
+    left
+}
+
+// The joined centerlines.
+
+priv fn raw_points(c: Compiled, s: Street) -> Vec<StreetPt> {
+    let pts: Vec<StreetPt> = []
+    let t = c.house.plot.terrain
+    let at = 0.0
+    for i in 1..s.path.len() {
+        let a = s.path[i - 1]
+        let b = s.path[i]
+        if a.len() < 2 || b.len() < 2 { continue }
+        let len = ((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])).sqrt()
+        if len < 0.00001 { continue }
+        let ae = a.len() >= 3
+        let be = b.len() >= 3
+        let n = (len / 2.0).ceil().max(1.0).to_u64()
+        let from: u64 = if pts.len() == 0 { 0 } else { 1 }
+        for k in from..=n {
+            let f = k.to_f64() / n.to_f64()
+            let x = a[0] + (b[0] - a[0]) * f
+            let y = a[1] + (b[1] - a[1]) * f
+            let ground = natural_ground(t, x, y)
+            let z = if ae && be { a[2] + (b[2] - a[2]) * f } else if k == 0 && ae { a[2] } else if k == n && be { b[2] } else { ground }
+            pts.push(StreetPt { x, y, dz: z - ground, nx: 0.0, ny: 0.0, at: at + len * f })
+        }
+        at += len
+    }
+    pts
+}
+
+priv fn set_normals(mut pts: Vec<StreetPt>) {
+    let n = pts.len()
+    let old = pts.clone()
+    for i in 0..n {
+        let p = old[if i > 0 { i - 1 } else { 0 }]
+        let q = old[if i + 1 < n { i + 1 } else { n - 1 }]
+        let l = ((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)).sqrt()
+        if l > 0.000001 { pts[i].nx = -(q.y - p.y) / l; pts[i].ny = (q.x - p.x) / l }
+    }
+}
+
+/// The closest point of a centerline: distance, height, direction, and meters to its closest end.
+priv struct Near { d: f64, p: PlanPt, dz: f64, dir: PlanPt, to_end: f64, first: bool }
+
+priv fn nearest_on(pts: [StreetPt], x: f64, y: f64) -> Option<Near> {
+    let best: Option<Near> = .None
+    if pts.len() < 2 { return best }
+    let len = pts[pts.len() - 1].at
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+        if l < 0.000001 { continue }
+        let f = (((x - a.x) * (b.x - a.x) + (y - a.y) * (b.y - a.y)) / (l * l)).clamp(0.0, 1.0)
+        let q = plan_pt(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+        let d = ((x - q.x) * (x - q.x) + (y - q.y) * (y - q.y)).sqrt()
+        if best is .Some(o) && o.d <= d { continue }
+        let at = a.at + (b.at - a.at) * f
+        best = .Some(Near { d, p: q, dz: a.dz + (b.dz - a.dz) * f, dir: plan_pt((b.x - a.x) / l, (b.y - a.y) / l), to_end: at.min(len - at), first: at < len / 2.0 })
+    }
+    best
+}
+
+/// Point and outward direction of one end.
+priv fn end_of(pts: [StreetPt], first: bool) -> (StreetPt, PlanPt) {
+    let n = pts.len()
+    let e = if first { pts[0] } else { pts[n - 1] }
+    let q = if first { pts[1] } else { pts[n - 2] }
+    let l = ((e.x - q.x) * (e.x - q.x) + (e.y - q.y) * (e.y - q.y)).sqrt().max(0.000001)
+    (e, plan_pt((e.x - q.x) / l, (e.y - q.y) / l))
+}
+
+/// Where two lines cross, as meters from `a` along `u`.
+priv fn lines_meet(a: PlanPt, u: PlanPt, b: PlanPt, v: PlanPt) -> Option<f64> {
+    let k = u.x * v.y - u.y * v.x
+    if k.abs() < 0.17 { return .None }
+    .Some(((b.x - a.x) * v.y - (b.y - a.y) * v.x) / k)
+}
+
+/// Lengthens one end up to `past` meters beyond its point, following the height `dz` of what it reaches.
+priv fn lengthen(mut run: Run, first: bool, past: f64, dz: f64) {
+    if past <= 0.01 { return }
+    let (e, dir) = end_of(run.pts, first)
+    let n = (past / 2.0).ceil().max(1.0).to_u64()
+    let more: Vec<StreetPt> = []
+    for k in 1..=n {
+        let d = past * k.to_f64() / n.to_f64()
+        more.push(StreetPt { x: e.x + dir.x * d, y: e.y + dir.y * d, dz, nx: 0.0, ny: 0.0, at: if first { e.at - d } else { e.at + d } })
+    }
+    if first {
+        let all: Vec<StreetPt> = []
+        for i in 0..more.len() { all.push(more[more.len() - 1 - i]) }
+        for p in run.pts { all.push(p) }
+        run.pts = all
+    } else {
+        for p in more { run.pts.push(p) }
+    }
+}
+
+/// Joins one end of street `k` to the streets it reaches.
+priv fn join_end(raw: [Vec<StreetPt>], mut run: Run, streets: [Street], k: u64, first: bool) {
+    let (e, dir) = end_of(raw[k], first)
+    let at = plan_pt(e.x, e.y)
+    // The middle of another street comes first. If not, all the streets that end here meet in one point.
+    let middle: Option<(u64, Near, f64)> = .None
+    let ends: Vec<u64> = []
+    let near_ends: Vec<Near> = []
+    for i in 0..raw.len() {
+        if i == k { continue }
+        let .Some(o) = nearest_on(raw[i], e.x, e.y) else { continue }
+        let half = streets[i].width / 2.0
+        let outer = half + streets[i].sidewalk
+        if o.d > outer + JOIN_GAP || (o.dz - e.dz).abs() > SAME_HEIGHT { continue }
+        let toward = dir.x * (o.p.x - e.x) + dir.y * (o.p.y - e.y)
+        if o.to_end <= run.half.max(half) {
+            if o.d <= run.outer.max(outer) { ends.push(i); near_ends.push(o) }
+            continue
+        }
+        if o.d > half && toward < o.d * 0.2 { continue }
+        let .Some(d) = lines_meet(at, dir, o.p, o.dir) else { continue }
+        if d > 4.0 * outer + JOIN_GAP || d < -(half * 2.0) { continue }
+        if middle is .Some(m) && m.1.d <= o.d { continue }
+        middle = .Some((i, o, d))
+    }
+    if middle is .Some((i, o, d)) {
+        let m = plan_pt(e.x + dir.x * d, e.y + dir.y * d)
+        let n = plan_pt(-o.dir.y, o.dir.x)
+        let side = -(dir.x * n.x + dir.y * n.y)
+        if side < 0.0 { n = plan_pt(-n.x, -n.y) }
+        // Far enough that also the corner on the wide side reaches the middle of the other street.
+        let over = (run.outer * (dir.x * o.dir.x + dir.y * o.dir.y).abs() / side.abs().max(0.17) + 0.5).min(14.0)
+        let outer = streets[i].width / 2.0 + streets[i].sidewalk
+        // Within the other street this one has its height.
+        for q in mut run.pts {
+            if nearest_on(raw[i], q.x, q.y) is .Some(w) && w.d <= outer { q.dz = w.dz }
+        }
+        lengthen(mut run, first, d + over, o.dz)
+        run.cuts.push(EndCut { first, m, n, reach: (d + over).max(0.0) + outer / side.abs().max(0.17) + run.outer })
+        run.into.push(i)
+        return
+    }
+    if ends.len() == 0 { return }
+    let low = k
+    for i in ends { if i < low { low = i } }
+    let past: f64 = 0.0
+    let far = run.outer
+    for j in 0..ends.len() {
+        let i = ends[j]
+        let (q, other) = end_of(raw[i], near_ends[j].first)
+        // Both compute the same point, so they are cut by the same line.
+        let (pa, ua, pb, ub) = if k < i { (at, dir, plan_pt(q.x, q.y), other) } else { (plan_pt(q.x, q.y), other, at, dir) }
+        let m = plan_pt((pa.x + pb.x) / 2.0, (pa.y + pb.y) / 2.0)
+        if lines_meet(pa, ua, pb, ub) is .Some(d) && d.abs() <= 2.0 * (run.outer + streets[i].width) { m = plan_pt(pa.x + ua.x * d, pa.y + ua.y * d) }
+        let n = plan_pt(other.x - dir.x, other.y - dir.y)
+        let l = (n.x * n.x + n.y * n.y).sqrt()
+        // Two streets that arrive side by side.
+        if l < 0.2 { continue }
+        n = plan_pt(n.x / l, n.y / l)
+        past = past.max((m.x - e.x) * dir.x + (m.y - e.y) * dir.y)
+        far = far.max(streets[i].width / 2.0 + streets[i].sidewalk)
+        run.cuts.push(EndCut { first, m, n, reach: 5.0 * far + JOIN_GAP })
+    }
+    let dz = if low == k { e.dz } else {
+        let o = end_of(raw[low], true)
+        for j in 0..ends.len() { if ends[j] == low { o = end_of(raw[low], near_ends[j].first) } }
+        o.0.dz
+    }
+    if first { run.pts[0].dz = dz } else { run.pts[run.pts.len() - 1].dz = dz }
+    lengthen(mut run, first, past + 1.5 * far, dz)
+}
+
+priv fn joined_runs(c: Compiled, streets: [Street]) -> Vec<Run> {
+    let raw: Vec<Vec<StreetPt>> = []
+    for s in streets { raw.push(raw_points(c, s)) }
+    let runs: Vec<Run> = []
+    for k in 0..streets.len() {
+        let s = streets[k]
+        let run = Run { pts: raw[k].clone(), half: s.width / 2.0, outer: s.width / 2.0 + s.sidewalk, curb: s.curb, len: if raw[k].len() > 0 { raw[k][raw[k].len() - 1].at } else { 0.0 } }
+        if raw[k].len() >= 2 {
+            join_end(raw, mut run, streets, k, true)
+            join_end(raw, mut run, streets, k, false)
+            set_normals(mut run.pts)
+        }
+        runs.push(run)
+    }
+    runs
+}
+
+/// The strip between two offsets of the centerline, from point `i` to the next one, within the ends of the street.
+priv fn run_strip(run: Run, k: u64, i: u64, lo: f64, hi: f64) -> Option<StreetPiece> {
+    let p = run.pts[i]
+    let q = run.pts[i + 1]
+    let poly: Vec<PlanPt> = ccw([plan_pt(p.x + p.nx * lo, p.y + p.ny * lo), plan_pt(q.x + q.nx * lo, q.y + q.ny * lo), plan_pt(q.x + q.nx * hi, q.y + q.ny * hi), plan_pt(p.x + p.nx * hi, p.y + p.ny * hi)])
+    for e in run.cuts { if cut_reaches(run, e, i) { poly = keep_side(poly, e.m, e.n) } }
+    if poly.len() < 3 || area2(poly) < 0.00002 { return .None }
+    .Some(StreetPiece { street: k, poly, a: plan_pt(p.x, p.y), b: plan_pt(q.x, q.y), dza: p.dz, dzb: q.dz })
+}
+
+priv fn cut_reaches(run: Run, e: EndCut, i: u64) -> bool {
+    if e.first { run.pts[i].at - run.pts[0].at <= e.reach } else { run.pts[run.pts.len() - 1].at - run.pts[i + 1].at <= e.reach }
+}
+
+/// One border of the strip, from point `i` to the next one, within the ends of the street.
+priv fn run_border(run: Run, k: u64, i: u64, off: f64) -> Option<Kerb> {
+    let p = run.pts[i]
+    let q = run.pts[i + 1]
+    let a = plan_pt(p.x + p.nx * off, p.y + p.ny * off)
+    let b = plan_pt(q.x + q.nx * off, q.y + q.ny * off)
+    let (t0, t1) = (0.0f64, 1.0f64)
+    for e in run.cuts {
+        if !cut_reaches(run, e, i) { continue }
+        let da = (a.x - e.m.x) * e.n.x + (a.y - e.m.y) * e.n.y
+        let db = (b.x - e.m.x) * e.n.x + (b.y - e.m.y) * e.n.y
+        if da < 0.0 && db < 0.0 { return .None }
+        if da < 0.0 { t0 = t0.max(da / (da - db)) } else if db < 0.0 { t1 = t1.min(da / (da - db)) }
+    }
+    if t1 - t0 < 0.000001 { return .None }
+    let s = if off < 0.0 { -1.0 } else { 1.0 }
+    let whole = Kerb { street: k, a, b, za: p.dz, zb: q.dz, out: plan_pt((p.nx + q.nx) / 2.0 * s, (p.ny + q.ny) / 2.0 * s) }
+    .Some(part_of(whole, t0, t1))
+}
+
+priv fn between(a: PlanPt, b: PlanPt, f: f64) -> PlanPt { plan_pt(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f) }
+
+priv fn part_of(s: Kerb, t0: f64, t1: f64) -> Kerb {
+    Kerb { street: s.street, a: between(s.a, s.b, t0), b: between(s.a, s.b, t1), za: s.za + (s.zb - s.za) * t0, zb: s.za + (s.zb - s.za) * t1, out: s.out }
+}
+
+priv fn in_road(road: [StreetPiece], x: f64, y: f64, margin: f64) -> bool {
+    for r in road { if poly_holds(r.poly, x, y, margin) { return true } }
+    false
+}
+
+/// The rounded corner between the borders of two roadways, when they leave a corner of sidewalk there.
+priv fn round_corner(road: [StreetPiece], runs: [Run], u: Kerb, v: Kerb, mut done: Vec<PlanPt>, mut out: StreetPlan, mut curbs: Vec<Kerb>) {
+    let lu = ((u.b.x - u.a.x) * (u.b.x - u.a.x) + (u.b.y - u.a.y) * (u.b.y - u.a.y)).sqrt()
+    let lv = ((v.b.x - v.a.x) * (v.b.x - v.a.x) + (v.b.y - v.a.y) * (v.b.y - v.a.y)).sqrt()
+    if lu < 0.000001 || lv < 0.000001 { return }
+    let du = plan_pt((u.b.x - u.a.x) / lu, (u.b.y - u.a.y) / lu)
+    let dv = plan_pt((v.b.x - v.a.x) / lv, (v.b.y - v.a.y) / lv)
+    let .Some(tu) = lines_meet(u.a, du, v.a, dv) else { return }
+    let .Some(tv) = lines_meet(v.a, dv, u.a, du) else { return }
+    if tu < -0.01 || tu > lu + 0.01 || tv < -0.01 || tv > lv + 0.01 { return }
+    let c = plan_pt(u.a.x + du.x * tu, u.a.y + du.y * tu)
+    for q in done { if (q.x - c.x).abs() < 0.05 && (q.y - c.y).abs() < 0.05 { return } }
+    if in_road(road, c.x, c.y, -0.01) { return }
+    // Along each border, away from the other roadway.
+    let ku = if du.x * v.out.x + du.y * v.out.y < 0.0 { -1.0 } else { 1.0 }
+    let kv = if dv.x * u.out.x + dv.y * u.out.y < 0.0 { -1.0 } else { 1.0 }
+    let eu = plan_pt(du.x * ku, du.y * ku)
+    let ev = plan_pt(dv.x * kv, dv.y * kv)
+    // On the outside of a bend the borders do not go on that way.
+    if !in_road(road, c.x + eu.x * 0.3 - u.out.x * 0.1, c.y + eu.y * 0.3 - u.out.y * 0.1, 0.0) { return }
+    if !in_road(road, c.x + ev.x * 0.3 - v.out.x * 0.1, c.y + ev.y * 0.3 - v.out.y * 0.1, 0.0) { return }
+    let half = (eu.x * ev.x + eu.y * ev.y).clamp(-1.0, 1.0).acos() / 2.0
+    if half < 0.2 || half > 1.4 { return }
+    let ru = runs[u.street]
+    let rv = runs[v.street]
+    let walk = (ru.outer - ru.half).min(rv.outer - rv.half)
+    let r = (if walk > 0.01 { (walk * 2.0).min(4.0) } else { 2.0 }).min(4.0 * half.tan())
+    let t = r / half.tan()
+    done.push(c)
+    let l = ((eu.x + ev.x) * (eu.x + ev.x) + (eu.y + ev.y) * (eu.y + ev.y)).sqrt()
+    let o = plan_pt(c.x + (eu.x + ev.x) / l * r / half.sin(), c.y + (eu.y + ev.y) / l * r / half.sin())
+    let from = plan_pt(c.x + eu.x * t - o.x, c.y + eu.y * t - o.y)
+    let to = plan_pt(c.x + ev.x * t - o.x, c.y + ev.y * t - o.y)
+    let turn = 3.141592653589793 - 2.0 * half
+    let sign = if from.x * to.y - from.y * to.x < 0.0 { -1.0 } else { 1.0 }
+    let dz = u.za + (u.zb - u.za) * (tu / lu).clamp(0.0, 1.0)
+    let n: u64 = 8
+    let last = plan_pt(o.x + from.x, o.y + from.y)
+    for i in 1..=n {
+        let g = sign * turn * i.to_f64() / n.to_f64()
+        let next = plan_pt(o.x + from.x * g.cos() - from.y * g.sin(), o.y + from.x * g.sin() + from.y * g.cos())
+        out.road.push(StreetPiece { street: u.street, poly: ccw([c, last, next]), a: c, b: next, dza: dz, dzb: dz })
+        let mid = plan_pt((last.x + next.x) / 2.0, (last.y + next.y) / 2.0)
+        curbs.push(Kerb { street: if ru.outer > ru.half { u.street } else { v.street }, a: last, b: next, za: dz, zb: dz, out: plan_pt((o.x - mid.x) / r, (o.y - mid.y) / r) })
+        last = next
+    }
+}
+
+/// Works out the whole surface of the streets of the house.
+pub fn street_plan(c: Compiled) -> StreetPlan {
+    let out = StreetPlan {}
+    let ctx = match c.house.context { .Some(q) => q.clone(), .None => return out }
+    let runs = joined_runs(c, ctx.streets)
+    let strips: Vec<StreetPiece> = []
+    let full: Vec<StreetPiece> = []
+    let kerbs: Vec<Kerb> = []
+    let edges: Vec<Kerb> = []
+    for k in 0..runs.len() {
+        if runs[k].pts.len() < 2 { continue }
+        for i in 0..runs[k].pts.len() - 1 {
+            if run_strip(runs[k], k, i, -runs[k].half, runs[k].half) is .Some(p) { strips.push(p) }
+            if run_strip(runs[k], k, i, -runs[k].outer, runs[k].outer) is .Some(p) { full.push(p) }
+            for side in [-1.0f64, 1.0] {
+                if run_border(runs[k], k, i, side * runs[k].half) is .Some(b) { kerbs.push(b) }
+                if run_border(runs[k], k, i, side * runs[k].outer) is .Some(b) { edges.push(b) }
+            }
+        }
+    }
+    // Rounded corners are part of the roadway from here on.
+    let arcs: Vec<Kerb> = []
+    let corners = StreetPlan {}
+    let done: Vec<PlanPt> = []
+    for i in 0..kerbs.len() {
+        for j in i + 1..kerbs.len() {
+            if kerbs[i].street != kerbs[j].street { round_corner(strips, runs, kerbs[i], kerbs[j], mut done, mut corners, mut arcs) }
+        }
+    }
+    let rounds = corners.road.clone()
+    // Where two roadways lie one on the other, only the first one is drawn.
+    for p in strips { uncovered(mut out.road, p, strips, []) }
+    for p in rounds {
+        for q in rest_of(p, strips) { out.road.push(q.clone()) }
+    }
+    for k in 0..runs.len() {
+        if runs[k].pts.len() < 2 || runs[k].outer - runs[k].half <= 0.00001 { continue }
+        let roadways = rounds.clone()
+        for r in strips { if r.street != k { roadways.push(r.clone()) } }
+        for i in 0..runs[k].pts.len() - 1 {
+            for side in [-1.0f64, 1.0] {
+                let lo = (side * runs[k].half).min(side * runs[k].outer)
+                let hi = (side * runs[k].half).max(side * runs[k].outer)
+                if run_strip(runs[k], k, i, lo, hi) is .Some(p) { uncovered(mut out.walk, p, full, roadways) }
+            }
+        }
+    }
+    // The curb, along what is left of the borders of the roadways.
+    let own = kerbs.len()
+    for a in arcs { kerbs.push(a.clone()) }
+    for i in 0..kerbs.len() {
+        let s = kerbs[i]
+        let gone: Vec<(f64, f64)> = []
+        for r in strips { if (i >= own || r.street != s.street) && span_in(r.poly, s.a, s.b) is .Some(g) { gone.push(g) } }
+        if i < own { for r in rounds { if span_in(r.poly, s.a, s.b) is .Some(g) { gone.push(g) } } }
+        let left = spans_left(gone)
+        let run = runs[s.street]
+        if run.outer - run.half > 0.00001 {
+            for t in left { curb_face(mut out, part_of(s, t.0, t.1), ROAD_LIFT, ROAD_LIFT + run.curb, true) }
+            continue
+        }
+        // Without a sidewalk of its own it may still cross the one of another street.
+        for f in full {
+            let o = runs[f.street]
+            if f.street == s.street || o.outer - o.half <= 0.00001 { continue }
+            let .Some(g) = span_in(f.poly, s.a, s.b) else { continue }
+            for t in left { if g.1.min(t.1) > g.0.max(t.0) { curb_face(mut out, part_of(s, g.0.max(t.0), g.1.min(t.1)), ROAD_LIFT, ROAD_LIFT + o.curb, true) } }
+        }
+    }
+    for s in edges {
+        let run = runs[s.street]
+        if run.outer - run.half <= 0.00001 { continue }
+        let gone: Vec<(f64, f64)> = []
+        for r in full { if r.street != s.street && span_in(r.poly, s.a, s.b) is .Some(g) { gone.push(g) } }
+        for r in rounds { if span_in(r.poly, s.a, s.b) is .Some(g) { gone.push(g) } }
+        for t in spans_left(gone) { curb_face(mut out, part_of(s, t.0, t.1), 0.0, ROAD_LIFT + run.curb, false) }
+    }
+    for k in 0..runs.len() { lane_marks(runs, full, k, mut out) }
+    out
+}
+
+/// Adds the part of `p` outside the same surface of the streets before it, and outside `roadways`.
+priv fn uncovered(mut to: Vec<StreetPiece>, p: StreetPiece, others: [StreetPiece], roadways: [StreetPiece]) {
+    let before: Vec<StreetPiece> = []
+    for o in others { if o.street < p.street { before.push(o.clone()) } }
+    for q in rest_of(p, before) {
+        for z in rest_of(q, roadways) { to.push(z.clone()) }
+    }
+}
+
+priv fn rest_of(p: StreetPiece, holes: [StreetPiece]) -> Vec<StreetPiece> {
+    let left: Vec<Vec<PlanPt>> = [p.poly.clone()]
+    for h in holes {
+        if polys_apart(p.poly, h.poly) { continue }
+        let next: Vec<Vec<PlanPt>> = []
+        for q in left { for z in minus_convex(q, h.poly) { next.push(z.clone()) } }
+        left = next
+    }
+    let out: Vec<StreetPiece> = []
+    for q in left { out.push(StreetPiece { street: p.street, poly: q.clone(), a: p.a, b: p.b, dza: p.dza, dzb: p.dzb }) }
+    out
+}
+
+/// A curb: seen from the roadway (`inner`), or from outside the street.
+priv fn curb_face(mut out: StreetPlan, s: Kerb, low: f64, high: f64, inner: bool) {
+    if high - low <= 0.00001 || ((s.b.x - s.a.x).abs() < 0.0005 && (s.b.y - s.a.y).abs() < 0.0005) { return }
+    let k = if inner { -1.0 } else { 1.0 }
+    out.faces.push(StreetFace { street: s.street, a: s.a, b: s.b, za: s.za, zb: s.zb, low, high, out: plan_pt(s.out.x * k, s.out.y * k) })
+}
+
+/// The point `o` meters to the left of the centerline, at a fraction of the way from `p` to `q`.
+priv fn beside(p: StreetPt, q: StreetPt, f: f64, o: f64) -> PlanPt {
+    plan_pt(p.x + (q.x - p.x) * f + (p.nx + (q.nx - p.nx) * f) * o, p.y + (q.y - p.y) * f + (p.ny + (q.ny - p.ny) * f) * o)
+}
+
+/// The dashed line in the middle, that stops where another street crosses or where this one ends into it.
+priv fn lane_marks(runs: [Run], full: [StreetPiece], k: u64, mut out: StreetPlan) {
+    let run = runs[k]
+    if run.pts.len() < 2 { return }
+    let w = (run.half * 0.03).max(0.04).min(0.09)
+    let holes: Vec<StreetPiece> = []
+    for f in full {
+        if f.street == k { continue }
+        let gives_way = false
+        for i in runs[f.street].into { if i == k { gives_way = true } }
+        // At a bend made of two streets the line goes on.
+        let bend = false
+        for e in runs[f.street].cuts { for g in run.cuts { if (e.m.x - g.m.x).abs() < 0.01 && (e.m.y - g.m.y).abs() < 0.01 { bend = true } } }
+        if !gives_way && !bend { holes.push(f.clone()) }
+    }
+    for i in 0..run.pts.len() - 1 {
+        let p = run.pts[i]
+        let q = run.pts[i + 1]
+        let l = q.at - p.at
+        if l < 0.00001 || p.at < -0.001 || q.at > run.len + 0.001 { continue }
+        let n = (p.at / 5.0).floor()
+        while n * 5.0 < q.at {
+            let f0 = ((n * 5.0).max(p.at) - p.at) / l
+            let f1 = ((n * 5.0 + 2.2).min(q.at) - p.at) / l
+            n += 1.0
+            if (f1 - f0) * l < 0.001 { continue }
+            let piece = StreetPiece { street: k, poly: ccw([beside(p, q, f0, -w), beside(p, q, f1, -w), beside(p, q, f1, w), beside(p, q, f0, w)]), a: plan_pt(p.x, p.y), b: plan_pt(q.x, q.y), dza: p.dz, dzb: q.dz }
+            for z in rest_of(piece, holes) { out.dashes.push(z.clone()) }
+        }
+    }
+}
+
+// Triangles.
+
+priv fn lifted(c: Compiled, x: f64, y: f64, up: f64) -> V3 {
+    let h = c.frame.to_house(x, y)
+    v3(h.x, h.y, natural_ground(c.house.plot.terrain, x, y) + up)
+}
+
+priv fn piece_tris(c: Compiled, p: StreetPiece, lift: f64, mat: u16, tag: u32, mut tris: Vec<Tri>) {
+    let dx = p.b.x - p.a.x
+    let dy = p.b.y - p.a.y
+    let l2 = (dx * dx + dy * dy).max(0.000001)
+    let v: Vec<V3> = []
+    for q in p.poly {
+        let f = (((q.x - p.a.x) * dx + (q.y - p.a.y) * dy) / l2).clamp(0.0, 1.0)
+        v.push(lifted(c, q.x, q.y, p.dza + (p.dzb - p.dza) * f + lift))
+    }
+    for i in 2..v.len() { tris.push(tri_tagged(v[0], v[i - 1], v[i], .Street, mat, tag, 0.0)) }
+}
+
+/// Draws the streets. `tags[k]` belongs to street `k`.
+fn emit_streets(c: Compiled, plan: StreetPlan, tags: [u32], road: u16, walk: u16, line: u16, mut tris: Vec<Tri>) {
+    let streets = match c.house.context { .Some(q) => q.streets.clone(), .None => return }
+    for p in plan.road { piece_tris(c, p, ROAD_LIFT, road, tags[p.street], mut tris) }
+    for p in plan.walk { piece_tris(c, p, ROAD_LIFT + streets[p.street].curb, walk, tags[p.street], mut tris) }
+    for p in plan.dashes { piece_tris(c, p, ROAD_LIFT + 0.012, line, tags[p.street], mut tris) }
+    for f in plan.faces {
+        // Counterclockwise seen from `out`.
+        let turned = (f.b.x - f.a.x) * f.out.y - (f.b.y - f.a.y) * f.out.x > 0.0
+        let (a, b, za, zb) = if turned { (f.b, f.a, f.zb, f.za) } else { (f.a, f.b, f.za, f.zb) }
+        let p = lifted(c, a.x, a.y, za + f.low)
+        let q = lifted(c, b.x, b.y, zb + f.low)
+        let r = lifted(c, b.x, b.y, zb + f.high)
+        let s = lifted(c, a.x, a.y, za + f.high)
+        tris.push(tri_tagged(p, q, r, .Street, walk, tags[f.street], 0.0))
+        tris.push(tri_tagged(p, r, s, .Street, walk, tags[f.street], 0.0))
+    }
+}

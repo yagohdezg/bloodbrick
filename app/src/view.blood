@@ -665,7 +665,7 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
         }
         v.key(ui.KeyIn.Char { ch: '0' }, ui.Mods { cmd: true }, .ResetPlanView)
     }
-    if s.mode == .Walk && s.notes.edit is .None {
+    if s.mode == .Walk && s.notes.edit is .None && !s.notes.drawing {
         v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .Note(.EditLastPin))
         v.key(ui.KeyIn.Char { ch: 'N' }, ui.Mods { shift: true }, .Note(.EditLastPin))
     }
@@ -1077,9 +1077,9 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
                 // Another press while a button is down, like the one of `focus_view`: only the drag ends. `.Blur` is what frees the mouse.
                 .Cancel => if s.notes.drawing { .Send(.Note(.StrokeUp)) } else { .Send(.WalkRelease) },
                 .Wheel { dy, .. } => if s.notes.drawing { .Take } else if dy > 0.0 { .Send(.EyeDown) } else if dy < 0.0 { .Send(.EyeUp) } else { .Pass },
-                .Key { key, repeat } => if s.notes.edit is .Some(_) { .Pass } else { walk_key_event(key, true, repeat, e.mods) },
-                .KeyUp { key } => if s.notes.edit is .Some(_) { .Pass } else { walk_key_event(key, false, false, e.mods) },
-                .Text { text } => if s.notes.edit is .Some(_) { .Pass } else { walk_text_event(text, e.mods) },
+                .Key { key, repeat } => if s.notes.drawing { note_draw_key(key, e.mods) } else if s.notes.edit is .Some(_) { .Pass } else { walk_key_event(key, true, repeat, e.mods) },
+                .KeyUp { key } => if s.notes.drawing || s.notes.edit is .Some(_) { .Pass } else { walk_key_event(key, false, false, e.mods) },
+                .Text { text } => if s.notes.drawing { .Send(.Note(.Say(text.clone()))) } else if s.notes.edit is .Some(_) { .Pass } else { walk_text_event(text, e.mods) },
                 .Mods => .Send(.WalkMods { shift: e.mods.shift }),
                 .Blur => .Send(.WalkBlur),
                 _ => .Pass,
@@ -1109,6 +1109,8 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
                 // pkg/ui delivers both plain wheel and Ctrl+wheel (mods.cmd on Windows/Linux, or trackpad pinch)
                 // here; in Plan mode both zoom the drawing around the pointer.
                 .Wheel { dy, .. } => if live3d && s.notes.drawing { .Take } else if s.mode == .Plan { .Send(.PlanWheel { x: e.x, y: e.y, dy }) } else { .Send(.Zoom(dy)) },
+                .Key { key, .. } => if live3d && s.notes.drawing { note_draw_key(key, e.mods) } else { .Pass },
+                .Text { text } => if live3d && s.notes.drawing { .Send(.Note(.Say(text.clone()))) } else { .Pass },
                 _ => .Pass,
             }
         }
@@ -1466,10 +1468,8 @@ priv fn notes_panel(mut v: ui.View<Msg>, s: State, k: Look, walk: bool) {
         let show_list = walk || s.notes.list.len() > 0 || s.notes.edit is .Some(_) || s.notes.drawing
         if show_list {
             v.scroll("notes_scroll", ui.Box { h: .Hug, max_h: 180.0, gap: SP_4 }) { mut v =>
-                if s.notes.list.len() == 0 {
-                    let hint = if s.notes.drawing {
-                        "Drag on the view to draw. Done keeps the strokes as one note; Escape cancels.".clone()
-                    } else if walk {
+                if s.notes.list.len() == 0 && !s.notes.drawing {
+                    let hint = if walk {
                         "Point at something and press P (or right-click) to pin it, or draw on the view.".clone()
                     } else {
                         "Right-click an element to pin it, or draw on the view.".clone()
@@ -1478,6 +1478,13 @@ priv fn notes_panel(mut v: ui.View<Msg>, s: State, k: Look, walk: bool) {
                 }
                 for note in s.notes.list { note_item(mut v, note, s, k) }
             }
+        }
+        if s.notes.drawing {
+            v.text_box("draw_hint", "Draw on the view and say or type what you want: your dictation tool writes here. Escape cancels.", .Fill, .Hug, k.small)
+            let fst = field_st(mut v, s.notes.edit_text.is_empty())
+            v.field("draft", "Note", s.notes.edit_text.clone(), ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: fst }, |move t| .Note(.Type(move t)))
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Note(.DrawDone))
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
         }
         v.row("note_tools", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
             if s.notes.drawing {

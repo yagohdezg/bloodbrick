@@ -52,17 +52,6 @@ pub struct SiteContext {
 @derive(Copy)
 priv struct P2 { pub x: f64, pub y: f64 }
 
-@derive(Copy)
-priv struct StreetPt {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    /// Height above the terrain under the centerline, from an explicit z.
-    pub dz: f64,
-    pub nx: f64,
-    pub ny: f64,
-}
-
 /// Footprint of a neighboring building as a counter-clockwise polygon in plot axes.
 pub fn neighbor_outline(nb: NeighborBuilding) -> Vec<Vec<f64>> {
     let out: Vec<Vec<f64>> = []
@@ -137,84 +126,6 @@ priv fn p2_contains(poly: [P2], x: f64, y: f64) -> bool {
     inside
 }
 
-/// Samples along a street, subdividing long segments so the ribbon follows the terrain.
-priv fn street_samples(c: Compiled, s: Street) -> Vec<StreetPt> {
-    let pts: Vec<StreetPt> = []
-    if s.path.len() < 2 { return pts }
-    let t = c.house.plot.terrain
-    let rx: Vec<f64> = []
-    let ry: Vec<f64> = []
-    let rz: Vec<f64> = []
-    for i in 0..s.path.len() - 1 {
-        let a = s.path[i]
-        let b = s.path[i + 1]
-        if a.len() < 2 || b.len() < 2 { continue }
-        let ax = a[0]
-        let ay = a[1]
-        let bx = b[0]
-        let by = b[1]
-        let ae = a.len() >= 3
-        let be = b.len() >= 3
-        let az = if ae { a[2] } else { natural_ground(t, ax, ay) }
-        let bz = if be { b[2] } else { natural_ground(t, bx, by) }
-        let len = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
-        let nseg: u64 = (len / 2.0).ceil().max(1.0).to_u64()
-        let start_k: u64 = if i == 0 { 0 } else { 1 }
-        for k in start_k..=nseg {
-            let f = k.to_f64() / nseg.to_f64()
-            let x = ax + (bx - ax) * f
-            let y = ay + (by - ay) * f
-            let z = if ae && be {
-                az + (bz - az) * f
-            } else if k == 0 && ae {
-                az
-            } else if k == nseg && be {
-                bz
-            } else {
-                natural_ground(t, x, y)
-            }
-            rx.push(x)
-            ry.push(y)
-            rz.push(z)
-        }
-    }
-    let n = rx.len()
-    if n == 0 { return pts }
-    for i in 0..n {
-        let pi = if i > 0 { i - 1 } else { 0 }
-        let ni = if i + 1 < n { i + 1 } else { n - 1 }
-        let dx = rx[ni] - rx[pi]
-        let dy = ry[ni] - ry[pi]
-        let l = (dx * dx + dy * dy).sqrt()
-        let nx = if l > 0.000001 { -dy / l } else { 0.0 }
-        let ny = if l > 0.000001 { dx / l } else { 0.0 }
-        let dz = rz[i] - natural_ground(t, rx[i], ry[i])
-        pts.push(StreetPt { x: rx[i], y: ry[i], z: rz[i], dz, nx, ny })
-    }
-    pts
-}
-
-priv fn street_point(c: Compiled, p: StreetPt, off: f64, lift: f64) -> V3 {
-    let x = p.x + p.nx * off
-    let y = p.y + p.ny * off
-    let z = natural_ground(c.house.plot.terrain, x, y) + p.dz + lift
-    let h = c.frame.to_house(x, y)
-    v3(h.x, h.y, z)
-}
-
-priv fn street_piece_point(c: Compiled, a: StreetPt, b: StreetPt, f: f64, off: f64, lift: f64) -> V3 {
-    let x = a.x + (b.x - a.x) * f
-    let y = a.y + (b.y - a.y) * f
-    let nx = a.nx + (b.nx - a.nx) * f
-    let ny = a.ny + (b.ny - a.ny) * f
-    let dz = a.dz + (b.dz - a.dz) * f
-    let ox = x + nx * off
-    let oy = y + ny * off
-    let z = natural_ground(c.house.plot.terrain, ox, oy) + dz + lift
-    let h = c.frame.to_house(ox, oy)
-    v3(h.x, h.y, z)
-}
-
 priv fn push_quad(mut tris: Vec<Tri>, a: V3, b: V3, c: V3, d: V3, m: Material, mat: u16, tag: u32) {
     tris.push(tri_tagged(a, b, c, m, mat, tag, 0.0))
     tris.push(tri_tagged(a, c, d, m, mat, tag, 0.0))
@@ -227,79 +138,6 @@ priv fn push_tri(mut tris: Vec<Tri>, a: V3, b: V3, c: V3, m: Material, mat: u16,
 priv fn h3(c: Compiled, x: f64, y: f64, z: f64) -> V3 {
     let h = c.frame.to_house(x, y)
     v3(h.x, h.y, z)
-}
-
-priv fn emit_strip(c: Compiled, p: StreetPt, q: StreetPt, lo: f64, hi: f64, lift: f64, mat: u16, tag: u32, mut tris: Vec<Tri>) {
-    let a = street_point(c, p, lo, lift)
-    let b = street_point(c, q, lo, lift)
-    let e = street_point(c, q, hi, lift)
-    let f = street_point(c, p, hi, lift)
-    push_quad(mut tris, a, b, e, f, .Street, mat, tag)
-}
-
-priv fn emit_street(c: Compiled, s: Street, tag: u32, road_mat: u16, walk_mat: u16, line_mat: u16, mut tris: Vec<Tri>) {
-    let pts = street_samples(c, s)
-    if pts.len() < 2 { return }
-    let half = s.width / 2.0
-    let road_lift = 0.03
-    let walk_lift = 0.03 + s.curb
-    let outer = half + s.sidewalk
-    let stripe_half = (s.width * 0.015).max(0.04).min(0.09)
-    let dist: f64 = 0.0
-    for i in 0..pts.len() - 1 {
-        let p = pts[i]
-        let q = pts[i + 1]
-        let seg = ((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)).sqrt()
-        if seg < 0.00001 { continue }
-        emit_strip(c, p, q, -half, half, road_lift, road_mat, tag, mut tris)
-        if s.sidewalk > 0.00001 {
-            emit_strip(c, p, q, -outer, -half, walk_lift, walk_mat, tag, mut tris)
-            emit_strip(c, p, q, half, outer, walk_lift, walk_mat, tag, mut tris)
-            if s.curb > 0.00001 {
-                let rbi = street_point(c, p, -half, road_lift)
-                let rti = street_point(c, p, -half, walk_lift)
-                let rtj = street_point(c, q, -half, walk_lift)
-                let rbj = street_point(c, q, -half, road_lift)
-                push_quad(mut tris, rbi, rti, rtj, rbj, .Street, walk_mat, tag)
-                let lbi = street_point(c, p, half, road_lift)
-                let lti = street_point(c, p, half, walk_lift)
-                let ltj = street_point(c, q, half, walk_lift)
-                let lbj = street_point(c, q, half, road_lift)
-                push_quad(mut tris, lbi, lbj, ltj, lti, .Street, walk_mat, tag)
-                let oi = street_point(c, p, -outer, 0.0)
-                let ti = street_point(c, p, -outer, walk_lift)
-                let tj = street_point(c, q, -outer, walk_lift)
-                let oj = street_point(c, q, -outer, 0.0)
-                push_quad(mut tris, oi, oj, tj, ti, .Street, walk_mat, tag)
-                let loi = street_point(c, p, outer, 0.0)
-                let lti2 = street_point(c, p, outer, walk_lift)
-                let ltj2 = street_point(c, q, outer, walk_lift)
-                let loj = street_point(c, q, outer, 0.0)
-                push_quad(mut tris, loi, lti2, ltj2, loj, .Street, walk_mat, tag)
-            }
-        }
-        let s0 = dist
-        let s1 = dist + seg
-        let period = 5.0
-        let dash_len = 2.2
-        let k0 = (s0 / period).floor()
-        let kk = k0
-        while kk * period < s1 {
-            let da = (kk * period).max(s0)
-            let db = (kk * period + dash_len).min(s1)
-            if db > da + 0.001 {
-                let f0 = (da - s0) / seg
-                let f1 = (db - s0) / seg
-                let a = street_piece_point(c, p, q, f0, -stripe_half, road_lift + 0.012)
-                let b = street_piece_point(c, p, q, f1, -stripe_half, road_lift + 0.012)
-                let e = street_piece_point(c, p, q, f1, stripe_half, road_lift + 0.012)
-                let f = street_piece_point(c, p, q, f0, stripe_half, road_lift + 0.012)
-                push_quad(mut tris, a, b, e, f, .Street, line_mat, tag)
-            }
-            kk += 1.0
-        }
-        dist += seg
-    }
 }
 
 priv fn footprint_min_terrain(c: Compiled, poly: [P2]) -> f64 {
@@ -495,14 +333,15 @@ pub fn context_mesh(c: Compiled, mut tris: Vec<Tri>, mut palette: Palette, mut t
     let line_mat = context_shade(mut palette, "__context_street_line", v3(228.0, 226.0, 216.0), "solid", true)
     let wall_mat = context_shade(mut palette, "__context_neighbor_wall", v3(200.0, 204.0, 210.0), "plaster", false)
     let roof_mat = context_shade(mut palette, "__context_neighbor_roof", v3(158.0, 164.0, 173.0), "solid", false)
+    let street_tags: Vec<u32> = []
     for s in ctx.streets {
-        let tag = tags.len().to_u32()
+        street_tags.push(tags.len().to_u32())
         tags.push(SurfaceTag {
             kind: .Terrain, level: "".clone(), id: s.id.clone(), room: "street".clone(), side: "".clone(),
             name: if s.name.is_empty() { "street ${s.id}" } else { "street ${s.name}" },
         })
-        emit_street(c, s, tag, road_mat, walk_mat, line_mat, mut tris)
     }
+    emit_streets(c, street_plan(c), street_tags, road_mat, walk_mat, line_mat, mut tris)
     for nb in ctx.neighbors {
         let wall_tag = tags.len().to_u32()
         let nm = if nb.name.is_empty() { "neighbor ${nb.id}" } else { "neighbor ${nb.name}" }
