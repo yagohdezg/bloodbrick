@@ -75,6 +75,44 @@ pub fn delete_house_with_versions(folder: str, name: str) -> str needs { std.sys
     delete_versions(path)
 }
 
+/// The file name for what the person typed as the name of a house, in any language and with spaces.
+/// Refuses what Linux or Windows cannot have in the name of a file.
+pub fn house_file_name(typed: str) -> str fails { bloodbrick.Invalid } {
+    let name = typed.trim().clone()
+    if name.ends_with(".json") { name = name[0..name.len() - 5].trim().clone() }
+    if name.is_empty() { fail bloodbrick.Invalid { message: "Write a name for the house." } }
+    if name.len() > 120 { fail bloodbrick.Invalid { message: "That name is too long." } }
+    if name.starts_with(".") || name.ends_with(".") { fail bloodbrick.Invalid { message: "The name of a house cannot start or end with a dot." } }
+    for bad in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] {
+        if name.contains(bad) { fail bloodbrick.Invalid { message: "The name of a house cannot have $bad in it." } }
+    }
+    let b: [u8] = name
+    for i in 0..b.len() { if b[i] < 32u8 { fail bloodbrick.Invalid { message: "The name of a house has to be one line of text." } } }
+    let low = std.text.lower(name)
+    for taken in ["con", "prn", "aux", "nul"] { if low == taken { fail bloodbrick.Invalid { message: "Windows does not allow a file called $name." } } }
+    "$name.json"
+}
+
+/// Gives a saved house another file name, with its versions, and never replaces another house.
+/// Says what went wrong with the versions, or "".
+pub fn rename_house_file(folder: str, from: str, to: str) -> str needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    if from == to { return "" }
+    let old = std.path.join(folder, from)
+    let new = std.path.join(folder, to)
+    // Where capitals do not count, the new name "exists" when only they change.
+    let same_letters = std.text.lower(from) == std.text.lower(to)
+    let listed = false
+    for f in houses_in(folder) { if f == to { listed = true } }
+    let there = std.sys.Fs.exists(new) catch { _ => true }
+    if listed || (there && !same_letters) { fail bloodbrick.Invalid { message: "There is already a house called ${version_stem(to)}." } }
+    std.sys.Fs.rename(old, new) catch { _ => fail bloodbrick.Invalid { message: "Cannot rename ${version_stem(from)}" } }
+    let versions = versions_dir(old)
+    if !(std.sys.Fs.exists(versions) catch { _ => false }) { return "" }
+    if !same_letters { put_versions_away(new) }
+    std.sys.Fs.rename(versions, versions_dir(new)) catch { _ => return "The house was renamed, but its earlier versions stayed under the old name" }
+    ""
+}
+
 /// Saves changes that would be lost when leaving a house, in a file of their own. Says where, or "" if there was nothing to save.
 pub fn rescue(s: State) -> str needs { std.sys.Fs } {
     if !s.dirty || s.rev == s.opened { return "" }

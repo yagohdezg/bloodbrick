@@ -325,7 +325,7 @@ priv fn small_button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.Butt
 // ---------------------------------------------------------------------------------------------------------------------
 
 @derive(Copy, Eq)
-priv enum Sign { Undo, Redo, Close, Bin, Minus, Plus, Check, Sidebar }
+priv enum Sign { Undo, Redo, Close, Bin, Pencil, Minus, Plus, Check, Sidebar }
 
 /// Where a sign is drawn: the corner of its grid, and the points that each unit of the grid takes.
 @derive(Copy)
@@ -374,6 +374,11 @@ priv fn sign(mut q: ui.canvas.Ctx, what: Sign, g: Grid, ink: ui.Color) {
             path(mut q, g, [(4.2, 4.5), (4.9, 13.2), (11.1, 13.2), (11.8, 4.5)], st)
             path(mut q, g, [(6.8, 7.2), (6.8, 10.6)], st)
             path(mut q, g, [(9.2, 7.2), (9.2, 10.6)], st)
+        },
+        // A pencil on its tip, for a name that can be changed.
+        .Pencil => {
+            path(mut q, g, [(2.8, 13.2), (3.6, 9.9), (10.7, 2.8), (13.2, 5.3), (6.1, 12.4), (2.8, 13.2)], st)
+            path(mut q, g, [(8.9, 4.6), (11.4, 7.1)], st)
         },
         .Minus => path(mut q, g, [(4.0, 8.0), (12.0, 8.0)], st),
         .Plus => {
@@ -665,7 +670,11 @@ priv fn top(mut v: ui.View<Msg>, s: State, k: Look) {
         }
         v.text("wordmark", "Bloodbrick", v.style(ui.Style { color: .Some(c(INK)), font: ui.Font.sized(PT_LEAD, FACE_TEXT_STRONG) }))
         v.rect("split", ui.Box { w: .Fixed { pt: LINE }, h: .Fixed { pt: SP_16 }, style: v.style(ui.Style { bg: .Some(c(BORDER_STRONG)) }) })
-        v.text("name", elide(name, 22), k.ink)
+        // A click on the name changes it, in the list of houses.
+        v.row("title", ui.Box { w: .Hug, h: .Fixed { pt: H_CONTROL_SM }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(c(HOVER)), radius: R_CONTROL, pad: ui.Insets.xy(SP_4, 0.0) }) }) { mut v =>
+            if !s.busy { v.on_click(.RequestRenameHouse(s.open_file())); v.describe_click_label("Rename $name") }
+            v.text("name", elide(name, 22), k.ink)
+        }
         if s.dirty { v.rect("dot", ui.Box { w: .Fixed { pt: DOT }, h: .Fixed { pt: DOT }, style: v.style(ui.Style { bg: .Some(c(ACCENT)), corners: .Circle }) }) }
     }
     if s.live_agent { chip(mut v, "live_agent", "Agent connected", ACCENT_SOFT, ACCENT) }
@@ -1406,6 +1415,39 @@ priv fn delete_button(mut v: ui.View<Msg>, key: str, name: str, file: str, off: 
     }
 }
 
+/// The quiet button that changes the name of a house, beside the one that deletes it.
+priv fn rename_button(mut v: ui.View<Msg>, key: str, name: str, file: str, off: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: if off { .None } else { .Some(c(HOVER)) }
+        radius: R_CONTROL
+        opacity: if off { 0.5 } else { 1.0 }
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: H_CONTROL_SM }, h: .Fixed { pt: H_CONTROL_SM }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.describe_click_label("Rename $name")
+        if off {
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.on_click(.RequestRenameHouse(file.clone()))
+        }
+        sign_mark(mut v, "x", .Pencil, H_CONTROL_SM, 1.0, c(SOFT))
+    }
+}
+
+/// The row of a house while its name is being changed.
+priv fn rename_row(mut v: ui.View<Msg>, key: str, s: State, k: Look) {
+    let st = note_st(mut v, BG_CARD, ACCENT_EDGE)
+    v.col(key, ui.Box { h: .Hug, gap: SP_8, style: st }) { mut v =>
+        let fst = field_st(mut v, s.rename_text.is_empty())
+        v.field("name", "Name of the house", s.rename_text.clone(), ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: fst }, |move t| .TypeHouseName(move t))
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmRenameHouse)
+        v.row("acts", ui.Box { h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+            small_button(mut v, "confirm", "Rename", .Primary, s.busy || s.rename_text.trim().is_empty(), .ConfirmRenameHouse)
+            small_button(mut v, "cancel", "Cancel", .Secondary, false, .CancelRenameHouse)
+        }
+    }
+}
+
 /// The inline confirmation in a saved house row, before the file is deleted.
 priv fn confirm_delete_row(mut v: ui.View<Msg>, key: str, name: str, warn: bool, busy: bool, k: Look) {
     let st = note_st(mut v, BG_CARD, DANGER_EDGE)
@@ -1437,7 +1479,7 @@ priv fn house_row(mut v: ui.View<Msg>, key: str, name: str, note: str, open: boo
             if load is .Some(m) { v.on_click(m.clone()) }
             v.rect("bar", ui.Box { w: .Fixed { pt: STRIPE }, h: .Fill, style: v.style(ui.Style { bg: .Some(if open { c(ACCENT) } else { ui.Color.clear() }) }) })
             v.col("body", ui.Box { w: .Fill, h: .Hug, gap: SP_2, pad: ui.Insets { left: PAD_CARD - STRIPE, top: SP_8, right: SP_8, bottom: SP_8 } }) { mut v =>
-                v.text_box("name", elide(name, if saved { 18 } else { 24 }), .Fill, .Hug, if open { k.strong } else { k.ink })
+                v.text_box("name", elide(name, if saved { 15 } else { 20 }), .Fill, .Hug, if open { k.strong } else { k.ink })
                 if !note.is_empty() { v.text_box("note", note, .Fill, .Hug, k.small) }
             }
             if dirty {
@@ -1446,6 +1488,7 @@ priv fn house_row(mut v: ui.View<Msg>, key: str, name: str, note: str, open: boo
                 }
             }
         }
+        if saved || open { rename_button(mut v, "rename", name, file, busy) }
         if saved { delete_button(mut v, "delete", name, file, busy) }
     }
 }
@@ -1460,12 +1503,14 @@ priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
     v.scroll("list", ui.Box { h: .Fill, gap: SP_4 }) { mut v =>
         let listed = false
         for f in s.files { if f == now { listed = true } }
-        if !listed { house_row(mut v, "current", if !s.ws.house.name.is_empty() { s.ws.house.name.clone() } else { "Untitled house" }, if now.is_empty() { "Not saved yet" } else { now.clone() }, true, s.dirty, k, .None, "", false) }
+        if !listed && s.renaming is .Some(r) && r.is_empty() { rename_row(mut v, "current", s, k) } else if !listed { house_row(mut v, "current", if !s.ws.house.name.is_empty() { s.ws.house.name.clone() } else { "Untitled house" }, if now.is_empty() { "Not saved yet" } else { now.clone() }, true, s.dirty, k, .None, "", false) }
         for i in 0..s.files.len() {
             let f = s.files[i]
             let open = f == now
             let name = if f.ends_with(".json") { f[0..f.len() - 5].clone() } else { f.clone() }
-            if s.confirm_delete == f {
+            if s.renaming is .Some(r) && r == f {
+                rename_row(mut v, "file_$i", s, k)
+            } else if s.confirm_delete == f {
                 confirm_delete_row(mut v, "file_$i", name, open && s.dirty, s.busy, k)
             } else {
                 // Reading the open house again would undo what has not been saved.
