@@ -414,12 +414,14 @@ struct App {
     id: ui.ImageId = ui.ImageId.none()
     plan: Option<PlanShot> = .None
     queue: Vec<Msg> = []
+    /// Something was typed since the last frame.
+    typed: bool = false
 }
 
 impl ui.App<Msg> for App {
     fn draw(a: App, mut v: ui.View<Msg>) { draw_with_plan(a.s, a.id, a.plan, mut v) }
     fn on(mut a: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
-        a.queue.push(msg.clone())
+        if a.s.typed(msg) { a.typed = true } else { a.queue.push(msg.clone()) }
     }
 }
 
@@ -604,6 +606,36 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
             let _ = sh.present(mut w, show_kind, w.wants_frame())
         }
         let settled = !gpu.pace.moving() && !p.rough && !p.plan_settling && !(gpu_owns && gpu.hud_waits())
+        if app.s.notes.copy {
+            app.s.notes.copy = false
+            match notes_cache_dir() {
+                .Some(dir) => {
+                    if notes_ensure_dir(dir.clone()) {
+                        let name = notes_picture_name(wall_time_ms(), app.s.notes.copy_seq)
+                        let path = std.path.join(dir.clone(), name)
+                        let size = w.vp()
+                        let twin = if gpu_owns { live_twin(app.s, plan, gpu.pix, gpu.pix_w, gpu.pix_h, size.w, size.h) } else { live_twin(app.s, plan, p.kept, p.kept_w, p.kept_h, size.w, size.h) }
+                        let ok = twin.screenshot(path.clone())
+                        twin.close()
+                        if ok {
+                            notes_prune(dir, 10u64)
+                            let text = note_copy_text(app.s, path.clone())
+                            if sh.clipboard_write(text) {
+                                app.s.say("Copied notes for the agent · $path", false)
+                            } else {
+                                app.s.say("Saved the notes picture in $path; the clipboard is not available.", false)
+                            }
+                        } else {
+                            app.s.say("Could not save the notes picture.", true)
+                        }
+                    } else {
+                        app.s.say("Could not create the notes cache folder.", true)
+                    }
+                },
+                .None => app.s.say("Could not find the cache folder for the notes picture.", true),
+            }
+            w.invalidate()
+        }
         if live_capture_due(mut live_link, settled, now) {
             if GpuFfi.offscreen() == 1 {
                 let size = w.vp()
@@ -676,6 +708,7 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         if updater is .Some(_) && wait > 50 { wait = 50 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
+        if app.typed { app.typed = false; w.invalidate() }
         if pending > 0 {
             let raw = std.mem.replace(mut app.queue, Vec.new<Msg>())
             let msgs = coalesce_queue(raw)
@@ -706,6 +739,14 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
             if done {
                 app.s.focus_rename = false
                 // Ctrl+A, so that typing replaces the old name.
+                let _ = sh.post_event(ui.engine.EV_KEY, 1u32, 97, 0)
+            } else { w.invalidate() }
+        }
+        if app.s.notes.focus {
+            let done = match note_field_id(app.s) { .Some(id) => click_field(w, sh, id), .None => true }
+            if done {
+                app.s.notes.focus = false
+                // Ctrl+A, so that typing replaces the old text.
                 let _ = sh.post_event(ui.engine.EV_KEY, 1u32, 97, 0)
             } else { w.invalidate() }
         }

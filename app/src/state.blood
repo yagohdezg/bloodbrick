@@ -26,12 +26,6 @@ pub const CITIES: [City; 4] = [
 /// A walk-mode key or action.
 @derive(Copy, Eq) pub enum WalkKey { Forward, Back, Left, Right, Shift, Interact, Pin }
 
-/// A reference locked in walk mode: what the center dot pointed at, and the camera at that moment.
-pub struct WalkPin {
-    pub hit: bloodbrick.PickHit
-    pub cam: bloodbrick.WalkCamera
-}
-
 /// Keys held in walk mode, plus mouse-capture and drag-to-look fallback state.
 ///
 /// Upstream `pkg/ui` gap: Windows already emits `UI_EV_KEY_UP`, while Linux as of Blood 0.0.25
@@ -205,6 +199,7 @@ pub enum Msg {
     WalkMods { shift: bool }
     WalkBlur
     Pin
+    Note(NoteMsg)
     EyeUp
     EyeDown
     EyeHeight(f64)
@@ -364,7 +359,7 @@ pub struct State {
     pub walk_world_rev: u64 = 0u64
     pub photo: PhotoUi = PhotoUi {}
     pub walk_hovered: Option<bloodbrick.PickHit> = .None
-    pub walk_pins: Vec<WalkPin> = []
+    pub notes: Notes = Notes {}
     pub walk_keys: WalkKeyState = WalkKeyState {}
     pub walk_interact: bool = false
     /// The mouse can be captured to look around without holding a button.
@@ -730,7 +725,6 @@ pub fn State.clear_walk(mut s: State) {
     s.walk_keys.mouse_captured = false
     s.walk_keys.dragging_look = false
     s.walk_interact = false
-    s.walk_pins = []
 }
 
 /// Enters Walk mode where the person is looking: inside the selected room, or at the entrance.
@@ -748,7 +742,6 @@ pub fn State.enter_walk(mut s: State) {
     }
     s.walker = .Some(w)
     s.walk_hovered = .None
-    s.walk_pins = []
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
     s.look = s.mouse_look
@@ -827,10 +820,20 @@ pub fn State.walk_look(mut s: State, dx: f64, dy: f64) {
 
 /// Pins the element under the center dot.
 pub fn State.pin_walk(mut s: State) {
-    if s.mode != .Walk { return }
+    if s.mode != .Walk || s.notes.edit is .Some(_) { return }
     let hit = match s.walk_hovered { .Some(h) => h.clone(), .None => return }
-    let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
-    s.walk_pins.push(WalkPin { hit, cam })
+    s.note_add_pin(hit, false)
+}
+
+/// Gives the mouse back and lets go of the keys.
+pub fn State.release_capture(mut s: State) {
+    s.look = false
+    if s.mouse_held {
+        s.mouse_held = false
+        s.mouse_release = true
+    }
+    s.walk_keys = WalkKeyState {}
+    s.walk_interact = false
 }
 
 /// A key press/release in walk mode. Action keys are throttled to ignore host auto-repeat.
@@ -1407,7 +1410,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.walker = .None
     s.walk_world = .None
     s.walk_hovered = .None
-    s.walk_pins = []
+    s.note_reset_house()
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
     s.confirm_delete = ""
@@ -2058,6 +2061,25 @@ pub fn moves_camera(m: Msg) -> bool {
     match m { .Drag { .. } | .Zoom(_) | .WalkMove { .. } | .WalkLook { .. } => true, _ => false }
 }
 
+/// Does what is typed in a box. It is done as soon as each letter arrives, without waiting for the end of the frame: the box adds
+/// a letter to the text that it reads from the state, so a second letter of the same frame would throw away the first one.
+/// Returns false when `msg` is not typing.
+pub fn State.typed(mut s: State, msg: Msg) -> bool {
+    s.sync_today()
+    match msg {
+        .TypeHouseName(t) => s.rename_text = t.clone()
+        .EditPriceField { id, field, value } => { s.menu = ""; edit_price_field(mut s, id, field, value) }
+        .MatSearch(q) => { s.menu = ""; mat_search_changed(mut s, q) }
+        .MatEdit { id, field, value } => { s.menu = ""; edit_material_field(mut s, id, field, value) }
+        .MatLayerThickness { index, value } => { s.menu = ""; layer_set_thickness(mut s, index, value) }
+        .EditLocation { field, value } => edit_location(mut s, field, value)
+        .EditSite { kind, id, field, value } => edit_site(mut s, kind, id, field, value)
+        .Note(m) => if m is .Type(t) { s.note_type(t) } else { return false }
+        _ => return false,
+    }
+    true
+}
+
 /// Folds high-rate input bursts before dispatch: a contiguous run of `Drag` or `PlanPan` keeps
 /// only the last position, the same for the day and the hour of the sun, a contiguous run of
 /// `PlanWheel` sums its deltas at the last pointer, and a contiguous run of `WalkLook` deltas is summed into one look.
@@ -2325,10 +2347,12 @@ priv fn add_garden(mut s: State) {
 @inline(never)
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
     s.sync_today()
+    if s.typed(msg) { return cmds }
     match move msg {
         .Show(m) => {
             s.photo.active = false
             s.photo.running = false
+            s.note_view_changed()
             if m == .Walk && s.has_house() {
             if s.mode == .Walk { s.clear_walk() }
             s.mode = .Walk
@@ -2412,7 +2436,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.renaming = .Some(file.clone())
             s.focus_rename = true
         }
-        .TypeHouseName(t) => s.rename_text = t.clone()
         .ConfirmRenameHouse => if s.renaming is .Some(file) { s.job = .Some(.RenameHouse { file: file.clone(), name: s.rename_text.clone() }) }
         .CancelRenameHouse => s.renaming = .None
         .Press { x, y } => {
@@ -2530,18 +2553,20 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Delete => if s.mode == .Plan && s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
         .Clear => {
-            s.pick = .None
-            if s.photo.active {
-                s.photo.active = false
-                s.photo.running = false
-            } else if s.renaming is .Some(_) {
-                s.renaming = .None
-            } else if !s.confirm_delete.is_empty() {
-                s.confirm_delete = ""
-            } else if s.mode == .Walk {
-                // The first Escape only frees the mouse.
-                if s.look || s.mouse_held { s.look = false }
-                else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
+            if !s.note_escape() {
+                s.pick = .None
+                if s.photo.active {
+                    s.photo.active = false
+                    s.photo.running = false
+                } else if s.renaming is .Some(_) {
+                    s.renaming = .None
+                } else if !s.confirm_delete.is_empty() {
+                    s.confirm_delete = ""
+                } else if s.mode == .Walk {
+                    // The first Escape only frees the mouse.
+                    if s.look || s.mouse_held { s.look = false }
+                    else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
+                }
             }
         }
         .Flat(x) => s.flat = x
@@ -2606,7 +2631,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Survey(i) => if i < s.surveys.len() { s.job = .Some(.Survey(s.surveys[i].clone())) }
         .AddPrice => { s.menu = ""; add_price(mut s) }
         .RemovePrice(id) => { s.menu = ""; remove_price(mut s, id) }
-        .EditPriceField { id, field, value } => { s.menu = ""; edit_price_field(mut s, id, field, value) }
         .PreviewCsvFile(file) => preview_csv_file(mut s, file)
         .ToggleCsvReplace(replace) => toggle_csv_replace(mut s, replace)
         .ConfirmCsvImport => confirm_csv_import(mut s)
@@ -2638,7 +2662,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .MatCategory(i) => { s.menu = ""; mat_category_changed(mut s, i) }
-        .MatSearch(q) => { s.menu = ""; mat_search_changed(mut s, q) }
         .MatField(f) => { s.menu = ""; s.mat_field = f }
         .MatApply(id) => { s.menu = ""; apply_material(mut s, id) }
         .MatOpen(id) => open_material_page(mut s, id)
@@ -2646,7 +2669,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MatVariant(v) => { s.menu = ""; apply_variant(mut s, v) }
         .MatFocus { id, field } => focus_materials(mut s, id, field)
         .MatDuplicate(id) => duplicate_material(mut s, id)
-        .MatEdit { id, field, value } => { s.menu = ""; edit_material_field(mut s, id, field, value) }
         .MatDeleteStart(id) => delete_start(mut s, id)
         .MatDeleteReplace(id) => delete_replace(mut s, id)
         .MatDeleteConfirm => { s.menu = ""; delete_confirm(mut s) }
@@ -2654,7 +2676,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MatUseSelect { level, kind, id, field } => { s.menu = ""; select_material_use(mut s, level, kind, id, field) }
         .MatLayerAdd => { s.menu = ""; layer_add(mut s) }
         .MatLayerMaterial { index, value } => { s.menu = ""; layer_set_material(mut s, index, value) }
-        .MatLayerThickness { index, value } => { s.menu = ""; layer_set_thickness(mut s, index, value) }
         .MatLayerMove { index, up } => { s.menu = ""; layer_move(mut s, index, up) }
         .MatLayerRemove(index) => { s.menu = ""; layer_remove(mut s, index) }
         .WalkMaterials(on) => {
@@ -2684,11 +2705,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         // In steps of 5 minutes.
         .SunHour(h) => if std.f64.is_finite(h) { s.sun_hour = (h.clamp(FIRST_HOUR, LAST_HOUR) * 12.0).round() / 12.0 }
         .City(i) => go_to_city(mut s, i)
-        .EditLocation { field, value } => edit_location(mut s, field, value)
         .AddStreet(w) => add_street(mut s, w)
         .AddNeighbor(w) => add_neighbor(mut s, w)
         .OpenSite(key) => s.site_open = if s.site_open == key { "" } else { key }
-        .EditSite { kind, id, field, value } => edit_site(mut s, kind, id, field, value)
         .RemoveSite { kind, id } => remove_site(mut s, kind, id)
         .Photo => {
             if s.has_house() && (s.mode == .Exterior || s.mode == .Walk) {
@@ -2744,30 +2763,39 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .DismissUpdate => s.update_dismissed = true
         // With the mouse captured, the keys are read directly.
-        .WalkKey { key, down } => if !s.mouse_held {
+        .WalkKey { key, down } => if !s.mouse_held && s.notes.edit is .None && !s.notes.drawing {
             let now = std.perf.now_ns()
             s.walk_key_at(key, down, now)
         }
         .WalkLook { dx, dy } => s.walk_look(dx, dy)
         .WalkDown { x, y } => if s.mode == .Walk && !s.mouse_held {
-            s.look = s.mouse_look
-            let k = s.walk_keys
-            k.mouse_captured = true
-            k.dragging_look = true
-            k.last_x = x
-            k.last_y = y
-            s.walk_keys = k
+            if s.notes.drawing {
+                s.note_stroke_down(x.to_f32(), y.to_f32())
+            } else if s.notes.edit is .None {
+                s.look = s.mouse_look
+                let k = s.walk_keys
+                k.mouse_captured = true
+                k.dragging_look = true
+                k.last_x = x
+                k.last_y = y
+                s.walk_keys = k
+            }
         }
-        .WalkMove { x, y } => if s.mode == .Walk && !s.mouse_held && s.walk_keys.dragging_look {
-            let k = s.walk_keys
-            let dx = x - k.last_x
-            let dy = y - k.last_y
-            k.last_x = x
-            k.last_y = y
-            s.walk_keys = k
-            s.walk_look(dx, dy)
+        .WalkMove { x, y } => if s.mode == .Walk && !s.mouse_held {
+            if s.notes.drawing && s.notes.drawing_down {
+                s.note_stroke_move(x.to_f32(), y.to_f32())
+            } else if s.walk_keys.dragging_look {
+                let k = s.walk_keys
+                let dx = x - k.last_x
+                let dy = y - k.last_y
+                k.last_x = x
+                k.last_y = y
+                s.walk_keys = k
+                s.walk_look(dx, dy)
+            }
         }
         .WalkRelease => if s.mode == .Walk {
+            if s.notes.drawing { s.note_stroke_up() }
             let k = s.walk_keys
             k.dragging_look = false
             s.walk_keys = k
@@ -2779,6 +2807,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .WalkBlur => if s.mode == .Walk { s.walk_blur() }
         .Pin => s.pin_walk()
+        // Done by `typed`.
+        .TypeHouseName(_) | .EditPriceField { .. } | .MatSearch(_) | .MatEdit { .. } | .MatLayerThickness { .. } | .EditLocation { .. } | .EditSite { .. } => ()
+        .Note(m) => s.note_msg(move m)
         .EyeUp => s.walk_eye_up()
         .EyeDown => s.walk_eye_down()
         .EyeHeight(h) => s.set_eye_height(h)

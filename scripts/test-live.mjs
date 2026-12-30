@@ -84,7 +84,25 @@ try {
   assert.ok(st.selected == null)
   assert.ok(st.walk == null)
   assert.deepEqual(st.pins, [])
+  assert.deepEqual(st.notes, [])
   assert.ok(st.levels.includes('house'))
+  // A note that does not exist is refused with the note number.
+  r = await use('app_note', { number: 99, done: true })
+  assert.ok(r.isError)
+  assert.match(r.content[0].text, /no note 99/i)
+  // app_wait returns at the end of its time with the open notes and a picture.
+  const waited = Date.now()
+  r = await use('app_wait', { seconds: 1 })
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  st = r.structuredContent
+  assert.equal(st.woke, 'time')
+  assert.deepEqual(st.notes, [])
+  assert.ok(Date.now() - waited >= 800 && Date.now() - waited < 8000)
+  const waitImg = r.content.find(c => c.type === 'image')
+  assert.ok(waitImg && waitImg.mimeType === 'image/png')
+  const waitPng = Buffer.from(waitImg.data, 'base64')
+  assert.equal(waitPng.subarray(1, 4).toString(), 'PNG')
+  assert.ok(waitPng.length > 20000)
 
   // Open the app's house, with its unsaved changes.
   r = await use('open', { app: true })
