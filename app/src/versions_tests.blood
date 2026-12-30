@@ -173,112 +173,15 @@ test "a damaged index starts a new history without deleting old version files" {
     }
 }
 
-test "unsaved edits before an agent turn give two versions and the next prompt keeps the exchange" {
-    provide { std.sys.MemFs } {
-        let s = v_open("One.json")?
-        v_edit(mut s, "Mine")
-        s.begin_agent_request("Make it bigger")
-        assert s.versions.list.len() == 1
-        let person = s.versions.list[0].clone()
-        assert person.author == .Person && !person.file.is_empty()
-        assert s.versions.at == person.id
-
-        let next = s.ws.house.clone()
-        next.name = "Agent".clone()
-        s.asked = s.rev
-        s.answer("Changed the name", .Some(std.json.encode(next)), false)
-        assert s.versions.list.len() == 2
-        let agent = s.versions.list[1].clone()
-        assert agent.author == .Agent && agent.changed && !agent.failed
-        assert agent.parent == person.id && agent.request == "Make it bigger" && agent.reply == "Changed the name"
-        assert agent.file != person.file && s.versions.at == agent.id
-        assert v_file(std.path.join(versions_dir("/h/One.json"), agent.file))
-
-        // Saving the house the agent made does not store it twice.
-        v_save(mut s)?
-        assert s.versions.list.len() == 2 && s.versions.at == agent.id
-
-        let turns = s.versions.turns_at()
-        assert turns.len() == 1 && turns[0].user == "Make it bigger"
-        assert turns[0].assistant == "Changed the name" && turns[0].changed
-        let prompt = format_conversation_prompt("Level house.", turns, "Make it smaller")
-        assert prompt.contains("Person: Make it bigger")
-        assert prompt.contains("Assistant: Changed the name")
-        assert prompt.contains("(This turn changed the house.)")
-
-        // A second request with no change is an entry without a house.
-        s.begin_agent_request("Make it smaller")
-        s.asked = s.rev
-        s.answer("No change", .None, false)
-        assert s.versions.list.len() == 3
-        let answer = s.versions.list[2]
-        assert answer.author == .Agent && !answer.changed && answer.file.is_empty()
-        assert answer.request == "Make it smaller" && answer.reply == "No change"
-        assert s.versions.at == answer.id
-        assert s.versions.turns_at().len() == 2
-    }
-}
-
-test "a house changed while the agent works keeps the person's house and records the exchange without a house" {
-    provide { std.sys.MemFs } {
-        let s = v_open("One.json")?
-        let original = s.ws.house.clone()
-        s.begin_agent_request("Change it")
-        s.asked = s.rev
-        v_edit(mut s, "Mine")
-        let agent_house = original.clone()
-        agent_house.name = "Agent".clone()
-        s.answer("Done", .Some(std.json.encode(agent_house)), false)
-        assert s.ws.house.name == "Mine" && s.dirty && !s.review
-        assert s.bad && s.note.contains("changed the house")
-        // After the house as it was when they asked.
-        assert s.versions.list.len() == 2
-        let v = s.versions.list[1]
-        assert v.author == .Agent && !v.changed && !v.failed && v.file.is_empty()
-        assert v.request == "Change it" && v.reply == "Done" && s.versions.at == v.id
-    }
-}
-
-test "failed and stopped requests become entries without a house" {
-    provide { std.sys.MemFs } {
-        let s = v_open("One.json")?
-        s.begin_agent_request("Do it")
-        s.asked = s.rev
-        let sw = s.record_stopped("Stopped.")
-        assert sw.is_empty()
-        // After the house as it was when they asked, which is not repeated for the second request.
-        assert s.versions.list.len() == 2
-        let stopped = s.versions.list[1]
-        assert stopped.author == .Agent && stopped.failed && !stopped.changed && stopped.file.is_empty()
-        assert stopped.request == "Do it" && stopped.reply == "Stopped."
-
-        s.begin_agent_request("Do it again")
-        s.asked = s.rev
-        s.answer("The agent stopped without an answer.", .None, true)
-        assert s.versions.list.len() == 3
-        let failed = s.versions.list[2]
-        assert failed.failed && !failed.changed && failed.file.is_empty()
-        assert failed.request == "Do it again" && failed.reply == "The agent stopped without an answer."
-        assert s.versions.at == failed.id && s.bad && s.note.contains("The agent stopped")
-    }
-}
-
-test "a failed version write does not stop saving or the answer and is said in the note" {
+test "a failed version write does not stop saving and is said in the note" {
     provide { std.sys.MemFs } {
         let s = v_open("One.json")?
         std.sys.write_text("/h/.bloodbrick", "blocked")?
         let w = s.record_save_version()
         assert !w.is_empty() && s.versions.list.len() == 1
         assert s.versions.list[0].file.is_empty() && s.versions.list[0].changed
+        assert s.note.contains("versions")
         assert s.version_house(s.versions.list[0].id) is .Some(_)
-
-        s.begin_agent_request("Change it")
-        s.asked = s.rev
-        let next = s.ws.house.clone()
-        next.name = "Agent".clone()
-        s.answer("Done", .Some(std.json.encode(next)), false)
-        assert s.ws.house.name == "Agent" && s.review
-        assert s.reply == "Done" && s.note.contains("versions")
     }
 }
 
@@ -287,12 +190,11 @@ test "a house never saved keeps its versions in memory until it has a file" {
         std.sys.Fs.make_dir_all("/h")?
         let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, folder: "/h".clone(), mode: .Plan }
         v_edit(mut s, "Mine")
-        s.begin_agent_request("Make it nice")
-        let next = s.ws.house.clone()
-        next.name = "Done".clone()
-        s.asked = s.rev
-        s.answer("Changed", .Some(std.json.encode(next)), false)
-        assert s.versions.list.len() == 2
+        let first_w = s.record_save_version()
+        assert first_w.is_empty() && s.versions.list.len() == 1
+        v_edit(mut s, "Done")
+        let second_w = s.record_save_version()
+        assert second_w.is_empty() && s.versions.list.len() == 2
         let first = s.versions.list[0].clone()
         let second = s.versions.list[1].clone()
         assert first.file.is_empty() && second.file.is_empty()
@@ -338,48 +240,60 @@ test "missing or unreadable version files leave the house alone and say so" {
     }
 }
 
-test "settings of a person who never opened them keep the same agent program" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
-        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
-        std.sys.Env.Test.set("APPDATA", "/cfg")
-        std.sys.Env.Test.set("HOME", "/home/ana")
-        std.sys.Env.Test.set("USERPROFILE", "/home/ana")
-        std.sys.Env.Test.set("PATH", "")
-        std.sys.Env.Test.set("Path", "")
-        std.sys.Env.Test.set("APPDATA", "/cfg")
-        // Each system has its own place for the settings.
-        let .Some(file) = settings_path() else { assert false; return }
-        let loaded = load_settings()
-        let defaults = AppSettings {}
-        assert loaded.provider == defaults.provider && loaded.custom_binary == defaults.custom_binary
-        assert parse_provider(loaded.provider) == .Claude
-        assert provider_command(parse_provider(loaded.provider), loaded.custom_binary) == provider_command(.Claude, "")
-        assert !v_file(file)
-        // A settings file written before the provider choice still uses Claude.
-        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
-        std.sys.write_text(file, "{\"look\":\"drawing\"}")?
-        let old = load_settings()
-        assert old.provider == "claude" && old.look == "drawing"
+test "old version history with request and reply still loads" {
+    provide { std.sys.MemFs } {
+        let s = v_open("Old.json")?
+        let old = Versions {
+            list: [Version {
+                id: 1u64,
+                parent: 0u64,
+                time_ms: 100i64,
+                author: .Agent,
+                message: "Changed the house",
+                request: "Make it bigger",
+                reply: "Changed it",
+                changed: true,
+                failed: false,
+                file: "1.json",
+            }],
+            at: 1u64,
+        }
+        std.sys.Fs.make_dir_all(versions_dir("/h/Old.json"))?
+        let wf = write_version_file("/h/Old.json", 1u64, house_text(s.ws.house))
+        assert wf.is_empty()
+        std.sys.write_text(versions_index_path("/h/Old.json"), std.json.encode(old))?
+        let vw = s.reload_versions()
+        assert vw.is_empty() && s.versions.list.len() == 1 && s.versions.at == 1u64
+        let v = s.versions.list[0]
+        assert v.author == .Agent && v.changed && !v.failed && v.message == "Changed the house"
+        assert v.request == "Make it bigger" && v.reply == "Changed it"
+        // New entries no longer write those fields.
+        v_edit(mut s, "Changed again")
+        let sw = s.record_save_version()
+        assert sw.is_empty() && s.versions.list.len() == 2
+        let newer = s.versions.list[1]
+        assert newer.request.is_empty() && newer.reply.is_empty()
+        let encoded = std.json.encode(newer)
+        assert !encoded.contains("request") && !encoded.contains("reply")
     }
 }
 
-test "the first request of a house keeps how it was, saved or not" {
+test "the first version of a house keeps how it was, saved or not" {
     provide { std.sys.MemFs } {
         let s = v_open("One.json")?
         s.dirty = false
         let before = std.json.encode(s.ws.house)
-        let _ = s.begin_agent_request("Call it Two")
-        assert s.versions.list.len() == 1 && s.versions.list[0].message == "The house at the start" && !s.versions.list[0].changed
-        s.asked = s.rev
+        let w = s.record_as_is("Before going back")
+        assert w.is_empty() && s.versions.list.len() == 1 && s.versions.list[0].message == "The house at the start" && !s.versions.list[0].changed
         let two = s.ws.house.clone()
         two.name = "Two"
-        s.answer("Done.", .Some(house_text(two)), false)
-        assert s.versions.list.len() == 2 && s.ws.house.name == "Two"
+        let _ = s.record_version(.Agent, "Changed", true, false, .Some(two), true)
+        assert s.versions.list.len() == 2 && s.ws.house.name != "Two"
         s.go_to_version(s.versions.list[0].id)
         assert std.json.encode(s.ws.house) == before
-        // The second request does not repeat a version that is there.
+        // The second call does not repeat a version that is there.
         let n = s.versions.list.len()
-        let _ = s.begin_agent_request("Again")
+        let _ = s.record_as_is("Again")
         assert s.versions.list.len() == n
     }
 }

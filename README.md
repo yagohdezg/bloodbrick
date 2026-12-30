@@ -17,10 +17,10 @@ It can be used as a desktop app for Linux and Windows, from any agent through MC
 - **Structure** in 3D or over the plan, colored by how hard each piece works, with a stress test.
 - **Ground**: contour map before and after, dig and fill, footings and a section, with the steps to dig and the soil that moves. It reads the surveyor's file from the houses folder.
 - The price, the areas and the problems are updated with each change.
-- Write or say what you want to change. An agent (Claude Code, installed separately) works on a copy with Bloodbrick's tools only, and you keep the result or undo it.
-- Dictation works with [Hex](https://github.com/anomalyco/hex) or any system dictation tool: in Walk mode, lock the target with T or V to focus the command box, then dictate. With auto-send on, a paste from Hex sends the request right away; otherwise the text waits until Enter.
+- Work in the house from your own agent through MCP (see below). Its edits enter the open house as one undo step, and a small chip shows when it is connected.
+- `Connect Claude Desktop` writes the MCP setup for Claude Desktop. Other MCP agents can be connected the same way.
 
-Everything works without internet except the agent and any network your dictation tool needs. The agent receives the open house and your request.
+Everything in the window works without internet.
 
 Each change on GitHub builds the app for both systems: Actions, last run of `app`, Artifacts. To build it on Linux with Podman:
 
@@ -114,7 +114,7 @@ For a config file, build it in a fixed place first: `nix build github:yagohdezg/
 
 ### Work in the running app
 
-Open the window with `bloodbrick-app`, and start your agent with Bloodbrick as its MCP server. The agent can use `app` to see what is open (house file, unsaved changes, view, level, selected element, camera, what you look at and have pinned in Walk, and a PNG of the window), `app_show` to change what you see (view, level, selection, 3D or Walk camera), and `open` with `{"app": true}` to work on the house open in the window. From then on `edit`, `undo` and the other tools that change the house are applied by the app to its own house as one undo step and one version by the agent, with an optional `message`; reading tools take the app's current house first, and any unsaved work you do meanwhile is kept. `save` without a name saves it in its own file. A small chip in the window shows when an agent is connected. When no window is open, another house was opened, or two windows are open, the tools say what to do instead of editing something else. The built-in agent of the app keeps its private copy and never connects to the live window.
+Open the window with `bloodbrick-app`, and start your agent with Bloodbrick as its MCP server. The agent can use `app` to see what is open (house file, unsaved changes, view, level, selected element, camera, what you look at and have pinned in Walk, and a PNG of the window), `app_show` to change what you see (view, level, selection, 3D or Walk camera), and `open` with `{"app": true}` to work on the house open in the window. From then on `edit`, `undo` and the other tools that change the house are applied by the app to its own house as one undo step and one version by the agent, with an optional `message`; reading tools take the app's current house first, and any unsaved work you do meanwhile is kept. `save` without a name saves it in its own file. A small chip in the window shows when an agent is connected. When no window is open, another house was opened, or two windows are open, the tools say what to do instead of editing something else.
 
 | Tool | What it does |
 |---|---|
@@ -212,4 +212,4 @@ It has no rules for cinemas, hot tubs, privacy from neighbors, cars, trees or ga
 
 `rect` rectangles · `model` format · `validate` · `compile` walls and terrain · `measure` · `walk` walking route · `check` · `budget` · `edit` batches and undo · `diff` differences between houses · `stretch` moving walls · `sections`, `beam`, `structure` load paths, `design` checks, `propose` layouts and `frame` views of the structure · `soils` layers, `survey` import, `excavation` dig, `footings` and `ground_view` maps · `mesh` and `render` 3D · `railings` fall protection · `drawing`, `site_plan` and `font` plans · `glb` · `server` MCP · `main` command line
 
-The desktop app is in `app/`: `state` what each action does · `view` how it looks · `picture` the house image · `agent` · `run` other programs · `files` · `main` window loop
+The desktop app is in `app/`: `state` what each action does · `view` how it looks · `picture` the house image · `settings` saved look · `claude_desktop` MCP setup · `run` other programs · `files` · `main` window loop

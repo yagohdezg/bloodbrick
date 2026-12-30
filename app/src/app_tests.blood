@@ -139,29 +139,6 @@ test "an impossible change leaves the house as it was and says why" {
     }
 }
 
-test "the agent's house enters as one edit" {
-    provide { std.sys.MemFs } {
-        let s = open()?
-        let other = s.ws.house.clone()
-        other.name = "New"
-        s.answer("Done", .Some(std.json.encode(other)), false)
-        assert s.review && s.reply == "Done" && s.ws.house.name == "New"
-        send(mut s, .Undo)
-        assert !s.review && s.ws.house.name != "New"
-    }
-}
-
-test "a house changed meanwhile is not overwritten by the agent" {
-    provide { std.sys.MemFs } {
-        let s = open()?
-        let old = std.json.encode(s.ws.house)
-        drag(mut s, 0.7, 2.4, 0.7, 2.6)
-        let mine = std.json.encode(s.ws.house)
-        s.answer("Done", .Some(old), false)
-        assert std.json.encode(s.ws.house) == mine && s.bad && !s.review
-    }
-}
-
 test "money" {
     provide { std.sys.MemFs } {
         assert thousands(411111.4) == "411,111" && thousands(999.0) == "999" && thousands(1000000.0) == "1,000,000" && thousands(-1500.0) == "-1,500"
@@ -772,15 +749,7 @@ test "walk keys move without crossing walls, eye height clamps and Escape releas
     }
 }
 
-priv fn edit_msg(s: State, op: ui.FieldOperation, text: str) -> Msg {
-    .Type(ui.FieldChange {
-        operation: op
-        selection: ui.FieldSelection { anchor: s.command.value.len, caret: s.command.value.len }
-        text: text.clone()
-    })
-}
-
-test "walk hovering picks surfaces and WalkFocusPrompt locks the original target" {
+test "walk hovering picks surfaces and pins them" {
     provide { std.sys.MemFs } {
         let s = open()?
         s.mode = .Walk
@@ -791,6 +760,11 @@ test "walk hovering picks surfaces and WalkFocusPrompt locks the original target
         assert pick_walk(mut p, mut s) is .Some(_)
         if s.walk_hovered is .Some(h) {
             assert h.tag.kind == .Wall && h.tag.room == "living" && h.tag.side == "N" && h.tag.level == "house"
+        } else { assert false }
+        send(mut s, .Pin)
+        assert s.walk_pins.len() == 1
+        if s.walk_pins.len() > 0 {
+            assert s.walk_pins[0].hit.tag.id == "living:N" && s.walk_pins[0].hit.tag.side == "N"
         } else { assert false }
         // Opening (kitchen window).
         place_walker(mut s, 2.2, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
@@ -804,33 +778,10 @@ test "walk hovering picks surfaces and WalkFocusPrompt locks the original target
         if s.walk_hovered is .Some(h) {
             assert h.tag.kind == .Furniture && h.tag.id == "sofa" && h.tag.room == "living"
         } else { assert false }
-        // WalkFocusPrompt locks the wall target at press, releases mouse capture and prepares the command box.
-        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
-        let _ = pick_walk(mut p, mut s)
-        let want_id = if s.walk_hovered is .Some(h) { h.tag.id.clone() } else { "".clone() }
-        let want_x = if s.walk_hovered is .Some(h) { h.point.x } else { 0.0 }
-        s.look = true
-        s.mouse_taken()
-        send(mut s, .WalkFocusPrompt)
-        assert s.walk_talk_locked is .Some(_)
-        assert !s.look && !s.mouse_held && !s.walk_keys.mouse_captured
-        assert s.focus_command && s.note.contains("Target locked")
-        place_walker(mut s, 2.2, 4.0, 0.1, std.f64.PI, -0.4)
-        let _ = pick_walk(mut p, mut s)
-        assert s.walk_talk_locked is .Some(_)
-        if s.walk_talk_locked is .Some(q) {
-            assert q.hit.tag.id == want_id && (q.hit.point.x - want_x).abs() < 0.0001
-        } else { assert false }
-        // The locked target stays in the walk targets even after the view turns.
-        let targets = s.walk_targets()
-        assert targets.len() == 1
-        if targets.len() > 0 {
-            assert targets[0].hit.tag.id == want_id && (targets[0].hit.point.x - want_x).abs() < 0.0001
-        } else { assert false }
     }
 }
 
-test "walk mode: a Hex paste sends immediately when a target is locked" {
+test "T and V do nothing in Walk mode" {
     provide { std.sys.MemFs } {
         let s = open()?
         s.mode = .Walk
@@ -838,70 +789,74 @@ test "walk mode: a Hex paste sends immediately when a target is locked" {
         let p = Picture {}
         place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
         let _ = pick_walk(mut p, mut s)
-        send(mut s, .WalkFocusPrompt)
-        assert s.walk_paste_send && s.walk_talk_locked is .Some(_)
-        send(mut s, edit_msg(s, .Paste, "put wallpaper on this wall"))
-        if s.job is .Some(.Ask(req)) { assert req == "put wallpaper on this wall" } else { assert false }
-        assert s.command.value == "" && s.walk_talk_locked is .None
-    }
-}
-
-test "walk mode: typing character by character waits for Send" {
-    provide { std.sys.MemFs } {
-        let s = open()?
-        s.mode = .Walk
-        s.enter_walk()
-        let p = Picture {}
-        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
-        let _ = pick_walk(mut p, mut s)
-        send(mut s, .WalkFocusPrompt)
-        let phrase = "put wallpaper"
-        let bytes: [u8] = phrase
-        let typed = ""
-        for i in 0..bytes.len() {
-            let ch = std.text.from_utf8_lossy(bytes[i..(i + 1)])
-            typed.push(ch.clone())
-            send(mut s, edit_msg(s, .Type, ch))
-            assert s.job is .None
-            assert s.command.value == typed
+        let x0 = walk_of(s).x
+        let yaw0 = walk_of(s).yaw
+        for key in [ui.KeyIn.Char { ch: 't' }, ui.KeyIn.Char { ch: 'T' }, ui.KeyIn.Char { ch: 'v' }, ui.KeyIn.Char { ch: 'V' }] {
+            let down = match walk_key_event(key, true, false, ui.Mods {}) { .Pass => true, _ => false }
+            let up = match walk_key_event(key, false, false, ui.Mods {}) { .Pass => true, _ => false }
+            assert down && up
         }
-        assert s.walk_talk_locked is .Some(_)
-        send(mut s, .Ask)
-        if s.job is .Some(.Ask(req)) { assert req == phrase } else { assert false }
+        for text in ["t", "T", "v", "V"] {
+            let passed = match walk_text_event(text, ui.Mods {}) { .Pass => true, _ => false }
+            assert passed
+        }
+        assert s.mode == .Walk && s.note.is_empty() && s.walk_pins.len() == 0
+        assert walk_of(s).x == x0 && walk_of(s).yaw == yaw0
     }
 }
 
-test "the command field id matches the drawn command box" {
+test "no view has a field to type a request" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let old_command = ui.key("page_stack").child("root").child("body").child("left").child("ask").child("line").child("command")
+        for mode in [Mode.Exterior, Mode.Cutaway, Mode.Plan, Mode.Plot, Mode.Frame, Mode.Ground, Mode.Prices, Mode.Walk] {
+            let s = open()?
+            s.mode = mode
+            if mode == .Walk { s.enter_walk() }
+            let w = ui.Scene.open<Msg>(512u64, 1280.0, 800.0)
+            let sh = ui.Window.headless(.Light)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+            assert w.rect_of(old_command) is .None
+        }
+    }
+}
+
+test "the bottom line shows a hint per view and the message" {
     provide { std.sys.MemFs, ui.WindowHost } {
         let s = open()?
-        let w = ui.Scene.open<Msg>(512u64, 900.0, 600.0)
+        s.resize(1280.0, 800.0)
+        let say = ui.key("page_stack").child("root").child("body").child("left").child("foot").child("line").child("say")
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
         let sh = ui.Window.headless(.Light)
-        let text = ui.OutlineText {}
-        let _ = w.step_with(s, mut sh, text, |state, mut v| draw(state, ui.ImageId.none(), mut v))
-        assert w.rect_of(command_field_id()) is .Some(_)
-    }
-}
-
-test "walk mode: auto-send paste can be turned off for review" {
-    provide { std.sys.MemFs } {
-        let s = open()?
+        s.mode = .Exterior
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let exterior = w.a11y.speak(say)
+        assert exterior.contains("Wheel to zoom")
+        s.mode = .Plan
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let plan = w.a11y.speak(say)
+        assert plan.contains("Click to select")
         s.mode = .Walk
         s.enter_walk()
-        let p = Picture {}
-        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
-        let _ = pick_walk(mut p, mut s)
-        send(mut s, .WalkFocusPrompt)
-        send(mut s, .WalkPasteSend(false))
-        assert !s.walk_paste_send
-        send(mut s, edit_msg(s, .Paste, "put wallpaper on this wall"))
-        assert s.job is .None && s.command.value == "put wallpaper on this wall"
-        assert s.walk_talk_locked is .Some(_)
-        send(mut s, .Ask)
-        if s.job is .Some(.Ask(req)) { assert req == "put wallpaper on this wall" } else { assert false }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let walk = w.a11y.speak(say)
+        assert walk.contains("WASD")
+        s.mode = .Plan
+        s.say("Saved in house.json", false)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let ok = w.a11y.speak(say)
+        assert ok.contains("Saved in house.json")
+        s.say("Cannot delete house.json", true)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let bad = w.a11y.speak(say)
+        assert bad.contains("Cannot delete house.json")
     }
 }
 
-test "multiple pinned references and the walk prompt describe each target" {
+test "multiple pinned references are kept and Clear removes them" {
     provide { std.sys.MemFs } {
         let s = open()?
         s.mode = .Walk
@@ -916,38 +871,24 @@ test "multiple pinned references and the walk prompt describe each target" {
         let _ = pick_walk(mut p, mut s)
         send(mut s, .Pin)
         assert s.walk_pins.len() == 2
-        let prompt = format_walk_prompt("move this over here", s.walk_pins, true)
-        assert prompt.contains("#1") && prompt.contains("#2")
-        assert prompt.contains("id: living:N") && prompt.contains("kind: wall") && prompt.contains("wall_side: N")
-        assert prompt.contains("level: house") && prompt.contains("room: living")
-        assert prompt.contains("kind: furniture") && prompt.contains("id: sofa")
-        assert prompt.contains("point: [") && prompt.contains("height_above_floor:")
-        assert prompt.contains("wall_face") && prompt.contains("walk_shot")
-        let no_image = format_walk_prompt("move this over here", s.walk_pins, false)
-        assert !no_image.contains("walk_shot")
+        assert surface_label(s.walk_pins[0].hit.tag).contains("living") && surface_label(s.walk_pins[0].hit.tag).contains("N")
+        assert surface_label(s.walk_pins[1].hit.tag) == "Furniture sofa"
+        send(mut s, .Clear)
+        assert s.walk_pins.len() == 0 && s.mode == .Walk
     }
 }
 
-test "agent edits can be reviewed and undone in walk mode" {
+test "a house edit can be undone in Walk mode" {
     provide { std.sys.MemFs } {
         let s = open()?
         s.mode = .Walk
         s.enter_walk()
         let rev0 = s.rev
-        let other = s.ws.house.clone()
-        other.name = "Walk name"
-        s.answer("Done walking", .Some(std.json.encode(other)), false)
-        assert s.mode == .Walk && s.review && s.rev == rev0 + 1 && s.ws.house.name == "Walk name"
+        s.apply([bloodbrick.Change { op: "set".clone(), type: "house".clone(), data: "{\"name\":\"Walk name\"}".clone() }], "Renamed")
+        assert s.mode == .Walk && s.rev == rev0 + 1 && s.ws.house.name == "Walk name"
         assert s.walker is .Some(_)
         send(mut s, .Undo)
-        assert s.mode == .Walk && !s.review && s.ws.house.name != "Walk name"
-        s.asked = s.rev
-        let other2 = s.ws.house.clone()
-        other2.name = "Walk keep"
-        s.answer("Changed", .Some(std.json.encode(other2)), false)
-        assert s.mode == .Walk && s.review && s.ws.house.name == "Walk keep"
-        send(mut s, .Keep)
-        assert s.mode == .Walk && !s.review && s.reply == ""
+        assert s.mode == .Walk && s.ws.house.name != "Walk name" && s.walker is .Some(_)
     }
 }
 
@@ -1080,7 +1021,7 @@ test "disciplines, prices, wall finishes and walk mode work in the same house" {
     }
 }
 
-test "maximizing the window takes the command box to the bottom" {
+test "maximizing the window keeps the quiet line at the bottom" {
     provide { std.sys.MemFs, ui.WindowHost } {
         for mode in [Mode.Exterior, Mode.Plan, Mode.Prices] {
             let s = open()?
@@ -1100,7 +1041,7 @@ test "maximizing the window takes the command box to the bottom" {
                 for pass in 0..2u64 {
                     if pass == 1 { fit_window(mut s, mut w) }
                     let _ = w.step_with(s, mut sh, text, |state, mut v| draw(state, ui.ImageId.none(), mut v))
-                    let .Some(r) = w.rect_of(left.child("ask")) else { assert false; return }
+                    let .Some(r) = w.rect_of(left.child("foot")) else { assert false; return }
                     assert (r.y + r.h - size.1).abs() < 0.5
                 }
                 if mode != .Prices {
@@ -1125,13 +1066,9 @@ test "deleting a saved house asks first, and cancel or escape closes it" {
         send(mut s, .RequestDeleteHouse("Two.json".clone()))
         send(mut s, .CancelDeleteHouse)
         assert s.confirm_delete == "" && s.job is .None
-        // Unknown names and a busy app are ignored.
+        // Unknown names are ignored.
         send(mut s, .RequestDeleteHouse("Missing.json".clone()))
         assert s.confirm_delete == ""
-        s.busy = true
-        send(mut s, .RequestDeleteHouse("Two.json".clone()))
-        assert s.confirm_delete == ""
-        s.busy = false
         // Opening another house closes the confirmation.
         send(mut s, .RequestDeleteHouse("Two.json".clone()))
         send(mut s, .Load(1))
