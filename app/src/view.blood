@@ -325,7 +325,7 @@ priv fn small_button(mut v: ui.View<Msg>, key: str, text: str, kind: ui.kit.Butt
 // ---------------------------------------------------------------------------------------------------------------------
 
 @derive(Copy, Eq)
-priv enum Sign { Undo, Redo, Close, Bin, Pencil, Minus, Plus, Check, Sidebar }
+priv enum Sign { Undo, Redo, Close, Bin, Pencil, Minus, Plus, Check, Sidebar, Draw }
 
 /// Where a sign is drawn: the corner of its grid, and the points that each unit of the grid takes.
 @derive(Copy)
@@ -391,6 +391,10 @@ priv fn sign(mut q: ui.canvas.Ctx, what: Sign, g: Grid, ink: ui.Color) {
             path(mut q, g, [(1.5, 3.0), (14.5, 3.0), (14.5, 13.0), (1.5, 13.0), (1.5, 3.0)], st)
             path(mut q, g, [(6.0, 3.0), (6.0, 13.0)], st)
         },
+        // A freehand line, for drawing on the view.
+        .Draw => {
+            path(mut q, g, [(2.0, 10.5), (4.5, 7.2), (7.0, 11.0), (9.6, 5.4), (13.8, 9.4)], st)
+        },
     }
 }
 
@@ -423,6 +427,36 @@ priv fn sign_button(mut v: ui.View<Msg>, key: str, what: Sign, label: str, kind:
             v.decorative()
             sign_mark(mut v, "s", what, H_CONTROL_SM, 1.0, ui.Color.from_rgb(fg, if off { 0.45 } else { 1.0 }))
         }
+    }
+}
+
+/// A small button with a sign and a word, 24 high, for an action that reads better with its name.
+priv fn sign_text_button(mut v: ui.View<Msg>, key: str, what: Sign, text: str, kind: ui.kit.ButtonKind, off: bool, move msg: Msg) {
+    let bg = match kind { .Primary => c(ACCENT), .Secondary => c(BG_CARD), .Ghost => ui.Color.clear(), .Danger => c(DANGER_SOFT) }
+    let hover = match kind { .Primary => c(ACCENT_HOVER), .Secondary => c(HOVER), .Ghost => c(BG_RAIL), .Danger => c(DANGER_SOFT_HOVER) }
+    let fg: u32 = match kind { .Primary => ON_ACCENT, .Secondary => INK, .Ghost => SOFT, .Danger => DANGER }
+    let border = match kind { .Secondary => c(BORDER_STRONG), .Danger => c(DANGER_EDGE), _ => ui.Color.clear() }
+    let bw: f32 = if kind is .Secondary || kind is .Danger { LINE } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: if off { .None } else { .Some(hover) }
+        radius: R_CONTROL
+        border_w: bw
+        border: .Some(border)
+        pad: ui.Insets.xy(SP_8, 0.0)
+        opacity: if off { 0.5 } else { 1.0 }
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: H_CONTROL_SM }, gap: SP_4, align: .Center, style: st }) { mut v =>
+        v.describe_click_label(text)
+        if off {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.on_click(move msg)
+        }
+        sign_mark(mut v, "s", what, 16.0, 1.0, ui.Color.from_rgb(fg, if off { 0.45 } else { 1.0 }))
+        let tx = v.style(ui.Style { color: .Some(c(fg)), font: ui.Font.sized(PT_SMALL, FACE_TEXT_STRONG) })
+        v.text("t", text, tx)
     }
 }
 
@@ -633,12 +667,14 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
         }
         v.key(ui.KeyIn.Char { ch: '0' }, ui.Mods { cmd: true }, .ResetPlanView)
     }
-    if s.mode == .Walk {
+    if s.mode == .Walk && s.notes.edit is .None {
         let dictate: [ui.KeyIn; 4] = [ui.KeyIn.Char { ch: 't' }, ui.KeyIn.Char { ch: 'T' }, ui.KeyIn.Char { ch: 'v' }, ui.KeyIn.Char { ch: 'V' }]
         for key in dictate {
             v.key(key, ui.Mods {}, .WalkFocusPrompt)
             v.key(key, ui.Mods { shift: true }, .WalkFocusPrompt)
         }
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .Note(.EditLastPin))
+        v.key(ui.KeyIn.Char { ch: 'N' }, ui.Mods { shift: true }, .Note(.EditLastPin))
     }
     if s.pick is .Some(_) {
         v.key(ui.KeyIn.Delete, ui.Mods {}, .Delete)
@@ -989,6 +1025,9 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
             }
         }
         if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
+        if s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk {
+            if !s.photo.active { v.canvas_static("note_marks", ui.Size { w, h }) { mut c => note_marks(mut c, s, w, h) } }
+        }
         if s.mode == .Plan && (s.plan_zoom > 1.01 || s.plan_pan_x.abs() > 0.001 || s.plan_pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
         if s.mode == .Frame && s.sim_label() != "" {
             let st = toolpill_st(mut v, BG_CARD, BORDER_STRONG, true)
@@ -1020,32 +1059,60 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
         if walking {
             match e.kind {
                 .Down { button, .. } => match button {
-                    .Left => .Send(.WalkDown { x: e.x.to_f64(), y: e.y.to_f64() }),
-                    .Right => .Send(.Pin),
+                    .Left => if s.notes.drawing {
+                        .Send(.Note(.StrokeDown { x: e.x, y: e.y }))
+                    } else if s.notes.edit is .Some(_) {
+                        .Pass
+                    } else {
+                        .Send(.WalkDown { x: e.x.to_f64(), y: e.y.to_f64() })
+                    },
+                    .Right => if s.notes.drawing || s.notes.edit is .Some(_) { .Pass } else { .Send(.Pin) },
                     _ => .Pass,
                 },
-                .Move => .Send(.WalkMove { x: e.x.to_f64(), y: e.y.to_f64() }),
+                .Move => if s.notes.drawing {
+                    if s.notes.drawing_down { .Send(.Note(.StrokeMove { x: e.x, y: e.y })) } else { .Pass }
+                } else if s.notes.edit is .Some(_) {
+                    .Pass
+                } else {
+                    .Send(.WalkMove { x: e.x.to_f64(), y: e.y.to_f64() })
+                },
                 .Up { button } => match button {
-                    .Left => .Send(.WalkRelease),
+                    .Left => if s.notes.drawing { .Send(.Note(.StrokeUp)) } else { .Send(.WalkRelease) },
                     .Right => .Take,
                     _ => .Pass,
                 },
                 // Another press while a button is down, like the one of `focus_view`: only the drag ends. `.Blur` is what frees the mouse.
-                .Cancel => .Send(.WalkRelease),
+                .Cancel => if s.notes.drawing { .Send(.Note(.StrokeUp)) } else { .Send(.WalkRelease) },
                 .Wheel { dy, .. } => if dy > 0.0 { .Send(.EyeDown) } else if dy < 0.0 { .Send(.EyeUp) } else { .Pass },
-                .Key { key, repeat } => walk_key_event(key, true, repeat, e.mods),
-                .KeyUp { key } => walk_key_event(key, false, false, e.mods),
-                .Text { text } => walk_text_event(text, e.mods),
+                .Key { key, repeat } => if s.notes.edit is .Some(_) { .Pass } else { walk_key_event(key, true, repeat, e.mods) },
+                .KeyUp { key } => if s.notes.edit is .Some(_) { .Pass } else { walk_key_event(key, false, false, e.mods) },
+                .Text { text } => if s.notes.edit is .Some(_) { .Pass } else { walk_text_event(text, e.mods) },
                 .Mods => .Send(.WalkMods { shift: e.mods.shift }),
                 .Blur => .Send(.WalkBlur),
                 _ => .Pass,
             }
         } else {
+            let live3d = s.mode == .Exterior || s.mode == .Cutaway
             match e.kind {
-                .Down { button, .. } => if button == .Left { .Send(.Press { x: e.x, y: e.y }) } else if s.mode == .Plan { .Send(.PlanPan { x: e.x, y: e.y }) } else { .Pass },
-                .Move => if held { .Send(.Drag { x: e.x, y: e.y }) } else { .Pass },
-                .Up { .. } => .Send(.Release),
-                .Cancel => .Send(.Cancel),
+                .Down { button, .. } => {
+                    if live3d && s.notes.drawing && button == .Left { .Send(.Note(.StrokeDown { x: e.x, y: e.y })) }
+                    else if live3d && button == .Right { .Send(.Note(.Press3D { x: e.x, y: e.y })) }
+                    else if button == .Left { .Send(.Press { x: e.x, y: e.y }) }
+                    else if s.mode == .Plan { .Send(.PlanPan { x: e.x, y: e.y }) }
+                    else { .Pass }
+                },
+                .Move => {
+                    if live3d && s.notes.drawing && s.notes.drawing_down { .Send(.Note(.StrokeMove { x: e.x, y: e.y })) }
+                    else if live3d && s.notes.press3d { .Send(.Note(.Move3D { x: e.x, y: e.y })) }
+                    else if held { .Send(.Drag { x: e.x, y: e.y }) }
+                    else { .Pass }
+                },
+                .Up { button } => {
+                    if live3d && s.notes.drawing && button == .Left { .Send(.Note(.StrokeUp)) }
+                    else if live3d && button == .Right { .Send(.Note(.Release3D { x: e.x, y: e.y })) }
+                    else { .Send(.Release) }
+                },
+                .Cancel => if live3d && s.notes.drawing { .Send(.Note(.StrokeUp)) } else { .Send(.Cancel) },
                 // pkg/ui delivers both plain wheel and Ctrl+wheel (mods.cmd on Windows/Linux, or trackpad pinch)
                 // here; in Plan mode both zoom the drawing around the pointer.
                 .Wheel { dy, .. } => if s.mode == .Plan { .Send(.PlanWheel { x: e.x, y: e.y, dy }) } else { .Send(.Zoom(dy)) },
@@ -1112,13 +1179,13 @@ priv fn hud(mut v: ui.View<Msg>, s: State, k: Look) {
                 }
                 if s.mouse_look { v.text("mouse", if s.mouse_held { "Esc frees the mouse" } else { "Click to look around" }, if s.mouse_held { tiny } else { light }) }
             }
-            if s.walk_pins.len() > 0 {
-                let pins = "PINNED".clone()
-                let shown = std.num.min(s.walk_pins.len(), 8u64)
-                for i in 0..shown { pins.push("  #${i + 1}") }
-                if s.walk_pins.len() > shown { pins.push("  +${s.walk_pins.len() - shown}") }
+            if s.notes.list.len() > 0 {
+                let pins = "NOTES".clone()
+                let shown = std.num.min(s.notes.list.len(), 8u64)
+                for i in 0..shown { pins.push("  #${s.notes.list[i].number}") }
+                if s.notes.list.len() > shown { pins.push("  +${s.notes.list.len() - shown}") }
                 v.row("pins_pill", ui.Box { style: glass, w: .Hug, h: .Hug, align: .Center }, |mut v| {
-                    v.text("pins", pins, dim)
+                    v.text("notes", pins, dim)
                 })
             }
             if s.sun_shows() {
@@ -1132,6 +1199,7 @@ priv fn hud(mut v: ui.View<Msg>, s: State, k: Look) {
                 key_hint(mut v, if s.mouse_look { "Mouse" } else { "Drag" }, "Look", dim)
                 key_hint(mut v, "E", "Door", dim)
                 key_hint(mut v, "P", "Pin", dim)
+                key_hint(mut v, "N", "Note", dim)
                 key_hint(mut v, "T", "Dictate with Hex", dim)
                 if s.mouse_look { key_hint(mut v, "Esc", "Free mouse", dim) }
             }
@@ -1184,6 +1252,13 @@ priv fn walk_key_event(key: ui.KeyIn, down: bool, repeat: bool, mods: ui.Mods) -
         if down && !repeat { return .Send(.WalkFocusPrompt) }
         return .Take
     }
+    match key {
+        .Char { ch } => if ch == 'n' || ch == 'N' {
+            if down && !repeat { return .Send(.Note(.EditLastPin)) }
+            return .Take
+        },
+        _ => (),
+    }
     match walk_key_for(key) {
         .Some(k) => .Send(.WalkKey { key: k, down }),
         .None => .Pass,
@@ -1193,6 +1268,7 @@ priv fn walk_key_event(key: ui.KeyIn, down: bool, repeat: bool, mods: ui.Mods) -
 priv fn walk_text_event(text: str, mods: ui.Mods) -> ui.Reply<Msg> {
     if mods.cmd || mods.ctrl || mods.opt { return .Pass }
     if text == "t" || text == "T" || text == "v" || text == "V" { return .Send(.WalkFocusPrompt) }
+    if text == "n" || text == "N" { return .Send(.Note(.EditLastPin)) }
     let k: Option<WalkKey> = if text == "w" || text == "W" { .Some(.Forward) }
         else if text == "s" || text == "S" { .Some(.Back) }
         else if text == "a" || text == "A" { .Some(.Left) }
@@ -1319,6 +1395,170 @@ priv fn ask(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
+/// Seven-segment lines for a number inside a pin dot.
+priv fn note_digit(mut q: ui.canvas.Ctx, d: u8, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
+    let masks: [u8; 10] = [0x3Fu8, 0x06u8, 0x5Bu8, 0x4Fu8, 0x66u8, 0x6Du8, 0x7Du8, 0x07u8, 0x7Fu8, 0x6Fu8]
+    if d > 9u8 { return }
+    let mask = masks[d.to_u64()]
+    let hh = h * 0.5
+    if (mask & 0x01u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w, y), st) }
+    if (mask & 0x02u8) != 0u8 { q.line(ui.canvas.Pt.new(x + w, y), ui.canvas.Pt.new(x + w, y + hh), st) }
+    if (mask & 0x04u8) != 0u8 { q.line(ui.canvas.Pt.new(x + w, y + hh), ui.canvas.Pt.new(x + w, y + h), st) }
+    if (mask & 0x08u8) != 0u8 { q.line(ui.canvas.Pt.new(x + w, y + h), ui.canvas.Pt.new(x, y + h), st) }
+    if (mask & 0x10u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y + h), ui.canvas.Pt.new(x, y + hh), st) }
+    if (mask & 0x20u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y + hh), ui.canvas.Pt.new(x, y), st) }
+    if (mask & 0x40u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y + hh), ui.canvas.Pt.new(x + w, y + hh), st) }
+}
+
+/// A numbered dot for a pin note. Done notes are quieter.
+priv fn note_dot(mut q: ui.canvas.Ctx, x: f32, y: f32, num: u64, done: bool) {
+    let alpha: f32 = if done { 0.42 } else { 1.0 }
+    let ink = ui.Color.from_rgb(ACCENT, alpha)
+    let rad: f32 = 9.0
+    let segs: u64 = 12u64
+    let center = ui.canvas.Pt.new(x, y)
+    for i in 0..segs {
+        let a0 = i.to_f32() / segs.to_f32() * 6.2831853
+        let a1 = (i + 1u64).to_f32() / segs.to_f32() * 6.2831853
+        let p0 = ui.canvas.Pt.new(x + rad * a0.cos(), y + rad * a0.sin())
+        let p1 = ui.canvas.Pt.new(x + rad * a1.cos(), y + rad * a1.sin())
+        q.tri_solid(center, p0, p1, ink, 0u32)
+    }
+    let label = "${num}"
+    let b: [u8] = label
+    let n = b.len()
+    let dw: f32 = 4.0
+    let dh: f32 = 7.0
+    let gap: f32 = 1.5
+    let total = n.to_f32() * (dw + gap) - gap
+    let x0 = x - total * 0.5
+    let y0 = y - dh * 0.5
+    let st = ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(BG_RAIL, 1.0), caps: ui.CAP_ROUND }
+    for i in 0..n { note_digit(mut q, b[i] - '0', x0 + i.to_f32() * (dw + gap), y0, dw, dh, st) }
+}
+
+/// One freehand stroke in the view.
+priv fn note_stroke_draw(mut q: ui.canvas.Ctx, st: Stroke, w: f32, h: f32, width: f32, ink: ui.Color) {
+    let cs = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let n = st.points.len()
+    if n == 0u64 { return }
+    if n == 1u64 {
+        let p = st.points[0]
+        let a = ui.canvas.Pt.new(p.0 * w, p.1 * h)
+        let b = ui.canvas.Pt.new(p.0 * w + 0.5, p.1 * h)
+        q.line(a, b, cs)
+        return
+    }
+    for i in 1..n {
+        let a = st.points[i - 1u64]
+        let b = st.points[i]
+        q.line(ui.canvas.Pt.new(a.0 * w, a.1 * h), ui.canvas.Pt.new(b.0 * w, b.1 * h), cs)
+    }
+}
+
+/// Marks on the live 3D view: numbered dots for pins, strokes for drawings.
+priv fn note_marks(mut c: ui.canvas.Ctx, s: State, w: f32, h: f32) {
+    if s.mode != .Exterior && s.mode != .Cutaway && s.mode != .Walk { return }
+    let here = note_camera_now(s)
+    for note in s.notes.list {
+        if note.kind == .Pin {
+            if note.hit is .Some(hit) {
+                if note_project(s, hit.point, w, h) is .Some(at) {
+                    note_dot(mut c, at.0, at.1, note.number, note.done)
+                }
+            }
+        } else if note_camera_matches(note.cam, here) {
+            let ink = ui.Color.from_rgb(ACCENT, if note.done { 0.42 } else { 1.0 })
+            let lw: f32 = if note.done { 1.5 } else { 2.5 }
+            for st in note.strokes { note_stroke_draw(mut c, st, w, h, lw, ink) }
+        }
+    }
+    if s.notes.drawing {
+        let ink = ui.Color.from_rgb(ACCENT, 1.0)
+        for st in s.notes.strokes { note_stroke_draw(mut c, st, w, h, 2.5, ink) }
+    }
+}
+
+/// One note of the list: its number, label, text, answer and buttons.
+priv fn note_item(mut v: ui.View<Msg>, note: Note, s: State, k: Look) {
+    let num = note.number
+    let editing = s.notes.edit == .Some(num)
+    let st = if editing { note_st(mut v, BG_CARD, ACCENT_EDGE) } else { soft(mut v) }
+    v.col("note_$num", ui.Box { w: .Fill, h: .Hug, gap: SP_4, style: st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: SP_4, align: .Center }) { mut v =>
+            v.col("open", ui.Box { w: .Fill, h: .Hug, gap: SP_2 }) { mut v =>
+                v.on_click(.Note(.Go(num)))
+                v.row("top", ui.Box { gap: SP_4, align: .Center, w: .Fill, h: .Hug }) { mut v =>
+                    v.text("num", "${note.number}", k.num)
+                    v.text_box("label", note_label(note), .Fill, .Hug, k.strong)
+                    if note.done { v.text("done", "DONE", k.faint) }
+                }
+                if !editing {
+                    let body = if note.text.is_empty() { "No text".clone() } else { note.text.clone() }
+                    v.text_box("body", body, .Fill, .Hug, if note.text.is_empty() { k.faint } else { k.ink })
+                    if !note.answer.is_empty() { v.text_box("answer", "Answer: ${note.answer}", .Fill, .Hug, k.soft) }
+                }
+            }
+            sign_button(mut v, "edit", .Pencil, "Edit note ${note.number}", .Ghost, false, .Note(.Edit(num)))
+            sign_button(mut v, "remove", .Bin, "Remove note ${note.number}", .Ghost, false, .Note(.Remove(num)))
+        }
+        if editing {
+            let fst = field_st(mut v, s.notes.edit_text.is_empty())
+            v.field("text", "Note", s.notes.edit_text.clone(), ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: fst }, |move t| .Note(.Type(move t)))
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Note(.Save))
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .Note(.Cancel))
+            v.row("acts", ui.Box { h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                small_button(mut v, "save", "Save", .Primary, false, .Note(.Save))
+                small_button(mut v, "cancel", "Cancel", .Secondary, false, .Note(.Cancel))
+            }
+        }
+    }
+}
+
+/// The NOTES group in the Walk panel and in the side panel of the 3D views.
+priv fn notes_panel(mut v: ui.View<Msg>, s: State, k: Look, walk: bool) {
+    section(mut v, "notes_h", "NOTES", k)
+    let nst = card(mut v)
+    v.col("notes_card", ui.Box { style: nst, gap: SP_8 }) { mut v =>
+        let show_list = walk || s.notes.list.len() > 0 || s.notes.edit is .Some(_) || s.notes.drawing
+        if show_list {
+            v.scroll("notes_scroll", ui.Box { h: .Hug, max_h: 180.0, gap: SP_4 }) { mut v =>
+                if s.notes.list.len() == 0 {
+                    let hint = if s.notes.drawing {
+                        "Drag on the view to draw. Done keeps the strokes as one note; Escape cancels.".clone()
+                    } else if walk {
+                        "Point at something and press P (or right-click) to pin it, or draw on the view.".clone()
+                    } else {
+                        "Right-click an element to pin it, or draw on the view.".clone()
+                    }
+                    v.text_box("no_notes", hint, .Fill, .Hug, k.small)
+                }
+                for note in s.notes.list { note_item(mut v, note, s, k) }
+            }
+        }
+        v.row("note_tools", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+            if s.notes.drawing {
+                sign_text_button(mut v, "done", .Check, "Done", .Secondary, false, .Note(.DrawDone))
+            } else {
+                sign_text_button(mut v, "draw", .Draw, "Draw", .Secondary, false, .Note(.DrawStart))
+            }
+            if s.notes.list.len() > 0 {
+                small_button(mut v, "clear_all", "Clear all", .Ghost, false, .Note(.Clear))
+            }
+            v.space()
+            small_button(mut v, "copy", "Copy for agent", .Ghost, false, .Note(.Copy))
+        }
+        if s.live_agent {
+            v.row("send_row", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                small_button(mut v, "send", "Send to agent", .Primary, false, .Note(.Send))
+            }
+        }
+        if walk && s.walk_talk_locked is .Some(q) {
+            v.text_box("locked", "Locked target: ${surface_label(q.hit.tag)}", .Fill, .Hug, k.small)
+        }
+    }
+}
+
 priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     v.row("walk_head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
         v.text("title", "Walk mode", k.title)
@@ -1356,23 +1596,7 @@ priv fn walk_panel(mut v: ui.View<Msg>, s: State, k: Look) {
             v.text_box("note", s.note.clone(), .Fill, .Hug, if s.bad { k.red } else { k.soft })
         }
     }
-    section(mut v, "pins_h", "PINNED REFERENCES", k)
-    let pst = card(mut v)
-    v.col("pins_card", ui.Box { style: pst, gap: SP_4 }) { mut v =>
-        v.scroll("pinlist", ui.Box { h: .Hug, max_h: 120.0, gap: SP_4 }) { mut v =>
-            if s.walk_pins.len() == 0 { v.text_box("nopins", "Point at something and press P (or right-click) to pin it for \"this\" / \"here\" commands.", .Fill, .Hug, k.small) }
-            for i in 0..s.walk_pins.len() {
-                v.text_box("pin$i", "#${i + 1} ${surface_label(s.walk_pins[i].hit.tag)} · h = ${bloodbrick.dec(s.walk_pins[i].hit.height_above_floor)} m", .Fill, .Hug, k.ink)
-            }
-            if s.walk_talk_locked is .Some(q) {
-                v.text_box("locked", "Locked target: ${surface_label(q.hit.tag)}", .Fill, .Hug, k.soft)
-            }
-        }
-        v.row("pinbtns", ui.Box { gap: SP_8 }) { mut v =>
-            small_button(mut v, "pin", "Pin (P)", .Secondary, s.walk_hovered is .None, .WalkKey { key: .Pin, down: true })
-            small_button(mut v, "clearpins", "Clear", .Ghost, s.walk_pins.len() == 0 && s.walk_talk_locked is .None, .Clear)
-        }
-    }
+    notes_panel(mut v, s, k, true)
     section(mut v, "dictate_h", "DICTATION WITH HEX", k)
     let dst = card(mut v)
     v.col("dictate_card", ui.Box { style: dst, gap: SP_4 }) { mut v =>
@@ -1530,6 +1754,7 @@ priv fn houses(mut v: ui.View<Msg>, s: State, k: Look) {
 }
 
 priv fn panel(mut v: ui.View<Msg>, s: State, k: Look) {
+    if s.mode == .Exterior || s.mode == .Cutaway { notes_panel(mut v, s, k, false) }
     let m = s.ws.measures
     let e = s.ws.report.estimate
     let errors = s.ws.report.errors()

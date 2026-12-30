@@ -915,15 +915,15 @@ test "multiple pinned references and the walk prompt describe each target" {
         place_walker(mut s, 3.0, 2.0, -1.1, std.f64.PI, 0.0)
         let _ = pick_walk(mut p, mut s)
         send(mut s, .Pin)
-        assert s.walk_pins.len() == 2
-        let prompt = format_walk_prompt("move this over here", s.walk_pins, true)
+        assert s.notes.list.len() == 2
+        let prompt = format_walk_prompt("move this over here", s.note_walk_pins(), true)
         assert prompt.contains("#1") && prompt.contains("#2")
         assert prompt.contains("id: living:N") && prompt.contains("kind: wall") && prompt.contains("wall_side: N")
         assert prompt.contains("level: house") && prompt.contains("room: living")
         assert prompt.contains("kind: furniture") && prompt.contains("id: sofa")
         assert prompt.contains("point: [") && prompt.contains("height_above_floor:")
         assert prompt.contains("wall_face") && prompt.contains("walk_shot")
-        let no_image = format_walk_prompt("move this over here", s.walk_pins, false)
+        let no_image = format_walk_prompt("move this over here", s.note_walk_pins(), false)
         assert !no_image.contains("walk_shot")
     }
 }
@@ -1063,10 +1063,10 @@ test "disciplines, prices, wall finishes and walk mode work in the same house" {
         assert pick_walk(mut p, mut s) is .Some(_)
         if s.walk_hovered is .Some(h) { assert h.tag.kind == .Wall && h.tag.side == "N" } else { assert false }
         send(mut s, .Pin)
-        assert s.walk_pins.len() == 1
-        // Leaving for the prices lets go of the walk; edits there keep the installations and their findings.
+        assert s.notes.list.len() == 1
+        // Leaving for the prices lets go of the walk; notes stay between views.
         send(mut s, .Show(.Prices))
-        assert s.walk_pins.len() == 0
+        assert s.notes.list.len() == 1
         send(mut s, .AddPrice)
         send(mut s, .SetRoomMaterial { id: "living", field: "wall_N", value: "ceramic_wall_tile" })
         assert !s.bad && s.ws.house.budget.price_table.len() == 1
@@ -2186,5 +2186,331 @@ test "the sky and the colors are chosen in the Solar tab, and only the look over
         click_app(mut s, mut w, mut sh, card.child("sky_choice").child("Realistic"))
         click_app(mut s, mut w, mut sh, card.child("tone_choice").child("Natural"))
         assert s.sky_look == .Physical && s.tone_look == .Neutral
+    }
+}
+
+priv fn note_test_hit(kind: bloodbrick.SurfaceKind, id: str, level: str, room: str, side: str, name: str, x: f64, y: f64, z: f64) -> bloodbrick.PickHit {
+    bloodbrick.PickHit {
+        tag_index: 0u32,
+        tag: bloodbrick.SurfaceTag { kind, level: level.clone(), id: id.clone(), room: room.clone(), side: side.clone(), name: name.clone() },
+        dist: 1.0,
+        point: bloodbrick.v3(x, y, z),
+        normal: bloodbrick.v3(0.0, 0.0, 1.0),
+        height_above_floor: z,
+    }
+}
+
+priv fn note_test_event(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: u32, a: i32, b: i32) needs { ui.WindowHost, std.sys.Fs } {
+    let e = ui.engine.HostEvent { kind, mods: 0u32, a, b, t_ns: 0u64 }
+    let _ = sh.route_event_with(e, mut w, mut s, app_see, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+}
+
+test "notes: a pin in Walk and a right click in Exterior give the right element" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let p = Picture {}
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .Pin)
+        assert s.notes.list.len() == 1
+        let n = s.notes.list[0]
+        assert n.number == 1 && n.kind == .Pin && n.text == "" && s.notes.edit is .None && !s.notes.focus
+        assert n.cam.view == .Walk
+        let .Some(hit) = n.hit else { assert false; return }
+        assert hit.tag.kind == .Wall && hit.tag.room == "living" && hit.tag.side == "N" && hit.tag.level == "house"
+
+        let e = open()?
+        e.mode = .Exterior
+        e.resize(1280.0, 800.0)
+        let w = e.area.x.to_f32()
+        let h = e.area.y.to_f32()
+        let cx = w * 0.5
+        let cy = h * 0.5
+        let .Some(want) = scene_hit_at(e, cx, cy) else { assert false; return }
+        // A right drag does not pin.
+        send(mut e, .Note(.Press3D { x: cx, y: cy }))
+        send(mut e, .Note(.Move3D { x: cx + 30.0, y: cy }))
+        send(mut e, .Note(.Release3D { x: cx + 30.0, y: cy }))
+        assert e.notes.list.len() == 0
+        // A right click without dragging pins the element under the pointer and opens its text box.
+        send(mut e, .Note(.Press3D { x: cx, y: cy }))
+        send(mut e, .Note(.Release3D { x: cx, y: cy }))
+        assert e.notes.list.len() == 1
+        let pn = e.notes.list[0]
+        assert pn.number == 1 && pn.kind == .Pin && pn.cam.view == .Exterior
+        assert e.notes.edit == .Some(1) && e.notes.focus && e.notes.edit_text == ""
+        let .Some(got) = pn.hit else { assert false; return }
+        assert got.tag.kind == want.tag.kind && got.tag.id == want.tag.id && got.tag.room == want.tag.room && got.tag.level == want.tag.level
+        assert (got.point.x - want.point.x).abs() < 0.001 && (got.point.y - want.point.y).abs() < 0.001 && (got.point.z - want.point.z).abs() < 0.001
+        send(mut e, .Note(.Save))
+        assert e.notes.edit is .None
+
+        // Cutaway pins too.
+        e.mode = .Cutaway
+        e.level = 0
+        let .Some(cut) = scene_hit_at(e, e.area.x.to_f32() * 0.5, e.area.y.to_f32() * 0.5) else { assert false; return }
+        send(mut e, .Note(.Press3D { x: e.area.x.to_f32() * 0.5, y: e.area.y.to_f32() * 0.5 }))
+        send(mut e, .Note(.Release3D { x: e.area.x.to_f32() * 0.5, y: e.area.y.to_f32() * 0.5 }))
+        assert e.notes.list.len() == 2 && e.notes.list[1].cam.view == .Cutaway && e.notes.list[1].number == 2
+        let .Some(ch) = e.notes.list[1].hit else { assert false; return }
+        assert ch.tag.kind == cut.tag.kind && ch.tag.id == cut.tag.id
+    }
+}
+
+test "notes: typing w a s d p n in a Walk note does not move or pin" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        let p = Picture {}
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .Pin)
+        assert s.notes.list.len() == 1
+        let w0 = walk_of(s)
+        // N frees the mouse and opens the text box of the last pin.
+        s.look = true
+        s.mouse_taken()
+        send(mut s, .Note(.EditLastPin))
+        assert s.notes.edit == .Some(1) && s.notes.focus && !s.look && !s.mouse_held
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let .Some(id) = note_field_id(s) else { assert false; return }
+        click_app(mut s, mut w, mut sh, id)
+        let keys: [u8; 6] = ['w', 'a', 's', 'd', 'p', 'n']
+        for ch in keys { note_test_event(mut s, mut w, mut sh, ui.engine.EV_TEXT, 0, ch.to_i32()) }
+        assert s.notes.edit_text == "wasdpn"
+        let w1 = walk_of(s)
+        assert (w1.x - w0.x).abs() < 0.000001 && (w1.y - w0.y).abs() < 0.000001 && (w1.z - w0.z).abs() < 0.000001
+        assert (w1.yaw - w0.yaw).abs() < 0.000001 && (w1.pitch - w0.pitch).abs() < 0.000001
+        assert !s.walk_keys.forward && !s.walk_keys.back && !s.walk_keys.left && !s.walk_keys.right
+        assert s.notes.list.len() == 1 && !s.walk_interact
+        // Enter saves the note.
+        note_test_event(mut s, mut w, mut sh, ui.engine.EV_KEY, 13, 0)
+        assert s.notes.edit is .None && s.notes.list[0].text == "wasdpn"
+        // A raw key down of the same letters also neither walks nor pins, and Escape cancels.
+        send(mut s, .Note(.Edit(1)))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        click_app(mut s, mut w, mut sh, id)
+        for ch in keys { note_test_event(mut s, mut w, mut sh, ui.engine.EV_KEY, ch.to_i32(), 0) }
+        let w2 = walk_of(s)
+        assert (w2.x - w0.x).abs() < 0.000001 && (w2.y - w0.y).abs() < 0.000001 && (w2.z - w0.z).abs() < 0.000001
+        assert (w2.yaw - w0.yaw).abs() < 0.000001 && (w2.pitch - w0.pitch).abs() < 0.000001
+        assert !s.walk_keys.forward && !s.walk_keys.back && !s.walk_keys.left && !s.walk_keys.right
+        assert s.notes.list.len() == 1 && !s.walk_interact
+        note_test_event(mut s, mut w, mut sh, ui.engine.EV_KEY, 27, 0)
+        assert s.notes.edit is .None && s.notes.list[0].text == "wasdpn"
+    }
+}
+
+test "notes: a drawing lists the elements under it and keeps the camera" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Exterior
+        s.resize(1280.0, 800.0)
+        let w = s.area.x.to_f32()
+        let h = s.area.y.to_f32()
+        let mesh = scene_mesh(s)
+        let idx = bloodbrick.PickIndex.new(mesh)
+        let cam = scene_camera(s, s.area.x / s.area.y)
+        let wall_pt: Option<(f32, f32)> = .None
+        let open_pt: Option<(f32, f32)> = .None
+        for gy in 0..18u64 {
+            for gx in 0..24u64 {
+                if wall_pt is .Some(_) && open_pt is .Some(_) { break }
+                let px = (gx.to_f32() + 0.5) / 24.0 * w
+                let py = (gy.to_f32() + 0.5) / 18.0 * h
+                let (o, d) = note_orbit_ray(cam, w, h, px, py)
+                if idx.raycast(s.ws.c, o, d, 1000.0) is .Some(hit) {
+                    if hit.tag.kind == .Wall && wall_pt is .None { wall_pt = .Some((px, py)) }
+                    if hit.tag.kind == .Opening && open_pt is .None { open_pt = .Some((px, py)) }
+                }
+            }
+        }
+        let .Some(wp) = wall_pt else { assert false; return }
+        let .Some(op) = open_pt else { assert false; return }
+        let rot0 = s.rotation
+        let elev0 = s.elevation
+        let zoom0 = s.zoom
+        send(mut s, .Note(.DrawStart))
+        assert s.notes.drawing
+        // Two strokes: one on a wall, one on an opening.
+        send(mut s, .Note(.StrokeDown { x: wp.0, y: wp.1 }))
+        send(mut s, .Note(.StrokeMove { x: wp.0 + 25.0, y: wp.1 }))
+        send(mut s, .Note(.StrokeUp))
+        send(mut s, .Note(.StrokeDown { x: op.0, y: op.1 }))
+        send(mut s, .Note(.StrokeUp))
+        assert s.notes.drawing && s.rotation == rot0 && s.elevation == elev0 && s.zoom == zoom0
+        send(mut s, .Note(.DrawDone))
+        assert !s.notes.drawing && s.notes.list.len() == 1
+        let n = s.notes.list[0]
+        assert n.kind == .Drawing && n.number == 1 && n.strokes.len() == 2
+        assert n.strokes[0].points.len() >= 2u64
+        assert n.elements.len() >= 2 && n.elements.len() <= 8
+        let saw_wall = false
+        let saw_open = false
+        let keys: Vec<str> = []
+        for el in n.elements {
+            let key = "${surface_kind_name(el.tag.kind)}|${el.tag.level}|${el.tag.id}|${el.tag.room}|${el.tag.side}"
+            for k in keys { assert k != key }
+            keys.push(key)
+            if el.tag.kind == .Wall { saw_wall = true }
+            if el.tag.kind == .Opening { saw_open = true }
+        }
+        assert saw_wall && saw_open
+        assert s.rotation == rot0 && s.elevation == elev0 && s.zoom == zoom0 && s.mode == .Exterior
+        assert s.notes.edit == .Some(1) && s.notes.focus
+        // The drawing is shown only in the camera it was made with.
+        assert note_camera_matches(n.cam, note_camera_now(s))
+        s.rotation += 25.0
+        assert !note_camera_matches(n.cam, note_camera_now(s))
+        // Clicking the note goes back to its camera.
+        send(mut s, .Note(.Go(1)))
+        assert s.rotation == rot0 && s.elevation == elev0 && s.zoom == zoom0 && s.notes.edit is .None
+        // Escape ends drawing mode without making a note.
+        send(mut s, .Note(.DrawStart))
+        send(mut s, .Note(.StrokeDown { x: wp.0, y: wp.1 }))
+        send(mut s, .Note(.StrokeUp))
+        send(mut s, .Clear)
+        assert !s.notes.drawing && s.notes.list.len() == 1 && s.notes.strokes.len() == 0
+    }
+}
+
+test "notes: copied text for an agent, numbering, undo and another house" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.path = "/h/One.json".clone()
+        s.dirty = true
+        let chair = note_test_hit(.Furniture, "chair-2".clone(), "g".clone(), "living".clone(), "".clone(), "chair chair-2".clone(), 3.2, 1.1, 0.45)
+        s.note_add_pin(chair, false)
+        s.note_start_edit(1u64, false)
+        send(mut s, .Note(.Type("make this wooden".clone())))
+        send(mut s, .Note(.Save))
+        let wall = note_test_hit(.Wall, "living:N".clone(), "house".clone(), "living".clone(), "N".clone(), "living N wall".clone(), 1.0, 2.0, 1.2)
+        s.notes.list.push(Note { number: 2u64, text: "add a window here".clone(), kind: .Drawing, elements: [wall], cam: note_camera_now(s) })
+        s.notes.next = 3u64
+        let text = note_copy_text(s, "/cache/notes/notes-1.png")
+        let want = "House: /h/One.json (unsaved changes)\nPicture: /cache/notes/notes-1.png\n1. chair `chair-2`, level g, room living, at [3.20, 1.10, 0.45]: make this wooden\n2. drawing over wall `living:N` N side: add a window here\n"
+        assert text == want
+        // Numbers are never reused, and clearing does not reset them.
+        s.note_remove(2u64)
+        s.note_remove(1u64)
+        s.note_clear()
+        s.note_add_pin(note_test_hit(.Furniture, "sofa".clone(), "g".clone(), "living".clone(), "".clone(), "sofa sofa".clone(), 1.0, 1.0, 0.5), false)
+        assert s.notes.list[0].number == 3u64
+        assert !s.ws.can_undo() && s.rev == 0
+        // Another house clears notes and starts at 1 again.
+        std.sys.Fs.make_dir_all("/h")?
+        let two = open()?.ws.house.clone()
+        two.name = "Two"
+        write_house("/h/Two.json", two)?
+        let next = read_house("/h/Two.json")?
+        s.enter(next, "/h/Two.json".clone())
+        assert s.notes.list.len() == 0 && s.notes.next == 1u64
+        s.note_add_pin(note_test_hit(.Furniture, "sofa".clone(), "g".clone(), "living".clone(), "".clone(), "sofa sofa".clone(), 1.0, 1.0, 0.5), false)
+        assert s.notes.list[0].number == 1u64
+        // Text is capped at 500 bytes.
+        let long = "a".repeat(600u64)
+        assert clip_note_text(long).len() == 500u64
+    }
+}
+
+test "notes: only the last ten copied pictures are kept" {
+    provide { std.sys.MemFs } {
+        let dir = "/cache/bloodbrick/notes"
+        assert notes_ensure_dir(dir.clone())
+        for i in 0..12u64 {
+            std.sys.write_text(std.path.join(dir.clone(), "notes-${i + 100}-1.png"), "x")?
+        }
+        std.sys.write_text(std.path.join(dir.clone(), "other.png"), "x")?
+        notes_prune(dir.clone(), 10u64)
+        let entries = std.sys.Fs.list(dir.clone()) catch { _ => { assert false; return } }
+        let pngs = 0u64
+        let other = false
+        for e in entries {
+            if e.name == "other.png" { other = true; continue }
+            if !e.name.ends_with(".png") { continue }
+            pngs += 1u64
+            assert e.name != "notes-100-1.png" && e.name != "notes-101-1.png"
+        }
+        assert pngs == 10u64 && other
+    }
+}
+
+test "notes: the marks are in the live picture" {
+    provide { std.sys.Host, ui.WindowHost } {
+    let td = std.r#test.TempDir.with_prefix("bb-notes-shot")?
+    defer { std.r#test.TempDir.close_quiet(move td) }
+    let s = open()?
+    s.mode = .Exterior
+    s.resize(1280.0, 800.0)
+    let cx = s.area.x.to_f32() * 0.5
+    let cy = s.area.y.to_f32() * 0.5
+    let .Some(hit) = scene_hit_at(s, cx, cy) else { assert false; return }
+    s.note_add_pin(hit, false)
+    send(mut s, .Note(.Save))
+    let sh0 = ui.Window.headless(.Dark)
+    let p = Picture {}
+    let _ = p.update(mut s, mut sh0, 1.0)
+    assert p.kept_w > 0u64 && p.kept_h > 0u64
+    let twin = live_twin(s, .None, p.kept, p.kept_w, p.kept_h, 1280.0, 800.0)
+    let with_path = std.path.join(td.path(), "with.png".clone())
+    let with_ok = twin.screenshot(with_path.clone())
+    twin.close()
+    assert with_ok
+    let bare = open()?
+    bare.mode = .Exterior
+    bare.resize(1280.0, 800.0)
+    let twin0 = live_twin(bare, .None, p.kept, p.kept_w, p.kept_h, 1280.0, 800.0)
+    let without_path = std.path.join(td.path(), "without.png".clone())
+    let without_ok = twin0.screenshot(without_path.clone())
+    twin0.close()
+    assert without_ok
+    let a = std.sys.Fs.read(with_path)?
+    let b = std.sys.Fs.read(without_path)?
+    let ia = image.decode(a, image.Caps.default())?
+    let ib = image.decode(b, image.Caps.default())?
+    assert ia.w == ib.w && ia.h == ib.h
+    let diff = 0u64
+    let n = ia.w.to_u64() * ia.h.to_u64()
+    for i in 0..n {
+        let p = i * 4u64
+        if ia.pixels[p] != ib.pixels[p] || ia.pixels[p + 1u64] != ib.pixels[p + 1u64] || ia.pixels[p + 2u64] != ib.pixels[p + 2u64] { diff += 1u64 }
+    }
+    assert diff > 40u64
+    }
+}
+
+
+test "notes: Send to agent shows only with a connected agent, and both buttons reach the state" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        s.mode = .Walk
+        s.enter_walk()
+        s.resize(1280.0, 800.0)
+        let p = Picture {}
+        place_walker(mut s, 4.0, 4.0, 0.1, std.f64.PI / 2.0, 0.0)
+        let _ = pick_walk(mut p, mut s)
+        send(mut s, .Pin)
+        s.note_save()
+        let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let card = ui.key("page_stack").child("root").child("body").child("side").child("notes_card")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(card.child("send_row").child("send")) is .None
+        s.live_agent = true
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(card.child("send_row").child("send")) is .Some(_)
+        click_app(mut s, mut w, mut sh, card.child("send_row").child("send"))
+        assert s.notes.send
+        click_app(mut s, mut w, mut sh, card.child("note_tools").child("copy"))
+        assert s.notes.copy
     }
 }

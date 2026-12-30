@@ -1,0 +1,692 @@
+/// Notes: what the person pins or draws in a view, and what they ask about it.
+namespace bloodbrick_app
+
+/// A freehand stroke in coordinates of the view, from 0 to 1.
+pub struct Stroke { pub points: Vec<(f32, f32)> }
+
+/// Which kind of note this is.
+@derive(Copy, Eq) pub enum NoteKind { Pin, Drawing }
+
+/// Which view a note camera belongs to.
+@derive(Copy, Eq) pub enum NoteView { Exterior, Cutaway, Walk }
+
+/// The camera a note was made with, so that its marks can be shown and found again.
+@derive(Copy) pub struct NoteCamera {
+    pub view: NoteView = .Exterior
+    pub level: u64 = 0u64
+    pub rotation: f64 = 0.0
+    pub elevation: f64 = 0.0
+    pub zoom: f64 = 1.0
+    pub aspect: f64 = 1.0
+    pub eye: bloodbrick.V3 = bloodbrick.v3(0.0, 0.0, 0.0)
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub eye_height: f64 = 1.6
+}
+
+/// One note: a pin on an element, or strokes over the view.
+pub struct Note {
+    pub number: u64
+    pub text: str = ""
+    pub kind: NoteKind = .Pin
+    pub hit: Option<bloodbrick.PickHit> = .None
+    pub strokes: Vec<Stroke> = []
+    pub elements: Vec<bloodbrick.PickHit> = []
+    pub cam: NoteCamera = NoteCamera {}
+    pub done: bool = false
+    pub answer: str = ""
+}
+
+/// All notes of the open house, and the small pieces of interface that edit or draw them.
+pub struct Notes {
+    pub list: Vec<Note> = []
+    pub next: u64 = 1u64
+    pub edit: Option<u64> = .None
+    pub edit_text: str = ""
+    /// The box of the note has just appeared and has to get the keyboard.
+    pub focus: bool = false
+    pub drawing: bool = false
+    pub strokes: Vec<Stroke> = []
+    pub drawing_down: bool = false
+    /// A right press in a 3D view, to pin on release when it did not drag.
+    pub press3d: bool = false
+    pub press_x: f32 = 0.0
+    pub press_y: f32 = 0.0
+    pub press_drag: bool = false
+    /// The person pressed Send to agent; the live link wakes its wait with it.
+    pub send: bool = false
+    /// The person pressed Copy for agent; the main loop saves the picture and writes the clipboard.
+    pub copy: bool = false
+    pub copy_seq: u64 = 0u64
+}
+
+/// What the person does with a note. It reaches the state through `on`.
+pub enum NoteMsg {
+    Press3D { x: f32, y: f32 }
+    Move3D { x: f32, y: f32 }
+    Release3D { x: f32, y: f32 }
+    Edit(u64)
+    EditLastPin
+    Type(str)
+    Save
+    Cancel
+    Remove(u64)
+    Clear
+    Go(u64)
+    DrawStart
+    DrawDone
+    StrokeDown { x: f32, y: f32 }
+    StrokeMove { x: f32, y: f32 }
+    StrokeUp
+    Copy
+    Send
+}
+
+/// The field id of the note text box, in its row of the list.
+pub fn note_field_id(s: State) -> Option<ui.Id> {
+    let .Some(n) = s.notes.edit else { return .None }
+    .Some(ui.key("page_stack").child("root").child("body").child("side").child("notes_card").child("notes_scroll").child("note_${n}").child("text"))
+}
+
+/// Keeps a note at most 500 bytes, without cutting a character in two.
+pub fn clip_note_text(text: str) -> str {
+    if text.len() <= 500u64 { return text.clone() }
+    let out = ""
+    let n = 0u64
+    for ch in text.chars() {
+        let one = std.text.from_scalar(ch)
+        if n + one.len() > 500u64 { break }
+        out.push(one)
+        n += one.len()
+    }
+    out
+}
+
+/// A short first word of a tag name, such as "chair" or "window".
+priv fn first_word(name: str) -> str {
+    let parts = std.text.split(name, " ")
+    if parts.len() == 0 { return name.clone() }
+    for p in parts { if !p.is_empty() { return p.clone() } }
+    name.clone()
+}
+
+/// A short name of the element, as in "wall", "window" or "chair".
+pub fn element_label(t: bloodbrick.SurfaceTag) -> str {
+    match t.kind {
+        .Wall => "wall".clone(),
+        .Floor => "floor".clone(),
+        .Ceiling => "ceiling".clone(),
+        .Roof => "roof".clone(),
+        .Beam => "beam".clone(),
+        .Column => "column".clone(),
+        .Terrace => "terrace".clone(),
+        .Terrain => "terrain".clone(),
+        .Railing => "railing".clone(),
+        .Plant => "plant".clone(),
+        .Fence => "fence".clone(),
+        .Door => if t.name.is_empty() { "door".clone() } else { first_word(t.name) },
+        .Opening => if t.name.is_empty() { "opening".clone() } else { first_word(t.name) },
+        .Furniture => if t.name.is_empty() { "furniture".clone() } else { first_word(t.name) },
+        .None => if t.name.is_empty() { "element".clone() } else { first_word(t.name) },
+    }
+}
+
+/// One element as the copied text says it: `wall \`living:N\` N side`.
+pub fn element_text(h: bloodbrick.PickHit) -> str {
+    let t = h.tag
+    let side = if t.side.is_empty() { "".clone() } else { " ${t.side} side" }
+    "${element_label(t)} `${t.id}`$side"
+}
+
+/// The line of one note in the text copied for an agent.
+pub fn note_copy_line(n: Note) -> str {
+    if n.kind == .Pin {
+        let .Some(h) = n.hit else { return "${n.number}. ${n.text}" }
+        let t = h.tag
+        let p = h.point
+        let room = if t.room.is_empty() { "outside".clone() } else { t.room.clone() }
+        let side = if t.side.is_empty() { "".clone() } else { ", ${t.side} side" }
+        "${n.number}. ${element_label(t)} `${t.id}`, level ${t.level}, room $room$side, at [${bloodbrick.dec(p.x)}, ${bloodbrick.dec(p.y)}, ${bloodbrick.dec(p.z)}]: ${n.text}"
+    } else {
+        let parts: Vec<str> = []
+        for h in n.elements { parts.push(element_text(h)) }
+        let over = if parts.len() == 0 { "drawing" } else { "drawing over ${std.text.join(parts, ", ")}" }
+        "${n.number}. $over: ${n.text}"
+    }
+}
+
+/// The plain text put on the clipboard for an agent without MCP.
+pub fn note_copy_text(s: State, picture: str) -> str {
+    let house = if s.path.is_empty() { "untitled house".clone() } else { s.path.clone() }
+    let dirty = if s.dirty { " (unsaved changes)" } else { "" }
+    let out = "House: $house$dirty\nPicture: $picture\n"
+    for n in s.notes.list { out.push("${note_copy_line(n)}\n") }
+    out
+}
+
+/// A short label of a note in the list.
+pub fn note_label(n: Note) -> str {
+    if n.kind == .Pin {
+        let .Some(h) = n.hit else { return "Pin".clone() }
+        return surface_label(h.tag)
+    }
+    let parts: Vec<str> = []
+    for h in n.elements { parts.push(element_label(h.tag)) }
+    if parts.len() == 0 { "Drawing".clone() } else { "Drawing over ${std.text.join(parts, ", ")}" }
+}
+
+/// The number of pin notes, for the old Walk prompt and its HUD.
+pub fn State.note_pin_count(s: State) -> u64 {
+    let n = 0u64
+    for note in s.notes.list { if note.kind == .Pin { n += 1 } }
+    n
+}
+
+/// The camera of the view shown now.
+pub fn note_camera_now(s: State) -> NoteCamera {
+    let aspect = if s.area.y > 0.0 { s.area.x / s.area.y } else { 1.0 }
+    if s.mode == .Walk {
+        if s.walker is .Some(w) {
+            let e = w.eye()
+            return NoteCamera { view: .Walk, level: s.level, aspect, eye: e, yaw: w.yaw, pitch: w.pitch, eye_height: w.eye_height }
+        }
+    }
+    NoteCamera {
+        view: if s.mode == .Cutaway { .Cutaway } else { .Exterior },
+        level: s.level,
+        rotation: s.rotation,
+        elevation: s.elevation,
+        zoom: s.zoom,
+        aspect,
+    }
+}
+
+/// Whether two note cameras are close enough to be the same view.
+pub fn note_camera_matches(a: NoteCamera, b: NoteCamera) -> bool {
+    if a.view != b.view { return false }
+    if a.view == .Walk {
+        let dx = a.eye.x - b.eye.x
+        let dy = a.eye.y - b.eye.y
+        let dz = a.eye.z - b.eye.z
+        return dx * dx + dy * dy + dz * dz < 0.0004
+            && (a.yaw - b.yaw).abs() < 0.003 && (a.pitch - b.pitch).abs() < 0.003
+            && (a.eye_height - b.eye_height).abs() < 0.02
+    }
+    if a.view == .Cutaway && a.level != b.level { return false }
+    (a.rotation - b.rotation).abs() < 0.25 && (a.elevation - b.elevation).abs() < 0.25
+        && (a.zoom - b.zoom).abs() < 0.01 && (a.aspect - b.aspect).abs() < 0.02
+}
+
+/// A Walk camera for projecting a note made in Walk.
+pub fn note_walk_camera(cam: NoteCamera) -> bloodbrick.WalkCamera {
+    bloodbrick.WalkCamera {
+        eye: cam.eye,
+        yaw: 90.0 - cam.yaw * 180.0 / std.f64.PI,
+        pitch: cam.pitch * 180.0 / std.f64.PI,
+        fov_deg: 70.0,
+        near: 0.08,
+        far: 120.0,
+    }
+}
+
+/// The old Walk references, built from the pin notes.
+pub fn State.note_walk_pins(s: State) -> Vec<WalkPin> {
+    let out: Vec<WalkPin> = []
+    for n in s.notes.list {
+        if n.kind != .Pin { continue }
+        let .Some(hit) = n.hit else { continue }
+        out.push(WalkPin { hit: hit.clone(), cam: note_walk_camera(n.cam) })
+    }
+    out
+}
+
+/// Adds a pin note for `hit`. In a 3D view it opens its text box at once.
+pub fn State.note_add_pin(mut s: State, hit: bloodbrick.PickHit, open: bool) {
+    let num = s.notes.next
+    s.notes.next += 1u64
+    let note = Note { number: num, kind: .Pin, hit: .Some(hit.clone()), cam: note_camera_now(s) }
+    s.notes.list.push(note)
+    if open {
+        s.notes.edit = .Some(num)
+        s.notes.edit_text = ""
+        s.notes.focus = true
+    }
+}
+
+/// Adds the strokes drawn so far as one drawing note and opens its text box.
+pub fn State.note_finish_drawing(mut s: State) {
+    if !s.notes.drawing { return }
+    let drawn = s.notes.strokes.clone()
+    s.notes.drawing = false
+    s.notes.drawing_down = false
+    s.notes.strokes = []
+    if drawn.len() == 0 { return }
+    let els = note_sample_elements(s, drawn)
+    let num = s.notes.next
+    s.notes.next += 1u64
+    let note = Note { number: num, kind: .Drawing, strokes: drawn, elements: els, cam: note_camera_now(s) }
+    s.notes.list.push(note)
+    s.notes.edit = .Some(num)
+    s.notes.edit_text = ""
+    s.notes.focus = true
+}
+
+/// Finds the elements under the strokes, without repeats, at most 8.
+pub fn note_sample_elements(s: State, strokes: [Stroke]) -> Vec<bloodbrick.PickHit> {
+    let out: Vec<bloodbrick.PickHit> = []
+    let w = s.area.x
+    let h = s.area.y
+    if w <= 0.0 || h <= 0.0 { return out }
+    let mesh = if s.mode == .Walk { bloodbrick.tagged_mesh(s.ws.c, bloodbrick.Scene {}) } else { scene_mesh(s) }
+    let idx = bloodbrick.PickIndex.new(mesh)
+    let walk: Option<bloodbrick.WalkCamera> = if s.mode == .Walk { s.walk_camera() } else { .None }
+    let orbit: Option<bloodbrick.Camera> = if s.mode == .Walk { .None } else { .Some(scene_camera(s, w / h)) }
+    let keys: Vec<str> = []
+    for st in strokes {
+        if out.len() >= 8u64 { break }
+        let n = st.points.len()
+        if n == 0u64 { continue }
+        let step = if n > 48u64 { (n + 47u64) / 48u64 } else { 1u64 }
+        let i = 0u64
+        while i < n && out.len() < 8u64 {
+            let p = st.points[i]
+            let count = if i + step < n && i + 1u64 < n { 2u64 } else { 1u64 }
+            let next = if i + 1u64 < n { st.points[i + 1u64] } else { p }
+            let mid = ((p.0 + next.0) * 0.5, (p.1 + next.1) * 0.5)
+            for j in 0..count {
+                let q = if j == 0u64 { p } else { mid }
+                let hit: Option<bloodbrick.PickHit> = if s.mode == .Walk {
+                    match walk {
+                        .Some(cam) => {
+                            let (o, d) = note_walk_ray(cam, w.to_f32(), h.to_f32(), q.0 * w.to_f32(), q.1 * h.to_f32())
+                            idx.raycast(s.ws.c, o, d, 1000.0)
+                        },
+                        .None => .None,
+                    }
+                } else {
+                    match orbit {
+                        .Some(cam) => {
+                            let (o, d) = note_orbit_ray(cam, w.to_f32(), h.to_f32(), q.0 * w.to_f32(), q.1 * h.to_f32())
+                            idx.raycast(s.ws.c, o, d, 1000.0)
+                        },
+                        .None => .None,
+                    }
+                }
+                if hit is .Some(hh) {
+                    let key = note_tag_key(hh.tag)
+                    let seen = false
+                    for k in keys { if k == key { seen = true; break } }
+                    if !seen {
+                        keys.push(key)
+                        out.push(hh.clone())
+                        if out.len() >= 8u64 { break }
+                    }
+                }
+            }
+            i += step
+        }
+    }
+    out
+}
+
+priv fn note_tag_key(t: bloodbrick.SurfaceTag) -> str {
+    "${surface_kind_name(t.kind)}|${t.level}|${t.id}|${t.room}|${t.side}"
+}
+
+/// A ray through one point of a view, for a Walk camera.
+pub fn note_walk_ray(cam: bloodbrick.WalkCamera, w: f32, h: f32, x: f32, y: f32) -> (bloodbrick.V3, bloodbrick.V3) {
+    let f = cam.forward()
+    let r = cam.right()
+    let u = r.cross(f)
+    let tan = (cam.fov_deg * std.f64.PI / 360.0).tan()
+    let aspect = if h > 0.0 { w.to_f64() / h.to_f64() } else { 1.0 }
+    let nx = (x.to_f64() / w.to_f64() * 2.0 - 1.0) * aspect * tan
+    let ny = (1.0 - y.to_f64() / h.to_f64() * 2.0) * tan
+    let d = f.plus(r.times(nx)).plus(u.times(ny)).unit()
+    (cam.eye, d)
+}
+
+/// A ray through one point of a 3D view, for an orbit camera.
+pub fn note_orbit_ray(cam: bloodbrick.Camera, w: f32, h: f32, x: f32, y: f32) -> (bloodbrick.V3, bloodbrick.V3) {
+    let f = cam.target.minus(cam.eye).unit()
+    let side = f.cross(bloodbrick.v3(0.0, 0.0, 1.0))
+    let r = if side.dot(side) < 0.000000001 { bloodbrick.v3(1.0, 0.0, 0.0) } else { side.unit() }
+    let u = r.cross(f)
+    let tan = (cam.field * std.f64.PI / 360.0).tan()
+    let aspect = if h > 0.0 { w.to_f64() / h.to_f64() } else { 1.0 }
+    let nx = (x.to_f64() / w.to_f64() * 2.0 - 1.0) * aspect * tan
+    let ny = (1.0 - y.to_f64() / h.to_f64() * 2.0) * tan
+    let d = f.plus(r.times(nx)).plus(u.times(ny)).unit()
+    (cam.eye, d)
+}
+
+/// Casts a ray from the pointer in Exterior or Cutaway against the tagged mesh.
+pub fn scene_hit_at(s: State, x: f32, y: f32) -> Option<bloodbrick.PickHit> {
+    if s.mode != .Exterior && s.mode != .Cutaway { return .None }
+    let w = s.area.x
+    let h = s.area.y
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let mesh = scene_mesh(s)
+    let idx = bloodbrick.PickIndex.new(mesh)
+    let cam = scene_camera(s, w / h)
+    let (o, d) = note_orbit_ray(cam, w.to_f32(), h.to_f32(), x, y)
+    idx.raycast(s.ws.c, o, d, 1000.0)
+}
+
+/// Projects a 3D point to a view in points. .None when it is behind the camera.
+pub fn note_project(s: State, point: bloodbrick.V3, w: f32, h: f32) -> Option<(f32, f32)> {
+    let aspect = if s.area.y > 0.0 { s.area.x / s.area.y } else { 1.0 }
+    if s.mode == .Walk {
+        let .Some(cam) = s.walk_camera() else { return .None }
+        let f = cam.forward()
+        let r = cam.right()
+        let u = r.cross(f)
+        let q = point.minus(cam.eye)
+        let z = q.dot(f)
+        if z <= cam.near { return .None }
+        let tan = (cam.fov_deg * std.f64.PI / 360.0).tan()
+        if tan <= 0.0 { return .None }
+        let nx = q.dot(r) / (z * tan * aspect)
+        let ny = q.dot(u) / (z * tan)
+        return .Some((((nx + 1.0) * 0.5 * w.to_f64()).to_f32(), ((1.0 - ny) * 0.5 * h.to_f64()).to_f32()))
+    }
+    if s.mode != .Exterior && s.mode != .Cutaway { return .None }
+    let cam = scene_camera(s, aspect)
+    let f = cam.target.minus(cam.eye).unit()
+    let side = f.cross(bloodbrick.v3(0.0, 0.0, 1.0))
+    let r = if side.dot(side) < 0.000000001 { bloodbrick.v3(1.0, 0.0, 0.0) } else { side.unit() }
+    let u = r.cross(f)
+    let q = point.minus(cam.eye)
+    let z = q.dot(f)
+    if z <= 0.06 { return .None }
+    let tan = (cam.field * std.f64.PI / 360.0).tan()
+    if tan <= 0.0 { return .None }
+    let nx = q.dot(r) / (z * tan * aspect)
+    let ny = q.dot(u) / (z * tan)
+    .Some((((nx + 1.0) * 0.5 * w.to_f64()).to_f32(), ((1.0 - ny) * 0.5 * h.to_f64()).to_f32()))
+}
+
+/// The field of a note editor follows the rename field of a house.
+pub fn State.note_start_edit(mut s: State, num: u64, focus: bool) {
+    for n in s.notes.list {
+        if n.number == num {
+            s.notes.edit = .Some(num)
+            s.notes.edit_text = n.text.clone()
+            s.notes.focus = focus
+            return
+        }
+    }
+}
+
+/// Opens the text box of the last pin and frees the mouse in Walk.
+pub fn State.note_edit_last_pin(mut s: State) {
+    let found: Option<u64> = .None
+    for n in s.notes.list { if n.kind == .Pin { found = .Some(n.number) } }
+    match found {
+        .Some(num) => {
+            if s.mode == .Walk { s.release_capture() }
+            s.note_start_edit(num, true)
+        },
+        .None => (),
+    }
+}
+
+/// Saves what is typed in a note box.
+pub fn State.note_save(mut s: State) {
+    let .Some(num) = s.notes.edit else { return }
+    for n in mut s.notes.list {
+        if n.number == num { n.text = clip_note_text(s.notes.edit_text.clone()) }
+    }
+    s.notes.edit = .None
+    s.notes.edit_text = ""
+    s.notes.focus = false
+}
+
+/// Throws away what is typed in a note box.
+pub fn State.note_cancel(mut s: State) {
+    s.notes.edit = .None
+    s.notes.edit_text = ""
+    s.notes.focus = false
+}
+
+/// Removes one note.
+pub fn State.note_remove(mut s: State, num: u64) {
+    let kept: Vec<Note> = []
+    for n in s.notes.list { if n.number != num { kept.push(n.clone()) } }
+    s.notes.list = kept
+    if s.notes.edit == .Some(num) { s.note_cancel() }
+}
+
+/// Removes every note and leaves the numbering alone.
+pub fn State.note_clear(mut s: State) {
+    s.notes.list = []
+    s.notes.edit = .None
+    s.notes.edit_text = ""
+    s.notes.focus = false
+    s.notes.drawing = false
+    s.notes.strokes = []
+    s.notes.drawing_down = false
+    s.notes.press3d = false
+    s.notes.send = false
+}
+
+/// Another house was opened: no note or number is kept.
+pub fn State.note_reset_house(mut s: State) {
+    s.note_clear()
+    s.notes.next = 1u64
+    s.notes.copy = false
+}
+
+/// Starts drawing mode, freeing the mouse in Walk.
+pub fn State.note_draw_start(mut s: State) {
+    if s.mode != .Exterior && s.mode != .Cutaway && s.mode != .Walk { return }
+    if s.notes.edit is .Some(_) { s.note_cancel() }
+    s.notes.drawing = true
+    s.notes.drawing_down = false
+    s.notes.strokes = []
+    s.notes.press3d = false
+    if s.mode == .Walk { s.release_capture() }
+}
+
+/// Ends drawing mode without making a note.
+pub fn State.note_draw_cancel(mut s: State) {
+    s.notes.drawing = false
+    s.notes.drawing_down = false
+    s.notes.strokes = []
+}
+
+/// A pointer press on the view while drawing.
+pub fn State.note_stroke_down(mut s: State, x: f32, y: f32) {
+    if !s.notes.drawing || s.area.x <= 0.0 || s.area.y <= 0.0 { return }
+    s.notes.drawing_down = true
+    let nx = (x.to_f64() / s.area.x).clamp(0.0, 1.0).to_f32()
+    let ny = (y.to_f64() / s.area.y).clamp(0.0, 1.0).to_f32()
+    let pts: Vec<(f32, f32)> = [(nx, ny)]
+    s.notes.strokes.push(Stroke { points: pts })
+}
+
+/// A pointer move while drawing.
+pub fn State.note_stroke_move(mut s: State, x: f32, y: f32) {
+    if !s.notes.drawing || !s.notes.drawing_down || s.area.x <= 0.0 || s.area.y <= 0.0 { return }
+    let n = s.notes.strokes.len()
+    if n == 0u64 { return }
+    let nx = (x.to_f64() / s.area.x).clamp(0.0, 1.0).to_f32()
+    let ny = (y.to_f64() / s.area.y).clamp(0.0, 1.0).to_f32()
+    let last = if s.notes.strokes[n - 1u64].points.len() > 0 { s.notes.strokes[n - 1u64].points[s.notes.strokes[n - 1u64].points.len() - 1u64] } else { (nx, ny) }
+    let dx = nx - last.0
+    let dy = ny - last.1
+    if dx * dx + dy * dy < 0.00001 { return }
+    s.notes.strokes[n - 1u64].points.push((nx, ny))
+}
+
+/// A pointer release while drawing.
+pub fn State.note_stroke_up(mut s: State) {
+    s.notes.drawing_down = false
+}
+
+/// A right press in a 3D view.
+pub fn State.note_press_3d(mut s: State, x: f32, y: f32) {
+    if s.mode != .Exterior && s.mode != .Cutaway { return }
+    s.notes.press3d = true
+    s.notes.press_x = x
+    s.notes.press_y = y
+    s.notes.press_drag = false
+}
+
+/// A pointer move while the right button is down in a 3D view.
+pub fn State.note_move_3d(mut s: State, x: f32, y: f32) {
+    if !s.notes.press3d { return }
+    let dx = x - s.notes.press_x
+    let dy = y - s.notes.press_y
+    if dx * dx + dy * dy > 36.0 { s.notes.press_drag = true }
+}
+
+/// A right release in a 3D view: pins when it did not drag.
+pub fn State.note_release_3d(mut s: State, x: f32, y: f32) {
+    if !s.notes.press3d { return }
+    let drag = s.notes.press_drag
+    s.notes.press3d = false
+    s.notes.press_drag = false
+    if drag || s.notes.drawing { return }
+    if s.mode != .Exterior && s.mode != .Cutaway { return }
+    if scene_hit_at(s, x, y) is .Some(hit) { s.note_add_pin(hit, true) }
+}
+
+/// Marks a note done or not done, and keeps an answer from the agent.
+pub fn State.note_apply_agent(mut s: State, num: u64, done: Option<bool>, answer: Option<str>) -> bool {
+    for n in mut s.notes.list {
+        if n.number == num {
+            match done { .Some(d) => n.done = d, .None => () }
+            match answer { .Some(a) => n.answer = a.clone(), .None => () }
+            return true
+        }
+    }
+    false
+}
+
+/// Clicking a note in the list goes back to its camera.
+pub fn State.note_go(mut s: State, cam: NoteCamera) {
+    s.notes.press3d = false
+    s.notes.drawing = false
+    s.notes.drawing_down = false
+    s.notes.strokes = []
+    if s.notes.edit is .Some(_) { s.note_cancel() }
+    if cam.view == .Walk {
+        if s.mode != .Walk {
+            s.mode = .Walk
+            s.menu = ""
+            if s.walker is .None { s.enter_walk() }
+        }
+        s.release_capture()
+        match s.walker {
+            .Some(w0) => {
+                let w = w0.clone()
+                w.x = cam.eye.x
+                w.y = cam.eye.y
+                w.z = cam.eye.z - cam.eye_height
+                w.yaw = cam.yaw
+                w.pitch = cam.pitch
+                w.eye_height = cam.eye_height
+                s.walker = .Some(w)
+            },
+            .None => (),
+        }
+    } else {
+        if s.mode == .Walk { s.clear_walk() }
+        s.photo.active = false
+        s.photo.running = false
+        s.mode = if cam.view == .Cutaway { .Cutaway } else { .Exterior }
+        s.level = cam.level
+        s.rotation = cam.rotation
+        s.elevation = cam.elevation
+        s.zoom = cam.zoom
+    }
+    s.walk_hovered = .None
+}
+
+/// What a note message does to the state.
+pub fn State.note_msg(mut s: State, move m: NoteMsg) {
+    match move m {
+        .Press3D { x, y } => s.note_press_3d(x, y),
+        .Move3D { x, y } => s.note_move_3d(x, y),
+        .Release3D { x, y } => s.note_release_3d(x, y),
+        .Edit(num) => s.note_start_edit(num, true),
+        .EditLastPin => s.note_edit_last_pin(),
+        .Type(text) => s.notes.edit_text = clip_note_text(text),
+        .Save => s.note_save(),
+        .Cancel => s.note_cancel(),
+        .Remove(num) => s.note_remove(num),
+        .Clear => s.note_clear(),
+        .Go(num) => {
+            let cam: Option<NoteCamera> = .None
+            for n in s.notes.list { if n.number == num { cam = .Some(n.cam) } }
+            if cam is .Some(c) { s.note_go(c) }
+        },
+        .DrawStart => s.note_draw_start(),
+        .DrawDone => s.note_finish_drawing(),
+        .StrokeDown { x, y } => s.note_stroke_down(x, y),
+        .StrokeMove { x, y } => s.note_stroke_move(x, y),
+        .StrokeUp => s.note_stroke_up(),
+        .Copy => { s.notes.copy = true; s.notes.copy_seq += 1u64 },
+        .Send => { s.notes.send = true },
+    }
+}
+
+/// Returns true when Escape was used by a note editor or drawing and must not do more.
+pub fn State.note_escape(mut s: State) -> bool {
+    if s.notes.edit is .Some(_) {
+        s.note_cancel()
+        return true
+    }
+    if s.notes.drawing {
+        s.note_draw_cancel()
+        return true
+    }
+    false
+}
+
+/// Stops drawing and editing when the view changes.
+pub fn State.note_view_changed(mut s: State) {
+    s.notes.press3d = false
+    s.notes.press_drag = false
+    if s.notes.drawing { s.note_draw_cancel() }
+    if s.notes.edit is .Some(_) { s.note_cancel() }
+}
+
+/// The private folder where the pictures copied for an agent are kept, next to the live folders.
+pub fn notes_cache_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(live) = bloodbrick.live_root() else { return .None }
+    let base = std.path.parent(live) ?? "."
+    .Some(std.path.join(base, "notes"))
+}
+
+/// A name for one copied picture. It sorts in time order.
+pub fn notes_picture_name(now_ms: i64, seq: u64) -> str {
+    "notes-${now_ms}-${seq}.png"
+}
+
+/// Makes the notes folder with mode 0700.
+pub fn notes_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir.clone()) catch { _ => false }
+    if exists { return true }
+    let parent = std.path.parent(dir.clone()) ?? "."
+    let _ = try std.sys.Fs.make_dir_all(parent)
+    let made = try { std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?; true } catch { _ => false }
+    if made { return true }
+    try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+}
+
+/// Keeps only the newest `keep` copied pictures.
+pub fn notes_prune(dir: str, keep: u64) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(dir.clone()) catch { _ => return }
+    for e in entries {
+        if e.kind == .File && e.name.starts_with("notes-") && e.name.ends_with(".png") { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => std.Ord.cmp(a, b) }
+    if names.len() <= keep { return }
+    let drop = names.len() - keep
+    for i in 0..drop {
+        std.sys.Fs.remove(std.path.join(dir.clone(), names[i].clone())) catch { _ => () }
+    }
+}

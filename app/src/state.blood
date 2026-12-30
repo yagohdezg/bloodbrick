@@ -212,6 +212,7 @@ pub enum Msg {
     WalkFocusPrompt
     WalkPasteSend(bool)
     Pin
+    Note(NoteMsg)
     EyeUp
     EyeDown
     EyeHeight(f64)
@@ -389,7 +390,7 @@ pub struct State {
     pub walk_world_rev: u64 = 0u64
     pub photo: PhotoUi = PhotoUi {}
     pub walk_hovered: Option<bloodbrick.PickHit> = .None
-    pub walk_pins: Vec<WalkPin> = []
+    pub notes: Notes = Notes {}
     pub walk_talk_locked: Option<WalkPin> = .None
     pub walk_keys: WalkKeyState = WalkKeyState {}
     /// A Hex dictation paste sends the request automatically when true.
@@ -758,7 +759,6 @@ pub fn State.clear_walk(mut s: State) {
     s.walk_keys.mouse_captured = false
     s.walk_keys.dragging_look = false
     s.walk_interact = false
-    s.walk_pins = []
     s.walk_talk_locked = .None
 }
 
@@ -777,7 +777,6 @@ pub fn State.enter_walk(mut s: State) {
     }
     s.walker = .Some(w)
     s.walk_hovered = .None
-    s.walk_pins = []
     s.walk_talk_locked = .None
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
@@ -857,10 +856,9 @@ pub fn State.walk_look(mut s: State, dx: f64, dy: f64) {
 
 /// Pins the element under the center dot, for commands such as "move this over here".
 pub fn State.pin_walk(mut s: State) {
-    if s.mode != .Walk { return }
+    if s.mode != .Walk || s.notes.edit is .Some(_) { return }
     let hit = match s.walk_hovered { .Some(h) => h.clone(), .None => return }
-    let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
-    s.walk_pins.push(WalkPin { hit, cam })
+    s.note_add_pin(hit, false)
 }
 
 priv fn State.lock_talk_target(mut s: State) {
@@ -869,7 +867,7 @@ priv fn State.lock_talk_target(mut s: State) {
     s.walk_talk_locked = .Some(WalkPin { hit, cam })
 }
 
-priv fn State.release_capture(mut s: State) {
+pub fn State.release_capture(mut s: State) {
     s.look = false
     if s.mouse_held {
         s.mouse_held = false
@@ -887,7 +885,7 @@ pub fn State.walk_focus_prompt(mut s: State) {
     s.focus_command = true
     let text = match s.walk_talk_locked {
         .Some(q) => "Target locked (${surface_label(q.hit.tag)}) — dictate with Hex or type, then press Enter",
-        .None => if s.walk_pins.len() > 0 { "Pinned references (${s.walk_pins.len()}) — dictate with Hex or type, then press Enter" } else { "Command ready — dictate with Hex or type, then press Enter" },
+        .None => if s.note_pin_count() > 0 { "Notes (${s.note_pin_count()}) — dictate with Hex or type, then press Enter" } else { "Command ready — dictate with Hex or type, then press Enter" },
     }
     s.say(text, false)
 }
@@ -960,8 +958,7 @@ pub fn State.walk_tick(mut s: State, dt: f64, now: u64) {
 /// The references sent to the agent in Walk mode: pins in order, then the target locked for
 /// dictation, or the current center target if nothing was pinned.
 pub fn State.walk_targets(s: State) -> Vec<WalkPin> {
-    let v: Vec<WalkPin> = []
-    for p in s.walk_pins { v.push(WalkPin { hit: p.hit.clone(), cam: p.cam }) }
+    let v = s.note_walk_pins()
     if s.walk_talk_locked is .Some(q) { v.push(WalkPin { hit: q.hit.clone(), cam: q.cam }) }
     if v.len() == 0 && s.walk_hovered is .Some(h) {
         let cam = match s.walk_camera() { .Some(c) => c, .None => bloodbrick.WalkCamera { eye: bloodbrick.v3(0.0, 0.0, 0.0) } }
@@ -1515,7 +1512,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.walker = .None
     s.walk_world = .None
     s.walk_hovered = .None
-    s.walk_pins = []
+    s.note_reset_house()
     s.walk_talk_locked = .None
     s.walk_keys = WalkKeyState {}
     s.walk_interact = false
@@ -2521,6 +2518,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Show(m) => {
             s.photo.active = false
             s.photo.running = false
+            s.note_view_changed()
             if m == .Walk && s.has_house() {
             if s.mode == .Walk { s.clear_walk() }
             s.mode = .Walk
@@ -2724,18 +2722,20 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Delete => if s.mode == .Plan && s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
         .Clear => {
-            s.pick = .None
-            if s.photo.active {
-                s.photo.active = false
-                s.photo.running = false
-            } else if s.renaming is .Some(_) {
-                s.renaming = .None
-            } else if !s.confirm_delete.is_empty() {
-                s.confirm_delete = ""
-            } else if s.mode == .Walk {
-                // The first Escape only frees the mouse.
-                if s.look || s.mouse_held { s.look = false }
-                else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
+            if !s.note_escape() {
+                s.pick = .None
+                if s.photo.active {
+                    s.photo.active = false
+                    s.photo.running = false
+                } else if s.renaming is .Some(_) {
+                    s.renaming = .None
+                } else if !s.confirm_delete.is_empty() {
+                    s.confirm_delete = ""
+                } else if s.mode == .Walk {
+                    // The first Escape only frees the mouse.
+                    if s.look || s.mouse_held { s.look = false }
+                    else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
+                }
             }
         }
         .Type(c) => {
@@ -2747,7 +2747,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let delta_len = if new_len > old_len { new_len - old_len } else { 0u64 }
             let text = s.command.value.trim()
             if s.mode == .Walk && s.walk_paste_send && was_empty && delta_len >= 4u64 && !text.is_empty()
-                && (s.walk_talk_locked is .Some(_) || s.walk_pins.len() > 0) && !s.busy
+                && (s.walk_talk_locked is .Some(_) || s.note_pin_count() > 0) && !s.busy
             {
                 let request = text.clone()
                 s.command = ui.TextField {}
@@ -2972,30 +2972,39 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .DismissUpdate => s.update_dismissed = true
         // With the mouse captured, the keys are read directly.
-        .WalkKey { key, down } => if !s.mouse_held {
+        .WalkKey { key, down } => if !s.mouse_held && s.notes.edit is .None && !s.notes.drawing {
             let now = std.perf.now_ns()
             s.walk_key_at(key, down, now)
         }
         .WalkLook { dx, dy } => s.walk_look(dx, dy)
         .WalkDown { x, y } => if s.mode == .Walk && !s.mouse_held {
-            s.look = s.mouse_look
-            let k = s.walk_keys
-            k.mouse_captured = true
-            k.dragging_look = true
-            k.last_x = x
-            k.last_y = y
-            s.walk_keys = k
+            if s.notes.drawing {
+                s.note_stroke_down(x.to_f32(), y.to_f32())
+            } else if s.notes.edit is .None {
+                s.look = s.mouse_look
+                let k = s.walk_keys
+                k.mouse_captured = true
+                k.dragging_look = true
+                k.last_x = x
+                k.last_y = y
+                s.walk_keys = k
+            }
         }
-        .WalkMove { x, y } => if s.mode == .Walk && !s.mouse_held && s.walk_keys.dragging_look {
-            let k = s.walk_keys
-            let dx = x - k.last_x
-            let dy = y - k.last_y
-            k.last_x = x
-            k.last_y = y
-            s.walk_keys = k
-            s.walk_look(dx, dy)
+        .WalkMove { x, y } => if s.mode == .Walk && !s.mouse_held {
+            if s.notes.drawing && s.notes.drawing_down {
+                s.note_stroke_move(x.to_f32(), y.to_f32())
+            } else if s.walk_keys.dragging_look {
+                let k = s.walk_keys
+                let dx = x - k.last_x
+                let dy = y - k.last_y
+                k.last_x = x
+                k.last_y = y
+                s.walk_keys = k
+                s.walk_look(dx, dy)
+            }
         }
         .WalkRelease => if s.mode == .Walk {
+            if s.notes.drawing { s.note_stroke_up() }
             let k = s.walk_keys
             k.dragging_look = false
             s.walk_keys = k
@@ -3012,6 +3021,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .WalkPasteSend(on) => s.walk_paste_send = on
         .Pin => s.pin_walk()
+        .Note(m) => s.note_msg(move m)
         .EyeUp => s.walk_eye_up()
         .EyeDown => s.walk_eye_down()
         .EyeHeight(h) => s.set_eye_height(h)

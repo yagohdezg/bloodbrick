@@ -9,7 +9,10 @@ priv const LIVE_QUIET_NS: u64 = 300_000_000_000u64
 /// How long a picture waits for the view to be drawn in full.
 priv const SHOT_WAIT_NS: u64 = 1_500_000_000u64
 
-struct PendingShot { id: str, payload: str, tries: u64 = 0u64, since_ns: u64 = 0u64 }
+pub struct PendingShot { pub id: str, pub payload: str, pub tries: u64 = 0u64, pub since_ns: u64 = 0u64 }
+
+/// An `app_wait` that is waiting for Send or its deadline, without blocking the window.
+struct PendingWait { id: str, deadline_ms: i64 }
 
 /// The live link of one running window.
 pub struct LiveHost {
@@ -19,6 +22,7 @@ pub struct LiveHost {
     pub dir: str = ""
     pub client: str = ""
     pub pending: Option<PendingShot> = .None
+    wait: Option<PendingWait> = .None
     pub dirty_ui: bool = false
     started_ms: i64 = 0i64
     lock_raw: i32 = -1i32
@@ -136,6 +140,23 @@ priv fn live_pin(h: bloodbrick.PickHit) -> bloodbrick.LivePin {
     }
 }
 
+priv fn live_note(n: Note) -> bloodbrick.LiveNote {
+    let els: Vec<bloodbrick.LivePin> = []
+    if n.kind == .Pin {
+        if n.hit is .Some(h) { els.push(live_pin(h.clone())) }
+    } else {
+        for h in n.elements { els.push(live_pin(h.clone())) }
+    }
+    bloodbrick.LiveNote {
+        number: n.number,
+        text: n.text.clone(),
+        kind: if n.kind == .Pin { "pin".clone() } else { "drawing".clone() },
+        elements: els,
+        done: n.done,
+        answer: n.answer.clone(),
+    }
+}
+
 fn app_state(host: LiveHost, s: State) -> bloodbrick.LiveAppState {
     let levels: Vec<str> = []
     for n in s.ws.house.levels { levels.push(n.id.clone()) }
@@ -154,7 +175,13 @@ fn app_state(host: LiveHost, s: State) -> bloodbrick.LiveAppState {
         })
     } else { .None }
     let pins: Vec<bloodbrick.LivePin> = []
-    for p in s.walk_pins { pins.push(live_pin(p.hit)) }
+    for n in s.notes.list {
+        if n.kind == .Pin {
+            if n.hit is .Some(h) { pins.push(live_pin(h.clone())) }
+        }
+    }
+    let notes: Vec<bloodbrick.LiveNote> = []
+    for n in s.notes.list { notes.push(live_note(n)) }
     let looking_at: Option<bloodbrick.LivePin> = if s.mode == .Walk { match s.walk_hovered { .Some(h) => .Some(live_pin(h)), .None => .None } } else { .None }
     bloodbrick.LiveAppState {
         running: true,
@@ -174,9 +201,21 @@ fn app_state(host: LiveHost, s: State) -> bloodbrick.LiveAppState {
         walk,
         looking_at,
         pins,
+        notes,
+        woke: "",
         opened: s.opened,
         rev: s.rev,
     }
+}
+
+/// What `app_wait` returns: the state with only the notes not done, and why it woke.
+priv fn wait_state(host: LiveHost, s: State, reason: str) -> bloodbrick.LiveAppState {
+    let st = app_state(host, s)
+    let open: Vec<bloodbrick.LiveNote> = []
+    for n in st.notes { if !n.done { open.push(n.clone()) } }
+    st.notes = open
+    st.woke = reason.clone()
+    st
 }
 
 fn house_info(host: LiveHost, s: State) -> bloodbrick.LiveHouseInfo {
@@ -526,6 +565,16 @@ pub fn live_answer(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest
             app_save(mut host, mut s, req, now_ms)?
         } else if kind == "undo" {
             app_undo(mut host, mut s, req, now_ms)?
+        } else if kind == "note" {
+            require_bound(s, req)?
+            let p: bloodbrick.AppNoteArgs = live_parse<bloodbrick.AppNoteArgs>(req.args.clone())?
+            if p.number == 0u64 { fail bloodbrick.Invalid { message: "`number` must be a note number, at least 1" } }
+            if !s.note_apply_agent(p.number, p.done, p.answer) {
+                fail bloodbrick.Invalid { message: "There is no note ${p.number}. Call `app` first to see the notes." }
+            }
+            host.dirty_ui = true
+            let state = app_state(host, s)
+            bloodbrick.live_ok(id, std.json.encode(state), "".clone(), "".clone(), now_ms)
         } else if kind == "disconnect" {
             if req.client.is_empty() || req.client == host.client {
                 host.client = ""
@@ -543,12 +592,52 @@ pub fn live_answer(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest
     }
 }
 
+/// Starts an `app_wait`, or returns the error to send at once.
+priv fn start_wait(mut host: LiveHost, mut s: State, req: bloodbrick.LiveRequest, now_ms: i64, now_ns: u64) -> Option<bloodbrick.LiveResponse> needs { std.sys.Fs } {
+    let id = req.id.clone()
+    if !bloodbrick.live_id_ok(id.clone()) { return .Some(bloodbrick.live_error(id, "The request id is not valid.", now_ms)) }
+    if now_ms > req.expires_ms { return .Some(bloodbrick.live_error(id, "The request expired before the app could answer it.", now_ms)) }
+    if host.wait is .Some(_) { return .Some(bloodbrick.live_error(id, "Another app_wait is already waiting.", now_ms)) }
+    try { require_bound(s, req.clone())? } catch {
+        bloodbrick.Invalid { message } => return .Some(bloodbrick.live_error(id, message, now_ms)),
+    }
+    let p: bloodbrick.AppWaitArgs = try { live_parse<bloodbrick.AppWaitArgs>(req.args.clone())? } catch {
+        bloodbrick.Invalid { message } => return .Some(bloodbrick.live_error(id, message, now_ms)),
+    }
+    if p.seconds < 1u64 || p.seconds > 50u64 {
+        return .Some(bloodbrick.live_error(id, "`seconds` must be from 1 to 50", now_ms))
+    }
+    if !req.client.is_empty() {
+        if host.client != req.client { host.client = req.client.clone(); host.dirty_ui = true }
+        if !s.live_agent { s.live_agent = true; host.dirty_ui = true }
+    }
+    host.heard_ns = now_ns
+    host.wait = .Some(PendingWait { id: req.id.clone(), deadline_ms: now_ms + (p.seconds * 1000u64).to_i64() })
+    .None
+}
+
 /// Looks for requests and answers them. Returns true when the window should be redrawn.
 pub fn live_poll(mut host: LiveHost, mut s: State, now_ns: u64, now_ms: i64) -> bool needs { std.sys.Fs } {
     if !host.enabled || host.pending is .Some(_) { return false }
     if now_ns < host.next_poll_ns { return false }
     host.next_poll_ns = now_ns + 50_000_000u64
     let changed = false
+    let wait_deadline: i64 = match host.wait { .Some(w) => w.deadline_ms, .None => 0i64 }
+    if wait_deadline > 0i64 {
+        // An agent is waiting: it hears the app while the wait lasts.
+        host.heard_ns = now_ns
+        let wake = s.notes.send || now_ms >= wait_deadline
+        if wake {
+            let reason = if s.notes.send { "send".clone() } else { "time".clone() }
+            s.notes.send = false
+            let .Some(w) = std.mem.replace(mut host.wait, .None) else { return false }
+            let payload = std.json.encode(wait_state(host, s, reason))
+            host.pending = .Some(PendingShot { id: w.id, payload, tries: 0u64, since_ns: 0u64 })
+            return true
+        }
+    } else if s.notes.send {
+        s.notes.send = false
+    }
     if s.live_agent && now_ns >= host.heard_ns + LIVE_QUIET_NS {
         host.client = ""
         s.live_agent = false
@@ -571,6 +660,12 @@ pub fn live_poll(mut host: LiveHost, mut s: State, now_ns: u64, now_ms: i64) -> 
         let .Some(req) = decoded else { continue }
         if req.id != req_id { continue }
         if !bloodbrick.live_id_ok(req.id.clone()) { continue }
+        if req.kind == "wait" {
+            let err = start_wait(mut host, mut s, req, now_ms, now_ns)
+            if err is .Some(resp) { let _ = try bloodbrick.write_live_response(host.dir.clone(), resp) }
+            else { changed = true }
+            continue
+        }
         host.heard_ns = now_ns
         let resp = live_answer(mut host, mut s, req, now_ms)
         if host.pending is .Some(_) {
