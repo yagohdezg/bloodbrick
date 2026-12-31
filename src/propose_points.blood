@@ -1,0 +1,1239 @@
+/// Lays out electrical points (lights, switches, sockets, panel and bonding) from rooms,
+/// openings and furniture. It returns a proposed Systems collection plus counts and notes.
+namespace bloodbrick
+
+/// Height of a general socket above the floor, in metres.
+pub const POINT_SOCKET_Z: f64 = 0.30
+/// Height of a switch above the floor, in metres.
+pub const POINT_SWITCH_Z: f64 = 1.10
+/// Height of a worktop socket above the floor, in metres.
+pub const POINT_WORKTOP_Z: f64 = 1.10
+/// Height of a desk socket above the floor, in metres.
+pub const POINT_DESK_Z: f64 = 0.90
+/// Height of the electrical panel above the floor, in metres.
+pub const POINT_PANEL_Z: f64 = 1.60
+/// Distance of a wall point inside the room wall face, in metres.
+pub const POINT_WALL_INSET: f64 = 0.02
+/// Minimum distance from a socket or switch to a shower or bathtub, in metres.
+pub const POINT_WET_CLEAR: f64 = 0.60
+/// Minimum distance from a C5 socket to a sink or cooktop, in metres.
+pub const POINT_COOK_CLEAR: f64 = 0.50
+/// Target spacing of C5 sockets along a worktop, in metres.
+pub const POINT_C5_SPACING: f64 = 1.20
+/// Maximum distance of the panel from the entrance opening, in metres.
+pub const POINT_PANEL_NEAR: f64 = 1.50
+
+@derive(std.Json)
+pub struct ProposePointsResult {
+    pub systems: Systems
+    pub nodes: u64
+    pub lights: u64
+    pub switches: u64
+    pub sockets: u64
+    pub bonding: u64
+    pub panels: u64
+    pub notes: Vec<str>
+    pub changes: Vec<str>
+    pub applied: bool = false
+}
+
+priv struct PpWall {
+    pub room: str,
+    pub horizontal: bool,
+    pub face: f64,
+    pub lo: f64,
+    pub hi: f64,
+    pub inward: f64,
+}
+
+priv fn pp_umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn pp_group_kind(sys: Systems, gid: str) -> str {
+    for g in sys.groups { if g.id == gid { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn pp_main_id(groups: [SystemGroup]) -> str {
+    for g in groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() { return g.id.clone() }
+    }
+    for g in groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() { return g.id.clone() }
+    }
+    "".clone()
+}
+
+priv fn pp_circuit_id(groups: [SystemGroup], ct: str) -> str {
+    for g in groups {
+        if g.kind == "electricity" && g.circuit_type == ct { return g.id.clone() }
+    }
+    ct.clone()
+}
+
+priv fn pp_node_ct(groups: [SystemGroup], n: SystemNode) -> str {
+    if !n.circuit.is_empty() {
+        for g in groups {
+            if g.kind == "electricity" && !g.circuit_type.is_empty() && g.id == n.circuit { return g.circuit_type.clone() }
+        }
+        if includes(CIRCUIT_TYPES, n.circuit) { return n.circuit.clone() }
+        return "".clone()
+    }
+    for g in groups {
+        if g.kind == "electricity" && g.id == n.system && !g.circuit_type.is_empty() { return g.circuit_type.clone() }
+    }
+    match n.kind {
+        "light" | "switch" | "bell_push" | "sensor" => "C1".clone(),
+        "socket_16a" => "C2".clone(),
+        "socket_25a" => "C3".clone(),
+        "socket_20a" => "C4".clone(),
+        "ev_charger" => "C13".clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn pp_is_socket_kind(kind: str) -> bool {
+    kind == "socket_16a" || kind == "socket_25a" || kind == "socket_20a"
+}
+
+priv fn pp_node_in_room(c: Compiled, k: u64, room: Room, n: SystemNode) -> bool {
+    if n.level != c.levels[k].n.id { return false }
+    if !n.room.is_empty() { return n.room == room.id }
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    in_any(room.r.rs, x, y)
+}
+
+priv fn pp_room_points(c: Compiled, k: u64, room: Room, nodes: [SystemNode]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for n in nodes {
+        if !pp_node_in_room(c, k, room, n.clone()) { continue }
+        if n.at.len() < 2 { continue }
+        out.push((n.at[0], n.at[1]))
+    }
+    out
+}
+
+priv fn pp_category_points(c: Compiled, k: u64, room: Room, nodes: [SystemNode], groups: [SystemGroup], mode: str, ct: str) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for n in nodes {
+        if !pp_node_in_room(c, k, room, n.clone()) { continue }
+        if n.at.len() < 2 { continue }
+        let nct = pp_node_ct(groups, n.clone())
+        let keep = match mode {
+            "all" => true,
+            "light" => n.kind == "light" && nct == ct,
+            "switch" => (n.kind == "switch" || n.kind == "bell_push") && nct == ct,
+            "socket" => pp_is_socket_kind(n.kind.clone()) && nct == ct,
+            "panel" => n.kind == "panel",
+            "bonding" => n.kind == "bonding",
+            _ => false,
+        }
+        if keep { out.push((n.at[0], n.at[1])) }
+    }
+    out
+}
+
+priv fn pp_count_category(c: Compiled, k: u64, room: Room, nodes: [SystemNode], groups: [SystemGroup], mode: str, ct: str) -> u64 {
+    pp_category_points(c, k, room, nodes, groups, mode, ct).len()
+}
+
+priv fn pp_fixture_sockets(c: Compiled, k: u64, room: Room, nodes: [SystemNode], fixture: str) -> u64 {
+    let n: u64 = 0
+    for x in nodes {
+        if !pp_is_socket_kind(x.kind.clone()) || x.fixture != fixture { continue }
+        if pp_node_in_room(c, k, room.clone(), x.clone()) { n += 1 }
+    }
+    n
+}
+
+priv fn pp_dist(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    (dx * dx + dy * dy).sqrt()
+}
+
+priv fn pp_avoid_clear(x: f64, y: f64, avoid: [(f64, f64)], sep: f64) -> bool {
+    for q in avoid {
+        if pp_dist(x, y, q.0, q.1) < sep { return false }
+    }
+    true
+}
+
+priv fn pp_pick_nearest(points: [(f64, f64)], tx: f64, ty: f64, avoid: [(f64, f64)], sep: f64) -> Option<(f64, f64)> {
+    let best: Option<(f64, f64)> = .None
+    let bd = 1.0e30
+    for p in points {
+        if !pp_avoid_clear(p.0, p.1, avoid, sep) { continue }
+        let d = pp_dist(p.0, p.1, tx, ty)
+        if best is .None || d < bd - EPS {
+            bd = d
+            best = .Some(p)
+        }
+    }
+    best
+}
+
+priv fn pp_pick_even(points: [(f64, f64)], seeds: [(f64, f64)], avoid: [(f64, f64)], cx: f64, cy: f64, sep: f64) -> Option<(f64, f64)> {
+    let best: Option<(f64, f64)> = .None
+    let bs = -1.0e30
+    let has_seeds = seeds.len() > 0
+    for p in points {
+        if !pp_avoid_clear(p.0, p.1, avoid, sep) { continue }
+        let score = if has_seeds {
+            let d: f64 = 1.0e30
+            for s in seeds { d = d.min(pp_dist(p.0, p.1, s.0, s.1)) }
+            d
+        } else {
+            -pp_dist(p.0, p.1, cx, cy)
+        }
+        if best is .None || score > bs + EPS {
+            bs = score
+            best = .Some(p)
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Walls, openings and wet zones
+
+priv fn pp_room_walls(c: Compiled, k: u64, room: Room) -> Vec<PpWall> {
+    let lv = c.levels[k].clone()
+    let out: Vec<PpWall> = []
+    for q in room.r.rs {
+        let sides: [(bool, f64, f64, f64, f64); 4] = [
+            (true, q.y0, q.x0, q.x1, 1.0),
+            (true, q.y1, q.x0, q.x1, -1.0),
+            (false, q.x0, q.y0, q.y1, 1.0),
+            (false, q.x1, q.y0, q.y1, -1.0),
+        ]
+        for s in sides {
+            let intervals: Vec<(f64, f64)> = []
+            for cell in lv.cells {
+                if !(cell.kind is .Wall) { continue }
+                let cr = cell.r
+                if s.0 {
+                    let touch = if s.4 > 0.0 { (cr.y1 - s.1).abs() < 0.01 } else { (cr.y0 - s.1).abs() < 0.01 }
+                    if !touch { continue }
+                    let a = s.2.max(cr.x0)
+                    let b = s.3.min(cr.x1)
+                    if b > a + 0.01 { intervals.push((a, b)) }
+                } else {
+                    let touch = if s.4 > 0.0 { (cr.x1 - s.1).abs() < 0.01 } else { (cr.x0 - s.1).abs() < 0.01 }
+                    if !touch { continue }
+                    let a = s.2.max(cr.y0)
+                    let b = s.3.min(cr.y1)
+                    if b > a + 0.01 { intervals.push((a, b)) }
+                }
+            }
+            intervals.sort_by { a, b =>
+                if a.0 < b.0 - EPS { Ordering.Less }
+                else if a.0 > b.0 + EPS { Ordering.Greater }
+                else if a.1 < b.1 - EPS { Ordering.Less }
+                else if a.1 > b.1 + EPS { Ordering.Greater }
+                else { Ordering.Equal }
+            }
+            let merged: Vec<(f64, f64)> = []
+            for iv in intervals {
+                if merged.len() > 0 {
+                    let last = merged[merged.len() - 1]
+                    if iv.0 <= last.1 + 0.01 {
+                        merged[merged.len() - 1] = (last.0, last.1.max(iv.1))
+                    } else {
+                        merged.push(iv)
+                    }
+                } else {
+                    merged.push(iv)
+                }
+            }
+            for iv in merged {
+                out.push(PpWall { room: room.id.clone(), horizontal: s.0, face: s.1, lo: iv.0, hi: iv.1, inward: s.4 })
+            }
+        }
+    }
+    out
+}
+
+priv fn pp_wall_point(w: PpWall, t: f64) -> (f64, f64) {
+    if w.horizontal {
+        (t, w.face + w.inward * POINT_WALL_INSET)
+    } else {
+        (w.face + w.inward * POINT_WALL_INSET, t)
+    }
+}
+
+priv fn pp_open_clear(lv: BuiltLevel, w: PpWall, t: f64, z: f64) -> bool {
+    for h in lv.openings {
+        let same = if w.horizontal {
+            h.horizontal && h.r.y0 - 0.05 <= w.face && w.face <= h.r.y1 + 0.05
+        } else {
+            !h.horizontal && h.r.x0 - 0.05 <= w.face && w.face <= h.r.x1 + 0.05
+        }
+        if !same { continue }
+        let a = if w.horizontal { h.r.x0 } else { h.r.y0 }
+        let b = if w.horizontal { h.r.x1 } else { h.r.y1 }
+        let z0 = h.z0 - lv.n.z
+        let z1 = h.z1 - lv.n.z
+        if z >= z0 - 0.08 && z <= z1 + 0.08 && t >= a - 0.05 && t <= b + 0.05 { return false }
+    }
+    true
+}
+
+priv fn pp_point_open_clear(lv: BuiltLevel, x: f64, y: f64, z: f64) -> bool {
+    for h in lv.openings {
+        let rr = h.r.grow(0.06)
+        if rr.touches(x, y) {
+            let z0 = h.z0 - lv.n.z
+            let z1 = h.z1 - lv.n.z
+            if z >= z0 - 0.08 && z <= z1 + 0.08 { return false }
+        }
+    }
+    true
+}
+
+priv fn pp_in_swing(lv: BuiltLevel, x: f64, y: f64) -> bool {
+    for h in lv.openings {
+        if h.type == "sliding" || h.type == "passage" || h.type == "window" { continue }
+        if h.base > 0.05 { continue }
+        let w = h.width
+        if h.horizontal {
+            let hx = if h.hinge < 0.0 { h.ex - w / 2.0 } else { h.ex + w / 2.0 }
+            let hy = if h.opens > 0.0 { h.r.y1 } else { h.r.y0 }
+            let along = (x - hx) * (if h.hinge < 0.0 { 1.0 } else { -1.0 })
+            let perp = (y - hy) * h.opens
+            let d = pp_dist(x, y, hx, hy)
+            if along >= -0.05 && perp >= -0.05 && d <= w + 0.08 { return true }
+        } else {
+            let hy = if h.hinge < 0.0 { h.ey - w / 2.0 } else { h.ey + w / 2.0 }
+            let hx = if h.opens > 0.0 { h.r.x1 } else { h.r.x0 }
+            let along = (y - hy) * (if h.hinge < 0.0 { 1.0 } else { -1.0 })
+            let perp = (x - hx) * h.opens
+            let d = pp_dist(x, y, hx, hy)
+            if along >= -0.05 && perp >= -0.05 && d <= w + 0.08 { return true }
+        }
+    }
+    false
+}
+
+priv fn pp_wet_hit(lv: BuiltLevel, room: Room, x: f64, y: f64, z: f64) -> bool {
+    let wet_room = room.use == "bathroom" || room.use == "toilet"
+    if wet_room && z > 2.25 + EPS && z <= lv.n.height.min(3.0) + EPS { return true }
+    for m in lv.n.furniture {
+        if m.t != "shower" && m.t != "bathtub" { continue }
+        if m.r().distance(x, y) <= POINT_WET_CLEAR + 0.04 { return true }
+    }
+    false
+}
+
+priv fn pp_c5_bad(c: Compiled, k: u64, kitchen_nodes: [SystemNode], x: f64, y: f64) -> bool {
+    let lv = c.levels[k].clone()
+    for m in lv.n.furniture {
+        if m.t != "sink" && m.t != "cooktop" { continue }
+        if m.r().distance(x, y) <= POINT_COOK_CLEAR + 0.04 { return true }
+    }
+    for n in kitchen_nodes {
+        if n.level != lv.n.id { continue }
+        let is_target = n.kind == "sink" || n.kind == "cooktop" || node_fixture_type(c, n.clone()) == "sink" || node_fixture_type(c, n.clone()) == "cooktop"
+        if !is_target { continue }
+        if n.at.len() < 2 { continue }
+        if pp_dist(x, y, n.at[0], n.at[1]) <= POINT_COOK_CLEAR + 0.04 { return true }
+    }
+    false
+}
+
+priv fn pp_wall_candidates(c: Compiled, k: u64, room: Room, z: f64) -> Vec<(f64, f64)> {
+    let lv = c.levels[k].clone()
+    let out: Vec<(f64, f64)> = []
+    for w in pp_room_walls(c, k, room.clone()) {
+        let len = w.hi - w.lo
+        if len < 0.08 { continue }
+        let inset: f64 = 0.04f64.min(len * 0.2)
+        let a = w.lo + inset
+        let b = w.hi - inset
+        let n = (((b - a) / 0.12).ceil()).max(1.0).to_u64()
+        for i in 0..=n {
+            let t = a + (b - a) * i.to_f64() / n.to_f64()
+            let p = pp_wall_point(w.clone(), t)
+            if !in_any(room.r.rs, p.0, p.1) { continue }
+            if !pp_open_clear(lv.clone(), w.clone(), t, z) { continue }
+            if pp_in_swing(lv.clone(), p.0, p.1) { continue }
+            if pp_wet_hit(lv.clone(), room.clone(), p.0, p.1, z) { continue }
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn pp_direct_ok(c: Compiled, k: u64, room: Room, x: f64, y: f64, z: f64) -> bool {
+    let lv = c.levels[k].clone()
+    if !in_any(room.r.rs, x, y) { return false }
+    if !pp_point_open_clear(lv.clone(), x, y, z) { return false }
+    if pp_in_swing(lv.clone(), x, y) { return false }
+    if pp_wet_hit(lv.clone(), room.clone(), x, y, z) { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Adding nodes
+
+priv fn pp_add_node(mut nodes: Vec<SystemNode>, mut taken: Vec<str>, dismissed: [str], root: str, sys: str, lv: str, room: str, kind: str, circuit: str, fixture: str, x: f64, y: f64, z: Option<f64>) -> bool {
+    let id = clear(mut taken, root)
+    if includes(dismissed, id.clone()) { return false }
+    let at: Vec<f64> = match z {
+        .Some(zz) => [cm(x), cm(y), zz].to_vec(),
+        .None => [cm(x), cm(y)].to_vec(),
+    }
+    nodes.push(SystemNode {
+        id, system: sys.clone(), kind: kind.clone(), level: lv.clone(), room: room.clone(),
+        at, fixture: fixture.clone(), circuit: circuit.clone(), auto: true,
+    })
+    true
+}
+
+priv fn pp_add_switch(mut nodes: Vec<SystemNode>, mut taken: Vec<str>, dismissed: [str], root: str, sys: str, lv: str, room: str, circuit: str, controls: Vec<str>, x: f64, y: f64) -> bool {
+    let id = clear(mut taken, root)
+    if includes(dismissed, id.clone()) { return false }
+    nodes.push(SystemNode {
+        id, system: sys.clone(), kind: "switch".clone(), level: lv.clone(), room: room.clone(),
+        at: [cm(x), cm(y), POINT_SWITCH_Z].to_vec(), circuit: circuit.clone(), controls: controls.clone(), auto: true,
+    })
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Furniture targets
+
+priv fn pp_bed_head_side(f: str) -> str {
+    match f {
+        "E" => "W".clone(),
+        "W" => "E".clone(),
+        "N" => "S".clone(),
+        _ => "N".clone(),
+    }
+}
+
+priv fn pp_bed_targets(m: Furniture) -> Vec<(f64, f64)> {
+    let r = m.r()
+    let out: Vec<(f64, f64)> = []
+    match pp_bed_head_side(m.f.clone()) {
+        "W" => {
+            out.push((r.x0 - 0.10, r.y0 - 0.15))
+            out.push((r.x0 - 0.10, r.y1 + 0.15))
+        },
+        "E" => {
+            out.push((r.x1 + 0.10, r.y0 - 0.15))
+            out.push((r.x1 + 0.10, r.y1 + 0.15))
+        },
+        "S" => {
+            out.push((r.x0 - 0.15, r.y0 - 0.10))
+            out.push((r.x1 + 0.15, r.y0 - 0.10))
+        },
+        _ => {
+            out.push((r.x0 - 0.15, r.y1 + 0.10))
+            out.push((r.x1 + 0.15, r.y1 + 0.10))
+        },
+    }
+    out
+}
+
+priv fn pp_bed_head_target(m: Furniture) -> (f64, f64) {
+    let r = m.r()
+    match pp_bed_head_side(m.f.clone()) {
+        "W" => (r.x0 - 0.10, r.cy()),
+        "E" => (r.x1 + 0.10, r.cy()),
+        "S" => (r.cx(), r.y0 - 0.10),
+        _ => (r.cx(), r.y1 + 0.10),
+    }
+}
+
+priv fn pp_sofa_targets(m: Furniture) -> Vec<(f64, f64)> {
+    let r = m.r()
+    let out: Vec<(f64, f64)> = []
+    if m.f == "E" || m.f == "W" {
+        out.push((r.cx(), r.y0 - 0.12))
+        out.push((r.cx(), r.y1 + 0.12))
+    } else {
+        out.push((r.x0 - 0.12, r.cy()))
+        out.push((r.x1 + 0.12, r.cy()))
+    }
+    out
+}
+
+priv fn pp_tv_target(m: Furniture) -> (f64, f64) {
+    let r = m.r()
+    if r.width() >= r.depth() { (r.x1 + 0.12, r.cy()) } else { (r.cx(), r.y1 + 0.12) }
+}
+
+priv fn pp_room_center(e: Room) -> (f64, f64) {
+    if e.r.rs.len() == 0 { return (0.0, 0.0) }
+    let best = e.r.rs[0]
+    let ba = -1.0
+    let sx = 0.0
+    let sy = 0.0
+    let sa = 0.0
+    for q in e.r.rs {
+        let a = q.area()
+        sx += q.cx() * a
+        sy += q.cy() * a
+        sa += a
+        if a > ba { ba = a; best = q }
+    }
+    if sa > 0.0 { return (sx / sa, sy / sa) }
+    (best.cx(), best.cy())
+}
+
+/// Equal-area strips of the room, used to place ceiling lights near cell centres.
+priv fn pp_light_targets(e: Room, n: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if n == 0 { return out }
+    let rects: Vec<Rect> = []
+    let total = 0.0
+    for q in e.r.rs {
+        let a = q.area()
+        if a > 0.01 { rects.push(q); total += a }
+    }
+    if rects.len() == 0 { return out }
+    if rects.len() == 1 {
+        let r = rects[0]
+        let along_y = r.depth() >= r.width()
+        for i in 0..n {
+            let t = (i.to_f64() + 0.5) / n.to_f64()
+            if along_y {
+                out.push((r.cx(), r.y0 + r.depth() * t))
+            } else {
+                out.push((r.x0 + r.width() * t, r.cy()))
+            }
+        }
+        return out
+    }
+    let counts: Vec<u64> = []
+    let mut_copies: Vec<u64> = []
+    for q in rects {
+        let share = (n.to_f64() * q.area() / total).round()
+        let c = share.max(1.0).to_u64()
+        mut_copies.push(c)
+        counts.push(c)
+    }
+    let mut_total: u64 = 0
+    for c in counts { mut_total += c }
+    while mut_total > n {
+        let pick = 0u64
+        let best = -1.0
+        for i in 0..rects.len() {
+            if mut_copies[i] > 1 && rects[i].area() / mut_copies[i].to_f64() > best {
+                best = rects[i].area() / mut_copies[i].to_f64()
+                pick = i
+            }
+        }
+        if mut_copies[pick] <= 1 { break }
+        mut_copies[pick] -= 1
+        mut_total -= 1
+    }
+    while mut_total < n {
+        let pick = 0u64
+        let best = -1.0
+        for i in 0..rects.len() {
+            let v = rects[i].area() / mut_copies[i].to_f64()
+            if v > best { best = v; pick = i }
+        }
+        mut_copies[pick] += 1
+        mut_total += 1
+    }
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let c = mut_copies[i]
+        let along_y = r.depth() >= r.width()
+        for j in 0..c {
+            let t = (j.to_f64() + 0.5) / c.to_f64()
+            if along_y {
+                out.push((r.cx(), r.y0 + r.depth() * t))
+            } else {
+                out.push((r.x0 + r.width() * t, r.cy()))
+            }
+        }
+    }
+    out
+}
+
+priv fn pp_light_point_ok(c: Compiled, k: u64, room: Room, x: f64, y: f64) -> bool {
+    let lv = c.levels[k].clone()
+    if !in_any(room.r.rs, x, y) { return false }
+    for m in lv.n.furniture {
+        if m.t != "shower" && m.t != "bathtub" { continue }
+        if m.r().distance(x, y) <= POINT_WET_CLEAR + 0.02 { return false }
+    }
+    true
+}
+
+priv fn pp_light_point(c: Compiled, k: u64, room: Room, x: f64, y: f64) -> (f64, f64) {
+    if pp_light_point_ok(c, k, room.clone(), x, y) { return (x, y) }
+    // Move away from the room's wet fixture towards the room centre.
+    let ctr = pp_room_center(room.clone())
+    for step in 1..=8 {
+        let t = step.to_f64() / 8.0
+        let px = x + (ctr.0 - x) * t
+        let py = y + (ctr.1 - y) * t
+        if pp_light_point_ok(c, k, room.clone(), px, py) { return (px, py) }
+    }
+    (x, y)
+}
+
+// ---------------------------------------------------------------------------
+// Proposal
+
+/// Lays out electrical points from rooms, openings and furniture.
+/// Manual electrical nodes (`auto: false`) and every other system are kept.
+pub fn propose_points(c: Compiled, now: Option<Systems>, reset: bool) -> ProposePointsResult {
+    let base = match now {
+        .Some(s) => s.clone(),
+        .None => Systems {},
+    }
+    let notes: Vec<str> = []
+    let changes: Vec<str> = []
+
+    // Keep only electrical groups in the proposal; apply_proposal preserves the rest.
+    let groups: Vec<SystemGroup> = []
+    for g in base.groups { if g.kind == "electricity" { groups.push(g.clone()) } }
+
+    let taken: Vec<str> = []
+    for g in base.groups { taken.push(g.id.clone()) }
+    for n in base.nodes {
+        if n.auto && pp_group_kind(base.clone(), n.system.clone()) == "electricity" { continue }
+        taken.push(n.id.clone())
+    }
+    for r in base.runs {
+        if r.auto && pp_group_kind(base.clone(), r.system.clone()) == "electricity" { continue }
+        taken.push(r.id.clone())
+    }
+
+    let main_id0 = pp_main_id(groups.view_of())
+    let main_id = main_id0
+    if main_id.is_empty() {
+        let id = if !includes(taken, "elec_main".clone()) {
+            taken.push("elec_main".clone())
+            "elec_main".clone()
+        } else {
+            clear(mut taken, "elec_main")
+        }
+        groups.push(SystemGroup { id: id.clone(), kind: "electricity".clone() })
+        main_id = id
+        changes.push("Added electrical group ${main_id}.".clone())
+    }
+    let c1_id = pp_circuit_id(groups.view_of(), "C1")
+    let c2_id = pp_circuit_id(groups.view_of(), "C2")
+    let c3_id = pp_circuit_id(groups.view_of(), "C3")
+    let c4_id = pp_circuit_id(groups.view_of(), "C4")
+    let c5_id = pp_circuit_id(groups.view_of(), "C5")
+    let c10_id = pp_circuit_id(groups.view_of(), "C10")
+
+    let dismissed: Vec<str> = if reset { [] } else { base.dismissed_auto.clone() }
+
+    // Manual electrical points are kept as fixed points.
+    let nodes: Vec<SystemNode> = []
+    for n in base.nodes {
+        if n.auto { continue }
+        if pp_group_kind(base.clone(), n.system.clone()) == "electricity" { nodes.push(n.clone()) }
+    }
+
+    // Plumbing sink and cooktop points restrict C5 socket placement.
+    let kitchen_nodes: Vec<SystemNode> = []
+    for n in base.nodes {
+        let t = node_fixture_type(c, n.clone())
+        if n.kind == "sink" || n.kind == "cooktop" || t == "sink" || t == "cooktop" { kitchen_nodes.push(n.clone()) }
+    }
+
+    let gen_lights: u64 = 0
+    let gen_switches: u64 = 0
+    let gen_sockets: u64 = 0
+    let gen_bonding: u64 = 0
+    let gen_panels: u64 = 0
+
+    let manual_panel = false
+    for n in nodes { if n.kind == "panel" { manual_panel = true } }
+
+    for k in 0..c.levels.len() {
+        let lv = c.levels[k].n.clone()
+        for j in 0..lv.rooms.len() {
+            let e = lv.rooms[j].clone()
+            if e.void { continue }
+            let m2 = if j < c.levels[k].m2.len() { c.levels[k].m2[j] } else { 0.0 }
+            let room_ctr = pp_room_center(e.clone())
+            let is_bedroom = e.use == "double" || e.use == "single"
+            let kitchen = is_kitchen_room(lv.clone(), e.clone())
+            let wet_room = e.use == "bathroom" || e.use == "toilet"
+            let cand_socket = pp_wall_candidates(c, k, e.clone(), POINT_SOCKET_Z)
+            let cand_worktop = pp_wall_candidates(c, k, e.clone(), POINT_WORKTOP_Z)
+            let cand_desk = pp_wall_candidates(c, k, e.clone(), POINT_DESK_Z)
+            let cand_switch = pp_wall_candidates(c, k, e.clone(), POINT_SWITCH_Z)
+
+            // 1. Ceiling lights: 1 per 10 m², hallways every 5 m of length.
+            let lights_want: u64 = if e.use == "hallway" {
+                let length: f64 = 0.0
+                for q in e.r.rs { length = length.max(q.width()).max(q.depth()) }
+                ((length / 5.0 - EPS).ceil()).max(1.0).to_u64()
+            } else {
+                ((m2 / 10.0 - EPS).ceil()).max(1.0).to_u64()
+            }
+            let have_lights = pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "light", "C1")
+            if have_lights < lights_want {
+                let need = lights_want - have_lights
+                let targets = pp_light_targets(e.clone(), lights_want)
+                let chosen: Vec<(f64, f64)> = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "light", "C1")
+                let mut_pick = need
+                for t in targets {
+                    if mut_pick == 0 { break }
+                    let p = pp_light_point(c, k, e.clone(), t.0, t.1)
+                    let near = false
+                    for q in chosen { if pp_dist(p.0, p.1, q.0, q.1) < 0.40 { near = true } }
+                    if near { continue }
+                    let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "l_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "light".clone(), c1_id.clone(), "".clone(), p.0, p.1, .None)
+                    if ok { gen_lights += 1 }
+                    chosen.push(p)
+                    mut_pick -= 1
+                }
+            }
+
+            // 2. Task sockets on the nearest free wall.
+            for f in lv.furniture.clone() {
+                let fr = f.r()
+                if !in_any(e.r.rs, fr.cx(), fr.cy()) { continue }
+                let fixture = f.id.clone()
+                match f.t {
+                    "bed90" | "bed135" | "bed150" => {
+                        let have = pp_fixture_sockets(c, k, e.clone(), nodes.view_of(), fixture.clone())
+                        let need = if have >= 2 { 0u64 } else { 2u64 - have }
+                        let done = 0u64
+                        for tgt in pp_bed_targets(f.clone()) {
+                            if done >= need { break }
+                            let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                            if pp_pick_nearest(cand_socket.view_of(), tgt.0, tgt.1, all_pts.view_of(), 0.12) is .Some(p) {
+                                let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c2_id.clone(), fixture.clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                                if ok { gen_sockets += 1 }
+                                done += 1
+                            }
+                        }
+                    },
+                    "sofa" | "armchair" | "cinema_sofa" => {
+                        let have = pp_fixture_sockets(c, k, e.clone(), nodes.view_of(), fixture.clone())
+                        let need = if have >= 2 { 0u64 } else { 2u64 - have }
+                        let done = 0u64
+                        for tgt in pp_sofa_targets(f.clone()) {
+                            if done >= need { break }
+                            let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                            if pp_pick_nearest(cand_socket.view_of(), tgt.0, tgt.1, all_pts.view_of(), 0.12) is .Some(p) {
+                                let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c2_id.clone(), fixture.clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                                if ok { gen_sockets += 1 }
+                                done += 1
+                            }
+                        }
+                    },
+                    "desk" | "office_desk" => {
+                        if pp_fixture_sockets(c, k, e.clone(), nodes.view_of(), fixture.clone()) == 0 {
+                            let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                            if pp_pick_nearest(cand_desk.view_of(), fr.cx(), fr.cy(), all_pts.view_of(), 0.12) is .Some(p) {
+                                let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c2_id.clone(), fixture.clone(), p.0, p.1, .Some(POINT_DESK_Z))
+                                if ok { gen_sockets += 1 }
+                            }
+                        }
+                    },
+                    "tv" | "cinema_tv" | "cinema_screen" => {
+                        if pp_fixture_sockets(c, k, e.clone(), nodes.view_of(), fixture.clone()) == 0 {
+                            let tgt = pp_tv_target(f.clone())
+                            let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                            if pp_pick_nearest(cand_socket.view_of(), tgt.0, tgt.1, all_pts.view_of(), 0.12) is .Some(p) {
+                                let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c2_id.clone(), fixture.clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                                if ok { gen_sockets += 1 }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+
+            // 3. Kitchen and living-with-counter points.
+            if kitchen {
+                // C3 near the hob or cooktop, else near the counter.
+                let c3_target = room_ctr
+                let found_c3_target = false
+                for f in lv.furniture.clone() {
+                    if !in_any(e.r.rs, f.r().cx(), f.r().cy()) { continue }
+                    if f.t == "cooktop" {
+                        let fr = f.r()
+                        c3_target = (fr.cx(), fr.cy())
+                        found_c3_target = true
+                        break
+                    }
+                }
+                if !found_c3_target {
+                    for f in lv.furniture.clone() {
+                        if !in_any(e.r.rs, f.r().cx(), f.r().cy()) { continue }
+                        if f.t == "counter" || f.t == "island" {
+                            let fr = f.r()
+                            c3_target = (fr.cx(), fr.cy())
+                            found_c3_target = true
+                            break
+                        }
+                    }
+                }
+                if pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C3") == 0 {
+                    let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_nearest(cand_socket.view_of(), c3_target.0, c3_target.1, all_pts.view_of(), 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_25a".clone(), c3_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                    }
+                }
+
+                // C4 near tall units and appliances, three in total.
+                for f in lv.furniture.clone() {
+                    if pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C4") >= 3 { break }
+                    if !in_any(e.r.rs, f.r().cx(), f.r().cy()) { continue }
+                    if f.t != "tall_unit" && f.t != "washer" { continue }
+                    let fr = f.r()
+                    let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_nearest(cand_socket.view_of(), fr.cx(), fr.cy(), all_pts.view_of(), 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_20a".clone(), c4_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                    }
+                }
+                while pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C4") < 3 {
+                    let seeds = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C4")
+                    let avoid = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_even(cand_socket.view_of(), seeds.view_of(), avoid.view_of(), room_ctr.0, room_ctr.1, 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_20a".clone(), c4_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                    } else {
+                        break
+                    }
+                }
+
+                // C5 sockets above worktops behind counters, and on the nearest free wall for islands.
+                let work = cand_worktop.clone()
+                let good_work: Vec<(f64, f64)> = []
+                for p in work {
+                    if !pp_c5_bad(c, k, kitchen_nodes.view_of(), p.0, p.1) { good_work.push(p) }
+                }
+                for f in lv.furniture.clone() {
+                    if !in_any(e.r.rs, f.r().cx(), f.r().cy()) { continue }
+                    let fr = f.r()
+                    if f.t == "counter" {
+                        let back = match f.f { "N" => "S".clone(), "S" => "N".clone(), "E" => "W".clone(), _ => "E".clone() }
+                        let horiz = back == "N" || back == "S"
+                        let face_line = match back.clone() {
+                            "N" => fr.y1 - POINT_WALL_INSET,
+                            "S" => fr.y0 + POINT_WALL_INSET,
+                            "E" => fr.x1 - POINT_WALL_INSET,
+                            _ => fr.x0 + POINT_WALL_INSET,
+                        }
+                        let span_lo = if horiz { fr.x0 } else { fr.y0 }
+                        let span_hi = if horiz { fr.x1 } else { fr.y1 }
+                        let span_len = (span_hi - span_lo).max(0.1)
+                        let cnt = ((span_len / POINT_C5_SPACING - EPS).ceil()).max(1.0).to_u64()
+                        let behind: Vec<(f64, f64)> = []
+                        for p in good_work.view_of() {
+                            let on_face = if horiz { (p.1 - face_line).abs() <= 0.05 } else { (p.0 - face_line).abs() <= 0.05 }
+                            let along = if horiz { p.0 } else { p.1 }
+                            if on_face && along >= span_lo + 0.03 && along <= span_hi - 0.03 { behind.push(p) }
+                        }
+                        for i in 0..cnt {
+                            let wt = span_lo + (i.to_f64() + 0.5) * span_len / cnt.to_f64()
+                            let tx = if horiz { wt } else { face_line }
+                            let ty = if horiz { face_line } else { wt }
+                            let avoid = pp_room_points(c, k, e.clone(), nodes.view_of())
+                            if pp_pick_nearest(behind.view_of(), tx, ty, avoid.view_of(), 0.15) is .Some(p) {
+                                let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c5_id.clone(), "".clone(), p.0, p.1, .Some(POINT_WORKTOP_Z))
+                                if ok { gen_sockets += 1 }
+                            }
+                        }
+                    } else if f.t == "island" {
+                        let long = fr.width().max(fr.depth())
+                        let cnt = ((long / POINT_C5_SPACING - EPS).ceil()).max(3.0).min(5.0).to_u64()
+                        let avail = good_work.clone()
+                        for _ in 0..cnt {
+                            let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                            let usable: Vec<(f64, f64)> = []
+                            for p in avail.view_of() {
+                                if pp_avoid_clear(p.0, p.1, all_pts.view_of(), 0.10) { usable.push(p) }
+                            }
+                            let no_avoid: Vec<(f64, f64)> = []
+                            if pp_pick_nearest(usable.view_of(), fr.cx(), fr.cy(), no_avoid.view_of(), 0.0) is .Some(p) {
+                                let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c5_id.clone(), "".clone(), p.0, p.1, .Some(POINT_WORKTOP_Z))
+                                if ok { gen_sockets += 1 }
+                                let next: Vec<(f64, f64)> = []
+                                for q in avail.view_of() {
+                                    if pp_dist(p.0, p.1, q.0, q.1) >= 0.80 { next.push(q) }
+                                }
+                                avail = next
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // C2 socket for the fridge or extractor.
+                for f in lv.furniture.clone() {
+                    if !in_any(e.r.rs, f.r().cx(), f.r().cy()) { continue }
+                    if f.t != "tall_unit" && f.t != "washer" && f.t != "cooktop" { continue }
+                    let have_fixture = false
+                    for n in nodes {
+                        if n.fixture == f.id && n.kind == "socket_16a" && pp_node_ct(groups.view_of(), n.clone()) == "C2" { have_fixture = true }
+                    }
+                    if have_fixture { continue }
+                    let fr = f.r()
+                    let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_nearest(cand_socket.view_of(), fr.cx(), fr.cy(), all_pts.view_of(), 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c2_id.clone(), f.id.clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                    }
+                }
+
+                // C10 for the dryer.
+                if pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C10") == 0 {
+                    let c10_target = room_ctr
+                    for f in lv.furniture.clone() {
+                        if !in_any(e.r.rs, f.r().cx(), f.r().cy()) { continue }
+                        if f.t == "tall_unit" || f.t == "washer" || f.t == "counter" || f.t == "island" {
+                            let fr = f.r()
+                            c10_target = (fr.cx(), fr.cy())
+                            break
+                        }
+                    }
+                    let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_nearest(cand_socket.view_of(), c10_target.0, c10_target.1, all_pts.view_of(), 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c10_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                    }
+                }
+            }
+
+            // 4. Bathroom and toilet wet-zone socket and supplementary bonding.
+            if wet_room {
+                if pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C5") == 0 {
+                    let all_pts = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    let no_seeds: Vec<(f64, f64)> = []
+                    if pp_pick_even(cand_socket.view_of(), no_seeds.view_of(), all_pts.view_of(), room_ctr.0, room_ctr.1, 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c5_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                    }
+                }
+                if e.use == "bathroom" {
+                    let has_fixture = false
+                    for f in lv.furniture {
+                        if f.t != "shower" && f.t != "bathtub" { continue }
+                        if in_any(e.r.rs, f.r().cx(), f.r().cy()) { has_fixture = true }
+                    }
+                    for n in base.nodes.clone() {
+                        if n.level != lv.id { continue }
+                        let t = node_fixture_type(c, n.clone())
+                        if t != "shower" && t != "bathtub" { continue }
+                        if pp_node_in_room(c, k, e.clone(), n.clone()) { has_fixture = true }
+                    }
+                    if has_fixture {
+                        let bonded = false
+                        for n in nodes {
+                            if n.kind == "bonding" && n.level == lv.id && pp_node_in_room(c, k, e.clone(), n.clone()) { bonded = true }
+                        }
+                        if !bonded {
+                            let at_z: Option<f64> = .None
+                            let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "bond_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "bonding".clone(), "".clone(), "".clone(), room_ctr.0, room_ctr.1, at_z)
+                            if ok { gen_bonding += 1 }
+                        }
+                    }
+                }
+            }
+
+            // 5. Switches, with their room lights in controls.
+            let light_ids: Vec<str> = []
+            for n in nodes {
+                if n.kind != "light" || !pp_node_in_room(c, k, e.clone(), n.clone()) { continue }
+                if pp_node_ct(groups.view_of(), n.clone()) != "C1" { continue }
+                if !includes(light_ids, n.id.clone()) { light_ids.push(n.id.clone()) }
+            }
+            let switch_targets: Vec<(f64, f64)> = []
+            let access_count: u64 = 0
+            for h in c.levels[k].openings.clone() {
+                if !is_passable(h.type.clone()) { continue }
+                if h.side0 != e.id && h.side1 != e.id { continue }
+                access_count += 1
+                let dir = if h.hinge < 0.0 { 1.0 } else { -1.0 }
+                let face_and_in: (f64, f64) = if h.horizontal {
+                    if h.side0 == e.id { (h.r.y0, -1.0) } else { (h.r.y1, 1.0) }
+                } else {
+                    if h.side0 == e.id { (h.r.x0, -1.0) } else { (h.r.x1, 1.0) }
+                };
+                if h.horizontal {
+                    let along = h.ex + dir * (h.width / 2.0 + 0.12)
+                    switch_targets.push((along, face_and_in.0 + face_and_in.1 * POINT_WALL_INSET))
+                } else {
+                    let along = h.ey + dir * (h.width / 2.0 + 0.12)
+                    switch_targets.push((face_and_in.0 + face_and_in.1 * POINT_WALL_INSET, along))
+                }
+            }
+            let bed_switches: u64 = 0
+            if is_bedroom {
+                for f in lv.furniture.clone() {
+                    if f.t != "bed90" && f.t != "bed135" && f.t != "bed150" { continue }
+                    if !in_any(e.r.rs, f.r().cx(), f.r().cy()) { continue }
+                    switch_targets.push(pp_bed_head_target(f.clone()))
+                    bed_switches += 1
+                }
+            }
+            // Stair entry switches on this floor.
+            for s in c.house.stairs.clone() {
+                let below = "".clone()
+                let above = "".clone()
+                if s.rooms.len() >= 2 {
+                    below = s.rooms[0].clone()
+                    above = s.rooms[1].clone()
+                } else {
+                    for r in c.levels {
+                        if r.n.id == s.from { for rr in r.n.rooms { if rr.use == "stair" { below = rr.id.clone() } } }
+                        if r.n.id == s.to { for rr in r.n.rooms { if rr.use == "stair" { above = rr.id.clone() } } }
+                    }
+                }
+                if below == e.id && s.from == lv.id && s.flights.len() > 0 {
+                    let fr = s.flights[0].r
+                    switch_targets.push((fr.cx(), fr.cy()))
+                }
+                if above == e.id && s.to == lv.id && s.flights.len() > 0 {
+                    let fr = s.flights[s.flights.len() - 1].r
+                    switch_targets.push((fr.cx(), fr.cy()))
+                }
+            }
+            let desired_switches = switch_targets.len()
+            if is_bedroom && bed_switches == 0 && lights_want > 0 { desired_switches = pp_umax(desired_switches, 2u64) }
+            if is_bedroom { desired_switches = pp_umax(desired_switches, 2u64) }
+            if e.use == "hallway" { desired_switches = pp_umax(desired_switches, if access_count > 0 { access_count } else { 1u64 }) }
+            if e.use == "bathroom" || e.use == "toilet" || e.use == "porch" { desired_switches = pp_umax(desired_switches, 1u64) }
+            if e.use == "living" || e.use == "kitchen" || e.use == "garage" {
+                let ll = pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "light", "C1")
+                desired_switches = pp_umax(desired_switches, if ll > 0 { ll } else { 1u64 })
+            }
+            if desired_switches == 0 && light_ids.len() > 0 { desired_switches = 1 }
+            let have_switches = pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "switch", "C1")
+            if desired_switches > have_switches {
+                let need = desired_switches - have_switches
+                // Explicit targets first.
+                for tgt in switch_targets {
+                    if need == 0 { break }
+                    let sw_pts = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "switch", "C1")
+                    let use_pt = false
+                    let px = tgt.0
+                    let py = tgt.1
+                    if pp_direct_ok(c, k, e.clone(), tgt.0, tgt.1, POINT_SWITCH_Z) && pp_avoid_clear(tgt.0, tgt.1, sw_pts.view_of(), 0.20) {
+                        use_pt = true
+                    } else if pp_pick_nearest(cand_switch.view_of(), tgt.0, tgt.1, sw_pts.view_of(), 0.20) is .Some(p) {
+                        px = p.0
+                        py = p.1
+                        use_pt = true
+                    }
+                    if use_pt {
+                        let ok = pp_add_switch(mut nodes, mut taken, dismissed.view_of(), "sw_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), c1_id.clone(), light_ids.clone(), px, py)
+                        if ok { gen_switches += 1 }
+                        need -= 1
+                    }
+                }
+                // Then evenly on free walls.
+                let guard = 0u64
+                while need > 0 && guard < 80 {
+                    guard += 1
+                    let sw_pts = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "switch", "C1")
+                    if pp_pick_even(cand_switch.view_of(), sw_pts.view_of(), sw_pts.view_of(), room_ctr.0, room_ctr.1, 0.20) is .Some(p) {
+                        let ok = pp_add_switch(mut nodes, mut taken, dismissed.view_of(), "sw_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), c1_id.clone(), light_ids.clone(), p.0, p.1)
+                        if ok { gen_switches += 1 }
+                        need -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            // 6. Fill remaining sockets to ITC-BT-25 Table 2 minimums.
+            let c2_want: u64 = 0
+            match e.use.clone() {
+                "living" | "office" | "cinema" => c2_want = ((m2 / 6.0 - EPS).ceil()).max(3.0).to_u64(),
+                "double" | "single" => c2_want = ((m2 / 6.0 - EPS).ceil()).max(3.0).to_u64(),
+                "kitchen" => c2_want = 2,
+                "hallway" => c2_want = 1,
+                "utility" | "basement" => c2_want = 1,
+                "garage" => c2_want = if m2 > 10.0 + EPS { 2 } else { 1 },
+                _ => c2_want = 0,
+            }
+            while pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C2") < c2_want {
+                let seeds = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C2")
+                let avoid = pp_room_points(c, k, e.clone(), nodes.view_of())
+                if pp_pick_even(cand_socket.view_of(), seeds.view_of(), avoid.view_of(), room_ctr.0, room_ctr.1, 0.12) is .Some(p) {
+                    let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c2_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                    if ok { gen_sockets += 1 }
+                    if !ok && avoided_all(cand_socket.view_of(), avoid.view_of(), 0.12) { break }
+                } else {
+                    break
+                }
+            }
+            if kitchen {
+                // C3, C4, C5 and C10 minimums.
+                while pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C3") < 1 {
+                    let seeds = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C3")
+                    let avoid = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_even(cand_socket.view_of(), seeds.view_of(), avoid.view_of(), room_ctr.0, room_ctr.1, 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_25a".clone(), c3_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                        if !ok && avoided_all(cand_socket.view_of(), avoid.view_of(), 0.12) { break }
+                    } else { break }
+                }
+                while pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C4") < 3 {
+                    let seeds = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C4")
+                    let avoid = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_even(cand_socket.view_of(), seeds.view_of(), avoid.view_of(), room_ctr.0, room_ctr.1, 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_20a".clone(), c4_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                        if !ok && avoided_all(cand_socket.view_of(), avoid.view_of(), 0.12) { break }
+                    } else { break }
+                }
+                let good_c5: Vec<(f64, f64)> = []
+                for p in cand_worktop.view_of() {
+                    if !pp_c5_bad(c, k, kitchen_nodes.view_of(), p.0, p.1) { good_c5.push(p) }
+                }
+                while pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C5") < 3 {
+                    let seeds = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C5")
+                    let avoid = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_even(good_c5.view_of(), seeds.view_of(), avoid.view_of(), room_ctr.0, room_ctr.1, 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c5_id.clone(), "".clone(), p.0, p.1, .Some(POINT_WORKTOP_Z))
+                        if ok { gen_sockets += 1 }
+                        if !ok && avoided_all(good_c5.view_of(), avoid.view_of(), 0.12) { break }
+                    } else { break }
+                }
+                while pp_count_category(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C10") < 1 {
+                    let seeds = pp_category_points(c, k, e.clone(), nodes.view_of(), groups.view_of(), "socket", "C10")
+                    let avoid = pp_room_points(c, k, e.clone(), nodes.view_of())
+                    if pp_pick_even(cand_socket.view_of(), seeds.view_of(), avoid.view_of(), room_ctr.0, room_ctr.1, 0.12) is .Some(p) {
+                        let ok = pp_add_node(mut nodes, mut taken, dismissed.view_of(), "s_${e.id}", main_id.clone(), lv.id.clone(), e.id.clone(), "socket_16a".clone(), c10_id.clone(), "".clone(), p.0, p.1, .Some(POINT_SOCKET_Z))
+                        if ok { gen_sockets += 1 }
+                        if !ok && avoided_all(cand_socket.view_of(), avoid.view_of(), 0.12) { break }
+                    } else { break }
+                }
+            }
+        }
+    }
+
+    // Panel: on an allowed wall near the entrance, else nearest hallway.
+    if !manual_panel {
+        let ent_k: Option<u64> = .None
+        let ent_x = 0.0
+        let ent_y = 0.0
+        let ent_z = 1.0e30
+        for k in 0..c.levels.len() {
+            for h in c.levels[k].openings {
+                if h.type != "entrance" { continue }
+                if c.levels[k].n.z < ent_z - EPS || ent_k is .None {
+                    ent_z = c.levels[k].n.z
+                    ent_k = .Some(k)
+                    ent_x = h.ex
+                    ent_y = h.ey
+                }
+            }
+        }
+        let panel_best: Option<(f64, f64, str, str)> = .None
+        let panel_dist = 1.0e30
+        // Pass 0: near the entrance on its level.
+        if ent_k is .Some(ek) {
+            let k = ek
+            for room in c.levels[k].n.rooms.clone() {
+                if room.void { continue }
+                if room.use != "hallway" && room.use != "living" && room.use != "kitchen" && room.use != "garage" { continue }
+                let cand = pp_wall_candidates(c, k, room.clone(), POINT_PANEL_Z)
+                for p in cand {
+                    let d = pp_dist(p.0, p.1, ent_x, ent_y)
+                    if d <= POINT_PANEL_NEAR + EPS && d < panel_dist - EPS {
+                        panel_dist = d
+                        panel_best = .Some((p.0, p.1, c.levels[k].n.id.clone(), room.id.clone()))
+                    }
+                }
+            }
+        }
+        // Pass 1: fallback, nearest hallway on any level.
+        if panel_best is .None {
+            let d0 = 1.0e30
+            let best0: Option<(f64, f64, str, str)> = .None
+            for k in 0..c.levels.len() {
+                for room in c.levels[k].n.rooms.clone() {
+                    if room.void || room.use != "hallway" { continue }
+                    let cand = pp_wall_candidates(c, k, room.clone(), POINT_PANEL_Z)
+                    for p in cand {
+                        let d = if ent_k is .Some(_) { pp_dist(p.0, p.1, ent_x, ent_y) } else { 0.0 }
+                        if best0 is .None || d < d0 - EPS {
+                            best0 = .Some((p.0, p.1, c.levels[k].n.id.clone(), room.id.clone()))
+                            d0 = d
+                        }
+                    }
+                }
+            }
+            if best0 is .Some(b) {
+                panel_best = best0
+                panel_dist = d0
+            }
+        }
+        // Pass 2: any allowed room near the entrance when there is no hallway.
+        if panel_best is .None && ent_k is .Some(ek) {
+            let k = ek
+            let d0 = 1.0e30
+            for room in c.levels[k].n.rooms.clone() {
+                if room.void { continue }
+                if room.use != "living" && room.use != "kitchen" && room.use != "garage" { continue }
+                let cand = pp_wall_candidates(c, k, room.clone(), POINT_PANEL_Z)
+                for p in cand {
+                    let d = pp_dist(p.0, p.1, ent_x, ent_y)
+                    if panel_best is .None || d < d0 - EPS {
+                        panel_best = .Some((p.0, p.1, c.levels[k].n.id.clone(), room.id.clone()))
+                        panel_dist = d
+                        d0 = d
+                    }
+                }
+            }
+        }
+        if panel_best is .Some(pb) {
+            let id = if !includes(taken, "panel".clone()) {
+                taken.push("panel".clone())
+                "panel".clone()
+            } else {
+                clear(mut taken, "panel")
+            }
+            if !includes(dismissed, id.clone()) {
+                nodes.push(SystemNode {
+                    id, system: main_id.clone(), kind: "panel".clone(), level: pb.2.clone(), room: pb.3.clone(),
+                    at: [cm(pb.0), cm(pb.1), POINT_PANEL_Z].to_vec(), auto: true,
+                })
+                gen_panels += 1
+            }
+        } else {
+            notes.push("No allowed wall was found for the electrical panel.".clone())
+        }
+    }
+
+    let gen_total = gen_lights + gen_switches + gen_sockets + gen_bonding + gen_panels
+    changes.push("Laid out ${gen_lights} lights, ${gen_switches} switches and ${gen_sockets} sockets.".clone())
+    let systems = Systems {
+        groups: groups.clone(),
+        nodes: nodes.clone(),
+        runs: [],
+        dismissed_auto: if reset { [] } else { dismissed.clone() },
+    }
+    ProposePointsResult {
+        systems,
+        nodes: gen_total,
+        lights: gen_lights,
+        switches: gen_switches,
+        sockets: gen_sockets,
+        bonding: gen_bonding,
+        panels: gen_panels,
+        notes,
+        changes,
+    }
+}
+
+priv fn avoided_all(points: [(f64, f64)], avoid: [(f64, f64)], sep: f64) -> bool {
+    for p in points {
+        if pp_avoid_clear(p.0, p.1, avoid, sep) { return false }
+    }
+    true
+}
