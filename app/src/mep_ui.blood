@@ -23,6 +23,14 @@ pub struct MepUi {
     pub join_from: str = ""
     /// Handle of the selected run chosen for Delete.
     pub handle: Option<u64> = .None
+    /// Electrical circuit highlighted in the panel and plan, or empty.
+    pub elec_circuit: str = ""
+    /// Control point armed to link or unlink the next clicked light.
+    pub link_from: str = ""
+    /// The next click on a light toggles it in the controls of `link_from`.
+    pub link_light: bool = false
+    /// The next click on a room assigns its points to `elec_circuit`.
+    pub assign_room: bool = false
 }
 
 /// Whether the MEP plan is in an editable discipline and mode.
@@ -66,6 +74,135 @@ pub fn mep_group_name(g: bloodbrick.SystemGroup) -> str {
 /// A point kind in words: underscores are spaces.
 pub fn mep_kind_words(kind: str) -> str { kind.replace("_", " ") }
 
+/// Whether a node kind belongs to an electricity system.
+pub fn mep_electric_kind(kind: str) -> bool { bloodbrick.node_kind_allowed("electricity", kind) }
+
+/// Whether a node is part of an electricity group.
+pub fn mep_node_is_electric(sys: bloodbrick.Systems, n: bloodbrick.SystemNode) -> bool {
+    match bloodbrick.node_group(sys, n.clone()) {
+        .Some(g) => g.kind == "electricity",
+        .None => !n.circuit.is_empty(),
+    }
+}
+
+/// The human family of an electrical point kind.
+pub fn mep_node_family(kind: str) -> str {
+    match kind {
+        "socket_16a" | "socket_20a" | "socket_25a" => "Socket".clone(),
+        "switch" => "Switch".clone(),
+        "light" => "Light".clone(),
+        "panel" => "Board".clone(),
+        "junction_box" => "Junction box".clone(),
+        "bell_push" => "Bell push".clone(),
+        "sensor" => "Sensor".clone(),
+        "cooktop" => "Cooktop".clone(),
+        "ev_charger" => "EV charger".clone(),
+        "heater" => "Heater".clone(),
+        "ac" => "Air conditioning".clone(),
+        "tv" => "TV point".clone(),
+        "data" => "Data point".clone(),
+        "solar_panel" => "Solar panel".clone(),
+        "bonding" => "Bonding".clone(),
+        _ => mep_kind_words(kind),
+    }
+}
+
+/// Eyebrow word of an electrical point kind.
+pub fn mep_node_eyebrow(kind: str) -> str {
+    match kind {
+        "socket_16a" | "socket_20a" | "socket_25a" => "SOCKET".clone(),
+        "switch" => "SWITCH".clone(),
+        "light" => "LIGHT".clone(),
+        "panel" => "BOARD".clone(),
+        "junction_box" => "JUNCTION BOX".clone(),
+        "bell_push" => "BELL PUSH".clone(),
+        "sensor" => "SENSOR".clone(),
+        "cooktop" => "COOKTOP".clone(),
+        "ev_charger" => "EV CHARGER".clone(),
+        "heater" => "HEATER".clone(),
+        "ac" => "AIR CONDITIONING".clone(),
+        _ => mep_node_family(kind),
+    }
+}
+
+/// Human name of an electrical point, numbered among its family in the house.
+pub fn mep_node_title(sys: bloodbrick.Systems, n: bloodbrick.SystemNode) -> str {
+    let fam = mep_node_family(n.kind.clone())
+    let seen: u64 = 0u64
+    let num: u64 = 0u64
+    for q in sys.nodes {
+        if mep_node_family(q.kind.clone()) == fam {
+            seen += 1u64
+            if q.id == n.id { num = seen }
+        }
+    }
+    if num == 0u64 { return fam }
+    "${fam} ${num}"
+}
+
+/// The room name of a node, in words.
+pub fn mep_node_room_label(s: State, n: bloodbrick.SystemNode) -> str {
+    if n.room.is_empty() { return "".clone() }
+    for lev in s.ws.house.levels {
+        if lev.id != n.level { continue }
+        for room in lev.rooms {
+            if room.id == n.room { return bloodbrick.name(room) }
+        }
+    }
+    n.room.clone()
+}
+
+/// ID root of a new electrical point of this kind.
+pub fn mep_electric_prefix(kind: str) -> str {
+    match kind {
+        "socket_16a" | "socket_20a" | "socket_25a" => "s".clone(),
+        "switch" | "bell_push" | "sensor" => "sw".clone(),
+        "light" => "l".clone(),
+        "panel" => "p".clone(),
+        "junction_box" => "j".clone(),
+        _ => "n".clone(),
+    }
+}
+
+/// Default height above the floor of a point kind on a level.
+pub fn mep_kind_height(s: State, kind: str, level_id: str) -> f64 {
+    let lh = node_level_height(s.ws.c, level_id.clone())
+    let at: Vec<f64> = [0.0f64, 0.0].to_vec()
+    let tmp = bloodbrick.SystemNode { id: "".clone(), system: "".clone(), kind: kind.clone(), level: level_id.clone(), at }
+    bloodbrick.node_height(tmp, lh)
+}
+
+/// The room a point is in, from the room field or its position.
+pub fn mep_node_room(s: State, n: bloodbrick.SystemNode) -> str {
+    if !n.room.is_empty() { return n.room.clone() }
+    if n.at.len() < 2 { return "".clone() }
+    let lev = s.ws.house.levels[s.level].clone()
+    match bloodbrick.room_at(lev, n.at[0], n.at[1]) {
+        .Some(i) => lev.rooms[i].id.clone(),
+        .None => "".clone(),
+    }
+}
+
+/// The circuit group currently feeding a point, or none.
+pub fn mep_node_circuit_id(sys: bloodbrick.Systems, n: bloodbrick.SystemNode) -> str {
+    match bloodbrick.node_circuit_group(sys, n.clone()) {
+        .Some(g) => g.id.clone(),
+        .None => n.circuit.clone(),
+    }
+}
+
+/// The circuit code shown for a point: C1, C2 and so on, or empty.
+pub fn mep_node_circuit_code(sys: bloodbrick.Systems, n: bloodbrick.SystemNode) -> str {
+    let ct = bloodbrick.node_circuit_type(sys, n.clone())
+    if !ct.is_empty() { return ct }
+    let cid = mep_node_circuit_id(sys, n.clone())
+    if cid.is_empty() { return "".clone() }
+    for g in sys.groups {
+        if g.id == cid { return g.circuit_type.clone() }
+    }
+    "".clone()
+}
+
 /// Point kinds offered for a system group kind.
 pub fn mep_kinds_for_group(group_kind: str) -> Vec<str> {
     if group_kind == "heating" {
@@ -86,9 +223,27 @@ pub fn mep_current_group(s: State) -> Option<bloodbrick.SystemGroup> {
     .Some(groups[0].clone())
 }
 
-/// Arms placing one point kind in the chosen system.
+/// Arms placing one point kind in the chosen system, or disarms the active electrical tile.
 pub fn mep_arm_place(mut s: State, kind: str) {
     if !mep_editable(s) { return }
+    if s.discipline == .Electricity && mep_electric_kind(kind.clone()) {
+        if s.mep.placing == kind {
+            s.mep.placing = "".clone()
+            s.note = "".clone()
+            s.bad = false
+            return
+        }
+        s.mep.placing = kind.clone()
+        s.mep.joining = false
+        s.mep.join_from = "".clone()
+        s.mep.handle = .None
+        s.mep.link_from = "".clone()
+        s.mep.link_light = false
+        s.mep.assign_room = false
+        s.note = "".clone()
+        s.bad = false
+        return
+    }
     let .Some(sys) = s.ws.house.systems else { return }
     let .Some(g) = mep_current_group(s) else { return }
     if !bloodbrick.node_kind_allowed(g.kind.clone(), kind.clone()) {
@@ -115,18 +270,61 @@ pub fn mep_set_group(mut s: State, id: str) {
     s.menu = "".clone()
 }
 
-/// Disarms placement, join and handle editing.
-pub fn mep_clear_arms(mut s: State) {
+/// Disarms placement, join, link and handle editing without changing the highlighted circuit.
+pub fn mep_clear_placement(mut s: State) {
     s.mep.placing = "".clone()
     s.mep.joining = false
     s.mep.join_from = "".clone()
     s.mep.handle = .None
+    s.mep.link_from = "".clone()
+    s.mep.link_light = false
+    s.mep.assign_room = false
+}
+
+/// Disarms placement, join and handle editing, and clears the highlighted circuit.
+pub fn mep_clear_arms(mut s: State) {
+    mep_clear_placement(mut s)
+    s.mep.elec_circuit = "".clone()
+}
+
+/// Where an electrical point would land for a screen point, if it can be placed there.
+pub fn mep_place_target(s: State, sx: f64, sy: f64) -> Option<(f64, f64, str)> {
+    let kind = s.mep.placing.clone()
+    if kind.is_empty() || s.mode != .Plan || s.discipline != .Electricity { return .None }
+    if s.level >= s.ws.house.levels.len() { return .None }
+    let lev = s.ws.house.levels[s.level].clone()
+    let (hx, hy) = s.fit().house(sx, sy)
+    if kind == "light" {
+        let .Some(rp) = bloodbrick.light_snap(s.ws.c, lev.id, hx, hy) else { return .None }
+        return .Some((rp.x, rp.y, rp.room))
+    }
+    let z = mep_kind_height(s, kind, lev.id.clone())
+    let .Some(wp) = bloodbrick.wall_snap(s.ws.c, lev.id, hx, hy, z) else { return .None }
+    .Some((wp.x, wp.y, wp.room))
+}
+
+/// The ghost position of an armed electrical point at the pointer, if any.
+pub fn mep_place_ghost(s: State) -> Option<(f64, f64)> {
+    if s.mep.placing.is_empty() || s.discipline != .Electricity { return .None }
+    match mep_place_target(s, s.to.x, s.to.y) {
+        .Some(q) => .Some((q.0, q.1)),
+        .None => .None,
+    }
 }
 
 /// Footer hint while a point kind is armed, or none.
 pub fn mep_placing_hint(s: State) -> Option<str> {
     if s.mep.placing.is_empty() { return .None }
-    .Some("Click the plan to place a ${mep_kind_words(s.mep.placing.clone())}")
+    let kind = s.mep.placing.clone()
+    if s.mode == .Plan && s.discipline == .Electricity && mep_electric_kind(kind.clone()) {
+        let target = mep_place_target(s, s.to.x, s.to.y)
+        if target is .None {
+            if kind == "light" { return .Some("Point inside a room.") }
+            return .Some("Point at a wall of a room.")
+        }
+        return .Some(if kind == "light" { "Click a room to place a light".clone() } else { "Click a wall to place a ${mep_node_family(kind)}".clone() })
+    }
+    .Some("Click the plan to place a ${mep_kind_words(kind)}")
 }
 
 /// Height above the floor of the level a node is on, using the default for its kind if needed.
@@ -345,11 +543,93 @@ pub fn mep_join_to(mut s: State, target_id: str) {
     }
 }
 
+priv fn mep_place_electric(mut s: State, sx: f64, sy: f64) {
+    let kind = s.mep.placing.clone()
+    let .Some(target) = mep_place_target(s, sx, sy) else { return }
+    let x = target.0
+    let y = target.1
+    let room = target.2
+    if s.ws.house.levels.len() == 0 { return }
+    let lev = s.ws.house.levels[s.level].clone()
+    let used: Vec<str> = []
+    let groups_tmp: Vec<bloodbrick.SystemGroup> = []
+    let have_main = false
+    let main_id = "".clone()
+    if s.ws.house.systems is .Some(sys) {
+        for g in sys.groups {
+            used.push(g.id.clone())
+            groups_tmp.push(g.clone())
+        }
+        for n in sys.nodes { used.push(n.id.clone()) }
+        for r in sys.runs { used.push(r.id.clone()) }
+        for g in sys.groups {
+            if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() && !have_main {
+                have_main = true
+                main_id = g.id.clone()
+            }
+        }
+        if !have_main {
+            for g in sys.groups {
+                if g.kind == "electricity" && g.circuit_type.is_empty() && !have_main {
+                    have_main = true
+                    main_id = g.id.clone()
+                }
+            }
+        }
+    }
+    let changes: Vec<bloodbrick.Change> = []
+    if !have_main {
+        if bloodbrick.includes(used.clone(), "elec".clone()) {
+            main_id = bloodbrick.clear(mut used, "elec")
+        } else {
+            main_id = "elec".clone()
+            used.push("elec".clone())
+        }
+        changes.push(bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_group".clone(),
+            id: main_id.clone(),
+            data: "{\"kind\":\"electricity\"}".clone(),
+        })
+    }
+    let sys_tmp = bloodbrick.Systems { groups: groups_tmp.clone() }
+    let tmp_node = bloodbrick.SystemNode { id: "".clone(), system: main_id.clone(), kind: kind.clone(), level: lev.id.clone(), at: [x, y].to_vec() }
+    let ct = bloodbrick.node_circuit_type(sys_tmp, tmp_node)
+    let matched = "".clone()
+    let first = "".clone()
+    for g in groups_tmp {
+        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        if first.is_empty() { first = g.id.clone() }
+        if matched.is_empty() && g.circuit_type == ct { matched = g.id.clone() }
+    }
+    let circuit = if !matched.is_empty() { matched } else { first }
+    let prefix = mep_electric_prefix(kind.clone())
+    let id = bloodbrick.clear(mut used, prefix)
+    let at: Vec<f64> = [x, y].to_vec()
+    let data = "{\"system\":${std.json.encode(main_id)},\"kind\":${std.json.encode(kind.clone())},\"level\":${std.json.encode(lev.id)},\"room\":${std.json.encode(room)},\"at\":${std.json.encode(at)},\"circuit\":${std.json.encode(circuit)}}"
+    changes.push(bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: id.clone(),
+        data,
+    })
+    let before = s.rev
+    s.apply(changes, "Placed ${mep_node_family(kind.clone())}")
+    if s.rev > before {
+        s.pick = .Some(Pick { kind: .Point, id: id.clone() })
+        s.mep.handle = .None
+    }
+}
+
 /// Places one point of the armed kind at a screen point of the plan.
 pub fn mep_place_click(mut s: State, sx: f64, sy: f64) {
     if !mep_editable(s) { return }
     if s.mep.placing.is_empty() { return }
     let kind = s.mep.placing.clone()
+    if s.discipline == .Electricity && mep_electric_kind(kind.clone()) {
+        mep_place_electric(mut s, sx, sy)
+        return
+    }
     let .Some(sys) = s.ws.house.systems else { return }
     let .Some(g) = mep_current_group(s) else { return }
     if !bloodbrick.node_kind_allowed(g.kind.clone(), kind.clone()) { return }
@@ -401,6 +681,376 @@ pub fn mep_set_kind(mut s: State, kind: str) {
         id: n.id.clone(),
         data,
     }], "Changed ${n.id} to ${mep_kind_words(kind)}")
+}
+
+/// Highlights or clears an electrical circuit in the panel and plan.
+pub fn mep_select_circuit(mut s: State, id: str) {
+    if id.is_empty() { s.mep.elec_circuit = "".clone(); s.mep.assign_room = false; return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(_g) = bloodbrick.find_group(sys, id.clone()) else { return }
+    if s.mep.elec_circuit == id {
+        s.mep.elec_circuit = "".clone()
+        s.mep.assign_room = false
+    } else {
+        mep_clear_placement(mut s)
+        s.mep.elec_circuit = id.clone()
+        s.mep.assign_room = false
+    }
+}
+
+/// Arms or disarms picking a room to assign to the highlighted circuit.
+pub fn mep_arm_assign_room(mut s: State) {
+    if s.mep.elec_circuit.is_empty() { return }
+    let on = !s.mep.assign_room
+    s.mep.assign_room = on
+    if on {
+        s.mep.placing = "".clone()
+        s.mep.joining = false
+        s.mep.join_from = "".clone()
+        s.mep.handle = .None
+        s.mep.link_from = "".clone()
+        s.mep.link_light = false
+        s.note = "".clone()
+        s.bad = false
+    }
+}
+
+/// Sets the circuit of the selected electrical point.
+pub fn mep_set_node_circuit(mut s: State, circuit: str) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys.clone(), p.id.clone()) else { return }
+    if !mep_node_is_electric(sys.clone(), n.clone()) { return }
+    if !circuit.is_empty() {
+        let ok = false
+        for g in sys.groups {
+            if g.id == circuit && g.kind == "electricity" && !g.circuit_type.is_empty() { ok = true }
+        }
+        if !ok { return }
+    }
+    let data = "{\"circuit\":${std.json.encode(circuit)}}"
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: n.id.clone(),
+        data,
+    }], "Changed the circuit of ${mep_node_title(sys.clone(), n.clone())}")
+}
+
+priv fn mep_assign_points_in_room(mut s: State, level_id: str, room_id: str, circuit: str, what: str) -> u64 {
+    let .Some(sys) = s.ws.house.systems else { return 0u64 }
+    let changes: Vec<bloodbrick.Change> = []
+    for n in sys.nodes {
+        if n.level != level_id || n.room != room_id { continue }
+        if !mep_node_is_electric(sys.clone(), n.clone()) { continue }
+        changes.push(bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_node".clone(),
+            id: n.id.clone(),
+            data: "{\"circuit\":${std.json.encode(circuit)}}",
+        })
+    }
+    let count = changes.len()
+    if count > 0u64 { s.apply(changes, what) }
+    count
+}
+
+/// Assigns every electrical point of a room to the circuit of the selected point.
+pub fn mep_assign_room_points(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys.clone(), p.id.clone()) else { return }
+    if !mep_node_is_electric(sys.clone(), n.clone()) { return }
+    let room = mep_node_room(s, n.clone())
+    if room.is_empty() { s.say("This point is not in a room.", false); return }
+    let circuit = mep_node_circuit_id(sys.clone(), n.clone())
+    let room_name = mep_node_room_label(s, n.clone())
+    let ct = mep_node_circuit_code(sys.clone(), n.clone())
+    let label = if ct.is_empty() { "no circuit".clone() } else { ct }
+    let count = mep_assign_points_in_room(mut s, n.level.clone(), room, circuit, "Assigned ${room_name} to $label")
+    if count == 0u64 { s.say("No electrical points in $room_name.", false) }
+}
+
+/// Assigns every electrical point of the room under the pointer to the highlighted circuit.
+pub fn mep_assign_room_click(mut s: State, hx: f64, hy: f64) {
+    if s.mep.elec_circuit.is_empty() { return }
+    if s.level >= s.ws.house.levels.len() { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let circuit = s.mep.elec_circuit.clone()
+    let .Some(g) = bloodbrick.find_group(sys.clone(), circuit.clone()) else { return }
+    let lev = s.ws.house.levels[s.level].clone()
+    let .Some(ri) = bloodbrick.room_at(lev.clone(), hx, hy) else {
+        s.say("Click inside a room.", false)
+        s.mep.assign_room = false
+        return
+    }
+    let room_id = lev.rooms[ri].id.clone()
+    let room_name = bloodbrick.name(lev.rooms[ri].clone())
+    let ct = if g.circuit_type.is_empty() { g.id.clone() } else { g.circuit_type.clone() }
+    let count = mep_assign_points_in_room(mut s, lev.id.clone(), room_id, circuit, "Assigned $room_name to $ct")
+    s.mep.assign_room = false
+    if count == 0u64 { s.say("No electrical points in $room_name.", false) }
+}
+
+/// Changes a socket between 16 A, 20 A and 25 A.
+pub fn mep_set_socket_rating(mut s: State, kind: str) {
+    if !mep_editable(s) { return }
+    if kind != "socket_16a" && kind != "socket_20a" && kind != "socket_25a" { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys.clone(), p.id.clone()) else { return }
+    if n.kind != "socket_16a" && n.kind != "socket_20a" && n.kind != "socket_25a" { return }
+    if n.kind == kind { return }
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: n.id.clone(),
+        data: "{\"kind\":${std.json.encode(kind)}}",
+    }], "Changed the socket rating")
+}
+
+/// Steps the height of the selected point by 0.10 m, writing an explicit three-coordinate `at`.
+pub fn mep_height_step(mut s: State, dir: i64) {
+    if dir == 0 { return }
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    let h = mep_point_height(s, n.clone())
+    let next = (((h + 0.10 * dir.to_f64()) * 100.0).round() / 100.0).max(0.0)
+    let at: Vec<f64> = [x, y, next].to_vec()
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: n.id.clone(),
+        data: "{\"at\":${std.json.encode(at)}}",
+    }], "Changed the height of ${n.id}")
+}
+
+/// Returns the selected point to the usual height of its kind, storing `[x, y]`.
+pub fn mep_height_reset(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+    if n.at.len() < 3 { return }
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    let at: Vec<f64> = [x, y].to_vec()
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: n.id.clone(),
+        data: "{\"at\":${std.json.encode(at)}}",
+    }], "Reset the height of ${n.id}")
+}
+
+/// Whether a point kind can control lights.
+pub fn mep_controls_kind(kind: str) -> bool {
+    kind == "switch" || kind == "bell_push" || kind == "sensor"
+}
+
+/// Arms linking the next light clicked to the selected switch, bell push or sensor.
+pub fn mep_link_arm(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+    if !mep_controls_kind(n.kind.clone()) { return }
+    if s.mep.link_light && s.mep.link_from == n.id {
+        s.mep.link_light = false
+        s.mep.link_from = "".clone()
+        return
+    }
+    s.mep.placing = "".clone()
+    s.mep.joining = false
+    s.mep.join_from = "".clone()
+    s.mep.handle = .None
+    s.mep.assign_room = false
+    s.mep.link_from = n.id.clone()
+    s.mep.link_light = true
+    s.note = "".clone()
+    s.bad = false
+}
+
+/// Toggles the light under a screen point in the controls of the armed control point.
+pub fn mep_link_click(mut s: State, sx: f64, sy: f64) -> bool {
+    if !s.mep.link_light || s.mep.link_from.is_empty() { return false }
+    let source_id = s.mep.link_from.clone()
+    let .Some(sys) = s.ws.house.systems else { return true }
+    let .Some(src) = bloodbrick.find_node(sys.clone(), source_id.clone()) else {
+        s.mep.link_light = false
+        s.mep.link_from = "".clone()
+        return true
+    }
+    let (hx, hy) = s.fit().house(sx, sy)
+    let f = s.fit()
+    let (px, py) = f.point(hx, hy)
+    let near = MEP_PICK_NODE_PTS
+    let best = "".clone()
+    for n in sys.nodes {
+        if n.level != src.level || n.kind != "light" { continue }
+        if !mep_node_is_electric(sys.clone(), n.clone()) { continue }
+        if !bloodbrick.node_shown(s.discipline, sys.clone(), n.clone(), s.mep_mask) { continue }
+        let np = bloodbrick.node_plan_xy(s.ws.c, n.clone())
+        let (qx, qy) = f.point(np.0, np.1)
+        let d = ((px - qx) * (px - qx) + (py - qy) * (py - qy)).sqrt()
+        if d <= near { near = d; best = n.id.clone() }
+    }
+    if best.is_empty() {
+        s.say("Click a light.", false)
+        s.pick = .Some(Pick { kind: .Point, id: source_id })
+        return true
+    }
+    let controls: Vec<str> = []
+    let found = false
+    for id in src.controls {
+        if id == best { found = true } else { controls.push(id.clone()) }
+    }
+    if !found { controls.push(best.clone()) }
+    let data = "{\"controls\":${std.json.encode(controls)}}"
+    let what = if found { "Unlinked ${best}" } else { "Linked ${best}" }
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: src.id.clone(),
+        data,
+    }], what)
+    s.mep.link_light = false
+    s.mep.link_from = "".clone()
+    s.pick = .Some(Pick { kind: .Point, id: source_id })
+    true
+}
+
+/// Clears the controls of the selected switch, bell push or sensor.
+pub fn mep_unlink_controls(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+    if n.controls.len() == 0 { return }
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: n.id.clone(),
+        data: "{\"controls\":[]}".clone(),
+    }], "Unlinked controls of ${mep_node_title(sys.clone(), n.clone())}")
+}
+
+/// The control points that list `light_id` in their `controls`.
+pub fn mep_controllers_of(sys: bloodbrick.Systems, light_id: str) -> Vec<bloodbrick.SystemNode> {
+    let out: Vec<bloodbrick.SystemNode> = []
+    for n in sys.nodes {
+        if bloodbrick.includes(n.controls.clone(), light_id.clone()) { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Removes the selected light from every switch that controls it, in one batch.
+pub fn mep_unlink_light_selected(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys.clone(), p.id.clone()) else { return }
+    if n.kind != "light" { return }
+    let changes: Vec<bloodbrick.Change> = []
+    for c in sys.nodes {
+        if !bloodbrick.includes(c.controls.clone(), n.id.clone()) { continue }
+        let kept: Vec<str> = []
+        for id in c.controls { if id != n.id { kept.push(id.clone()) } }
+        changes.push(bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_node".clone(),
+            id: c.id.clone(),
+            data: "{\"controls\":${std.json.encode(kept)}}",
+        })
+    }
+    if changes.len() == 0 { return }
+    s.apply(changes, "Unlinked ${mep_node_title(sys, n.clone())}")
+}
+
+/// The landing point when dragging an electrical point by a house delta, kept on its wall or inside its room.
+pub fn mep_drag_target(s: State, n: bloodbrick.SystemNode, dx: f64, dy: f64) -> Option<(f64, f64)> {
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    let h = mep_point_height(s, n.clone())
+    if n.kind == "light" {
+        let .Some(rp) = bloodbrick.light_move(s.ws.c, n.level.clone(), n.room.clone(), x, y, x + dx, y + dy) else { return .None }
+        return .Some((rp.x, rp.y))
+    }
+    let .Some(wp) = bloodbrick.wall_slide(s.ws.c, n.level.clone(), x, y, x + dx, y + dy, h) else { return .None }
+    .Some((wp.x, wp.y))
+}
+
+/// Moves an electrical point with wall snapping or inside-room clamping. Returns true when it handled the point.
+pub fn mep_move_electrical(mut s: State, id: str, dx: f64, dy: f64) -> bool {
+    let .Some(sys) = s.ws.house.systems else { return false }
+    let .Some(n) = bloodbrick.find_node(sys.clone(), id.clone()) else { return false }
+    if !mep_node_is_electric(sys.clone(), n.clone()) { return false }
+    let ox = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let oy = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    let .Some(target) = mep_drag_target(s, n.clone(), dx, dy) else { return true }
+    if (target.0 - ox).abs() < 0.0001 && (target.1 - oy).abs() < 0.0001 { return true }
+    let at: Vec<f64> = if n.at.len() >= 3 { [target.0, target.1, n.at[2]].to_vec() } else { [target.0, target.1].to_vec() }
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: n.id.clone(),
+        data: "{\"at\":${std.json.encode(at)}}",
+    }], "Moved ${mep_node_title(sys, n.clone())}")
+    true
+}
+
+/// Duplicates the selected electrical point 0.30 m along its wall (or inside its room) on the 5 cm grid.
+pub fn mep_duplicate(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys.clone(), p.id.clone()) else { return }
+    if !mep_node_is_electric(sys.clone(), n.clone()) { return }
+    let ox = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let oy = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    let nx = 0.0
+    let ny = 0.0
+    if n.kind == "light" {
+        let .Some(rp) = bloodbrick.light_move(s.ws.c, n.level.clone(), n.room.clone(), ox, oy, ox + 0.30, oy) else { return }
+        nx = rp.x
+        ny = rp.y
+    } else {
+        let h = mep_point_height(s, n.clone())
+        let .Some(wp) = bloodbrick.wall_duplicate(s.ws.c, n.level.clone(), ox, oy, h) else { return }
+        nx = wp.x
+        ny = wp.y
+    }
+    if (nx - ox).abs() < 0.0001 && (ny - oy).abs() < 0.0001 { return }
+    let used: Vec<str> = []
+    for g in sys.groups { used.push(g.id.clone()) }
+    for q in sys.nodes { used.push(q.id.clone()) }
+    for r in sys.runs { used.push(r.id.clone()) }
+    let id = bloodbrick.clear(mut used, mep_electric_prefix(n.kind.clone()))
+    let at: Vec<f64> = if n.at.len() >= 3 { [nx, ny, n.at[2]].to_vec() } else { [nx, ny].to_vec() }
+    let data = "{\"system\":${std.json.encode(n.system)},\"kind\":${std.json.encode(n.kind)},\"level\":${std.json.encode(n.level)},\"room\":${std.json.encode(n.room)},\"at\":${std.json.encode(at)},\"circuit\":${std.json.encode(n.circuit)}}"
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: id.clone(),
+        data,
+    }], "Duplicated ${mep_node_title(sys.clone(), n.clone())}")
+    if s.rev > before { s.pick = .Some(Pick { kind: .Point, id: id.clone() }) }
 }
 
 /// Parses a positive finite number, or none.
@@ -565,19 +1215,40 @@ pub fn mep_delete_selected(mut s: State) {
     let .Some(p) = s.pick.clone() else { return }
     let .Some(sys) = s.ws.house.systems else { return }
     if p.kind == .Point {
-        let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+        let .Some(n) = bloodbrick.find_node(sys.clone(), p.id.clone()) else { return }
         let runs: Vec<str> = []
         for r in sys.runs {
             if r.from == n.id || r.to == n.id { runs.push(r.id.clone()) }
         }
         let changes: Vec<bloodbrick.Change> = []
+        // Drop this id from the controls of any other switch or sensor.
+        for c in sys.nodes {
+            if c.id == n.id { continue }
+            if !bloodbrick.includes(c.controls.clone(), n.id.clone()) { continue }
+            let kept: Vec<str> = []
+            for cid in c.controls { if cid != n.id { kept.push(cid.clone()) } }
+            changes.push(bloodbrick.Change {
+                op: "set".clone(),
+                type: "system_node".clone(),
+                id: c.id.clone(),
+                data: "{\"controls\":${std.json.encode(kept)}}",
+            })
+        }
         for rid in runs.clone() {
             changes.push(bloodbrick.Change { op: "remove".clone(), type: "system_run".clone(), id: rid.clone() })
         }
         changes.push(bloodbrick.Change { op: "remove".clone(), type: "system_node".clone(), id: n.id.clone() })
-        let name = mep_kind_words(n.kind.clone())
+        let elec = mep_node_is_electric(sys.clone(), n.clone())
+        let name = if elec { mep_node_title(sys.clone(), n.clone()) } else { mep_kind_words(n.kind.clone()) }
+        let group_kind = match bloodbrick.find_group(sys.clone(), n.system.clone()) {
+            .Some(g) => g.kind,
+            .None => "".clone(),
+        }
+        let cable = group_kind == "electricity"
         let what = if runs.len() == 0 {
             "Removed $name".clone()
+        } else if cable {
+            "Removed $name · ${runs.len()} ${if runs.len() == 1 { "cable".clone() } else { "cables".clone() }}"
         } else {
             "Removed $name · ${runs.len()} ${if runs.len() == 1 { "pipe".clone() } else { "pipes".clone() }}"
         }
@@ -679,6 +1350,169 @@ priv fn mep_small_field(mut v: ui.View<Msg>, key: str, label: str, value: str, b
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
         v.text("l", label, label_st)
         v.field("f", label, value, ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: st }, send)
+    }
+}
+
+/// Electrical palette card: five point kinds armed for placement on the plan.
+pub fn mep_electric_palette_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    if !mep_editable(s) || s.discipline != .Electricity { return }
+    let st = card(mut v)
+    v.col("mep_palette", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: st }) { mut v =>
+        v.text("cap", "PALETTE", k.eyebrow)
+        let labels: [str; 5] = ["Socket".clone(), "Switch".clone(), "Light".clone(), "Board".clone(), "Junction box".clone()]
+        let kinds: [str; 5] = ["socket_16a".clone(), "switch".clone(), "light".clone(), "panel".clone(), "junction_box".clone()]
+        v.grid("mep_kinds", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }, [
+            ui.GridTrack.Fr { n: 1.0 },
+            ui.GridTrack.Fr { n: 1.0 },
+        ]) { mut v =>
+            let cell: u64 = 0u64
+            for i in 0..5u64 {
+                let ci = cell
+                let kk = kinds[i].clone()
+                let label = labels[i].clone()
+                let armed = s.mep.placing == kk
+                v.row_ix(ci, ui.Box { w: .Fill, h: .Fixed { pt: H_CONTROL_SM }, align: .Center }, |mut v| {
+                    mk_button(mut v, "b", label, if armed { .Primary } else { .Secondary }, false, .Fill, .Sm, .MepPlace(kk.clone()))
+                })
+                cell += 1u64
+            }
+        }
+        if !s.mep.placing.is_empty() {
+            v.text_box("hint", "Click the plan to place it. Escape ends placing.", .Fill, .Hug, k.small)
+        }
+    }
+}
+
+/// Selected electrical point card: rating, circuit, height, controls and actions.
+pub fn mep_electric_selected_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    if !mep_editable(s) || s.discipline != .Electricity { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys.clone(), p.id.clone()) else { return }
+    if !mep_node_is_electric(sys.clone(), n.clone()) { return }
+    let title = mep_node_title(sys.clone(), n.clone())
+    let h = mep_point_height(s, n.clone())
+    let ct = mep_node_circuit_code(sys.clone(), n.clone())
+    let room = mep_node_room_label(s, n.clone())
+    let sub = ""
+    if !ct.is_empty() { sub.push(ct.clone()) }
+    if !room.is_empty() {
+        if !sub.is_empty() { sub.push(" · ") }
+        sub.push(room.clone())
+    }
+    if !sub.is_empty() { sub.push(" · ") }
+    sub.push("${num_text(h, 2)} m")
+    let st = card(mut v)
+    v.col("mep_point_card", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: st }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, gap: SP_2 }) { mut v =>
+            v.text_box("cap", mep_node_eyebrow(n.kind.clone()), .Fill, .Hug, k.eyebrow)
+            v.text_box("title", title.clone(), .Fill, .Hug, k.strong)
+            v.text_box("sub", sub.clone(), .Fill, .Hug, k.small)
+        }
+        if n.kind == "socket_16a" || n.kind == "socket_20a" || n.kind == "socket_25a" {
+            v.col("rating", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+                v.text("cap", "RATING", k.eyebrow)
+                let labels: [str; 3] = ["16 A".clone(), "20 A".clone(), "25 A".clone()]
+                let kinds: [str; 3] = ["socket_16a".clone(), "socket_20a".clone(), "socket_25a".clone()]
+                let at: u64 = if n.kind == "socket_20a" { 1u64 } else if n.kind == "socket_25a" { 2u64 } else { 0u64 }
+                pills_h(mut v, "rating_pills", labels, at, CARD_INNER, H_CONTROL_SM, |i| .MepRating(kinds[i].clone()))
+            }
+        }
+        // Circuit selector and assigning the room.
+        let cgroups: Vec<bloodbrick.SystemGroup> = []
+        for g in sys.groups {
+            if g.kind == "electricity" && !g.circuit_type.is_empty() { cgroups.push(g.clone()) }
+        }
+        let labels: Vec<str> = ["No circuit".clone()]
+        let ids: Vec<str> = [""].to_vec()
+        let cur = mep_node_circuit_id(sys.clone(), n.clone())
+        let sel: Option<u64> = if cur.is_empty() { .Some(0u64) } else { .None }
+        for i in 0..cgroups.len() {
+            let g = cgroups[i].clone()
+            let cn = bloodbrick.circuit_name(g.circuit_type.clone())
+            let label = if cn.is_empty() { "${g.circuit_type} · ${g.id}" } else { "${g.circuit_type} · ${cn}" }
+            labels.push(label)
+            ids.push(g.id.clone())
+            if g.id == cur { sel = .Some(i + 1u64) }
+        }
+        v.col("circuit_box", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+            v.text("cap", "CIRCUIT", k.eyebrow)
+            let menu_key = "elec_point_circuit_${n.id}".clone()
+            ui.kit.select(mut v, "circuit", "No circuit", labels, sel, s.menu == menu_key, T, .Menu(menu_key.clone())) { i => .MepSetCircuit(ids[i].clone()) }
+            if !room.is_empty() {
+                wide_button(mut v, "assign_room_points", "Assign all in ${room}", .Secondary, false, .MepAssignRoomPoints)
+            }
+        }
+        // Height.
+        v.col("height_box", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+            v.text("cap", "HEIGHT", k.eyebrow)
+            v.row("height_row", ui.Box { w: .Fill, h: .Hug, gap: SP_4, align: .Center }) { mut v =>
+                sign_button(mut v, "down", .Minus, "Lower height", .Secondary, false, .MepHeightStep(-1))
+                v.row("val", ui.Box { w: .Fill, h: .Fixed { pt: H_CONTROL_SM }, align: .Center }) { mut v =>
+                    v.text_box("h", "${num_text(h, 2)} m", .Fill, .Hug, k.num)
+                }
+                sign_button(mut v, "up", .Plus, "Raise height", .Secondary, false, .MepHeightStep(1))
+            }
+            if n.at.len() >= 3 {
+                small_button(mut v, "usual_height", "Usual height", .Secondary, false, .MepHeightReset)
+            }
+        }
+        // Controls of a switch, bell push or sensor.
+        if mep_controls_kind(n.kind.clone()) {
+            v.col("controls_box", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+                v.text("cap", "CONTROLS", k.eyebrow)
+                if n.controls.len() == 0 {
+                    v.text_box("none", "No lights linked.", .Fill, .Hug, k.small)
+                }
+                for i in 0..n.controls.len() {
+                    let cid = n.controls[i].clone()
+                    let cname = match bloodbrick.find_node(sys.clone(), cid) {
+                        .Some(t) => mep_node_title(sys.clone(), t),
+                        .None => cid.clone(),
+                    }
+                    v.row("ctrl_$i", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        chip(mut v, "c", cname, BG_RAIL, INK)
+                    }
+                }
+                v.row("ctrl_acts", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                    let linking = s.mep.link_light && s.mep.link_from == n.id
+                    small_button(mut v, "link", if linking { "Click a light…" } else { "Link a light" }, if linking { .Primary } else { .Secondary }, false, .MepLink)
+                    small_button(mut v, "unlink", "Unlink", .Secondary, n.controls.len() == 0, .MepUnlink)
+                }
+            }
+        }
+        // A light shows the switches that control it.
+        if n.kind == "light" {
+            let ctrls = mep_controllers_of(sys.clone(), n.id.clone())
+            if ctrls.len() > 0 {
+                v.col("controlled_box", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+                    v.text("cap", "CONTROLLED BY", k.eyebrow)
+                    for i in 0..ctrls.len() {
+                        let cname = mep_node_title(sys.clone(), ctrls[i].clone())
+                        v.row("controlled_$i", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            chip(mut v, "c", "Controlled by ${cname}", BG_RAIL, INK)
+                        }
+                    }
+                    small_button(mut v, "unlink_light", "Unlink", .Secondary, false, .MepUnlinkLight)
+                }
+            }
+        }
+        // Actions.
+        v.col("do_box", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+            v.text("cap", "DO", k.eyebrow)
+            v.row("do_acts", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                mk_button(mut v, "duplicate", "Duplicate", .Secondary, false, .Fill, .Md, .MepDuplicate)
+                mk_button(mut v, "remove", "Remove", .Danger, false, .Fill, .Md, .Delete)
+            }
+        }
+        // Findings about this point.
+        for i in 0..s.ws.report.findings.len() {
+            let f = s.ws.report.findings[i]
+            if bloodbrick.includes(f.ids.clone(), n.id.clone()) {
+                finding_card(mut v, "elec_finding_$i", i, f, k)
+            }
+        }
     }
 }
 
