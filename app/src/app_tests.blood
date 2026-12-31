@@ -2738,3 +2738,315 @@ test "typing: letters that arrive in the same frame are all kept" {
         assert app.s.notes.edit_text == "this window"
     }
 }
+
+test "mep plan: picks points before pipes and stays read-only in coordination" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        assert s.pick == .Some(Pick { kind: .Point, id: "stack_bad" })
+        drag(mut s, 7.55, 6.65, 7.55, 6.65)
+        assert s.pick == .Some(Pick { kind: .Run, id: "run_bad" })
+        // Clicking the endpoint where node and pipe meet picks the node, never the pipe.
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        assert s.pick == .Some(Pick { kind: .Point, id: "stack_bad" })
+        send(mut s, .Discipline(.Coordination))
+        drag(mut s, 7.55, 6.65, 7.55, 6.65)
+        if s.pick is .Some(p) { assert p.kind != .Point && p.kind != .Run } else { assert true }
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        if s.pick is .Some(p) { assert p.kind != .Point && p.kind != .Run } else { assert true }
+    }
+}
+
+test "mep plan: dragging a point snaps to 5 cm and undo restores it" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        let rev0 = s.rev
+        drag(mut s, 7.7, 6.4, 7.76, 6.4)
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        let .Some(n) = bloodbrick.find_node(sys, "stack_bad") else { assert false; return }
+        assert close(n.at[0], 7.75) && close(n.at[1], 6.4)
+        assert s.rev == rev0 + 1
+        send(mut s, .Undo)
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        let .Some(n2) = bloodbrick.find_node(sys2, "stack_bad") else { assert false; return }
+        assert close(n2.at[0], 7.7) && close(n2.at[1], 6.4)
+    }
+}
+
+test "mep plan: palette places a point in the chosen system with one undo" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        send(mut s, .MepGroup("cw".clone()))
+        send(mut s, .MepPlace("manifold".clone()))
+        assert s.mep.placing == "manifold"
+        assert mep_placing_hint(s) == .Some("Click the plan to place a manifold")
+        let .Some(sys0) = s.ws.house.systems else { assert false; return }
+        let count0 = sys0.nodes.len()
+        let rev0 = s.rev
+        drag(mut s, 2.0, 4.0, 2.0, 4.0)
+        assert s.rev == rev0 + 1
+        let .Some(p) = s.pick.clone() else { assert false; return }
+        assert p.kind == .Point
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { assert false; return }
+        assert n.system == "cw" && n.kind == "manifold" && n.level == "house" && n.room == "living"
+        assert n.at.len() == 2 && close(n.at[0], 2.0) && close(n.at[1], 4.0)
+        assert sys.nodes.len() == count0 + 1
+        // Escape disarms placement and leaves the placed point selected.
+        send(mut s, .Clear)
+        assert s.mep.placing == "" && s.pick is .Some(Pick { kind: .Point, .. })
+        send(mut s, .Undo)
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        assert sys2.nodes.len() == count0
+    }
+}
+
+test "mep plan: joining points creates a run and refuses a duplicate" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        // A duplicate of the existing drainage run is selected instead of created.
+        drag(mut s, 7.4, 6.9, 7.4, 6.9)
+        assert s.pick == .Some(Pick { kind: .Point, id: "wc_bad" })
+        send(mut s, .MepJoin)
+        assert s.mep.joining
+        let rev0 = s.rev
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        assert s.rev == rev0 && !s.mep.joining && s.note.contains("already")
+        assert s.pick == .Some(Pick { kind: .Run, id: "run_bad" })
+        // Remove it, then join the points again to create a run with no diameter override.
+        send(mut s, .Delete)
+        let .Some(sys0) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_run(sys0, "run_bad") is .None
+        drag(mut s, 7.4, 6.9, 7.4, 6.9)
+        send(mut s, .MepJoin)
+        let rev1 = s.rev
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        assert s.rev == rev1 + 1 && !s.mep.joining
+        let .Some(sys1) = s.ws.house.systems else { assert false; return }
+        let new_id = ""
+        for r in sys1.runs {
+            if r.system == "dr" && ((r.from == "wc_bad" && r.to == "stack_bad") || (r.from == "stack_bad" && r.to == "wc_bad")) {
+                new_id = r.id.clone()
+                assert r.dn_mm is .None && r.path.len() == 0
+            }
+        }
+        assert !new_id.is_empty() && sys1.runs.len() == 1
+        // Joining them once more selects that run and says it already exists.
+        drag(mut s, 7.4, 6.9, 7.4, 6.9)
+        send(mut s, .MepJoin)
+        let rev2 = s.rev
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        assert s.rev == rev2 && s.note.contains("already")
+        assert s.pick == .Some(Pick { kind: .Run, id: new_id.clone() })
+    }
+}
+
+test "mep plan: bends are inserted, dragged and removed on a run that had no path" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        drag(mut s, 7.55, 6.65, 7.55, 6.65)
+        assert s.pick == .Some(Pick { kind: .Run, id: "run_bad" })
+        let .Some(sys0) = s.ws.house.systems else { assert false; return }
+        let .Some(r0) = bloodbrick.find_run(sys0, "run_bad") else { assert false; return }
+        assert r0.path.len() == 0
+        // Clicking the selected segment writes the path from its flattened schematic ends.
+        drag(mut s, 7.55, 6.65, 7.55, 6.65)
+        let .Some(sys1) = s.ws.house.systems else { assert false; return }
+        let .Some(r1) = bloodbrick.find_run(sys1, "run_bad") else { assert false; return }
+        assert r1.path.len() == 3 && r1.path[1].len() == 3
+        assert close(r1.path[1][0], 7.55) && close(r1.path[1][1], 6.65)
+        assert s.mep.handle == .Some(1)
+        let mid = r1.path[1].clone()
+        let rev1 = s.rev
+        drag(mut s, mid[0], mid[1], mid[0] + 0.1, mid[1] + 0.05)
+        assert s.rev == rev1 + 1
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        let .Some(r2) = bloodbrick.find_run(sys2, "run_bad") else { assert false; return }
+        assert close(r2.path[1][0], mid[0] + 0.1) && close(r2.path[1][1], mid[1] + 0.05)
+        send(mut s, .Undo)
+        let .Some(sys3) = s.ws.house.systems else { assert false; return }
+        let .Some(r3) = bloodbrick.find_run(sys3, "run_bad") else { assert false; return }
+        assert r3.path.len() == 3 && close(r3.path[1][0], mid[0])
+        // Delete on the chosen handle removes that vertex.
+        let rev3 = s.rev
+        send(mut s, .Delete)
+        assert s.rev == rev3 + 1 && s.mep.handle is .None
+        let .Some(sys4) = s.ws.house.systems else { assert false; return }
+        let .Some(r4) = bloodbrick.find_run(sys4, "run_bad") else { assert false; return }
+        assert r4.path.len() == 2 && s.pick == .Some(Pick { kind: .Run, id: "run_bad" })
+    }
+}
+
+test "mep plan: diameter and height accept numbers, keep bad drafts and clear defaults" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        drag(mut s, 7.55, 6.65, 7.55, 6.65)
+        send(mut s, .MepDiameter("32".clone()))
+        let .Some(sys0) = s.ws.house.systems else { assert false; return }
+        let .Some(r0) = bloodbrick.find_run(sys0, "run_bad") else { assert false; return }
+        assert r0.dn_mm is .Some(x) && close(x, 32.0)
+        assert s.draft_of("run_bad", "dn_mm") is .None
+        send(mut s, .MepDiameter("bad".clone()))
+        let .Some(sys1) = s.ws.house.systems else { assert false; return }
+        let .Some(r1) = bloodbrick.find_run(sys1, "run_bad") else { assert false; return }
+        assert r1.dn_mm is .Some(x) && close(x, 32.0)
+        assert s.draft_of("run_bad", "dn_mm") == .Some("bad")
+        send(mut s, .MepDiameter("0".clone()))
+        assert s.draft_of("run_bad", "dn_mm") == .Some("0")
+        send(mut s, .MepDiameter("".clone()))
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        let .Some(r2) = bloodbrick.find_run(sys2, "run_bad") else { assert false; return }
+        assert r2.dn_mm is .None && s.draft_of("run_bad", "dn_mm") is .None
+        send(mut s, .MepDnStep(1))
+        let .Some(sys3) = s.ws.house.systems else { assert false; return }
+        let .Some(r3) = bloodbrick.find_run(sys3, "run_bad") else { assert false; return }
+        assert r3.dn_mm is .Some(x) && close(x, 25.0)
+        // Height of the selected point.
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        send(mut s, .MepHeight("1.5".clone()))
+        let .Some(sys4) = s.ws.house.systems else { assert false; return }
+        let .Some(n0) = bloodbrick.find_node(sys4, "stack_bad") else { assert false; return }
+        assert n0.at.len() == 3 && close(n0.at[2], 1.5)
+        send(mut s, .MepHeight("oops".clone()))
+        let .Some(sys5) = s.ws.house.systems else { assert false; return }
+        let .Some(n1) = bloodbrick.find_node(sys5, "stack_bad") else { assert false; return }
+        assert close(n1.at[2], 1.5) && s.draft_of("stack_bad", "height") == .Some("oops")
+        send(mut s, .MepHeight("".clone()))
+        let .Some(sys6) = s.ws.house.systems else { assert false; return }
+        let .Some(n2) = bloodbrick.find_node(sys6, "stack_bad") else { assert false; return }
+        assert n2.at.len() == 2 && s.draft_of("stack_bad", "height") is .None
+    }
+}
+
+test "mep plan: manual edits clear the auto mark" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        let auto: [bloodbrick.Change; 2] = [
+            bloodbrick.Change { op: "set".clone(), type: "system_node".clone(), id: "stack_bad".clone(), data: "{\"auto\":true}".clone() },
+            bloodbrick.Change { op: "set".clone(), type: "system_run".clone(), id: "run_bad".clone(), data: "{\"auto\":true}".clone() },
+        ]
+        s.apply(auto, "Auto")
+        let .Some(sys0) = s.ws.house.systems else { assert false; return }
+        let .Some(n0) = bloodbrick.find_node(sys0, "stack_bad") else { assert false; return }
+        let .Some(r0) = bloodbrick.find_run(sys0, "run_bad") else { assert false; return }
+        assert n0.auto && r0.auto
+        drag(mut s, 7.7, 6.4, 7.76, 6.4)
+        let .Some(sys1) = s.ws.house.systems else { assert false; return }
+        let .Some(n1) = bloodbrick.find_node(sys1, "stack_bad") else { assert false; return }
+        let .Some(r1) = bloodbrick.find_run(sys1, "run_bad") else { assert false; return }
+        assert !n1.auto && r1.auto
+        // The run now ends at the moved point; click its midpoint and change the diameter.
+        drag(mut s, 7.575, 6.65, 7.575, 6.65)
+        assert s.pick == .Some(Pick { kind: .Run, id: "run_bad" })
+        send(mut s, .MepDiameter("25".clone()))
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        let .Some(r2) = bloodbrick.find_run(sys2, "run_bad") else { assert false; return }
+        assert !r2.auto
+    }
+}
+
+test "mep plan: deleting a point cascades its pipes in one undo step" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        assert s.pick == .Some(Pick { kind: .Point, id: "stack_bad" })
+        let rev0 = s.rev
+        send(mut s, .Delete)
+        assert s.rev == rev0 + 1
+        let .Some(sys0) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_node(sys0, "stack_bad") is .None
+        assert bloodbrick.find_run(sys0, "run_bad") is .None
+        assert s.pick is .None && s.note.contains("Removed stack") && s.note.contains("1 pipe")
+        send(mut s, .Undo)
+        let .Some(sys1) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_node(sys1, "stack_bad") is .Some(_)
+        assert bloodbrick.find_run(sys1, "run_bad") is .Some(_)
+    }
+}
+
+test "mep plan: start plumbing creates cw, hw and dr in one batch" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        assert s.ws.house.systems is .None
+        let rev0 = s.rev
+        send(mut s, .MepStart)
+        assert s.rev == rev0 + 1
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        assert sys.groups.len() == 3
+        let ids: [str; 3] = ["cw", "hw", "dr"]
+        let kinds: [str; 3] = ["cold_water", "hot_water", "drainage"]
+        for i in 0..3 {
+            let .Some(g) = bloodbrick.find_group(sys, ids[i]) else { assert false; return }
+            assert g.kind == kinds[i] && g.material.is_empty()
+        }
+        send(mut s, .Undo)
+        assert s.ws.house.systems is .None
+    }
+}
+
+test "mep plan: changing a point kind clears its ud and diameter overrides" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        let one: [bloodbrick.Change; 1] = [
+            bloodbrick.Change { op: "set".clone(), type: "system_node".clone(), id: "wc_bad".clone(), data: "{\"ud\":2.5}".clone() },
+        ]
+        s.apply(one, "Override ud")
+        drag(mut s, 7.4, 6.9, 7.4, 6.9)
+        assert s.pick == .Some(Pick { kind: .Point, id: "wc_bad" })
+        send(mut s, .MepKind("trap".clone()))
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        let .Some(n) = bloodbrick.find_node(sys, "wc_bad") else { assert false; return }
+        assert n.kind == "trap" && n.ud is .None && n.dn_mm is .None
+        // A kind not valid for drainage is refused.
+        let rev0 = s.rev
+        send(mut s, .MepKind("water_meter".clone()))
+        assert s.rev == rev0 && s.bad
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        let .Some(n2) = bloodbrick.find_node(sys2, "wc_bad") else { assert false; return }
+        assert n2.kind == "trap"
+    }
+}
+
+test "mep plan: the plan footer hints at the discipline tools" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        assert idle_hint(s) == "Click a point or pipe · Drag a point to move it · Bend a pipe on its handles · Wheel to zoom · Right-drag to pan"
+        send(mut s, .MepPlace("manifold".clone()))
+        assert mep_placing_hint(s) == .Some("Click the plan to place a manifold")
+    }
+}
+
+test "mep plan: the panel draws the palette and selected point and pipe cards" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        // Selecting the point shows its card, and arming placement works from the palette.
+        drag(mut s, 7.7, 6.4, 7.7, 6.4)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        send(mut s, .MepPlace("manifold".clone()))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        send(mut s, .Clear)
+        drag(mut s, 7.55, 6.65, 7.55, 6.65)
+        send(mut s, .MepDiameter("25".clone()))
+        send(mut s, .MepDnStep(1))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert s.pick == .Some(Pick { kind: .Run, id: "run_bad" })
+    }
+}

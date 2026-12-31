@@ -5,11 +5,13 @@ namespace bloodbrick_app
 /// What the ground view shows.
 @derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
 @derive(Copy, Eq) pub enum Tab { Details, Problems, Price, Solar, Materials }
-@derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture }
+@derive(Copy, Eq) pub enum Kind { Room, Opening, Furniture, Point, Run }
 
 /// Width of the list of houses on the left, and how wide the window has to be to open it by itself.
 pub const LEFT_SIDE: f32 = 208.0
 pub const NARROW: f32 = 960.0
+/// How far pointer down and up may move and still count as a plain click, in screen points.
+priv const CLICK_SLOP: f64 = 2.0
 /// Hours the sun can be moved to.
 pub const FIRST_HOUR: f64 = 6.0
 pub const LAST_HOUR: f64 = 21.0
@@ -69,8 +71,8 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 /// What is selected in the open level.
 @derive(Eq) pub struct Pick { pub kind: Kind, pub id: str }
 
-/// What the pointer is doing.
-@derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan }
+/// What the pointer is doing. `Handle` is one path vertex of the selected run.
+@derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan, Handle(u64) }
 
 /// Things that need files or processes. The main loop does them.
 pub enum Job { Save, Load(str), Survey(str), Example, Update, ConnectClaude, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto }
@@ -206,6 +208,16 @@ pub enum Msg {
     EyeHeight(f64)
     Nop
     Discipline(bloodbrick.Discipline)
+    /// MEP plan editor: arm a point kind, choose its system, join points, change kind, type
+    /// diameter or height, step diameter, and start plumbing when there are no systems.
+    MepPlace(str)
+    MepGroup(str)
+    MepJoin
+    MepKind(str)
+    MepDiameter(str)
+    MepHeight(str)
+    MepDnStep(i64)
+    MepStart
     /// Photo mode: take a picture, run or pause it, choose quality, save or leave.
     Photo
     PhotoRun(bool)
@@ -301,6 +313,8 @@ pub struct State {
     pub dirty: bool = false
     pub mode: Mode = .Exterior
     pub discipline: bloodbrick.Discipline = .House
+    /// MEP plan editor state: armed placement, system, join and selected handle.
+    pub mep: MepUi = MepUi {}
     pub tab: Tab = .Details
     /// Materials tab: category, search text, open page, picker target, delete prompt and swatch cache.
     pub mat_category: u64 = 0
@@ -984,8 +998,18 @@ pub fn State.shape(s: State) -> Vec<bloodbrick.Rect> {
         .Room => for e in k.n.rooms { if e.id == p.id { return e.r.rs.clone() } },
         .Opening => for h in k.openings { if h.id == p.id { return [h.r] } },
         .Furniture => for m in k.n.furniture { if m.id == p.id { return [m.r()] } },
+        .Point | .Run => (),
     }
     []
+}
+
+/// Whether a pick still names something in the open house.
+priv fn pick_valid(s: State, p: Pick) -> bool {
+    match p.kind {
+        .Point => if s.ws.house.systems is .Some(sys) { bloodbrick.find_node(sys, p.id) is .Some(_) } else { false },
+        .Run => if s.ws.house.systems is .Some(sys) { bloodbrick.find_run(sys, p.id) is .Some(_) } else { false },
+        _ => s.shape().len() > 0,
+    }
 }
 
 /// How far the pointer has dragged, in meters, rounded to 5 cm.
@@ -1002,8 +1026,65 @@ pub fn State.dragged(s: State) -> (f64, f64) {
             }
             (dx, dy)
         }
+        .Handle(_) => (dx, dy),
         _ => (0.0, 0.0),
     }
+}
+
+/// Picks a point or run of the visible MEP systems in a discipline plan, nearest first, and
+/// otherwise falls back to rooms, openings and furniture. Points beat pipes at equal distance.
+pub fn State.pick_at(s: State, x: f64, y: f64) -> Option<Pick> {
+    if s.mode == .Plan && (s.discipline == .Plumbing || s.discipline == .Electricity) {
+        let .Some(sys) = s.ws.house.systems else { return find(s, x, y) }
+        let f = s.fit()
+        let (px, py) = f.point(x, y)
+        let lev_id = s.ws.c.levels[s.level].n.id.clone()
+        let best_node: Option<Pick> = .None
+        let node_d = MEP_PICK_NODE_PTS
+        for n in sys.nodes {
+            if n.level != lev_id { continue }
+            if !bloodbrick.node_visible(s.discipline, sys, n.clone()) { continue }
+            let np = bloodbrick.node_pos(s.ws.c, n.clone())
+            let (qx, qy) = f.point(np[0], np[1])
+            let d = ((px - qx) * (px - qx) + (py - qy) * (py - qy)).sqrt()
+            if d <= node_d {
+                node_d = d
+                best_node = .Some(Pick { kind: .Point, id: n.id.clone() })
+            }
+        }
+        let best_run: Option<Pick> = .None
+        let run_d = MEP_PICK_RUN_PTS
+        for r in sys.runs {
+            let .Some(g) = bloodbrick.find_group(sys, r.system.clone()) else { continue }
+            if !bloodbrick.group_visible(s.discipline, g) { continue }
+            let pts = bloodbrick.run_plan_points(s.ws.c, sys, r.clone())
+            if pts.len() < 2 { continue }
+            let d = run_polyline_dist_screen(f, pts, px, py)
+            if d <= run_d {
+                run_d = d
+                best_run = .Some(Pick { kind: .Run, id: r.id.clone() })
+            }
+        }
+        if best_node is .Some(_) && best_run is .Some(_) {
+            if node_d <= run_d + 0.001 { return best_node }
+            return best_run
+        }
+        if best_node is .Some(_) { return best_node }
+        if best_run is .Some(_) { return best_run }
+    }
+    find(s, x, y)
+}
+
+/// Screen distance from a pointer to a polyline in house coordinates.
+priv fn run_polyline_dist_screen(f: Fit, pts: Vec<(f64, f64)>, px: f64, py: f64) -> f64 {
+    let best = 1.0e300
+    for i in 1..pts.len() {
+        let (ax, ay) = f.point(pts[i - 1].0, pts[i - 1].1)
+        let (bx, by) = f.point(pts[i].0, pts[i].1)
+        let d = plot_seg_dist((ax, ay), (bx, by), px, py)
+        if d < best { best = d }
+    }
+    best
 }
 
 priv fn find(s: State, x: f64, y: f64) -> Option<Pick> {
@@ -1072,7 +1153,7 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     s.ground_step = .None
     s.load_offer = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
-    if s.shape().len() == 0 { s.pick = .None }
+    if s.pick is .Some(p) && !pick_valid(s, p) { s.pick = .None }
     let t = what.clone()
     if r.difference.abs() >= 1.0 { t.push(" · ${signed(r.difference)}") }
     if r.introduced.len() > 0 { t.push(" · ${r.introduced[0].message}") } else if r.resolved.len() > 0 { t.push(" · ${r.resolved.len()} fixed") }
@@ -1367,7 +1448,7 @@ pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool
     s.footing = .None
     s.ground_step = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
-    if s.shape().len() == 0 { s.pick = .None }
+    if s.pick is .Some(p) && !pick_valid(s, p) { s.pick = .None }
     let t = "Reloaded changes from disk"
     if q.introduced.len() > 0 { s.say("$t · ${q.introduced[0].message}", true) } else if q.resolved.len() > 0 { s.say("$t · ${q.resolved.len()} fixed", false) } else { s.say(t, false) }
     true
@@ -1384,6 +1465,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.level = 0
     s.plan_view = View2D {}
     s.plot_view = View2D {}
+    s.mep = MepUi {}
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
@@ -1523,12 +1605,23 @@ pub fn State.apply(mut s: State, changes: [bloodbrick.Change], what: str) {
 
 priv fn State.change(s: State, op: str) -> Option<bloodbrick.Change> {
     let .Some(p) = s.pick else { return .None }
-    let type = match p.kind { .Room => "room", .Opening => "opening", .Furniture => "furniture" }
+    if op == "move" && p.kind == .Run { return .None }
+    let type = match p.kind {
+        .Room => "room",
+        .Opening => "opening",
+        .Furniture => "furniture",
+        .Point => "system_node",
+        .Run => "system_run",
+    }
     .Some(bloodbrick.Change { op: op.clone(), type, level: s.ws.house.levels[s.level].id.clone(), id: p.id.clone() })
 }
 
 priv fn State.move_by(mut s: State, dx: f64, dy: f64) {
     if dx == 0.0 && dy == 0.0 { return }
+    if s.pick is .Some(p) {
+        if p.kind == .Run { return }
+        if p.kind == .Point && !mep_editable(s) { return }
+    }
     if s.change("move") is .Some(c) {
         let q = c.clone()
         q.dx = dx
@@ -2071,6 +2164,8 @@ pub fn State.typed(mut s: State, msg: Msg) -> bool {
         .MatLayerThickness { index, value } => { s.menu = ""; layer_set_thickness(mut s, index, value) }
         .EditLocation { field, value } => edit_location(mut s, field, value)
         .EditSite { kind, id, field, value } => edit_site(mut s, kind, id, field, value)
+        .MepDiameter(v) => { s.menu = ""; mep_set_diameter(mut s, v) }
+        .MepHeight(v) => { s.menu = ""; mep_set_height(mut s, v) }
         .Note(m) => if m is .Type(t) { s.note_type(t) } else if m is .Say(t) { s.note_say(t) } else { return false }
         _ => return false,
     }
@@ -2360,6 +2455,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.mat_walk_open = false
             s.mode = m
             s.menu = ""
+            if m != .Plan { mep_clear_arms(mut s) }
             if m != .Plan { s.plan_view.panning = false }
             if m != .Plot { s.plot_view.panning = false }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
@@ -2371,6 +2467,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.photo.running = false
             s.level = i
             s.pick = .None
+            s.mep.joining = false
+            s.mep.join_from = "".clone()
+            s.mep.handle = .None
             if s.mode == .Exterior || s.mode == .Plot { s.mode = .Plan }
         }
         .Open(t) => s.tab = t
@@ -2442,22 +2541,65 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.plan_view.panning = false
             s.plot_view.panning = false
             if s.mode == .Plan {
+                if !s.mep.placing.is_empty() && mep_discipline_editable(s.discipline) {
+                    s.grab = .None
+                } else {
                 let (hx, hy) = s.fit().house(s.from.x, s.from.y)
-                if wall_at(s, hx, hy) is .Some(k) { s.grab = .Wall(k) } else {
-                    s.pick = find(s, hx, hy)
+                let joined = false
+                if s.mep.joining && mep_editable(s) {
+                    if s.pick_at(hx, hy) is .Some(tp) {
+                        if tp.kind == .Point {
+                            mep_join_to(mut s, tp.id.clone())
+                            s.grab = .None
+                            joined = true
+                        }
+                    }
+                }
+                if !joined {
+                let prev = s.pick.clone()
+                let picked = s.pick_at(hx, hy)
+                let mep_pick = match picked.clone() { .Some(p) => p.kind == .Point || p.kind == .Run, .None => false }
+                if !mep_pick && wall_at(s, hx, hy) is .Some(k) { s.grab = .Wall(k) } else {
+                    s.pick = picked
                     s.tab = if s.pick is .Some(_) { .Details } else { s.tab }
-                    if s.pick is .Some(p) {
-                        if p.kind != .Room {
-                            s.grab = .Move
-                        } else {
-                            // Clicking a room selects it; dragging on its floor pans the plan smoothly.
+                    match s.pick.clone() {
+                        .Some(p) => {
+                            if p.kind == .Point {
+                                s.mep.handle = .None
+                                s.grab = .Move
+                            } else if p.kind == .Run {
+                                let same = match prev { .Some(q) => q.kind == .Run && q.id == p.id, .None => false }
+                                if same {
+                                    if mep_handle_at(s, p.id.clone(), hx, hy) is .Some(i) {
+                                        s.mep.handle = .Some(i)
+                                        s.grab = .Handle(i)
+                                    } else {
+                                        let idx = mep_insert_bend(mut s, p.id.clone(), hx, hy)
+                                        if idx is .Some(_) { s.mep.handle = idx }
+                                        s.grab = .None
+                                    }
+                                } else {
+                                    s.mep.handle = .None
+                                    s.grab = .None
+                                }
+                            } else if p.kind == .Room {
+                                s.mep.handle = .None
+                                // Clicking a room selects it; dragging on its floor pans the plan smoothly.
+                                s.grab = .Pan
+                                s.plan_view.panning = true
+                            } else {
+                                s.mep.handle = .None
+                                s.grab = .Move
+                            }
+                        },
+                        .None => {
+                            s.mep.handle = .None
                             s.grab = .Pan
                             s.plan_view.panning = true
-                        }
-                    } else {
-                        s.grab = .Pan
-                        s.plan_view.panning = true
+                        },
                     }
+                }
+                }
                 }
             } else if s.mode == .Plot {
                 // Nothing can be picked on the plot: either button drags the drawing.
@@ -2503,10 +2645,16 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.grab = .None
             s.plan_view.panning = false
             s.plot_view.panning = false
-            match g {
-                .Move => s.move_by(d.0, d.1),
-                .Wall(k) => s.stretch(side(k), match k { 0 => d.1, 1 => -d.1, 2 => d.0, _ => -d.0 }),
-                _ => (),
+            let plain = (s.to.x - s.from.x).abs() < CLICK_SLOP && (s.to.y - s.from.y).abs() < CLICK_SLOP
+            if s.mode == .Plan && plain && g == .None && !s.mep.placing.is_empty() && mep_discipline_editable(s.discipline) {
+                mep_place_click(mut s, s.to.x, s.to.y)
+            } else {
+                match g {
+                    .Move => s.move_by(d.0, d.1),
+                    .Handle(i) => mep_move_handle(mut s, i, d.0, d.1),
+                    .Wall(k) => s.stretch(side(k), match k { 0 => d.1, 1 => -d.1, 2 => d.0, _ => -d.0 }),
+                    _ => (),
+                }
             }
         }
         .Cancel => {
@@ -2554,9 +2702,25 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 }
             }
         }
-        .Delete => if s.mode == .Plan && s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
+        .Delete => if s.mode == .Plan {
+            let handled = false
+            let mp = s.pick.clone()
+            if mp is .Some(pp) && (pp.kind == .Point || pp.kind == .Run) {
+                handled = true
+                if mep_editable(s) {
+                    if pp.kind == .Run && s.mep.handle is .Some(_) { mep_delete_handle(mut s) }
+                    else { mep_delete_selected(mut s) }
+                }
+            }
+            if !handled {
+                if s.change("remove") is .Some(c) { s.apply([c.clone()], "Removed ${c.id}") }
+            }
+        }
         .Clear => {
             if !s.note_escape() {
+                if !s.mep.placing.is_empty() || s.mep.joining || s.mep.handle is .Some(_) {
+                    mep_clear_arms(mut s)
+                } else {
                 s.pick = .None
                 if s.ground_step is .Some(_) {
                     s.ground_step = .None
@@ -2571,6 +2735,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     // The first Escape only frees the mouse.
                     if s.look || s.mouse_held { s.look = false }
                     else if s.freed_ns == 0 || std.perf.now_ns() - s.freed_ns > FREED_NS { s.clear_walk() }
+                }
                 }
             }
         }
@@ -2662,6 +2827,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     .Room => set_room_material(mut s, p.id.clone(), field, value),
                     .Opening => set_opening_field(mut s, p.id.clone(), field, value),
                     .Furniture => set_furniture_field(mut s, p.id.clone(), field, value),
+                    .Point | .Run => s.say("Select a room, an opening or furniture first.", false),
                 }
             } else {
                 s.say("Select a room, an opening or furniture first.", false)
@@ -2693,7 +2859,20 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.mat_delete_replace = ""
             }
         }
-        .Discipline(d) => s.discipline = d
+        .Discipline(d) => {
+            if s.discipline != d {
+                mep_clear_arms(mut s)
+                s.discipline = d
+                s.note = "".clone()
+                s.bad = false
+            }
+        }
+        .MepPlace(kind) => mep_arm_place(mut s, kind)
+        .MepGroup(id) => mep_set_group(mut s, id)
+        .MepJoin => mep_join_arm(mut s)
+        .MepKind(kind) => { s.menu = ""; mep_set_kind(mut s, kind) }
+        .MepDnStep(dir) => mep_dn_step(mut s, dir)
+        .MepStart => mep_start_plumbing(mut s)
         .SunLive(on) => s.sun_active = on
         .Look(l) => if s.render_look != l {
             s.render_look = l
@@ -2814,7 +2993,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .WalkBlur => if s.mode == .Walk { s.walk_blur() }
         .Pin => s.pin_walk()
         // Done by `typed`.
-        .TypeHouseName(_) | .EditPriceField { .. } | .MatSearch(_) | .MatEdit { .. } | .MatLayerThickness { .. } | .EditLocation { .. } | .EditSite { .. } => ()
+        .TypeHouseName(_) | .EditPriceField { .. } | .MatSearch(_) | .MatEdit { .. } | .MatLayerThickness { .. } | .EditLocation { .. } | .EditSite { .. } | .MepDiameter(_) | .MepHeight(_) => ()
         .Note(m) => s.note_msg(move m)
         .EyeUp => s.walk_eye_up()
         .EyeDown => s.walk_eye_down()
