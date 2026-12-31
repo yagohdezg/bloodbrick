@@ -287,12 +287,13 @@ test "panels: yearly balance adds up, defaults sell surplus and assumptions name
     assert b.made_kwh > b.demand_kwh
     assert b.used_kwh > 0.0 && b.sold_kwh > 0.0 && b.curtailed_kwh == 0.0
     assert (b.used_kwh + b.sold_kwh + b.curtailed_kwh - b.made_kwh).abs() < 0.02
-    assert b.assumptions.len() == 5
     assert includes(b.assumptions, "Clear-sky irradiance (overestimates real cloudy-year output)".clone())
     assert includes(b.assumptions, "PR 0.80".clone())
     assert includes(b.assumptions, "No tree shading".clone())
     assert includes(b.assumptions, "Annual demand 3500 kWh/yr (fixed residential hourly shape)".clone())
     assert includes(b.assumptions, "2.0 m² per panel".clone())
+    assert includes(b.assumptions, "Inverter AC cap 8.4 kW".clone())
+    assert includes(b.assumptions, "RD 244/2019: Simplified compensation (RD 244/2019)".clone())
 }
 
 test "panels: surplus false curtails instead of selling and survives JSON round-trip" {
@@ -315,4 +316,74 @@ test "panels: custom demand_kwh changes used energy and appears in assumptions" 
     assert low.demand_kwh == 1500.0 && high.demand_kwh == 7000.0
     assert includes(low.assumptions, "Annual demand 1500 kWh/yr (fixed residential hourly shape)".clone())
     assert includes(high.assumptions, "Annual demand 7000 kWh/yr (fixed residential hourly shape)".clone())
+}
+
+
+priv fn sun_panel_system(count: u64, surplus: Option<bool>, inverter_w: Option<f64>, battery_kwh: Option<f64>) -> House fails { std.json.Bad } {
+    let h = sun_panel_house(count, .None, surplus, .None, "south".clone())?
+    let s = match h.systems { .Some(x) => x.clone(), .None => Systems {} }
+    if inverter_w is .Some(w) {
+        s.nodes.push(SystemNode {
+            id: "inv".clone(), system: "elec".clone(), kind: "solar_inverter".clone(), level: "house".clone(),
+            at: [4.0, 3.0], power_w: .Some(w),
+        })
+    }
+    if battery_kwh is .Some(k) {
+        s.nodes.push(SystemNode {
+            id: "bat".clone(), system: "elec".clone(), kind: "battery".clone(), level: "house".clone(),
+            at: [4.5, 3.0], capacity_kwh: .Some(k),
+        })
+    }
+    h.systems = .Some(s)
+    h
+}
+
+test "inverter: power_w caps AC output and clipped energy keeps the balance adding up" {
+    let plain = solar_report(compile(sun_panel_house(20, .None, .None, .None, "south".clone())?))
+    let limited = solar_report(compile(sun_panel_system(20, .None, .Some(1000.0), .None)?))
+    let .Some(p) = plain.balance else { assert false; return }
+    let .Some(l) = limited.balance else { assert false; return }
+    assert l.inverter_kw == 1.0 && l.clipped_kwh > 0.0
+    assert l.made_kwh < p.made_kwh
+    assert (l.used_kwh + l.sold_kwh + l.curtailed_kwh - l.made_kwh).abs() < 0.02
+    assert includes(l.assumptions, "Inverter AC cap 1 kW".clone())
+}
+
+test "battery: capacity raises used energy and cuts sold or curtailed at 90 percent round-trip" {
+    let plain = solar_report(compile(sun_panel_house(20, .None, .None, .None, "south".clone())?))
+    let stored = solar_report(compile(sun_panel_system(20, .None, .None, .Some(10.0))?))
+    let .Some(p) = plain.balance else { assert false; return }
+    let .Some(s) = stored.balance else { assert false; return }
+    assert s.battery_kwh == 10.0 && s.battery_used_kwh > 0.0
+    assert s.used_kwh > p.used_kwh
+    assert s.sold_kwh < p.sold_kwh
+    assert (s.used_kwh + s.sold_kwh + s.curtailed_kwh - s.made_kwh).abs() < 0.02
+    let has_eff = false
+    for line in s.assumptions { if line.contains("90% round-trip") { has_eff = true } }
+    assert has_eff
+
+    let curtail_plain = solar_report(compile(sun_panel_house(20, .None, .Some(false), .None, "south".clone())?))
+    let curtail_batt = solar_report(compile(sun_panel_system(20, .Some(false), .None, .Some(10.0))?))
+    let .Some(cp) = curtail_plain.balance else { assert false; return }
+    let .Some(cb) = curtail_batt.balance else { assert false; return }
+    assert cb.used_kwh > cp.used_kwh && cb.curtailed_kwh < cp.curtailed_kwh && cb.sold_kwh == 0.0
+    assert (cb.used_kwh + cb.sold_kwh + cb.curtailed_kwh - cb.made_kwh).abs() < 0.02
+}
+
+test "RD 244/2019 regime: compensation under 100 kW, curtailment without surplus, outside over 100 kW" {
+    let yes: Option<bool> = .Some(true)
+    let ok = solar_report(compile(sun_panel_house(20, .None, yes, .None, "south".clone())?))
+    let .Some(b_ok) = ok.balance else { assert false; return }
+    assert b_ok.regime == "Simplified compensation (RD 244/2019)"
+    assert includes(b_ok.assumptions, "RD 244/2019: Simplified compensation (RD 244/2019)".clone())
+
+    let cut = solar_report(compile(sun_panel_house(20, .None, .Some(false), .None, "south".clone())?))
+    let .Some(b_cut) = cut.balance else { assert false; return }
+    assert b_cut.regime == "Curtailment (no surplus export)"
+    assert includes(b_cut.assumptions, "RD 244/2019: Curtailment (no surplus export)".clone())
+
+    let big = solar_report(compile(sun_panel_system(20, yes, .Some(110000.0), .None)?))
+    let .Some(b_big) = big.balance else { assert false; return }
+    assert b_big.regime == ">100 kW — outside simplified compensation"
+    assert b_big.inverter_kw == 110.0
 }
