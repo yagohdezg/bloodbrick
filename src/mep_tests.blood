@@ -2878,3 +2878,164 @@ test "Lightning 164: risk only with location, high Ng gives protection level" {
     let .Some(l2) = m2.lightning else { assert false; return }
     assert l2.ng_assumed && (l2.ng - 4.0).abs() < 0.001 && l2.note.contains("assumed")
 }
+
+
+priv fn mep_solar_systems(base: House) -> Systems {
+    let s = mep_systems(base)
+    s.groups.push(SystemGroup {
+        id: "sol_ac".clone(), kind: "solar_ac".clone(), parent: "elec_main".clone(),
+        rcd_type: "A".clone(), section_mm2: .Some(6.0),
+    })
+    s.nodes.push(SystemNode {
+        id: "inv".clone(), system: "sol_ac".clone(), kind: "solar_inverter".clone(), level: "house".clone(),
+        room: "hall".clone(), at: [7.5, 4.2], power_w: .Some(5000.0),
+    })
+    s.nodes.push(SystemNode {
+        id: "pv".clone(), system: "elec_main".clone(), kind: "solar_panel".clone(), level: "house".clone(),
+        at: [4.0, 2.0], roof: "south".clone(), count: .Some(10),
+    })
+    s.nodes.push(SystemNode {
+        id: "bat".clone(), system: "elec_main".clone(), kind: "battery".clone(), level: "house".clone(),
+        room: "hall".clone(), at: [7.0, 4.2], capacity_kwh: .Some(10.0),
+    })
+    s
+}
+
+priv fn mep_solar_open(base: House, s: Systems) -> Workspace fails { Invalid, std.json.Bad } {
+    let h = base.clone()
+    h.systems = .Some(s.clone())
+    Workspace.open(h)?
+}
+
+test "Solar validation: battery capacity_kwh and rcd_type are checked" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    s.nodes.push(SystemNode { id: "b0".clone(), system: "elec_main".clone(), kind: "battery".clone(), level: "house".clone(), at: [1.0, 1.0], capacity_kwh: .Some(0.0) })
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    s.nodes.push(SystemNode { id: "b1".clone(), system: "elec_main".clone(), kind: "battery".clone(), level: "house".clone(), at: [1.0, 1.0], capacity_kwh: .Some(-4.0) })
+    assert mep_v(base, s).len() > 0
+    let s = mep_solar_systems(base)
+    assert mep_v(base, s).len() == 0
+    for g in mut s.groups { if g.id == "sol_ac" { g.rcd_type = "C".clone() } }
+    assert mep_v(base, s).len() > 0
+}
+
+test "Solar ITC-BT-40: valid inverter, solar_ac, type A RCD and cable passes with defaults" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_solar_systems(base)
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    let v = t.report.findings
+    assert !mep_has(v, "solar_ac_circuit") && !mep_has(v, "solar_ac_rcd")
+    assert !mep_has(v, "solar_ac_cable") && !mep_has(v, "solar_ac_drop") && !mep_has(v, "solar_dc_run")
+    let .Some(ss) = t.house.systems else { assert false; return }
+    let .Some(inv) = find_node(ss, "inv") else { assert false; return }
+    let .Some(bat) = find_node(ss, "bat") else { assert false; return }
+    assert node_height(inv, 2.55) == 1.40 && node_height(bat, 2.55) == 0.50
+    assert node_kind_allowed("solar_dc", "solar_panel") && node_kind_allowed("solar_dc", "battery")
+    assert node_kind_allowed("solar_ac", "solar_inverter") && !node_kind_allowed("solar_ac", "solar_panel")
+    let t0 = mep_open(MEP_CLEAN)?
+    assert !mep_has(t0.report.findings, "solar_ac_circuit") && !mep_has(t0.report.findings, "solar_ac_rcd")
+    let enc = std.json.encode(t0.house)
+    assert !enc.contains("\"rcd_type\"") && !enc.contains("\"capacity_kwh\"")
+}
+
+test "Solar ITC-BT-40: inverter without solar_ac fails solar_ac_circuit and a run can connect it" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    s.nodes.push(SystemNode {
+        id: "inv".clone(), system: "elec_main".clone(), kind: "solar_inverter".clone(), level: "house".clone(),
+        room: "hall".clone(), at: [7.5, 4.2], power_w: .Some(5000.0),
+    })
+    let t = mep_solar_open(base, s)?
+    assert mep_has_sev(t.report.findings, "solar_ac_circuit", "error")
+
+    let s2 = mep_solar_systems(base)
+    for g in mut s2.groups { if g.id == "sol_ac" { g.parent = "".clone() } }
+    let t2 = mep_solar_open(base, s2)?
+    assert mep_has_sev(t2.report.findings, "solar_ac_circuit", "error")
+
+    let s3 = mep_solar_systems(base)
+    for g in mut s3.groups { if g.id == "sol_ac" { g.parent = "".clone() } }
+    s3.runs.push(SystemRun { id: "r_solac".clone(), system: "sol_ac".clone(), from: "inv".clone(), to: "panel".clone() })
+    let t3 = mep_solar_open(base, s3)?
+    assert !mep_has(t3.report.findings, "solar_ac_circuit")
+}
+
+test "Solar ITC-BT-40: solar_ac needs a 30 mA type A or B RCD" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_solar_systems(base)
+    for g in mut s.groups { if g.id == "sol_ac" { g.rcd_type = "".clone() } }
+    let t = mep_solar_open(base, s)?
+    assert mep_has_sev(t.report.findings, "solar_ac_rcd", "error")
+
+    let s2 = mep_solar_systems(base)
+    for g in mut s2.groups { if g.id == "sol_ac" { g.rcd_type = "AC".clone() } }
+    let t2 = mep_solar_open(base, s2)?
+    assert mep_has_sev(t2.report.findings, "solar_ac_rcd", "error")
+
+    let s3 = mep_solar_systems(base)
+    for g in mut s3.groups { if g.id == "sol_ac" { g.rcd_type = "A".clone() } }
+    let t3 = mep_solar_open(base, s3)?
+    assert !mep_has(t3.report.findings, "solar_ac_rcd")
+
+    let s4 = mep_solar_systems(base)
+    for g in mut s4.groups { if g.id == "sol_ac" { g.rcd_type = "B".clone() } }
+    let t4 = mep_solar_open(base, s4)?
+    assert !mep_has(t4.report.findings, "solar_ac_rcd")
+}
+
+test "Solar ITC-BT-40: solar_ac cable must carry 125 percent of inverter current" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_solar_systems(base)
+    for g in mut s.groups { if g.id == "sol_ac" { g.section_mm2 = .Some(2.5) } }
+    let t = mep_solar_open(base, s)?
+    assert mep_has_sev(t.report.findings, "solar_ac_cable", "error")
+
+    let s2 = mep_solar_systems(base)
+    for g in mut s2.groups { if g.id == "sol_ac" { g.section_mm2 = .Some(6.0) } }
+    let t2 = mep_solar_open(base, s2)?
+    assert !mep_has(t2.report.findings, "solar_ac_cable")
+    assert solar_cable_ampacity(1.5) == 15.0 && solar_cable_ampacity(2.5) == 21.0 && solar_cable_ampacity(4.0) == 27.0
+    assert solar_cable_ampacity(6.0) == 36.0 && solar_cable_ampacity(10.0) == 50.0 && solar_cable_ampacity(16.0) == 66.0
+}
+
+test "Solar ITC-BT-40: solar_ac voltage drop must stay within 1.5 percent" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_solar_systems(base)
+    s.runs.push(SystemRun {
+        id: "r_ac".clone(), system: "sol_ac".clone(), from: "inv".clone(), to: "panel".clone(),
+        path: [[7.5, 4.2, 1.4], [7.5, 34.2, 1.4]],
+    })
+    let t = mep_solar_open(base, s)?
+    assert mep_has_sev(t.report.findings, "solar_ac_drop", "error")
+
+    let s2 = mep_solar_systems(base)
+    s2.runs.push(SystemRun {
+        id: "r_ac".clone(), system: "sol_ac".clone(), from: "inv".clone(), to: "panel".clone(),
+        path: [[7.5, 4.2, 1.4], [7.5, 24.2, 1.4]],
+    })
+    let t2 = mep_solar_open(base, s2)?
+    assert !mep_has(t2.report.findings, "solar_ac_drop")
+}
+
+test "Solar ITC-BT-40: solar_dc runs join a panel to an inverter with no DC drop limit" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_solar_systems(base)
+    s.groups.push(SystemGroup { id: "sol_dc".clone(), kind: "solar_dc".clone() })
+    s.runs.push(SystemRun {
+        id: "r_dc".clone(), system: "sol_dc".clone(), from: "pv".clone(), to: "inv".clone(),
+        path: [[4.0, 2.0, 1.4], [4.0, 42.0, 1.4]],
+    })
+    let t = mep_solar_open(base, s)?
+    assert !mep_has(t.report.findings, "solar_dc_run") && !mep_has(t.report.findings, "solar_ac_drop")
+
+    let s2 = mep_solar_systems(base)
+    s2.groups.push(SystemGroup { id: "sol_dc".clone(), kind: "solar_dc".clone() })
+    s2.runs.push(SystemRun { id: "r_dc_bad".clone(), system: "sol_dc".clone(), from: "pv".clone(), to: "panel".clone() })
+    let t2 = mep_solar_open(base, s2)?
+    assert mep_has_sev(t2.report.findings, "solar_dc_run", "error")
+}

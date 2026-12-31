@@ -112,6 +112,16 @@ pub struct SolarBalance {
     pub used_kwh: f64,
     pub sold_kwh: f64,
     pub curtailed_kwh: f64,
+    /// Inverter AC power limit used in the hourly simulation, in kW.
+    pub inverter_kw: f64 = 0.0,
+    /// DC generation clipped by the inverter AC limit, in kWh/year.
+    pub clipped_kwh: f64 = 0.0,
+    /// Total declared battery storage capacity, in kWh; 0 when none.
+    pub battery_kwh: f64 = 0.0,
+    /// Energy delivered from the battery to the house, in kWh/year.
+    pub battery_used_kwh: f64 = 0.0,
+    /// RD 244/2019 grid regime: simplified compensation, curtailment or outside compensation.
+    pub regime: str = "",
     pub assumptions: Vec<str>,
 }
 
@@ -149,6 +159,8 @@ pub const PANEL_WP_DEFAULT: f64 = 420.0
 pub const SOLAR_ROOF_FIT_FRACTION: f64 = 0.75
 /// Yearly residential electricity demand in kWh when the main electricity group does not say.
 pub const SOLAR_DEMAND_DEFAULT_KWH: f64 = 3500.0
+/// Battery round-trip efficiency (sqrt(0.90) is applied on charge and on discharge).
+pub const BATTERY_ROUND_TRIP_EFF: f64 = 0.90
 /// Fixed residential hourly demand shape, 0 to 23 h. Normalized in the balance calculation.
 priv const DEMAND_SHAPE: [f64; 24] = [
     0.032, 0.026, 0.023, 0.022, 0.023, 0.028, 0.038, 0.047,
@@ -753,18 +765,62 @@ priv fn demand_label(x: f64) -> str {
     if (x - x.round()).abs() < 0.0005 { "${x.round().to_i64()}" } else { std.text.fmt_f64_fixed(x, 1) }
 }
 
+priv fn solar_inverter_kw(c: Compiled, specs: [PanelSpec]) -> f64 {
+    let array_kwp: f64 = 0.0
+    for s in specs { array_kwp += s.kwp }
+    let .Some(sys) = c.house.systems else { return array_kwp }
+    let declared = false
+    let total: f64 = 0.0
+    for n in sys.nodes {
+        if n.kind != "solar_inverter" { continue }
+        declared = true
+        if n.power_w is .Some(p) { total += p / 1000.0 }
+    }
+    if declared && total > 0.0 { total } else { array_kwp }
+}
+
+priv struct BatterySpec {
+    capacity_kwh: f64,
+    max_kw: Option<f64>,
+}
+
+priv fn solar_battery(c: Compiled) -> BatterySpec {
+    let .Some(sys) = c.house.systems else { return BatterySpec { capacity_kwh: 0.0, max_kw: .None } }
+    let found = false
+    let capacity: f64 = 0.0
+    let rate: f64 = 0.0
+    let unlimited = false
+    for n in sys.nodes {
+        if n.kind != "battery" { continue }
+        found = true
+        if n.capacity_kwh is .Some(k) { capacity += k }
+        if n.power_w is .Some(p) { rate += p / 1000.0 } else { unlimited = true }
+    }
+    if !found || capacity <= 0.0 { return BatterySpec { capacity_kwh: 0.0, max_kw: .None } }
+    if unlimited { BatterySpec { capacity_kwh: capacity, max_kw: .None } }
+    else { BatterySpec { capacity_kwh: capacity, max_kw: .Some(rate) } }
+}
+
 priv fn balance_core(c: Compiled, sc: SolarScene, loc: Location, specs: [PanelSpec]) -> SolarBalance {
     let demand = electricity_demand_kwh(c)
     let shape_sum: f64 = 0.0
     for w in DEMAND_SHAPE { shape_sum += w }
     let daily = demand / 365.0
+    let inverter_kw = solar_inverter_kw(c, specs)
+    let battery = solar_battery(c)
+    let battery_kwh = battery.capacity_kwh
+    let battery_max_kw = battery.max_kw
+    let eta: f64 = BATTERY_ROUND_TRIP_EFF.sqrt()
     let made_raw: f64 = 0.0
+    let clipped_raw: f64 = 0.0
     let used_raw: f64 = 0.0
+    let batt_used_raw: f64 = 0.0
     let sold_raw: f64 = 0.0
     let curtailed_raw: f64 = 0.0
     for m in 0..12u64 {
         let day = REP_DAYS[m]
         let days = MONTH_DAYS[m].to_f64()
+        let soc: f64 = 0.0
         for h in 0..24u64 {
             let hour = h.to_f64() + 0.5
             let pos = sun_position(loc, day, hour)
@@ -784,16 +840,43 @@ priv fn balance_core(c: Compiled, sc: SolarScene, loc: Location, specs: [PanelSp
                 made_hours.push(kwh)
                 total_hours += kwh
             }
+            let dc_h = total_hours
+            let ac_h = dc_h.min(inverter_kw)
+            clipped_raw += (dc_h - ac_h) * days
+            let ac_scale = if dc_h > 0.000000001 { ac_h / dc_h } else { 0.0 }
             let demand_h = daily * DEMAND_SHAPE[h] / shape_sum
-            let used_h = total_hours.min(demand_h)
-            let surplus_h = (total_hours - used_h).max(0.0)
-            made_raw += total_hours * days
+            let direct_used = ac_h.min(demand_h)
+            let surplus = (ac_h - direct_used).max(0.0)
+            let unmet = (demand_h - direct_used).max(0.0)
+            let delivered: f64 = 0.0
+            let remaining = surplus
+            if battery_kwh > 0.0 {
+                if unmet > 0.0 && soc > 0.0 {
+                    let avail = soc * eta
+                    let out_cap = match battery_max_kw { .Some(r) => r, .None => UNBOUNDED }
+                    let out = unmet.min(avail).min(out_cap).max(0.0)
+                    soc -= out / eta
+                    if soc < 0.0 { soc = 0.0 }
+                    delivered = out
+                }
+                if remaining > 0.0 && soc < battery_kwh {
+                    let room_in = (battery_kwh - soc) / eta
+                    let in_cap = match battery_max_kw { .Some(r) => r, .None => UNBOUNDED }
+                    let take = remaining.min(room_in).min(in_cap).max(0.0)
+                    soc += take * eta
+                    if soc > battery_kwh { soc = battery_kwh }
+                    remaining -= take
+                }
+            }
+            let used_h = direct_used + delivered
+            made_raw += ac_h * days
             used_raw += used_h * days
-            if total_hours > 0.000000001 && surplus_h > 0.0 {
-                let scale = surplus_h / total_hours
+            batt_used_raw += delivered * days
+            if ac_h > 0.000000001 && remaining > 0.0 {
+                let share = remaining / ac_h
                 for i in 0..specs.len() {
-                    let share = made_hours[i] * scale * days
-                    if specs[i].surplus { sold_raw += share } else { curtailed_raw += share }
+                    let piece = made_hours[i] * ac_scale * share * days
+                    if specs[i].surplus { sold_raw += piece } else { curtailed_raw += piece }
                 }
             }
         }
@@ -801,23 +884,45 @@ priv fn balance_core(c: Compiled, sc: SolarScene, loc: Location, specs: [PanelSp
     let made_r = cm(made_raw)
     let used_r = cm(used_raw)
     let surplus_r = cm(made_r - used_r).max(0.0)
-    let sold_r = if sold_raw > 0.0000001 {
+    let sold_r = if battery_kwh > 0.0 {
+        if sold_raw > 0.0000001 { cm(sold_raw).min(surplus_r) } else { 0.0 }
+    } else if sold_raw > 0.0000001 {
         if curtailed_raw > 0.0000001 { cm(sold_raw).min(surplus_r) } else { surplus_r }
     } else { 0.0 }
     let curtailed_r = cm(surplus_r - sold_r).max(0.0)
+    let exports = false
+    for s in specs { if s.surplus { exports = true } }
+    let regime = if inverter_kw > 100.0 + 0.0001 {
+        ">100 kW — outside simplified compensation".clone()
+    } else if exports {
+        "Simplified compensation (RD 244/2019)".clone()
+    } else {
+        "Curtailment (no surplus export)".clone()
+    }
     let assumptions: Vec<str> = [
         "Clear-sky irradiance (overestimates real cloudy-year output)".clone(),
         "PR 0.80".clone(),
         "No tree shading".clone(),
         "Annual demand ${demand_label(demand)} kWh/yr (fixed residential hourly shape)".clone(),
         "2.0 m² per panel".clone(),
+        "Inverter AC cap ${demand_label(inverter_kw)} kW".clone(),
+        "RD 244/2019: $regime".clone(),
+        "ITC-BT-40 inverter protections (85%/110% voltage, 49–51 Hz) are not simulated".clone(),
     ]
+    if battery_kwh > 0.0 {
+        assumptions.push("Battery ${demand_label(battery_kwh)} kWh, 90% round-trip efficiency (sqrt(0.90) on charge and on discharge), empty at the start of each day; conversion losses count as curtailed".clone())
+    }
     SolarBalance {
         made_kwh: made_r,
         demand_kwh: cm(demand),
         used_kwh: used_r,
         sold_kwh: sold_r,
         curtailed_kwh: curtailed_r,
+        inverter_kw: round1(inverter_kw),
+        clipped_kwh: cm(clipped_raw),
+        battery_kwh: round1(battery_kwh),
+        battery_used_kwh: cm(batt_used_raw),
+        regime,
         assumptions,
     }
 }
