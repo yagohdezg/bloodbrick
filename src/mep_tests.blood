@@ -2048,3 +2048,194 @@ test "check_valve is drainage-only and old houses decode and check unchanged" {
     let t = Workspace.open(h)?
     for f in mep_findings(t.c, t.measures) { assert !f.code.starts_with("drain_pump") }
 }
+
+test "Heating underfloor zones, manifolds, loops and thermostats round-trip" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    s.groups.push(SystemGroup {
+        id: "heat".clone(), kind: "heating".clone(), heat_source: "heat_pump".clone(),
+        power_kw: .Some(6.0), supply_temp_c: .Some(35.0), delta_t_k: .Some(5.0),
+        cop: .Some(3.6), floor_buildup_mm: .Some(65.0),
+    })
+    s.nodes.push(SystemNode {
+        id: "man_u".clone(), system: "heat".clone(), kind: "ufh_manifold".clone(),
+        level: "house".clone(), room: "hall".clone(), at: [1.0, 4.4], circuits: .Some(6),
+    })
+    s.nodes.push(SystemNode {
+        id: "th_liv".clone(), system: "heat".clone(), kind: "thermostat".clone(),
+        level: "house".clone(), room: "living".clone(), at: [2.0, 4.0],
+    })
+    s.nodes.push(SystemNode {
+        id: "buf".clone(), system: "heat".clone(), kind: "buffer_tank".clone(),
+        level: "house".clone(), room: "hall".clone(), at: [1.5, 4.0],
+    })
+    s.nodes.push(SystemNode {
+        id: "rad_b1".clone(), system: "heat".clone(), kind: "radiator".clone(),
+        level: "house".clone(), room: "bed1".clone(), at: [6.4, 1.0],
+    })
+    s.runs.push(SystemRun {
+        id: "loop_liv".clone(), system: "heat".clone(), from: "man_u".clone(), to: "th_liv".clone(),
+        zone: "living".clone(), pitch_mm: .Some(150.0), heated_area_m2: .Some(28.5),
+        floor_r_m2k_w: .Some(0.02),
+    })
+    s.runs.push(SystemRun {
+        id: "loop_bath".clone(), system: "heat".clone(), from: "man_u".clone(), to: "rad_b1".clone(),
+        zone: "bath".clone(), pitch_mm: .Some(100.0), heated_area_m2: .Some(6.5),
+        floor_r_m2k_w: .Some(0.10),
+    })
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let enc = std.json.encode(h)
+    assert enc.contains("\"supply_temp_c\":35.0") && enc.contains("\"delta_t_k\":5.0")
+    assert enc.contains("\"cop\":3.6") && enc.contains("\"floor_buildup_mm\":65.0")
+    assert enc.contains("\"kind\":\"ufh_manifold\"") && enc.contains("\"circuits\":6")
+    assert enc.contains("\"kind\":\"thermostat\"") && enc.contains("\"kind\":\"buffer_tank\"")
+    assert enc.contains("\"kind\":\"radiator\"")
+    assert enc.contains("\"zone\":\"living\"") && enc.contains("\"pitch_mm\":150.0")
+    assert enc.contains("\"heated_area_m2\":28.5") && enc.contains("\"floor_r_m2k_w\":0.02")
+    assert std.json.encode(std.json.decode<House>(enc)?) == enc
+    assert node_height(SystemNode { system: "heat".clone(), kind: "thermostat".clone(), level: "house".clone(), at: [0.0, 0.0] }, 2.6) == 1.50
+    assert node_height(SystemNode { system: "heat".clone(), kind: "ufh_manifold".clone(), level: "house".clone(), at: [0.0, 0.0] }, 2.6) == 0.60
+    assert node_height(SystemNode { system: "heat".clone(), kind: "buffer_tank".clone(), level: "house".clone(), at: [0.0, 0.0] }, 2.6) == 0.0
+    assert node_height(SystemNode { system: "heat".clone(), kind: "radiator".clone(), level: "house".clone(), at: [0.0, 0.0] }, 2.6) == 0.40
+}
+
+test "Heating fields validate and old houses without heating stay unchanged" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    let g = SystemGroup {
+        id: "heat".clone(), kind: "heating".clone(), heat_source: "heat_pump".clone(),
+        power_kw: .Some(6.0), supply_temp_c: .Some(35.0), delta_t_k: .Some(5.0),
+        cop: .Some(3.6), floor_buildup_mm: .Some(65.0),
+    }
+    s.groups.push(g)
+    s.nodes.push(SystemNode {
+        id: "man_u".clone(), system: "heat".clone(), kind: "ufh_manifold".clone(),
+        level: "house".clone(), at: [1.0, 4.4], circuits: .Some(4),
+    })
+    s.nodes.push(SystemNode {
+        id: "th_liv".clone(), system: "heat".clone(), kind: "thermostat".clone(),
+        level: "house".clone(), at: [2.0, 4.0],
+    })
+    s.runs.push(SystemRun {
+        id: "loop_liv".clone(), system: "heat".clone(), from: "man_u".clone(), to: "th_liv".clone(),
+        zone: "living".clone(), pitch_mm: .Some(150.0), heated_area_m2: .Some(20.0),
+        floor_r_m2k_w: .Some(0.02),
+    })
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+
+    let bad_pitch = mep_systems(h)
+    bad_pitch.runs[11].pitch_mm = .Some(0.0)
+    let bad_pitch_h = base.clone()
+    bad_pitch_h.systems = .Some(bad_pitch)
+    assert validate(bad_pitch_h).len() > 0
+
+    let bad_temp = mep_systems(h)
+    bad_temp.groups[11].supply_temp_c = .Some(0.0)
+    let bad_temp_h = base.clone()
+    bad_temp_h.systems = .Some(bad_temp)
+    assert validate(bad_temp_h).len() > 0
+
+    let hot_temp = mep_systems(h)
+    hot_temp.groups[11].supply_temp_c = .Some(90.0)
+    let hot_temp_h = base.clone()
+    hot_temp_h.systems = .Some(hot_temp)
+    assert validate(hot_temp_h).len() > 0
+
+    let bad_dt = mep_systems(h)
+    bad_dt.groups[11].delta_t_k = .Some(30.0)
+    let bad_dt_h = base.clone()
+    bad_dt_h.systems = .Some(bad_dt)
+    assert validate(bad_dt_h).len() > 0
+
+    let bad_cop = mep_systems(h)
+    bad_cop.groups[11].cop = .Some(0.0)
+    let bad_cop_h = base.clone()
+    bad_cop_h.systems = .Some(bad_cop)
+    assert validate(bad_cop_h).len() > 0
+
+    let bad_r = mep_systems(h)
+    bad_r.runs[11].floor_r_m2k_w = .Some(-0.01)
+    let bad_r_h = base.clone()
+    bad_r_h.systems = .Some(bad_r)
+    assert validate(bad_r_h).len() > 0
+
+    let bad_area = mep_systems(h)
+    bad_area.runs[11].heated_area_m2 = .Some(0.0)
+    let bad_area_h = base.clone()
+    bad_area_h.systems = .Some(bad_area)
+    assert validate(bad_area_h).len() > 0
+
+    let bad_circ = mep_systems(h)
+    bad_circ.nodes[61].circuits = .Some(0)
+    let bad_circ_h = base.clone()
+    bad_circ_h.systems = .Some(bad_circ)
+    assert validate(bad_circ_h).len() > 0
+
+    let old = std.json.encode(base)
+    assert !old.contains("\"supply_temp_c\"") && !old.contains("\"pitch_mm\"")
+    assert !old.contains("\"circuits\"") && !old.contains("\"ufh_manifold\"")
+    assert std.json.encode(std.json.decode<House>(old)?) == old
+    assert validate(base).len() == 0
+}
+
+test "MEP compact view surfaces heating fields and omits them when unset" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    s.groups.push(SystemGroup {
+        id: "heat".clone(), kind: "heating".clone(), heat_source: "heat_pump".clone(),
+        power_kw: .Some(6.0), supply_temp_c: .Some(35.0), delta_t_k: .Some(5.0),
+        cop: .Some(3.6), floor_buildup_mm: .Some(65.0),
+    })
+    s.nodes.push(SystemNode {
+        id: "man_u".clone(), system: "heat".clone(), kind: "ufh_manifold".clone(),
+        level: "house".clone(), at: [1.0, 4.4], circuits: .Some(6),
+    })
+    s.nodes.push(SystemNode {
+        id: "th_liv".clone(), system: "heat".clone(), kind: "thermostat".clone(),
+        level: "house".clone(), at: [2.0, 4.0],
+    })
+    s.runs.push(SystemRun {
+        id: "loop_liv".clone(), system: "heat".clone(), from: "man_u".clone(), to: "th_liv".clone(),
+        zone: "living".clone(), pitch_mm: .Some(150.0), heated_area_m2: .Some(28.5),
+        floor_r_m2k_w: .Some(0.02),
+    })
+    let h = base.clone()
+    h.systems = .Some(s)
+    let t = Workspace.open(h)?
+    let text = systems_view(t.c, "", "heat")
+    assert text.contains("\"supply_temp_c\":35.0") && text.contains("\"delta_t_k\":5.0")
+    assert text.contains("\"cop\":3.6") && text.contains("\"floor_buildup_mm\":65.0")
+    assert text.contains("\"circuits\":6") && text.contains("\"zone\":\"living\"")
+    assert text.contains("\"pitch_mm\":150.0") && text.contains("\"heated_area_m2\":28.5")
+    assert text.contains("\"floor_r_m2k_w\":0.02")
+    let v = std.json.decode<SystemsView>(text)?
+    assert v.groups.len() == 1
+    let .Some(st) = v.groups[0].supply_temp_c else { assert false; return }
+    assert st == 35.0
+    assert v.nodes.len() == 2 && v.runs.len() == 1 && v.runs[0].zone == "living"
+
+    let plain = mep_systems(base)
+    plain.groups.push(SystemGroup { id: "heat".clone(), kind: "heating".clone() })
+    plain.nodes.push(SystemNode {
+        id: "man_u".clone(), system: "heat".clone(), kind: "ufh_manifold".clone(),
+        level: "house".clone(), at: [1.0, 4.4],
+    })
+    plain.nodes.push(SystemNode {
+        id: "th_liv".clone(), system: "heat".clone(), kind: "thermostat".clone(),
+        level: "house".clone(), at: [2.0, 4.0],
+    })
+    plain.runs.push(SystemRun { id: "loop_liv".clone(), system: "heat".clone(), from: "man_u".clone(), to: "th_liv".clone() })
+    let ph = base.clone()
+    ph.systems = .Some(plain)
+    let pt = Workspace.open(ph)?
+    let plain_text = systems_view(pt.c, "", "heat")
+    assert !plain_text.contains("\"supply_temp_c\"") && !plain_text.contains("\"delta_t_k\"")
+    assert !plain_text.contains("\"cop\"") && !plain_text.contains("\"floor_buildup_mm\"")
+    assert !plain_text.contains("\"circuits\"") && !plain_text.contains("\"zone\"")
+    assert !plain_text.contains("\"pitch_mm\"") && !plain_text.contains("\"heated_area_m2\"")
+    assert !plain_text.contains("\"floor_r_m2k_w\"") && !plain_text.contains("\"heat_source\"")
+}
