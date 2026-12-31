@@ -11,6 +11,7 @@ pub fn mep_findings(c: Compiled, m: Measures) -> Vec<Finding> {
     if has_plumbing(sys) { check_plumbing(c, sys, mut v) }
     if has_plumbing(sys) { check_street_connections(c, sys, mut v) }
     if has_rainwater(sys) { check_rainwater(c, sys, mut v) }
+    check_site_services(c, sys, mut v)
     v
 }
 
@@ -1920,5 +1921,128 @@ priv fn check_drain_venting(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(c, n); at_x = px; at_y = py }
         let h = mep_finding("drain_vent", "warning", level, [r.id.clone(), "long_branch".clone()], "Drainage branch ${r.id} is ${dec(l)} m long; CTE DB-HS 5 3.3.3.1 and 3.3.3.3 require secondary or tertiary ventilation for branches longer than 5.00 m.", "Add a vent connection from the branch to a `vent_terminal`, or shorten the branch.")
         v.push(set_at(set_ml(move h, l, 5.0), at_x, at_y))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Off-grid servicing: septic tanks, wells, rainwater tanks, soakaways and garden taps
+
+priv fn check_site_services(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    check_sewage_outlet(c, sys, mut v)
+    check_septic_location(c, sys, mut v)
+    check_well_clearances(c, sys, mut v)
+    check_rain_placement(c, sys, mut v)
+}
+
+/// Off-grid drainage needs a septic tank or treatment unit and an outlet (RDPH Annex III).
+priv fn check_sewage_outlet(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    if !has_group_kind(sys, "drainage") { return }
+    let sewer_out = false
+    for n in sys.nodes {
+        if n.kind == "sewer_out" && group_kind(sys, n.system) == "drainage" { sewer_out = true }
+    }
+    if sewer_out { return }
+    let has_street = false
+    if c.house.context is .Some(ctx) { has_street = ctx.streets.len() > 0 }
+    let treatment: Vec<SystemNode> = []
+    for n in sys.nodes {
+        if n.kind == "septic_tank" || n.kind == "treatment_unit" { treatment.push(n.clone()) }
+    }
+    if treatment.len() == 0 {
+        let why = if has_street { "a street but no sewer_out" } else { "no street or sewer_out" }
+        let h = mep_finding("sewage_has_outlet", "warning", "", [], "Drainage exists and $why, but there is no septic_tank or treatment_unit.", "Add a `septic_tank` or `treatment_unit` on level \"plot\" and connect it to a `soakaway`.")
+        v.push(move h)
+        return
+    }
+    for n in treatment {
+        let outlet = false
+        for r in sys.runs {
+            if r.from != n.id { continue }
+            let .Some(t) = find_node(sys, r.to.clone()) else { continue }
+            if t.kind == "soakaway" || t.kind == "sewer_out" { outlet = true }
+        }
+        if !outlet {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("sewage_has_outlet", "warning", n.level.clone(), [n.id.clone(), "outlet".clone()], "${n.kind} ${n.id} has no outlet to a soakaway or sewer_out.", "Connect ${n.id} to a `soakaway` (or a `sewer_out`) with a drainage run.")
+            v.push(set_at(move h, x, y))
+        }
+    }
+}
+
+priv fn node_in_house_footprint(c: Compiled, n: SystemNode) -> bool {
+    let p = node_pos(c, n)
+    for k in c.levels {
+        if in_any(k.footings, p[0], p[1]) { return true }
+    }
+    false
+}
+
+/// Septic tanks and treatment units stay 1 m inside the plot and downslope of a well (advice).
+priv fn check_septic_location(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let wells: Vec<SystemNode> = []
+    for n in sys.nodes { if n.kind == "well" { wells.push(n.clone()) } }
+    for n in sys.nodes {
+        if n.kind != "septic_tank" && n.kind != "treatment_unit" { continue }
+        let (px, py) = node_plot_xy(c, n)
+        let (hx, hy) = node_xy(c, n)
+        let what = if n.kind == "septic_tank" { "Septic tank" } else { "Treatment unit" }
+        let bd = boundary_distance(c.house.plot, px, py)
+        if bd < 1.0 - EPS {
+            let h = mep_finding("septic_boundary", "warning", n.level.clone(), [n.id.clone()], "$what ${n.id} is ${dec(bd)} m from the plot boundary; keep it at least 1.00 m inside.", "Move ${n.id} at least 1 m inside the plot boundary.")
+            v.push(set_at(set_ml(move h, bd, 1.0), hx, hy))
+        }
+        let tz = c.ground_at(px, py)
+        for w in wells {
+            let (wx, wy) = node_plot_xy(c, w)
+            let wz = c.ground_at(wx, wy)
+            if tz > wz + EPS {
+                let h = mep_finding("septic_downslope", "warning", n.level.clone(), [n.id.clone(), w.id.clone()], "$what ${n.id} is at ${dec(tz)} m and well ${w.id} at ${dec(wz)} m; the tank is uphill of the well.", "Move ${n.id} downslope of well ${w.id} so the tank is not above it.")
+                v.push(set_at(move h, hx, hy))
+            }
+        }
+    }
+}
+
+/// Distances between wells and septic tanks, treatment units or soakaways (RDPH Annex III, BOE-A-1986-10638).
+priv fn check_well_clearances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let wells: Vec<SystemNode> = []
+    for n in sys.nodes { if n.kind == "well" { wells.push(n.clone()) } }
+    if wells.len() == 0 { return }
+    for n in sys.nodes {
+        let is_septic = n.kind == "septic_tank" || n.kind == "treatment_unit"
+        let is_soak = n.kind == "soakaway"
+        if !is_septic && !is_soak { continue }
+        let (px, py) = node_plot_xy(c, n)
+        let (hx, hy) = node_xy(c, n)
+        let what = if n.kind == "septic_tank" { "Septic tank" } else if n.kind == "treatment_unit" { "Treatment unit" } else { "Soakaway" }
+        for w in wells {
+            let (wx, wy) = node_plot_xy(c, w)
+            let dx = px - wx
+            let dy = py - wy
+            let d = (dx * dx + dy * dy).sqrt()
+            let limit = if w.piped_15m { 25.0 } else { 50.0 }
+            if d < limit - EPS {
+                let code = if is_septic { "septic_well_distance" } else { "soakaway_well_distance" }
+                let why = if w.piped_15m {
+                    "RDPH Annex III (BOE-A-1986-10638) requires at least ${dec(limit)} m from a well piped and cemented to at least 15 m.".clone()
+                } else {
+                    "RDPH Annex III (BOE-A-1986-10638) requires at least ${dec(limit)} m unless the well is piped and cemented to at least 15 m.".clone()
+                }
+                let h = mep_finding(code, "error", n.level.clone(), [n.id.clone(), w.id.clone()], "${what} ${n.id} is ${dec(d)} m from well ${w.id}; $why", "Move ${n.id} or well ${w.id} so they are at least ${dec(limit)} m apart, or set `piped_15m: true` on a well piped and cemented to at least 15 m.")
+                v.push(set_at(set_ml(move h, d, limit), hx, hy))
+            }
+        }
+    }
+}
+
+/// Rainwater tanks and soakaways are outside the house footprint.
+priv fn check_rain_placement(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for n in sys.nodes {
+        if n.kind != "rainwater_tank" && n.kind != "soakaway" { continue }
+        if !node_in_house_footprint(c, n) { continue }
+        let (hx, hy) = node_xy(c, n)
+        let what = if n.kind == "rainwater_tank" { "Rainwater tank" } else { "Soakaway" }
+        let h = mep_finding("rain_placement", "error", n.level.clone(), [n.id.clone()], "${what} ${n.id} is inside the house footprint.", "Move ${what} ${n.id} to an open part of the plot outside the house footprint.")
+        v.push(set_at(move h, hx, hy))
     }
 }
