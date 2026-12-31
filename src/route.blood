@@ -904,6 +904,53 @@ pub fn existing_paths(c: Compiled, sys: Systems, skip_system: str) -> Vec<Vec<Ve
     out
 }
 
+priv fn graph_has_wall_at(g: RouteGraph, k: u64, x: f64, y: f64, ceil: bool) -> bool {
+    if k >= g.levels.len() { return false }
+    let lg = g.levels[k]
+    let cols = if ceil { lg.wall_ceil.clone() } else { lg.wall_floor.clone() }
+    for i in 0..cols.len() {
+        if cols[i] < 0 { continue }
+        let node = g.nodes[cols[i].to_u64()]
+        if (node.x - x).abs() < 0.002 && (node.y - y).abs() < 0.002 { return true }
+    }
+    false
+}
+
+/// A wall point that exists as a clear wall lane on every level, chosen nearest `(near_x, near_y)`.
+/// It avoids windows, doors, columns, stair voids and beams because the router already excludes them.
+pub fn shared_riser(c: Compiled, opts: RouteOptions, near_x: f64, near_y: f64) -> Option<(f64, f64)> {
+    if c.levels.len() < 2 { return .None }
+    let g = build_graph(c, opts)
+    let l0 = g.levels[0]
+    let best: Option<(f64, f64)> = .None
+    let best_d = 1.0e30
+    for i in 0..l0.wall_ceil.len() {
+        if l0.wall_ceil[i] < 0 { continue }
+        let node = g.nodes[l0.wall_ceil[i].to_u64()]
+        let x = node.x
+        let y = node.y
+        let ok = true
+        for k in 0..c.levels.len() {
+            if !graph_has_wall_at(g, k, x, y, true) { ok = false; break }
+            if !graph_has_wall_at(g, k, x, y, false) { ok = false; break }
+        }
+        if !ok { continue }
+        let d = (x - near_x) * (x - near_x) + (y - near_y) * (y - near_y)
+        let better = false
+        if best is .None { better = true }
+        else if d < best_d - 0.0000001 { better = true }
+        else if (d - best_d).abs() <= 0.0000001 {
+            let .Some(b) = best else { continue }
+            if x < b.0 - 0.000001 || ((x - b.0).abs() <= 0.000001 && y < b.1 - 0.000001) { better = true }
+        }
+        if better {
+            best = .Some((x, y))
+            best_d = d
+        }
+    }
+    best
+}
+
 /// A straight run with a slope, for drainage. It reuses the same obstacles without the 3D grid search.
 pub fn route_straight(c: Compiled, from_level: str, from: Vec<f64>, to_level: str, to: Vec<f64>, opts: RouteOptions) -> RouteResult {
     let .Some(fk) = c.level(from_level.clone()) else {
@@ -985,6 +1032,11 @@ priv fn proposal_covers(base: Systems, group_ids: [str], group_kinds: [str], gro
     false
 }
 
+priv fn proposal_group_kind(sys: Systems, id: str) -> str {
+    for g in sys.groups { if g.id == id { return g.kind.clone() } }
+    "".clone()
+}
+
 /// Replaces only what is still `auto` in `base` for the systems the proposal covers.
 /// Manually edited nodes and runs (`auto: false`) are kept, and so are automatic parts of
 /// other systems. Proposed nodes and runs are marked `auto`.
@@ -1015,7 +1067,18 @@ pub fn apply_proposal(base: Systems, proposal: Systems) -> Systems {
     let nodes: Vec<SystemNode> = []
     for n in base.nodes {
         if !n.auto || !proposal_covers(base.clone(), prop_group_ids.view_of(), prop_group_kinds.view_of(), n.system.clone()) {
-            nodes.push(n.clone())
+            let kept = n.clone()
+            for pn in prop.nodes {
+                if pn.id != n.id || pn.circuit.is_empty() || pn.circuit == n.circuit { continue }
+                let explicit = false
+                if !n.circuit.is_empty() && !includes(CIRCUIT_TYPES, n.circuit.clone()) {
+                    for g in base.groups {
+                        if g.id == n.circuit && g.kind == "electricity" && !g.circuit_type.is_empty() { explicit = true }
+                    }
+                }
+                if !explicit { kept.circuit = pn.circuit.clone() }
+            }
+            nodes.push(kept)
         }
     }
     let used_ids: Vec<str> = []
@@ -1028,11 +1091,18 @@ pub fn apply_proposal(base: Systems, proposal: Systems) -> Systems {
     }
     let node_ids: Vec<str> = []
     for n in nodes { node_ids.push(n.id.clone()) }
+    let prop_run_kinds: Vec<str> = []
+    for r in prop.runs {
+        let k = proposal_group_kind(prop.clone(), r.system.clone())
+        if !k.is_empty() && !includes(prop_run_kinds, k.clone()) { prop_run_kinds.push(k) }
+    }
     let runs: Vec<SystemRun> = []
     let used_run_ids: Vec<str> = []
     for r in base.runs {
         let covered = proposal_covers(base.clone(), prop_group_ids.view_of(), prop_group_kinds.view_of(), r.system.clone())
-        if (!r.auto || !covered || has_elec) && includes(node_ids, r.from.clone()) && includes(node_ids, r.to.clone()) {
+        let kind = proposal_group_kind(base.clone(), r.system.clone())
+        let replaces = r.auto && covered && includes(prop_run_kinds, kind)
+        if !replaces && includes(node_ids, r.from.clone()) && includes(node_ids, r.to.clone()) {
             runs.push(r.clone())
             used_run_ids.push(r.id.clone())
         }

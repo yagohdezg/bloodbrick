@@ -1,0 +1,768 @@
+/// Groups electrical points into REBT circuits and routes their cables through the
+/// shared MEP router, sharing chases and conduits. It changes nothing by itself.
+namespace bloodbrick
+
+/// Cost factor of a lane already carrying an earlier circuit, so later circuits share its conduit.
+pub const ELECTRICAL_SHARE_DISCOUNT: f64 = 0.9
+
+@derive(std.Json)
+pub struct ElectricalPlan {
+    pub systems: Systems
+    pub circuits: u64 = 0
+    pub nodes: u64 = 0
+    pub runs: u64 = 0
+    pub junction_boxes: u64 = 0
+    pub notes: Vec<str> = []
+    pub changes: Vec<str> = []
+    pub applied: bool = false
+}
+
+priv struct ElMov {
+    pub idx: u64,
+    pub z: f64,
+    pub room: str,
+    pub y: f64,
+    pub x: f64,
+    pub id: str,
+}
+
+priv fn el_group_kind(sys: Systems, gid: str) -> str {
+    for g in sys.groups { if g.id == gid { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn el_circuit_group(sys: Systems, id: str) -> Option<SystemGroup> {
+    for g in sys.groups {
+        if g.kind == "electricity" && !g.circuit_type.is_empty() && g.id == id { return .Some(g.clone()) }
+    }
+    .None
+}
+
+priv fn el_default_ct(kind: str) -> str {
+    match kind {
+        "light" | "switch" | "bell_push" | "sensor" => "C1".clone(),
+        "socket_16a" => "C2".clone(),
+        "socket_25a" => "C3".clone(),
+        "socket_20a" => "C4".clone(),
+        "ev_charger" => "C13".clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn el_skip_kind(kind: str) -> bool {
+    kind == "panel" || kind == "junction_box" || kind == "bonding" || kind == "solar_panel"
+        || kind == "tv" || kind == "data"
+}
+
+priv fn el_electrical_node(sys: Systems, n: SystemNode) -> bool {
+    for g in sys.groups {
+        if g.id == n.system { return g.kind == "electricity" }
+    }
+    false
+}
+
+priv fn el_node_ct(sys: Systems, n: SystemNode) -> str {
+    if !n.circuit.is_empty() && includes(CIRCUIT_TYPES, n.circuit) { return n.circuit.clone() }
+    for g in sys.groups {
+        if g.kind == "electricity" && g.id == n.system && !g.circuit_type.is_empty() { return g.circuit_type.clone() }
+    }
+    let by_kind = el_default_ct(n.kind.clone())
+    if !by_kind.is_empty() { return by_kind }
+    node_circuit_type(sys, n)
+}
+
+priv fn el_family_base(ct: str) -> str {
+    match ct {
+        "C6" => "C1".clone(),
+        "C7" => "C2".clone(),
+        "C12" => "C5".clone(),
+        _ => ct,
+    }
+}
+
+priv fn el_overflow(ct: str) -> str {
+    match ct {
+        "C1" => "C6".clone(),
+        "C2" => "C7".clone(),
+        "C5" => "C12".clone(),
+        _ => "".clone(),
+    }
+}
+
+priv fn el_is_split(ct: str) -> bool {
+    ct == "C1" || ct == "C2" || ct == "C5"
+}
+
+priv fn el_family_max(ct: str) -> u64 {
+    match ct {
+        "C1" | "C6" => 30,
+        "C2" | "C7" => 20,
+        "C5" | "C12" => 6,
+        _ => match circuit_spec(ct) { .Some(s) => s.max_points, .None => 0 },
+    }
+}
+
+priv fn el_canonical_id(ct: str) -> str {
+    match ct {
+        "C1" => "c1".clone(),
+        "C2" => "c2".clone(),
+        "C3" => "c3".clone(),
+        "C4" => "c4".clone(),
+        "C5" => "c5".clone(),
+        "C6" => "c6".clone(),
+        "C7" => "c7".clone(),
+        "C8" => "c8".clone(),
+        "C9" => "c9".clone(),
+        "C10" => "c10".clone(),
+        "C11" => "c11".clone(),
+        "C12" => "c12".clone(),
+        "C13" => "c13".clone(),
+        _ => "c".clone(),
+    }
+}
+
+priv fn el_take_id(mut taken: Vec<str>, root: str) -> str {
+    if !includes(taken, root.clone()) {
+        taken.push(root.clone())
+        return root.clone()
+    }
+    clear(mut taken, root.clone())
+}
+
+priv fn el_main_board_id(sys: Systems) -> str {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() { return g.id.clone() }
+    }
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() { return g.id.clone() }
+    }
+    "".clone()
+}
+
+priv fn el_group_board(sys: Systems, g: SystemGroup, main: str) -> str {
+    if g.kind != "electricity" { return "".clone() }
+    if g.circuit_type.is_empty() { return g.id.clone() }
+    if !g.parent.is_empty() { return g.parent.clone() }
+    if board_for_group(sys, g.clone()) is .Some(b) { return b.id.clone() }
+    main.clone()
+}
+
+priv fn el_node_board(sys: Systems, n: SystemNode, main: str) -> str {
+    for g in sys.groups {
+        if g.id != n.system || g.kind != "electricity" { continue }
+        if g.circuit_type.is_empty() { return g.id.clone() }
+        if !g.parent.is_empty() { return g.parent.clone() }
+        if board_for_group(sys, g.clone()) is .Some(b) { return b.id.clone() }
+    }
+    main.clone()
+}
+
+priv fn el_make_group(id: str, ct: str, board: str, copy: Option<SystemGroup>) -> SystemGroup {
+    let breaker: Option<f64> = .None
+    let section: Option<f64> = .None
+    let conduit: Option<f64> = .None
+    let rcd = "".clone()
+    let parent = board.clone()
+    if copy is .Some(b) {
+        breaker = b.breaker_a
+        section = b.section_mm2
+        conduit = b.conduit_mm
+        rcd = b.rcd_id.clone()
+        if !b.parent.is_empty() { parent = b.parent.clone() }
+    } else if circuit_spec(ct.clone()) is .Some(sp) {
+        if sp.nominal_a > 0.0 { breaker = .Some(sp.nominal_a) }
+        if sp.min_section > 0.0 { section = .Some(sp.min_section) }
+        if sp.min_conduit > 0.0 { conduit = .Some(sp.min_conduit) }
+    }
+    SystemGroup {
+        id: id.clone(), kind: "electricity".clone(), parent,
+        circuit_type: ct.clone(), breaker_a: breaker, section_mm2: section, conduit_mm: conduit, rcd_id: rcd,
+    }
+}
+
+priv fn el_groups_sorted(move ids: Vec<str>) -> Vec<str> {
+    ids.sort_by { a, b => std.Ord.cmp(a, b) }
+    ids
+}
+
+priv fn el_sort_mov(move v: Vec<ElMov>) -> Vec<ElMov> {
+    v.sort_by { a, b =>
+        if a.z < b.z - 0.000001 { Ordering.Less }
+        else if a.z > b.z + 0.000001 { Ordering.Greater }
+        else {
+            let rc = std.Ord.cmp(a.room, b.room)
+            if rc != Ordering.Equal { rc }
+            else if a.y < b.y - 0.000001 { Ordering.Less }
+            else if a.y > b.y + 0.000001 { Ordering.Greater }
+            else if a.x < b.x - 0.000001 { Ordering.Less }
+            else if a.x > b.x + 0.000001 { Ordering.Greater }
+            else { std.Ord.cmp(a.id, b.id) }
+        }
+    }
+    v
+}
+
+/// Assigns unassigned electrical points to REBT circuits, splitting C1/C2/C5 into
+/// C6/C7/C12 when they exceed the Table 1 point limits. Existing circuit group ids
+/// and user groups are kept. Pure and deterministic.
+pub fn assign_circuits(c: Compiled, now: Option<Systems>) -> ElectricalPlan {
+    let base = match now {
+        .Some(s) => s.clone(),
+        .None => Systems {},
+    }
+    let notes: Vec<str> = []
+    let changes: Vec<str> = []
+    let groups = base.groups.clone()
+    let nodes = base.nodes.clone()
+    let runs = base.runs.clone()
+    let taken: Vec<str> = []
+    for g in base.groups { taken.push(g.id.clone()) }
+    for n in base.nodes { taken.push(n.id.clone()) }
+    for r in base.runs { taken.push(r.id.clone()) }
+
+    let main_id = el_main_board_id(base.clone())
+    if main_id.is_empty() {
+        let has_elec = false
+        for n in base.nodes { if el_electrical_node(base.clone(), n.clone()) { has_elec = true } }
+        if has_elec {
+            main_id = el_take_id(mut taken, "elec_main".clone())
+            groups.push(SystemGroup { id: main_id.clone(), kind: "electricity".clone() })
+            changes.push("Added electrical group ${main_id}.".clone())
+        }
+    }
+
+    // Decide which nodes are movable and which circuit family each one belongs to.
+    let mov_ct: Vec<str> = Vec.filled(nodes.len(), "".clone())
+    let mov_board: Vec<str> = Vec.filled(nodes.len(), "".clone())
+    for i in 0..nodes.len() {
+        let n = nodes[i].clone()
+        if !el_electrical_node(base.clone(), n.clone()) { continue }
+        if el_skip_kind(n.kind.clone()) { continue }
+        // A node that already names an existing circuit group id keeps it.
+        if !n.circuit.is_empty() && el_circuit_group(base.clone(), n.circuit.clone()) is .Some(_) { continue }
+        let ct0 = el_node_ct(base.clone(), n.clone())
+        if ct0.is_empty() { continue }
+        let fam = el_family_base(ct0)
+        if !includes(CIRCUIT_TYPES, fam.clone()) { continue }
+        mov_ct[i] = fam
+        mov_board[i] = el_node_board(base.clone(), n.clone(), main_id.clone())
+    }
+
+    let family_order: [str; 10] = ["C1", "C2", "C5", "C3", "C4", "C8", "C9", "C10", "C11", "C13"]
+    let assigned: u64 = 0
+    for fam in family_order {
+        let has_fam = false
+        for i in 0..nodes.len() { if mov_ct[i] == fam { has_fam = true } }
+        if !has_fam { continue }
+        let boards: Vec<str> = []
+        for i in 0..nodes.len() {
+            if mov_ct[i] != fam { continue }
+            let b = mov_board[i].clone()
+            if !includes(boards, b.clone()) { boards.push(b) }
+        }
+        boards.sort_by { a, b => std.Ord.cmp(a, b) }
+        for board in boards {
+            let movable: Vec<ElMov> = []
+            for i in 0..nodes.len() {
+                if mov_ct[i] != fam || mov_board[i] != board { continue }
+                let n = nodes[i].clone()
+                let z = match c.level(n.level.clone()) { .Some(k) => c.levels[k].n.z, .None => 0.0 }
+                let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+                let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+                movable.push(ElMov { idx: i, z, room: n.room.clone(), y, x, id: n.id.clone() })
+            }
+            let ordered = el_sort_mov(move movable)
+            let split = el_is_split(fam.clone())
+            let max_pts = el_family_max(fam.clone())
+            let overflow = el_overflow(fam.clone())
+
+            // Existing groups of this family on the board, base type before overflow type.
+            let base_ids: Vec<str> = []
+            let over_ids: Vec<str> = []
+            for g in groups {
+                if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+                if el_group_board(base.clone(), g.clone(), main_id.clone()) != board { continue }
+                if g.circuit_type == fam { base_ids.push(g.id.clone()) }
+                else if split && g.circuit_type == overflow { over_ids.push(g.id.clone()) }
+            }
+            let base_sorted = el_groups_sorted(move base_ids)
+            let over_sorted = el_groups_sorted(move over_ids)
+
+            // Count fixed points already assigned to this family on the board.
+            let fixed_total: u64 = 0
+            let family_ids: Vec<str> = []
+            for id in base_sorted.clone() { family_ids.push(id.clone()) }
+            for id in over_sorted.clone() { family_ids.push(id.clone()) }
+            for n in nodes {
+                if !n.circuit.is_empty() && includes(family_ids, n.circuit.clone()) { fixed_total += 1 }
+            }
+            let total_n = fixed_total + ordered.len().to_f64().to_u64()
+            let k = if max_pts > 0 && total_n > 0 { (total_n + max_pts - 1) / max_pts } else { if total_n > 0 { 1 } else { 0 } }
+
+            let target_ids: Vec<str> = []
+            if split {
+                let need_base = k > 0 && base_sorted.len() == 0
+                if need_base {
+                    let id = el_take_id(mut taken, el_canonical_id(fam.clone()))
+                    let g = el_make_group(id.clone(), fam.clone(), board.clone(), .None)
+                    groups.push(g)
+                    base_sorted.push(id.clone())
+                    changes.push("Created circuit ${id} (${fam}).".clone())
+                }
+                let base_sorted2 = el_groups_sorted(move base_sorted)
+                let combined: Vec<str> = []
+                for id in base_sorted2.clone() { combined.push(id.clone()) }
+                for id in over_sorted.clone() { combined.push(id.clone()) }
+                let combined = combined
+                while combined.len() < k {
+                    let copy: Option<SystemGroup> = if base_sorted2.len() > 0 {
+                        match find_group(Systems { groups: groups.clone() }, base_sorted2[0].clone()) { .Some(g) => .Some(g), .None => .None }
+                    } else { .None }
+                    let id = el_take_id(mut taken, el_canonical_id(overflow.clone()))
+                    let g = el_make_group(id.clone(), overflow.clone(), board.clone(), copy)
+                    groups.push(g)
+                    combined.push(id.clone())
+                    changes.push("Created circuit ${id} (${overflow}).".clone())
+                }
+                let count = if combined.len() < k { combined.len() } else { k }
+                for i in 0..count { target_ids.push(combined[i].clone()) }
+            } else {
+                let existing = el_groups_sorted(move base_sorted)
+                if existing.len() == 0 {
+                    let id = el_take_id(mut taken, el_canonical_id(fam.clone()))
+                    let g = el_make_group(id.clone(), fam.clone(), board.clone(), .None)
+                    groups.push(g)
+                    target_ids.push(id.clone())
+                    changes.push("Created circuit ${id} (${fam}).".clone())
+                } else {
+                    target_ids.push(existing[0].clone())
+                }
+            }
+            if target_ids.len() == 0 { continue }
+
+            // Current load of each target group, including explicit points.
+            let loads: Vec<u64> = Vec.filled(target_ids.len(), 0)
+            for gi in 0..target_ids.len() {
+                for n in nodes { if n.circuit == target_ids[gi] { loads[gi] += 1 } }
+            }
+            let assigned_here: u64 = 0
+            for m in ordered {
+                let pick: i64 = -1
+                let best_load: u64 = 0
+                for gi in 0..target_ids.len() {
+                    let full = max_pts > 0 && loads[gi] >= max_pts
+                    if full { continue }
+                    if pick < 0 || loads[gi] < best_load {
+                        pick = gi.to_i64()
+                        best_load = loads[gi]
+                    }
+                }
+                if pick < 0 {
+                    // All current groups are full; make one more same-family group.
+                    let copy_type = if split { overflow.clone() } else { fam.clone() }
+                    let copy: Option<SystemGroup> = if target_ids.len() > 0 {
+                        match find_group(Systems { groups: groups.clone() }, target_ids[0].clone()) { .Some(g) => .Some(g), .None => .None }
+                    } else { .None }
+                    let id = el_take_id(mut taken, el_canonical_id(copy_type.clone()))
+                    let g = el_make_group(id.clone(), copy_type.clone(), board.clone(), copy)
+                    groups.push(g)
+                    target_ids.push(id.clone())
+                    loads.push(0)
+                    let pos = target_ids.len() - 1
+                    nodes[m.idx].circuit = target_ids[pos].clone()
+                    loads[pos] += 1
+                    assigned_here += 1
+                } else {
+                    let gi = pick.to_u64()
+                    nodes[m.idx].circuit = target_ids[gi].clone()
+                    loads[gi] += 1
+                    assigned_here += 1
+                }
+            }
+            if assigned_here > 0 {
+                changes.push("Assigned ${assigned_here} points of type ${fam} to ${target_ids.len()} circuit(s).".clone())
+            }
+        }
+    }
+
+    let circuit_count: u64 = 0
+    for g in groups { if g.kind == "electricity" && !g.circuit_type.is_empty() { circuit_count += 1 } }
+    let systems = Systems { groups, nodes, runs, dismissed_auto: base.dismissed_auto.clone() }
+    ElectricalPlan {
+        systems, circuits: circuit_count, nodes: assigned, runs: 0, junction_boxes: 0,
+        notes, changes, applied: false,
+    }
+}
+
+priv struct ElPair {
+    pub a: str,
+    pub b: str,
+    pub role: str,
+}
+
+priv fn el_find_node(nodes: [SystemNode], id: str) -> Option<SystemNode> {
+    for n in nodes { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn el_node_index(nodes: [SystemNode], id: str) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn el_riser_for(levels: [str], ids: [str], level: str) -> str {
+    for i in 0..levels.len() {
+        if levels[i] == level { return ids[i].clone() }
+    }
+    "".clone()
+}
+
+priv fn el_ceiling_rel(c: Compiled, level: str) -> f64 {
+    for k in 0..c.levels.len() {
+        if c.levels[k].n.id == level {
+            let z = c.levels[k].n.height - ROUTE_CEILING_CLEARANCE
+            let low = ROUTE_FLOOR_CLEARANCE + 0.02
+            if z < low { return low }
+            return z
+        }
+    }
+    0.0
+}
+
+priv fn el_pair_key(role: str, a: str, b: str) -> str {
+    if role == "traveller" {
+        let lo = std.Ord.cmp(a.clone(), b.clone())
+        if lo == Ordering.Greater { return "traveller|${b}|${a}" }
+        return "traveller|${a}|${b}"
+    }
+    "${role}|${a}|${b}"
+}
+
+priv fn el_emit_run(c: Compiled, mut runs: Vec<SystemRun>, mut taken: Vec<str>, mut existing: Vec<Vec<Vec<f64>>>, mut notes: Vec<str>, a: SystemNode, b: SystemNode, gid: str, role: str, seq: u64) {
+    if a.id == b.id { return }
+    let base_id = if role.is_empty() { "${gid}_${seq}" } else { "${gid}_${role}_${seq}" }
+    let id = el_take_id(mut taken, base_id)
+    let pa = node_pos(c, a.clone())
+    let pb = node_pos(c, b.clone())
+    let opts = RouteOptions { existing: existing.clone(), share_discount: ELECTRICAL_SHARE_DISCOUNT }
+    let rc = route(c, a.level.clone(), [pa[0], pa[1], pa[2]].to_vec(), b.level.clone(), [pb[0], pb[1], pb[2]].to_vec(), opts)
+    if !rc.ok {
+        notes.push("Could not route cable ${a.id} to ${b.id}: ${rc.error}".clone())
+        return
+    }
+    runs.push(SystemRun {
+        id, system: gid.clone(), from: a.id.clone(), to: b.id.clone(), path: rc.path.clone(),
+        auto: true, role: role.clone(),
+    })
+    existing.push(rc.path)
+}
+
+priv fn el_chain(c: Compiled, mut runs: Vec<SystemRun>, mut taken: Vec<str>, mut existing: Vec<Vec<Vec<f64>>>, mut notes: Vec<str>, mut seq: u64, start: SystemNode, move remaining: Vec<u64>, nodes: [SystemNode], gid: str) {
+    let cur = start.clone()
+    while remaining.len() > 0 {
+        let cp = node_pos(c, cur.clone())
+        let best_pos: i64 = -1
+        let best_d: f64 = 1.0e30
+        let best_id = "".clone()
+        for ri in 0..remaining.len() {
+            let cand = nodes[remaining[ri]].clone()
+            let q = node_pos(c, cand.clone())
+            let dx = q[0] - cp[0]
+            let dy = q[1] - cp[1]
+            let dz = q[2] - cp[2]
+            let d = dx * dx + dy * dy + dz * dz
+            let better = false
+            if best_pos < 0 { better = true }
+            else if d < best_d - 0.0000001 { better = true }
+            else if (d - best_d).abs() <= 0.0000001 && std.Ord.cmp(cand.id, best_id.clone()) == Ordering.Less { better = true }
+            if better {
+                best_pos = ri.to_i64()
+                best_d = d
+                best_id = cand.id.clone()
+            }
+        }
+        if best_pos < 0 { break }
+        let bp = best_pos.to_u64()
+        let next_idx = remaining[bp]
+        let next = nodes[next_idx].clone()
+        seq += 1
+        el_emit_run(c, mut runs, mut taken, mut existing, mut notes, cur.clone(), next.clone(), gid.clone(), "".clone(), seq)
+        cur = next
+        let left: Vec<u64> = []
+        for ri in 0..remaining.len() { if ri != bp { left.push(remaining[ri]) } }
+        remaining = left
+    }
+}
+
+priv fn el_panel_for(nodes: [SystemNode], groups: [SystemGroup], main_id: str) -> Option<SystemNode> {
+    for n in nodes {
+        if n.kind == "panel" && n.system == main_id { return .Some(n.clone()) }
+    }
+    for n in nodes {
+        if n.kind != "panel" { continue }
+        for g in groups {
+            if g.id == n.system && g.kind == "electricity" { return .Some(n.clone()) }
+        }
+    }
+    .None
+}
+
+/// Routes electrical cables as a tree rooted at the panel, daisy-chaining points by nearest
+/// neighbour, sharing conduits between circuits, aligning risers across floors and adding
+/// switch legs and travellers from `controls`. Manual runs (`auto: false`) are kept.
+pub fn propose_cables(c: Compiled, now: Option<Systems>) -> ElectricalPlan {
+    let assigned = assign_circuits(c, now)
+    let sys = assigned.systems.clone()
+    let notes = assigned.notes.clone()
+    let changes = assigned.changes.clone()
+
+    // Keep all points and manual parts; replace only automatic electrical runs and
+    // automatic junction boxes/risers generated by an earlier run.
+    let nodes: Vec<SystemNode> = []
+    for n in sys.nodes {
+        if n.auto && n.kind == "junction_box" && el_electrical_node(sys.clone(), n.clone()) { continue }
+        nodes.push(n.clone())
+    }
+    let kept_runs: Vec<SystemRun> = []
+    for r in sys.runs {
+        if !r.auto { kept_runs.push(r.clone()); continue }
+        if el_group_kind(sys.clone(), r.system.clone()) == "electricity" { continue }
+        kept_runs.push(r.clone())
+    }
+    let kept_count = kept_runs.len()
+
+    let main_id = el_main_board_id(sys.clone())
+    let .Some(panel) = el_panel_for(nodes.view_of(), sys.groups.view_of(), main_id.clone()) else {
+        notes.push("No electrical panel was found, so cables were not routed.".clone())
+        return ElectricalPlan {
+            systems: Systems { groups: sys.groups.clone(), nodes: nodes.clone(), runs: kept_runs.clone(), dismissed_auto: sys.dismissed_auto.clone() },
+            circuits: assigned.circuits, nodes: 0, runs: 0, junction_boxes: 0, notes, changes, applied: false,
+        }
+    }
+
+    let runs: Vec<SystemRun> = kept_runs.clone()
+    let taken: Vec<str> = []
+    for g in sys.groups { taken.push(g.id.clone()) }
+    for n in nodes { taken.push(n.id.clone()) }
+    for r in kept_runs { taken.push(r.id.clone()) }
+
+    // Existing manual electrical paths are fixed edges the router may attach to or share.
+    let existing: Vec<Vec<Vec<f64>>> = []
+    for r in kept_runs.clone() {
+        if r.auto || el_group_kind(sys.clone(), r.system.clone()) != "electricity" { continue }
+        if r.path.len() >= 2 {
+            existing.push(r.path.clone())
+        } else {
+            let .Some(a) = el_find_node(nodes.view_of(), r.from.clone()) else { continue }
+            let .Some(b) = el_find_node(nodes.view_of(), r.to.clone()) else { continue }
+            let pa = node_pos(c, a)
+            let pb = node_pos(c, b)
+            existing.push([[pa[0], pa[1], pa[2]].to_vec(), [pb[0], pb[1], pb[2]].to_vec()].to_vec())
+        }
+    }
+
+    // One shared riser at a wall point clear on every floor when circuits cross floors.
+    let need_riser = false
+    for n in nodes {
+        if n.circuit.is_empty() || el_skip_kind(n.kind.clone()) { continue }
+        if el_circuit_group(sys.clone(), n.circuit.clone()) is .None { continue }
+        if n.level != panel.level { need_riser = true }
+    }
+    let riser_levels: Vec<str> = []
+    let riser_ids: Vec<str> = []
+    let junction_boxes: u64 = 0
+    if need_riser {
+        let pp = node_pos(c, panel.clone())
+        let cand = shared_riser(c, RouteOptions {}, pp[0], pp[1])
+        if cand is .Some(rp) {
+            let order: Vec<u64> = []
+            for k in 0..c.levels.len() { order.push(k) }
+            order.sort_by { a, b =>
+                if c.levels[a].n.z < c.levels[b].n.z { Ordering.Less }
+                else if c.levels[a].n.z > c.levels[b].n.z { Ordering.Greater }
+                else { std.Ord.cmp(c.levels[a].n.id, c.levels[b].n.id) }
+            }
+            for ki in order {
+                let lv = c.levels[ki].n.clone()
+                let id = el_take_id(mut taken, "riser_${lv.id}".clone())
+                nodes.push(SystemNode {
+                    id: id.clone(), system: main_id.clone(), kind: "junction_box".clone(), level: lv.id.clone(),
+                    room: "".clone(), at: [cm(rp.0), cm(rp.1), el_ceiling_rel(c, lv.id.clone())].to_vec(),
+                    circuit: "".clone(), auto: true,
+                })
+                riser_levels.push(lv.id.clone())
+                riser_ids.push(id)
+                junction_boxes += 1
+            }
+            changes.push("Aligned one riser across ${riser_levels.len()} floor(s).".clone())
+        } else {
+            notes.push("No shared wall was found for a riser across all floors.".clone())
+        }
+    }
+
+    // Circuit groups in deterministic id order.
+    let circuit_ids: Vec<str> = []
+    for g in sys.groups {
+        if g.kind == "electricity" && !g.circuit_type.is_empty() { circuit_ids.push(g.id.clone()) }
+    }
+    circuit_ids.sort_by { a, b => std.Ord.cmp(a, b) }
+
+    let sorted_levels: Vec<u64> = []
+    for k in 0..c.levels.len() { sorted_levels.push(k) }
+    sorted_levels.sort_by { a, b =>
+        if c.levels[a].n.z < c.levels[b].n.z { Ordering.Less }
+        else if c.levels[a].n.z > c.levels[b].n.z { Ordering.Greater }
+        else { std.Ord.cmp(c.levels[a].n.id, c.levels[b].n.id) }
+    }
+
+    let generated: u64 = 0
+    for gid in circuit_ids {
+        let pts: Vec<u64> = []
+        for i in 0..nodes.len() {
+            let n = nodes[i].clone()
+            if n.circuit != gid { continue }
+            if el_skip_kind(n.kind.clone()) { continue }
+            pts.push(i)
+        }
+        if pts.len() == 0 { continue }
+        let seq: u64 = 0
+        let has_riser = riser_levels.len() > 0 && el_riser_for(riser_levels.view_of(), riser_ids.view_of(), panel.level.clone()).len() > 0
+        if has_riser {
+            let panel_rid = el_riser_for(riser_levels.view_of(), riser_ids.view_of(), panel.level.clone())
+            if el_node_index(nodes.view_of(), panel_rid.clone()) is .Some(pi) {
+                seq += 1
+                el_emit_run(c, mut runs, mut taken, mut existing, mut notes, panel.clone(), nodes[pi].clone(), gid.clone(), "".clone(), seq)
+            }
+            // Connect the riser chain from the panel floor through every floor the circuit reaches.
+            let min_k: i64 = -1
+            let max_k: i64 = -1
+            let panel_lv = panel.level.clone()
+            for li in 0..sorted_levels.len() {
+                let lid = c.levels[sorted_levels[li]].n.id.clone()
+                if lid == panel_lv {
+                    if min_k < 0 || li.to_i64() < min_k { min_k = li.to_i64() }
+                    if max_k < 0 || li.to_i64() > max_k { max_k = li.to_i64() }
+                }
+            }
+            for i in 0..pts.len() {
+                let lid = nodes[pts[i]].level.clone()
+                for li in 0..sorted_levels.len() {
+                    if c.levels[sorted_levels[li]].n.id == lid {
+                        if min_k < 0 || li.to_i64() < min_k { min_k = li.to_i64() }
+                        if max_k < 0 || li.to_i64() > max_k { max_k = li.to_i64() }
+                    }
+                }
+            }
+            if min_k >= 0 && max_k > min_k {
+                for li in min_k.to_u64()..max_k.to_u64() {
+                    let la = c.levels[sorted_levels[li]].n.id.clone()
+                    let lb = c.levels[sorted_levels[li + 1]].n.id.clone()
+                    let ra = el_riser_for(riser_levels.view_of(), riser_ids.view_of(), la)
+                    let rb = el_riser_for(riser_levels.view_of(), riser_ids.view_of(), lb)
+                    if ra.is_empty() || rb.is_empty() { continue }
+                    if el_node_index(nodes.view_of(), ra.clone()) is .Some(ai) && el_node_index(nodes.view_of(), rb.clone()) is .Some(bi) {
+                        seq += 1
+                        el_emit_run(c, mut runs, mut taken, mut existing, mut notes, nodes[ai].clone(), nodes[bi].clone(), gid.clone(), "".clone(), seq)
+                    }
+                }
+            }
+            // Daisy-chain each floor from its riser.
+            for li in 0..sorted_levels.len() {
+                let lid = c.levels[sorted_levels[li]].n.id.clone()
+                let floor_pts: Vec<u64> = []
+                for i in 0..pts.len() {
+                    if nodes[pts[i]].level == lid { floor_pts.push(pts[i]) }
+                }
+                if floor_pts.len() == 0 { continue }
+                let rid = el_riser_for(riser_levels.view_of(), riser_ids.view_of(), lid)
+                let .Some(ri) = el_node_index(nodes.view_of(), rid) else { continue }
+                el_chain(c, mut runs, mut taken, mut existing, mut notes, mut seq, nodes[ri].clone(), floor_pts, nodes.view_of(), gid.clone())
+            }
+        } else {
+            el_chain(c, mut runs, mut taken, mut existing, mut notes, mut seq, panel.clone(), pts, nodes.view_of(), gid.clone())
+        }
+
+        // Switch legs and two-way travellers from controls.
+        let legs: Vec<ElPair> = []
+        let travellers: Vec<ElPair> = []
+        let keys: Vec<str> = []
+        for i in 0..nodes.len() {
+            let ctrl = nodes[i].clone()
+            if ctrl.circuit != gid { continue }
+            if ctrl.kind != "switch" && ctrl.kind != "sensor" { continue }
+            for tid in ctrl.controls {
+                let .Some(ti) = el_node_index(nodes.view_of(), tid.clone()) else { continue }
+                let tgt = nodes[ti].clone()
+                if tgt.circuit != gid { continue }
+                if tgt.kind == "switch" || tgt.kind == "sensor" {
+                    let key = el_pair_key("traveller".clone(), ctrl.id.clone(), tgt.id.clone())
+                    if !includes(keys, key.clone()) {
+                        keys.push(key)
+                        let lo = std.Ord.cmp(ctrl.id.clone(), tgt.id.clone())
+                        if lo == Ordering.Greater {
+                            travellers.push(ElPair { a: tgt.id.clone(), b: ctrl.id.clone(), role: "traveller".clone() })
+                        } else {
+                            travellers.push(ElPair { a: ctrl.id.clone(), b: tgt.id.clone(), role: "traveller".clone() })
+                        }
+                    }
+                } else {
+                    let key = el_pair_key("switch_leg".clone(), ctrl.id.clone(), tgt.id.clone())
+                    if !includes(keys, key.clone()) {
+                        keys.push(key)
+                        legs.push(ElPair { a: ctrl.id.clone(), b: tgt.id.clone(), role: "switch_leg".clone() })
+                    }
+                }
+            }
+        }
+        // Two switches listing the same light form a two-way pair.
+        let lights_done: Vec<str> = []
+        for lp in legs.clone() {
+            if includes(lights_done, lp.b.clone()) { continue }
+            lights_done.push(lp.b.clone())
+            let controllers: Vec<str> = []
+            for q in legs.clone() {
+                if q.b == lp.b && !includes(controllers, q.a.clone()) { controllers.push(q.a.clone()) }
+            }
+            if controllers.len() == 2 {
+                let key = el_pair_key("traveller".clone(), controllers[0].clone(), controllers[1].clone())
+                if !includes(keys, key.clone()) {
+                    keys.push(key)
+                    let lo = std.Ord.cmp(controllers[0].clone(), controllers[1].clone())
+                    if lo == Ordering.Greater {
+                        travellers.push(ElPair { a: controllers[1].clone(), b: controllers[0].clone(), role: "traveller".clone() })
+                    } else {
+                        travellers.push(ElPair { a: controllers[0].clone(), b: controllers[1].clone(), role: "traveller".clone() })
+                    }
+                }
+            }
+        }
+        let pairs: Vec<ElPair> = []
+        for p in travellers { pairs.push(p.clone()) }
+        for p in legs { pairs.push(p.clone()) }
+        pairs.sort_by { a, b =>
+            let rr = std.Ord.cmp(a.role.clone(), b.role.clone())
+            if rr != Ordering.Equal { rr }
+            else {
+                let ra = std.Ord.cmp(a.a.clone(), b.a.clone())
+                if ra != Ordering.Equal { ra } else { std.Ord.cmp(a.b.clone(), b.b.clone()) }
+            }
+        }
+        for p in pairs {
+            let .Some(ai) = el_node_index(nodes.view_of(), p.a.clone()) else { continue }
+            let .Some(bi) = el_node_index(nodes.view_of(), p.b.clone()) else { continue }
+            seq += 1
+            el_emit_run(c, mut runs, mut taken, mut existing, mut notes, nodes[ai].clone(), nodes[bi].clone(), gid.clone(), p.role.clone(), seq)
+        }
+    }
+    generated = runs.len() - kept_count
+    let systems = Systems { groups: sys.groups.clone(), nodes: nodes.clone(), runs: runs.clone(), dismissed_auto: sys.dismissed_auto.clone() }
+    ElectricalPlan {
+        systems, circuits: assigned.circuits, nodes: junction_boxes, runs: generated,
+        junction_boxes, notes, changes, applied: false,
+    }
+}
+
+/// Assign circuits, then route the cables in one proposal.
+pub fn propose_electrical(c: Compiled, now: Option<Systems>) -> ElectricalPlan {
+    propose_cables(c, now)
+}
