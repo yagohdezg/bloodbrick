@@ -6,14 +6,14 @@ namespace bloodbrick
 pub fn mep_findings(c: Compiled, m: Measures) -> Vec<Finding> {
     let v: Vec<Finding> = []
     let .Some(sys) = c.house.systems else { return v }
-    check_node_groups(sys, mut v)
+    check_node_groups(c, sys, mut v)
     if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
     if has_plumbing(sys) { check_plumbing(c, sys, mut v) }
     v
 }
 
 /// A node whose kind is not valid for the kind of its group is a finding, never a load error.
-priv fn check_node_groups(sys: Systems, mut v: Vec<Finding>) {
+priv fn check_node_groups(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
         let gk = group_kind(sys, n.system)
         if gk.is_empty() || node_kind_allowed(gk, n.kind) { continue }
@@ -23,7 +23,7 @@ priv fn check_node_groups(sys: Systems, mut v: Vec<Finding>) {
         } else {
             "Use a kind valid for ${gk}: ${std.text.join(valid, ", ")}, or move the node to the right group.".clone()
         }
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         let h = mep_finding("mep_kind_group", "error", n.level.clone(), [n.id.clone(), n.system.clone()], "Node ${n.id} has kind ${n.kind}, which is not valid in a ${gk} group (${n.system}).", fix)
         v.push(set_at(h, x, y))
     }
@@ -67,10 +67,9 @@ priv fn has_plumbing(sys: Systems) -> bool {
     false
 }
 
-priv fn node_xy(n: SystemNode) -> (f64, f64) {
-    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
-    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
-    (x, y)
+priv fn node_xy(c: Compiled, n: SystemNode) -> (f64, f64) {
+    let p = node_pos(c, n)
+    (p[0], p[1])
 }
 
 priv fn node_local_z(c: Compiled, n: SystemNode) -> f64 {
@@ -82,7 +81,7 @@ priv fn node_local_z(c: Compiled, n: SystemNode) -> f64 {
 priv fn node_room_id(c: Compiled, sys: Systems, n: SystemNode) -> str {
     if !n.room.is_empty() { return n.room.clone() }
     let .Some(k) = c.level(n.level) else { return "".clone() }
-    let (x, y) = node_xy(n)
+    let (x, y) = node_xy(c, n)
     for r in c.levels[k].n.rooms {
         if in_any(r.r.rs, x, y) { return r.id.clone() }
     }
@@ -144,7 +143,7 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         let forbidden = use == "double" || use == "single" || use == "bathroom" || use == "toilet"
         if forbidden || z < 1.40 - EPS || z > 2.00 + EPS {
             let why = if forbidden { "is in ${use}, a forbidden room" } else { "is at ${dec(z)} m above the floor, outside 1.40-2.00 m" }
-            let (x, y) = node_xy(n)
+            let (x, y) = node_xy(c, n)
             let h = mep_finding("elec_panel_location", "error", n.level.clone(), [n.id.clone()], "Electrical panel ${n.id} $why.", "Put the panel in a hallway, kitchen, living room or garage, at 1.40-2.00 m above the floor.")
             v.push(set_at(set_ml(move h, z, 1.60), x, y))
         }
@@ -264,7 +263,7 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             let at_y = 0.0
             if find_node(sys, path.worst_node.clone()) is .Some(n) {
                 level = n.level.clone()
-                let (x, y) = node_xy(n)
+                let (x, y) = node_xy(c, n)
                 at_x = x
                 at_y = y
             }
@@ -422,7 +421,7 @@ priv fn check_room_minimums(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
                     if !in_room(c, sys, n, k.n.id, e.id) { continue }
                     let z = node_local_z(c, n)
                     if z < 0.90 - EPS {
-                        let (nx, ny) = node_xy(n)
+                        let (nx, ny) = node_xy(c, n)
                         let h = mep_finding("elec_room_minimums", "error", k.n.id.clone(), [n.id.clone(), "C5_height".clone()], "Kitchen C5 socket ${n.id} is at ${dec(z)} m above the floor; kitchen C5 sockets must be above the 0.90 m worktop.", "Place kitchen C5 sockets above the worktop, at 0.90 m or higher.")
                         v.push(set_at(set_ml(move h, z, 0.90), nx, ny))
                     }
@@ -453,7 +452,7 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         let .Some(k) = c.level(n.level) else { continue }
         let ceiling = c.levels[k].n.height
         let z = node_height(n, ceiling)
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         if z > 2.25 + EPS {
             let upper = ceiling.min(3.0)
             let rid = node_room_id(c, sys, n)
@@ -480,7 +479,7 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         if !is_socket_kind(n.kind) { continue }
         if node_circuit_type(sys, n) != "C5" { continue }
         let .Some(k) = c.level(n.level) else { continue }
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         let hit = false
         let best = 0.0
         let target = "".clone()
@@ -489,7 +488,7 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             let q_cook = q.kind == "cooktop" || node_fixture_type(c, q) == "cooktop"
             if !q_sink && !q_cook { continue }
             if q.level != n.level { continue }
-            let (qx, qy) = node_xy(q)
+            let (qx, qy) = node_xy(c, q)
             let dx = qx - x
             let dy = qy - y
             let d = (dx * dx + dy * dy).sqrt()
@@ -564,7 +563,7 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             let level = "".clone()
             let at_x = 0.0
             let at_y = 0.0
-            for n in sys.nodes { if n.id == r.from { level = n.level.clone(); let (px, py) = node_xy(n); at_x = px; at_y = py } }
+            for n in sys.nodes { if n.id == r.from { level = n.level.clone(); let (px, py) = node_xy(c, n); at_x = px; at_y = py } }
             let h = mep_finding("plumb_pipe_diameter", "error", level, [r.id.clone(), "dn".clone()], "Run ${r.id} has dn ${dec(x)} mm; the minimum for this branch, feeder or main distributor is ${dec(d)} mm.", "Increase `dn_mm` to at least ${dec(d)} mm.")
             v.push(set_at(set_ml(move h, x, d), at_x, at_y))
         }
@@ -572,7 +571,7 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
         let d = fixture_min_dn(c, n)
         if d > 0.0 && n.dn_mm is .Some(x) && x < d - EPS {
-            let (px, py) = node_xy(n)
+            let (px, py) = node_xy(c, n)
             let h = mep_finding("plumb_pipe_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Fixture ${n.id} has dn ${dec(x)} mm; the minimum is ${dec(d)} mm.", "Increase `dn_mm` to at least ${dec(d)} mm.")
             v.push(set_at(set_ml(move h, x, d), px, py))
         }
@@ -760,7 +759,7 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         if node_fixture_type(c, n) != "wc" { continue }
         if drain_dist(ids, edges, n.id.clone(), stacks.clone()) is .Some(hit) {
             if hit.1 > 1.00 + EPS {
-                let (x, y) = node_xy(n)
+                let (x, y) = node_xy(c, n)
                 let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "WC ${n.id} is ${dec(hit.1)} m from stack ${hit.0}; CTE DB-HS 5 3.3.1.2 allows at most 1.00 m.", "Move the WC closer to the stack; connect it directly or with a connector of up to 1.00 m.")
                 v.push(set_at(set_ml(move h, hit.1, 1.00), x, y))
             }
@@ -771,7 +770,7 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         if n.kind != "siphon_box" { continue }
         if drain_dist(ids, edges, n.id.clone(), stacks.clone()) is .Some(hit) {
             if hit.1 > 2.00 + EPS {
-                let (x, y) = node_xy(n)
+                let (x, y) = node_xy(c, n)
                 let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "Siphon box ${n.id} is ${dec(hit.1)} m from stack ${hit.0}; CTE DB-HS 5 3.3.1.2 allows at most 2.00 m.", "Move the siphon box closer to the stack.")
                 v.push(set_at(set_ml(move h, hit.1, 2.00), x, y))
             }
@@ -781,7 +780,7 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
         if !is_fixture_node(c, n) { continue }
         let is_wc = node_fixture_type(c, n) == "wc"
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         if has_siphon_neighbor(sys, n.id.clone()) {
             if drain_dist(ids, edges, n.id.clone(), siphons.clone()) is .Some(hit) {
                 if hit.1 > 2.50 + EPS {
@@ -879,7 +878,7 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
         let level = "".clone()
         let at_x = 0.0
         let at_y = 0.0
-        if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(n); at_x = px; at_y = py }
+        if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(c, n); at_x = px; at_y = py }
         // Slope bounds, CTE DB-HS 5 3.3.1.2, 3.3.1.4.1 and 3.3.1.4.2.
         if r.slope is .Some(sl) {
             let into_siphon = (from_kind == "siphon_box" || to_kind == "siphon_box") && (from_fix || to_fix)
@@ -933,7 +932,7 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
     for n in sys.nodes {
         let need = drain_min_fixture_dn(c, n)
         if need > 0.0 && n.dn_mm is .Some(x) && x < need - EPS {
-            let (px, py) = node_xy(n)
+            let (px, py) = node_xy(c, n)
             let h = mep_finding("drain_slope_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Fixture ${n.id} has dn ${dec(x)} mm; the minimum is ${dec(need)} mm (CTE DB-HS 5 Table 4.1).", "Increase `dn_mm` to at least ${dec(need)} mm.")
             v.push(set_at(set_ml(move h, x, need), px, py))
         }
@@ -944,7 +943,7 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
         let .Some(dn) = n.dn_mm else { continue }
         let (ud, need, _has_wc, _widest) = stack_need(c, sys, n)
         if dn < need - EPS {
-            let (px, py) = node_xy(n)
+            let (px, py) = node_xy(c, n)
             let h = mep_finding("drain_slope_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Stack ${n.id} has dn ${dec(dn)} mm for ${dec(ud)} UDs on ${c.levels.len()} floor(s); CTE DB-HS 5 Table 4.4 and 3.3.1.3 require at least ${dec(need)} mm.", "Increase the stack `dn_mm` to ${dec(need)} mm.")
             v.push(set_at(set_ml(move h, dn, need), px, py))
         }

@@ -929,3 +929,91 @@ test "MEP copy systems clears the copied fixture and room on repeated copy" {
     assert copied.len() == 5
     for n in copied { assert n.room.is_empty() && n.fixture.is_empty() }
 }
+
+test "MEP plot nodes save, read and use plot axes with ground or absolute z" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = mep_systems(base)
+    sys.nodes.push(SystemNode { id: "p_ground".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [15.0, 10.0] })
+    sys.nodes.push(SystemNode { id: "p_z".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [16.0, 11.0, 0.8] })
+    sys.runs.push(SystemRun { id: "rp_ground".clone(), system: "cw".clone(), from: "p_ground".clone(), to: "man_cold".clone(), dn_mm: .Some(25.0) })
+    sys.runs.push(SystemRun { id: "rp_z".clone(), system: "cw".clone(), from: "p_z".clone(), to: "man_cold".clone(), dn_mm: .Some(25.0) })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    let enc = std.json.encode(t.house)
+    assert std.json.encode(std.json.decode<House>(enc)?) == enc
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(pg) = find_node(s, "p_ground") else { assert false; return }
+    let .Some(pz) = find_node(s, "p_z") else { assert false; return }
+    assert node_on_plot(t.c, pg) && node_on_plot(t.c, pz)
+    let a = node_pos(t.c, pg)
+    assert (a[0] - 10.0).abs() < 0.0001 && (a[1] - 5.0).abs() < 0.0001 && a[2].abs() < 0.0001
+    let b = node_pos(t.c, pz)
+    assert (b[0] - 11.0).abs() < 0.0001 && (b[1] - 6.0).abs() < 0.0001 && (b[2] - 0.8).abs() < 0.0001
+}
+
+test "MEP plot nodes outside the plot fail validation and a real plot level keeps its meaning" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    for at in [[30.0f64, 10.0], [15.0, 19.0], [-1.0, 5.0]] {
+        let sys = mep_systems(base)
+        sys.nodes.push(SystemNode { id: "out".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [at[0], at[1]].to_vec() })
+        let h = base.clone()
+        h.systems = .Some(sys)
+        assert validate(h).len() > 0
+    }
+    let h = std.json.decode<House>(MEP_TWO)?
+    for l in mut h.levels { if l.id == "first" { l.id = "plot".clone() } }
+    let sys = mep_systems(h)
+    for n in mut sys.nodes { if n.level == "first" { n.level = "plot".clone() } }
+    for n in mut sys.nodes { if n.id == "f0" { n.at = [100.0, 100.0] } }
+    h.systems = .Some(sys)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(f0) = find_node(s, "f0") else { assert false; return }
+    assert !node_on_plot(t.c, f0)
+    let pos = node_pos(t.c, f0)
+    assert (pos[0] - 100.0).abs() < 0.0001 && (pos[1] - 100.0).abs() < 0.0001
+}
+
+test "MEP moving and turning the house keeps plot nodes and updates lengths and plot path bends" {
+    let h = std.json.decode<House>(MEP_TWO)?
+    let ol: Vec<Vec<f64>> = [[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]]
+    h.plot.outline = ol
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "pn".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [12.0, 10.0] })
+    sys.runs.push(SystemRun { id: "rp".clone(), system: "cw".clone(), from: "pn".clone(), to: "n1".clone(), path: [[8.0, 6.0, 0.5], [5.0, 6.0, 0.5], [1.0, 6.0, 0.5], [1.0, 1.0, 0.5]] })
+    sys.runs.push(SystemRun { id: "rs".clone(), system: "cw".clone(), from: "pn".clone(), to: "n1".clone(), dn_mm: .Some(25.0) })
+    h.systems = .Some(sys)
+    let t = Workspace.open(h)?
+    let before_len = match find_run(mep_systems(t.house), "rp") { .Some(r) => run_length(t.c, mep_systems(t.house), r), .None => 0.0 }
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"site":{"x":6,"y":7}}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(pn) = find_node(s, "pn") else { assert false; return }
+    assert (pn.at[0] - 12.0).abs() < 0.0001 && (pn.at[1] - 10.0).abs() < 0.0001
+    let pos = node_pos(t.c, pn)
+    assert (pos[0] - 6.0).abs() < 0.0001 && (pos[1] - 3.0).abs() < 0.0001 && pos[2].abs() < 0.0001
+    let .Some(rp) = find_run(s, "rp") else { assert false; return }
+    assert (rp.path[0][0] - 6.0).abs() < 0.0001 && (rp.path[0][1] - 3.0).abs() < 0.0001
+    assert (rp.path[1][0] - 3.0).abs() < 0.0001 && (rp.path[1][1] - 3.0).abs() < 0.0001
+    assert (rp.path[2][0] - 1.0).abs() < 0.0001 && (rp.path[2][1] - 6.0).abs() < 0.0001
+    assert (rp.path[3][0] - 1.0).abs() < 0.0001 && (rp.path[3][1] - 1.0).abs() < 0.0001
+    let after_move_len = run_length(t.c, s, rp)
+    assert (after_move_len - before_len).abs() > 0.01
+    let .Some(rs) = find_run(s, "rs") else { assert false; return }
+    assert (run_length(t.c, s, rs) - 7.5).abs() < 0.0001
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"site":{"rotation":90}}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(pn) = find_node(s, "pn") else { assert false; return }
+    assert (pn.at[0] - 12.0).abs() < 0.0001 && (pn.at[1] - 10.0).abs() < 0.0001
+    let pos2 = node_pos(t.c, pn)
+    assert (pos2[0] - 3.0).abs() < 0.0001 && (pos2[1] + 6.0).abs() < 0.0001
+    let .Some(rp) = find_run(s, "rp") else { assert false; return }
+    assert (rp.path[0][0] - 3.0).abs() < 0.0001 && (rp.path[0][1] + 6.0).abs() < 0.0001
+    assert (rp.path[1][0] - 3.0).abs() < 0.0001 && (rp.path[1][1] + 3.0).abs() < 0.0001
+    let after_turn_len = run_length(t.c, s, rp)
+    assert (after_turn_len - after_move_len).abs() > 0.01
+    let .Some(rs) = find_run(s, "rs") else { assert false; return }
+    assert (run_length(t.c, s, rs) - 9.5).abs() < 0.0001
+}
