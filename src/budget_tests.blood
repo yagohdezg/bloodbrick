@@ -319,3 +319,103 @@ test "budget prices: edit price set and remove with undo and redo" {
     let _ = t.undo()?
     assert t.house.budget.price_table.len() == 1 && t.house.budget.price_table[0].id == "p1"
 }
+
+
+priv const SYS_SPLIT: str = r##"[
+  {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water","material":"pex_20"}},
+  {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","circuit_type":"C1","section_mm2":1.5,"conduit_mm":16}},
+  {"op":"set","type":"system_node","id":"n1","data":{"system":"cw","kind":"manifold","level":"g","at":[0,0]}},
+  {"op":"set","type":"system_node","id":"n2","data":{"system":"cw","kind":"shutoff","level":"g","at":[10,0]}},
+  {"op":"set","type":"system_node","id":"p1","data":{"system":"c1","kind":"panel","level":"g","at":[0,0]}},
+  {"op":"set","type":"system_node","id":"l1","data":{"system":"c1","kind":"light","level":"g","at":[20,0]}},
+  {"op":"set","type":"system_run","id":"r_cw","data":{"system":"cw","from":"n1","to":"n2","path":[[0,0,0],[10,0,0]],"material":"pex_20"}},
+  {"op":"set","type":"system_run","id":"r_c1","data":{"system":"c1","from":"p1","to":"l1","path":[[20,0,0],[0,0,0]],"material":"cu_2_5"}}
+]"##
+
+priv fn b_with_systems() -> Workspace fails { Invalid, std.json.Bad } {
+    let t = b_open(B_TILE)?
+    let _ = b_batch(mut t, SYS_SPLIT)?
+    t
+}
+
+priv fn b_has_row(est: Estimate, material: str) -> bool {
+    for r in est.rows { if r.material == material { return true } }
+    false
+}
+
+test "budget services: with systems the services row splits into assumed allowances" {
+    let t = b_with_systems()?
+    let q = t.report.estimate
+    let qty: f64 = 19.32
+    let base: f64 = qty * 122.0
+    assert !b_has_row(q, "services")
+    let pl = b_row(q, "services_plumbing")?
+    let el = b_row(q, "services_electricity")?
+    let ve = b_row(q, "services_ventilation")?
+    assert pl.source == "assumed" && el.source == "assumed" && ve.source == "assumed"
+    assert (pl.amount - (base * 0.5).round()).abs() < 0.0001
+    assert (el.amount - (base * 0.4).round()).abs() < 0.0001
+    assert (ve.amount - (base * 0.1).round()).abs() < 0.0001
+    assert pl.text.contains("not designed yet")
+    let noted = false
+    for n in q.notes { if n.contains("assumed") && n.contains("plumbing") { noted = true } }
+    assert noted
+    // Without systems the single row is unchanged.
+    let plain = b_open(B_TILE)?
+    let legacy = plain.report.estimate
+    let old = b_row_any(legacy, "Electricity, water, drainage and ventilation")?
+    assert old.amount == (qty * 122.0).round()
+}
+
+priv fn b_row_any(est: Estimate, text: str) -> Row fails { Invalid } {
+    for r in est.rows { if r.text == text { return r.clone() } }
+    fail Invalid { message: "no row $text" }
+}
+
+test "budget services: custom split, complete disciplines and priced pipe/cable credit only their row" {
+    let t = b_with_systems()?
+    let _ = b_batch(mut t, r##"[{"op":"set","type":"house","data":{"budget":{"prices":{"plumbing_share":0.6,"electricity_share":0.3,"ventilation_share":0.1,"plumbing_complete":true}}}}]"##)?
+    let q = t.report.estimate
+    let qty: f64 = 19.32
+    let base: f64 = qty * 122.0
+    assert !b_has_row(q, "services_plumbing")
+    let el = b_row(q, "services_electricity")?
+    let ve = b_row(q, "services_ventilation")?
+    assert (el.amount - (base * 0.3).round()).abs() < 0.0001
+    assert (ve.amount - (base * 0.1).round()).abs() < 0.0001
+
+    let u = b_with_systems()?
+    let changes = r##"[{"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":10.0,"covers":"material","vat_rate":0.21,"source":"ours"}},{"op":"set","type":"price","data":{"material":"cu_2_5","unit":"m","price":2.0,"covers":"material","vat_rate":0.21,"source":"ours"}}]"##
+    let _ = b_batch(mut u, changes)?
+    let e = u.report.estimate
+    let pipe = b_row(e, "pex_20")?
+    let cable = b_row(e, "cu_2_5")?
+    assert pipe.quantity is .Some(x) && (x - 10.0).abs() < 0.001 && pipe.packs is .Some(1) && pipe.amount == 550.0
+    assert cable.quantity is .Some(x) && (x - 20.0).abs() < 0.001 && cable.packs is .Some(1) && cable.amount == 270.0
+    let pl = b_row(e, "services_plumbing")?
+    let el2 = b_row(e, "services_electricity")?
+    let ve2 = b_row(e, "services_ventilation")?
+    assert (pl.amount - ((base * 0.5).round() - pipe.amount)).abs() < 0.0001
+    assert (el2.amount - ((base * 0.4).round() - cable.amount)).abs() < 0.0001
+    assert (ve2.amount - (base * 0.1).round()).abs() < 0.0001
+    assert pl.amount > 0.0 && el2.amount > 0.0
+
+    let c = b_with_systems()?
+    let _ = b_batch(mut c, r##"[{"op":"set","type":"house","data":{"budget":{"prices":{"plumbing_complete":true}}}},{"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":10.0,"covers":"material","vat_rate":0.21,"source":"ours"}}]"##)?
+    let ce = c.report.estimate
+    assert !b_has_row(ce, "services_plumbing")
+    assert b_has_row(ce, "pex_20")
+    assert b_has_row(ce, "services_electricity") && b_has_row(ce, "services_ventilation")
+}
+
+test "budget services: installed services price wins over the split and detailed prices" {
+    let t = b_with_systems()?
+    let changes = r##"[{"op":"set","type":"price","data":{"material":"services","unit":"m²","price":90.0,"covers":"installed"}},{"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":10.0,"covers":"material"}}]"##
+    let _ = b_batch(mut t, changes)?
+    let q = t.report.estimate
+    let s = b_row(q, "services")?
+    let qty: f64 = 19.32
+    assert (s.amount - (qty * 90.0).round()).abs() < 0.0001 && s.covers == "installed"
+    assert !b_has_row(q, "services_plumbing") && !b_has_row(q, "services_electricity") && !b_has_row(q, "services_ventilation")
+    assert !b_has_row(q, "pex_20")
+}
