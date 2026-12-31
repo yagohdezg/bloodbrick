@@ -170,9 +170,13 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             let h = mep_finding("elec_grade_circuits", "error", "", ["C12".clone()], "More than 6 wet-zone sockets need the additional circuit C12.", "Add a second wet-zone circuit C12.")
             v.push(set_ml(move h, wet_sockets.to_f64(), 6.0))
         }
-        if (usable || heat_pump || ac_present) && !has_extra_circuit(sys) {
+        if usable && !has_circuit(sys, "C7") {
+            let h = mep_finding("elec_grade_circuits", "error", "", ["C7".clone()], "More than 160 m² of usable floor area needs the additional circuit C7.", "Add the additional general socket circuit C7 for houses over 160 m².")
+            v.push(set_ml(move h, m.usable, 160.0))
+        }
+        if (heat_pump || ac_present) && !has_extra_circuit(sys) {
             let h = mep_finding("elec_grade_circuits", "error", "", ["extra".clone()], "Elevated electrification needs an additional circuit (C6-C13).", "Add the applicable additional circuit: C6/C7/C12 for extra points, or C8-C11/C13 for heating, AC, hot water, dryer or EV charging.")
-            if usable { v.push(set_ml(move h, m.usable, 160.0)) } else { v.push(move h) }
+            v.push(move h)
         }
         if ev_present && !has_circuit(sys, "C13") {
             v.push(mep_finding("elec_grade_circuits", "error", "", ["C13".clone()], "An EV charger needs the dedicated circuit C13.", "Add circuit C13 with a dedicated 30 mA RCD (ITC-BT-52)."))
@@ -311,6 +315,7 @@ priv struct RoomCounts {
     pts_c3: u64
     pts_c4: u64
     sockets_c5: u64
+    pts_c10: u64
 }
 
 priv fn room_counts(c: Compiled, sys: Systems, level_id: str, room_id: str) -> RoomCounts {
@@ -320,6 +325,7 @@ priv fn room_counts(c: Compiled, sys: Systems, level_id: str, room_id: str) -> R
     let c3: u64 = 0
     let c4: u64 = 0
     let c5: u64 = 0
+    let c10: u64 = 0
     for n in sys.nodes {
         if !node_in_electrical(sys, n) { continue }
         if !in_room(c, sys, n, level_id, room_id) { continue }
@@ -327,11 +333,12 @@ priv fn room_counts(c: Compiled, sys: Systems, level_id: str, room_id: str) -> R
         if n.kind == "light" && ct == "C1" { lights += 1 }
         if (n.kind == "switch" || n.kind == "bell_push") && ct == "C1" { switches += 1 }
         if is_socket_kind(n.kind) && ct == "C2" { sockets += 1 }
-        if ct == "C3" { c3 += 1 }
-        if ct == "C4" { c4 += 1 }
+        if is_socket_kind(n.kind) && ct == "C3" { c3 += 1 }
+        if is_socket_kind(n.kind) && ct == "C4" { c4 += 1 }
         if is_socket_kind(n.kind) && ct == "C5" { c5 += 1 }
+        if is_socket_kind(n.kind) && ct == "C10" { c10 += 1 }
     }
-    RoomCounts { lights_c1: lights, switches_c1: switches, sockets_c2: sockets, pts_c3: c3, pts_c4: c4, sockets_c5: c5 }
+    RoomCounts { lights_c1: lights, switches_c1: switches, sockets_c2: sockets, pts_c3: c3, pts_c4: c4, sockets_c5: c5, pts_c10: c10 }
 }
 
 priv fn room_center(e: Room) -> (f64, f64) {
@@ -340,14 +347,37 @@ priv fn room_center(e: Room) -> (f64, f64) {
     (r.cx(), r.cy())
 }
 
-priv fn need_room(mut v: Vec<Finding>, level: str, room: str, x: f64, y: f64, tag: str, have: u64, want: u64, what: str, fix: str) {
+priv fn room_length(e: Room) -> f64 {
+    let maxdim: f64 = 0.0
+    for r in e.r.rs { maxdim = maxdim.max(r.width()).max(r.depth()) }
+    maxdim
+}
+
+priv fn hallway_accesses(k: BuiltLevel, room_id: str) -> u64 {
+    let n: u64 = 0
+    for h in k.openings {
+        if !is_passable(h.type) { continue }
+        if h.side0 == room_id || h.side1 == room_id { n += 1 }
+    }
+    n
+}
+
+priv fn room_min(mut v: Vec<Finding>, severity: str, level: str, room: str, x: f64, y: f64, tag: str, have: u64, want: u64, what: str, fix: str) {
     if have >= want { return }
     let msg = "${room}: $have $what, needs $want."
     let h = Finding {
-        code: "elec_room_minimums".clone(), severity: "error".clone(), level: level.clone(), ids: [room.clone(), tag.clone()],
+        code: "elec_room_minimums".clone(), severity: severity.clone(), level: level.clone(), ids: [room.clone(), tag.clone()],
         message: msg, measured: .Some(have.to_f64()), limit: .Some(want.to_f64()), at: [cm(x), cm(y)], fix: fix.clone(),
     }
     v.push(h)
+}
+
+priv fn need_room(mut v: Vec<Finding>, level: str, room: str, x: f64, y: f64, tag: str, have: u64, want: u64, what: str, fix: str) {
+    room_min(mut v, "error".clone(), level, room, x, y, tag, have, want, what, fix)
+}
+
+priv fn need_switch(mut v: Vec<Finding>, level: str, room: str, x: f64, y: f64, tag: str, have: u64, want: u64, what: str, fix: str) {
+    room_min(mut v, "warning".clone(), level, room, x, y, tag, have, want, what, fix)
 }
 
 priv fn check_room_minimums(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
@@ -363,12 +393,12 @@ priv fn check_room_minimums(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             let kitchen = is_kitchen_room(k.n, e)
             let use = e.use.clone()
             if use == "hallway" {
-                let maxdim: f64 = 0.0
-                for r in e.r.rs { maxdim = maxdim.max(r.width()).max(r.depth()) }
-                let want = if maxdim > 5.0 + 0.001 { 2 } else { 1 }
-                need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, 1, "C1 lights".clone(), "Add a light on C1.")
-                need_room(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
-                need_room(mut v, k.n.id, e.id, cx, cy, "C2_socket".clone(), rc.sockets_c2, want, "C2 sockets".clone(), "Add general sockets on C2.")
+                let length = room_length(e)
+                let light_need = ((length / 5.0 - EPS).ceil()).max(1.0).to_u64()
+                let accesses = hallway_accesses(k, e.id.clone())
+                let switch_need = if accesses > 0 { accesses } else { 1 }
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, light_need, "C1 lights".clone(), "Add one C1 light for each 5 m of hallway length or fraction.")
+                need_switch(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, switch_need, "C1 switches".clone(), "Add one C1 switch for each access to the hallway.")
             }
             if use == "living" || use == "double" || use == "single" {
                 need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, light_want, "C1 lights".clone(), "Add lighting points on C1 (one up to 10 m², two above).")
@@ -376,7 +406,7 @@ priv fn check_room_minimums(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             }
             if use == "bathroom" || use == "toilet" {
                 need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, 1, "C1 lights".clone(), "Add a light on C1.")
-                need_room(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
+                need_switch(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
                 need_room(mut v, k.n.id, e.id, cx, cy, "C5_socket".clone(), rc.sockets_c5, 1, "C5 sockets".clone(), "Add a C5 wet-zone socket.")
             }
             if use == "kitchen" || kitchen {
@@ -387,24 +417,54 @@ priv fn check_room_minimums(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
                 need_room(mut v, k.n.id, e.id, cx, cy, "C3_point".clone(), rc.pts_c3, 1, "C3 points".clone(), "Add a C3 point for the hob or oven.")
                 need_room(mut v, k.n.id, e.id, cx, cy, "C4_point".clone(), rc.pts_c4, 3, "C4 points".clone(), "Add at least three C4 points for kitchen appliances.")
                 need_room(mut v, k.n.id, e.id, cx, cy, "C5_socket".clone(), rc.sockets_c5, 3, "C5 sockets".clone(), "Add at least three C5 wet-zone sockets.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C10_point".clone(), rc.pts_c10, 1, "C10 points".clone(), "Add a C10 point for the dryer.")
+                for n in sys.nodes {
+                    if !is_socket_kind(n.kind) || node_circuit_type(sys, n) != "C5" { continue }
+                    if !in_room(c, sys, n, k.n.id, e.id) { continue }
+                    let z = node_local_z(c, n)
+                    if z < 0.90 - EPS {
+                        let (nx, ny) = node_xy(n)
+                        let h = mep_finding("elec_room_minimums", "error", k.n.id.clone(), [n.id.clone(), "C5_height".clone()], "Kitchen C5 socket ${n.id} is at ${dec(z)} m above the floor; kitchen C5 sockets must be above the 0.90 m worktop.", "Place kitchen C5 sockets above the worktop, at 0.90 m or higher.")
+                        v.push(set_at(set_ml(move h, z, 0.90), nx, ny))
+                    }
+                }
             }
             if use == "garage" {
+                let garage_want: u64 = if m2 > 10.0 + 0.001 { 2 } else { 1 }
+                need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, garage_want, "C1 lights".clone(), "Add one or two C1 lights: one up to 10 m², two above.")
+                need_room(mut v, k.n.id, e.id, cx, cy, "C2_socket".clone(), rc.sockets_c2, garage_want, "C2 sockets".clone(), "Add one or two C2 sockets: one up to 10 m², two above.")
+            }
+            if use == "porch" {
                 need_room(mut v, k.n.id, e.id, cx, cy, "C1_light".clone(), rc.lights_c1, 1, "C1 lights".clone(), "Add a light on C1.")
-                need_room(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
-                need_room(mut v, k.n.id, e.id, cx, cy, "C2_socket".clone(), rc.sockets_c2, 1, "C2 sockets".clone(), "Add a general socket on C2.")
+                need_switch(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, 1, "C1 switches".clone(), "Add a switch on C1.")
+            }
+            if use == "living" || use == "kitchen" || use == "garage" {
+                let switch_need = if rc.lights_c1 > 0 { rc.lights_c1 } else { 1 }
+                need_switch(mut v, k.n.id, e.id, cx, cy, "C1_switch".clone(), rc.switches_c1, switch_need, "C1 switches".clone(), "Add one C1 switch per lighting point.")
             }
         }
     }
 }
 
 priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
-    // Bathroom volumes 0/1/2: sockets and switches near a shower or bathtub up to 2.25 m high.
+    // Bathroom volumes: sockets and switches near a shower or bathtub up to 2.25 m,
+    // and the upper band above 2.25 m up to the ceiling or 3 m.
     for n in sys.nodes {
         if !(is_socket_kind(n.kind) || n.kind == "switch") { continue }
         let .Some(k) = c.level(n.level) else { continue }
-        let z = node_height(n, c.levels[k].n.height)
-        if z > 2.25 + EPS { continue }
+        let ceiling = c.levels[k].n.height
+        let z = node_height(n, ceiling)
         let (x, y) = node_xy(n)
+        if z > 2.25 + EPS {
+            let upper = ceiling.min(3.0)
+            let rid = node_room_id(c, sys, n)
+            let use = room_use(c.levels[k].n, rid)
+            if (use == "bathroom" || use == "toilet") && z <= upper + EPS {
+                let h = mep_finding("elec_wet_zone", "error", n.level.clone(), [n.id.clone(), "volume_3".clone()], "${n.id} is at ${dec(z)} m in the bathroom above 2.25 m, inside the wet zone up to ${dec(upper)} m.", "Move the socket or switch below 2.25 m or outside the bathroom wet zone.")
+                v.push(set_at(set_ml(move h, z, 2.25), x, y))
+            }
+            continue
+        }
         let hit = false
         for m in c.levels[k].n.furniture {
             if m.t != "shower" && m.t != "bathtub" { continue }
@@ -416,21 +476,51 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             }
         }
     }
-    // Kitchen: sockets near a sink or cooktop.
+    // Kitchen: only C5 sockets within 0.50 m of a sink or cooktop point or furniture rectangle.
     for n in sys.nodes {
         if !is_socket_kind(n.kind) { continue }
+        if node_circuit_type(sys, n) != "C5" { continue }
+        let .Some(k) = c.level(n.level) else { continue }
         let (x, y) = node_xy(n)
+        let hit = false
+        let best = 0.0
+        let target = "".clone()
         for q in sys.nodes {
-            if q.kind != "sink" && q.kind != "cooktop" { continue }
+            let q_sink = q.kind == "sink" || node_fixture_type(c, q) == "sink"
+            let q_cook = q.kind == "cooktop" || node_fixture_type(c, q) == "cooktop"
+            if !q_sink && !q_cook { continue }
             if q.level != n.level { continue }
             let (qx, qy) = node_xy(q)
             let dx = qx - x
             let dy = qy - y
             let d = (dx * dx + dy * dy).sqrt()
-            if d <= 0.50 + EPS {
-                let h = mep_finding("elec_wet_zone", "error", n.level.clone(), [n.id.clone(), q.id.clone()], "Socket ${n.id} is within ${dec(d)} m of ${q.kind} ${q.id} (limit 0.50 m).", "Move the socket away from the sink or cooktop.")
-                v.push(set_at(set_ml(move h, d, 0.50), x, y))
+            if d <= 0.50 + EPS && !hit {
+                hit = true
+                best = d
+                target = q.id.clone()
             }
+        }
+        for m in c.levels[k].n.furniture {
+            let is_target = m.t == "sink" || m.t == "cooktop"
+            let linked = false
+            if !is_target {
+                for q in sys.nodes {
+                    let q_sink = q.kind == "sink" || node_fixture_type(c, q) == "sink"
+                    let q_cook = q.kind == "cooktop" || node_fixture_type(c, q) == "cooktop"
+                    if q.level == n.level && (q_sink || q_cook) && q.fixture == m.id { linked = true }
+                }
+            }
+            if !is_target && !linked { continue }
+            let d = m.r().distance(x, y)
+            if d <= 0.50 + EPS && (!hit || d < best) {
+                hit = true
+                best = d
+                target = m.id.clone()
+            }
+        }
+        if hit {
+            let h = mep_finding("elec_wet_zone", "error", n.level.clone(), [n.id.clone(), target.clone()], "C5 socket ${n.id} is within ${dec(best)} m of ${target} (limit 0.50 m).", "Move the C5 socket away from the sink or cooktop.")
+            v.push(set_at(set_ml(move h, best, 0.50), x, y))
         }
     }
 }
