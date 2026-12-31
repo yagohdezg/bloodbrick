@@ -463,10 +463,68 @@ pub fn validate_systems(c: House) -> Vec<str> {
         if g.delta_t_k is .Some(x) && x >= 30.0 { bad.push("$d: delta_t_k must be below 30 K") }
         check_positive(g.cop, "$d: cop", mut bad)
         check_positive(g.floor_buildup_mm, "$d: floor_buildup_mm", mut bad)
+        check_positive(g.min_slope, "$d: min_slope", mut bad)
         check_positive(g.earth_ring_mm2, "$d: earth_ring_mm2", mut bad)
         check_positive(g.rod_length_m, "$d: rod_length_m", mut bad)
         check_positive(g.earth_soil_rho, "$d: earth_soil_rho", mut bad)
         check_positive(g.demand_kwh, "$d: demand_kwh", mut bad)
+        if g.phases is .Some(p) && p != 1 && p != 3 { bad.push("$d: phases must be 1 or 3") }
+        check_positive(g.voltage, "$d: voltage", mut bad)
+        check_positive(g.contracted_kw, "$d: contracted_kw", mut bad)
+        if !g.earthing.is_empty() && !includes(["TT", "TN", "IT"], g.earthing) { bad.push("$d: earthing must be TT, TN, IT or empty") }
+        if !g.circuit_type.is_empty() {
+            let supply = g.phases is .Some(_) || g.voltage is .Some(_) || g.contracted_kw is .Some(_) || !g.earthing.is_empty() || g.rcd_ids.len() > 0
+            if supply { bad.push("$d: supply fields belong on the electrical board, not on a circuit") }
+        }
+        if g.kind == "electricity" && !g.parent.is_empty() {
+            let p_kind = "".clone()
+            let p_circuit = "".clone()
+            let p_found = false
+            for p in s.groups {
+                if p.id == g.parent {
+                    p_kind = p.kind.clone()
+                    p_circuit = p.circuit_type.clone()
+                    p_found = true
+                }
+            }
+            if p_found && (p_kind != "electricity" || !p_circuit.is_empty()) {
+                bad.push("$d: parent \"${g.parent}\" must be an electrical board without circuit_type")
+            }
+            let cycle = false
+            let cur = g.parent.clone()
+            for _ in 0..s.groups.len() + 1 {
+                if cycle || cur.is_empty() { break }
+                if cur == g.id { cycle = true; break }
+                let next = "".clone()
+                let found = false
+                for p in s.groups {
+                    if p.id == cur {
+                        next = p.parent.clone()
+                        found = true
+                    }
+                }
+                if !found { cur = "".clone() } else { cur = next }
+            }
+            if cycle { bad.push("$d: parent chain has a cycle") }
+        }
+        if g.kind == "electricity" && !g.rcd_id.is_empty() {
+            let names = board_rcd_names(s, g.clone())
+            if !includes(names, g.rcd_id) {
+                let hint = if names.len() > 0 { "use one of ${std.text.join(names, ", ")}".clone() } else { "set rcds or rcd_ids on its board".clone() }
+                bad.push("$d: rcd_id \"${g.rcd_id}\" is not an RCD of its board; $hint")
+            }
+        }
+    }
+    for i in 0..s.groups.len() {
+        let a = s.groups[i].clone()
+        if a.kind != "electricity" || a.circuit_type.is_empty() { continue }
+        let ba = match board_for_group(s, a.clone()) { .Some(b) => b.id.clone(), .None => "".clone() }
+        for j in i + 1..s.groups.len() {
+            let b = s.groups[j].clone()
+            if b.kind != "electricity" || b.circuit_type.is_empty() || b.circuit_type != a.circuit_type { continue }
+            let bb = match board_for_group(s, b.clone()) { .Some(x) => x.id.clone(), .None => "".clone() }
+            if ba == bb { bad.push("system group ${b.id}: circuit_type \"${b.circuit_type}\" is repeated on the same board") }
+        }
     }
     for n in s.nodes {
         let d = "system node ${n.id}"
@@ -499,7 +557,11 @@ pub fn validate_systems(c: House) -> Vec<str> {
         check_positive(n.size_cm, "$d: size_cm", mut bad)
         check_positive(n.size_m3, "$d: size_m3", mut bad)
         check_positive(n.flow_l_s, "$d: flow_l_s", mut bad)
+        check_positive(n.power_w, "$d: power_w", mut bad)
         if n.circuits is .Some(x) && x == 0 { bad.push("$d: circuits must be greater than zero") }
+        if n.outlets is .Some(x) && x == 0 { bad.push("$d: outlets must be at least 1") }
+        if n.ip is .Some(x) && x > 69 { bad.push("$d: ip must go from 0 to 69") }
+        if n.ud is .Some(x) && x < 0.0 { bad.push("$d: ud cannot be negative") }
         if n.count is .Some(x) && x == 0 { bad.push("$d: count must be at least 1") }
         check_positive(n.panel_wp, "$d: panel_wp", mut bad)
         if n.kind == "solar_panel" && !n.roof.is_empty() {
@@ -510,12 +572,24 @@ pub fn validate_systems(c: House) -> Vec<str> {
             }
             if !found { bad.push("$d: there is no roof plane \"${n.roof}\" on level \"${n.level}\"") }
         }
+        for cid in n.controls {
+            if cid == n.id { bad.push("$d: controls itself") }
+            else if !includes(nodes, cid) { bad.push("$d: controls unknown node \"$cid\"") }
+        }
+    }
+    for n in s.nodes {
+        if n.controls.len() == 0 { continue }
+        if controls_has_cycle(s, n.id.clone()) { bad.push("system node ${n.id}: controls has a cycle") }
     }
     for r in s.runs {
         let d = "system run ${r.id}"
         if !includes(groups, r.system) { bad.push("$d: there is no system group \"${r.system}\"") }
         if !includes(nodes, r.from) { bad.push("$d: there is no node \"${r.from}\"") }
         if !includes(nodes, r.to) { bad.push("$d: there is no node \"${r.to}\"") }
+        let rk = "".clone()
+        for g in s.groups { if g.id == r.system { rk = g.kind.clone() } }
+        let heat_loop = rk == "heating" && (r.pitch_mm is .Some(_) || r.heated_area_m2 is .Some(_))
+        if r.from == r.to && !heat_loop { bad.push("$d: from and to are the same node") }
         for p in r.path {
             if p.len() != 3 { bad.push("$d: each point of `path` is [x, y, z]"); break }
         }
@@ -527,6 +601,25 @@ pub fn validate_systems(c: House) -> Vec<str> {
         if r.floor_r_m2k_w is .Some(x) && x < 0.0 { bad.push("$d: floor_r_m2k_w cannot be negative") }
     }
     bad
+}
+
+priv fn controls_has_cycle(sys: Systems, start: str) -> bool {
+    let .Some(sn) = find_node(sys, start.clone()) else { return false }
+    let seen: Vec<str> = []
+    let queue: Vec<str> = []
+    for t in sn.controls { queue.push(t.clone()) }
+    let head: u64 = 0
+    while head < queue.len() {
+        let id = queue[head].clone()
+        head += 1
+        if id == start { return true }
+        if includes(seen, id) { continue }
+        seen.push(id.clone())
+        if find_node(sys, id) is .Some(m) {
+            for t in m.controls { queue.push(t.clone()) }
+        }
+    }
+    false
 }
 
 pub const HEAT_SOURCES: [str; 5] = ["heat_pump", "gas", "electric", "solar", "district"]

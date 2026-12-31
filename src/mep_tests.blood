@@ -116,12 +116,15 @@ test "MEP systems auto-number blank ids" {
     let h = std.json.decode<House>(EXAMPLE)?
     h.systems = .Some(Systems {
         groups: [SystemGroup { id: "", kind: "heating" }]
-        nodes: [SystemNode { system: "g1", kind: "heater", level: "house", at: [1.0, 1.0] }]
-        runs: [SystemRun { system: "g1", from: "n1", to: "n1" }]
+        nodes: [
+            SystemNode { system: "g1", kind: "heater", level: "house", at: [1.0, 1.0] },
+            SystemNode { system: "g1", kind: "heater", level: "house", at: [3.0, 1.0] },
+        ]
+        runs: [SystemRun { system: "g1", from: "n1", to: "n2" }]
     })
     let t = Workspace.open(h)?
     let .Some(s) = t.house.systems else { assert false; return }
-    assert s.groups[0].id == "g1" && s.nodes[0].id == "n1" && s.runs[0].id == "r1"
+    assert s.groups[0].id == "g1" && s.nodes[0].id == "n1" && s.nodes[1].id == "n2" && s.runs[0].id == "r1"
     assert t.report.errors() == 0 && t.report.mep is .Some(_)
 }
 
@@ -256,7 +259,13 @@ test "REBT 2: grade circuits, missing basics and elevated triggers" {
 
 test "REBT 3: RCD count for the main electrical system" {
     let t = mep_open(MEP_CLEAN)?
-    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"rcds":0}}]"#)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"rcds":0,"rcd_id":""}},
+        {"op":"set","type":"system_group","id":"c1","data":{"rcd_id":""}},
+        {"op":"set","type":"system_group","id":"c2","data":{"rcd_id":""}},
+        {"op":"set","type":"system_group","id":"c3","data":{"rcd_id":""}},
+        {"op":"set","type":"system_group","id":"c4","data":{"rcd_id":""}},
+        {"op":"set","type":"system_group","id":"c5","data":{"rcd_id":""}},
+        {"op":"set","type":"system_group","id":"c10","data":{"rcd_id":""}}]"#)?
     assert mep_has_sev(r.introduced, "elec_rcd_count", "error")
     let _ = t.undo()?
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"rcds":1}},
@@ -2013,7 +2022,8 @@ test "MEP edit returns blank auto ids in created" {
     let t = mep_example()?
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","data":{"kind":"heating"}},
         {"op":"set","type":"system_node","data":{"system":"g1","kind":"heater","level":"house","at":[1,1]}},
-        {"op":"set","type":"system_run","data":{"system":"g1","from":"n1","to":"n1"}}]"#)?
+        {"op":"set","type":"system_node","data":{"system":"g1","kind":"heater","level":"house","at":[3,1]}},
+        {"op":"set","type":"system_run","data":{"system":"g1","from":"n1","to":"n2"}}]"#)?
     assert includes(r.created, "system_group g1".clone())
     assert includes(r.created, "system_node n1".clone())
     assert includes(r.created, "system_run r1".clone())
@@ -2385,6 +2395,259 @@ test "Heating checks leave houses without a heating group unchanged" {
     for f in fs { assert !f.code.starts_with("heat_") }
     assert t.report.errors() == 0
     assert finding_is_mep("heat_loop_length") && finding_is_mep("heat_pump_sizing")
+}
+
+test "Electrical model: supply, boards, points and JSON round-trip" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let old = std.json.encode(base)
+    assert !old.contains("\"phases\"") && !old.contains("\"voltage\"") && !old.contains("\"contracted_kw\"")
+    assert !old.contains("\"earthing\"") && !old.contains("\"rcd_ids\"")
+    assert !old.contains("\"outlets\"") && !old.contains("\"dimmer\"") && !old.contains("\"power_w\"") && !old.contains("\"ip\"")
+    let s = mep_systems(base)
+    for g in mut s.groups {
+        if g.id == "elec_main" {
+            g.phases = .Some(3)
+            g.voltage = .Some(400.0)
+            g.contracted_kw = .Some(9.2)
+            g.earthing = "TT".clone()
+            g.rcd_id = "rcd_a".clone()
+            g.rcd_ids = ["rcd_a".clone(), "rcd_b".clone()]
+        }
+    }
+    for g in mut s.groups {
+        if g.kind == "electricity" && !g.circuit_type.is_empty() { g.rcd_id = "rcd_a".clone() }
+    }
+    for n in mut s.nodes {
+        if n.id == "s_liv_0" {
+            n.outlets = .Some(2)
+            n.power_w = .Some(100.0)
+            n.ip = .Some(55)
+        }
+        if n.id == "sw_liv1" { n.dimmer = true }
+    }
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let a = std.json.encode(h)
+    assert a.contains("\"phases\":3") && a.contains("\"voltage\":400.0") && a.contains("\"contracted_kw\":9.2")
+    assert a.contains("\"earthing\":\"TT\"") && a.contains("\"rcd_ids\":[\"rcd_a\",\"rcd_b\"]")
+    assert a.contains("\"outlets\":2") && a.contains("\"dimmer\":true") && a.contains("\"power_w\":100.0") && a.contains("\"ip\":55")
+    let again = std.json.decode<House>(a)?
+    assert std.json.encode(again) == a
+    let .Some(ss) = again.systems else { assert false; return }
+    let .Some(g) = find_group(ss, "elec_main") else { assert false; return }
+    assert g.phases == .Some(3) && g.voltage == .Some(400.0) && g.contracted_kw == .Some(9.2)
+    assert g.earthing == "TT" && g.rcd_ids.len() == 2 && g.rcd_ids[1] == "rcd_b"
+    let .Some(sock) = find_node(ss, "s_liv_0") else { assert false; return }
+    assert sock.outlets == .Some(2) && sock.power_w == .Some(100.0) && sock.ip == .Some(55) && !sock.dimmer
+    let .Some(sw) = find_node(ss, "sw_liv1") else { assert false; return }
+    assert sw.dimmer && sw.outlets is .None && sw.power_w is .None && sw.ip is .None
+    let .Some(sw2) = find_node(ss, "sw_liv2") else { assert false; return }
+    assert !sw2.dimmer
+}
+
+test "Electrical model: board helpers, compatibility table and point defaults" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    let .Some(c1) = find_group(s, "c1") else { assert false; return }
+    let .Some(b) = board_for_group(s, c1.clone()) else { assert false; return }
+    assert b.id == "elec_main"
+    assert board_phases(s, c1.clone()) == 1 && board_voltage(s, c1.clone()) == 230.0
+    let names = board_rcd_names(s, c1.clone())
+    assert names.len() == 2 && names[0] == "rcd1" && names[1] == "rcd2"
+    let s3 = s.clone()
+    for g in mut s3.groups {
+        if g.id == "elec_main" {
+            g.phases = .Some(3)
+            g.voltage = .None
+        }
+    }
+    assert board_phases(s3, c1.clone()) == 3 && board_voltage(s3, c1.clone()) == 400.0
+    for g in mut s3.groups {
+        if g.id == "elec_main" { g.rcd_ids = ["A".clone(), "B".clone()] }
+    }
+    let names2 = board_rcd_names(s3, c1.clone())
+    assert names2.len() == 2 && names2[0] == "A" && names2[1] == "B"
+    assert node_kind_allowed("electricity", "sensor") && node_kind_allowed("electricity", "tv") && node_kind_allowed("electricity", "data")
+    assert !node_kind_allowed("cold_water", "sensor") && !node_kind_allowed("cold_water", "tv")
+    assert includes(groups_for_node_kind("sensor"), "electricity".clone())
+    assert node_height(SystemNode { system: "elec_main".clone(), kind: "sensor".clone(), level: "house".clone(), at: [0.0, 0.0] }, 2.6) == 2.20
+    assert node_height(SystemNode { system: "elec_main".clone(), kind: "tv".clone(), level: "house".clone(), at: [0.0, 0.0] }, 2.6) == 0.30
+    assert node_height(SystemNode { system: "elec_main".clone(), kind: "data".clone(), level: "house".clone(), at: [0.0, 0.0] }, 2.6) == 0.30
+    assert node_circuit_type(s, SystemNode { system: "elec_main".clone(), kind: "sensor".clone(), level: "house".clone(), at: [0.0, 0.0] }) == "C1"
+    assert node_circuit_type(s, SystemNode { system: "elec_main".clone(), kind: "tv".clone(), level: "house".clone(), at: [0.0, 0.0] }).is_empty()
+    assert node_circuit_type(s, SystemNode { system: "elec_main".clone(), kind: "data".clone(), level: "house".clone(), at: [0.0, 0.0] }).is_empty()
+    assert voltage_drop_limit_pct("C1") == 3.0 && voltage_drop_limit_pct("C13") == 5.0
+}
+
+test "Electrical validation: supply, boards, circuits and point fields" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "elec_main" { g.phases = .Some(2) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "elec_main" { g.voltage = .Some(0.0) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "elec_main" { g.contracted_kw = .Some(-1.0) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "elec_main" { g.earthing = "XX".clone() } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "cw" { g.min_slope = .Some(0.0) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "c1" { g.phases = .Some(3) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "c1" { g.rcd_id = "rcd9".clone() } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    s.groups.push(SystemGroup { id: "c1b".clone(), kind: "electricity".clone(), parent: "elec_main".clone(), circuit_type: "C1".clone(), breaker_a: .Some(10.0), section_mm2: .Some(1.5), conduit_mm: .Some(16.0), rcd_id: "rcd1".clone() })
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "c2" { g.parent = "c1".clone() } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "elec_main" { g.parent = "c1".clone() } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "elec_main" { g.parent = "elec_main".clone() } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "s_liv_0" { n.outlets = .Some(0) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "s_liv_0" { n.ip = .Some(70) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "s_liv_0" { n.power_w = .Some(0.0) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "wc_d" { n.ud = .Some(-1.0) } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    s.runs[0].to = s.runs[0].from.clone()
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "sw_liv1" { n.controls = ["nope".clone()] } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "sw_liv1" { n.controls = ["sw_liv1".clone()] } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes {
+        if n.id == "sw_liv1" { n.controls = ["sw_liv2".clone()] }
+        if n.id == "sw_liv2" { n.controls = ["sw_liv1".clone()] }
+    }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for n in mut s.nodes {
+        if n.id == "sw_liv1" { n.controls = ["l_liv1".clone()] }
+        if n.id == "sw_liv2" { n.controls = ["l_liv1".clone()] }
+    }
+    assert mep_v(base, s).len() == 0
+    let h = base.clone()
+    h.systems = .Some(s)
+    let t = Workspace.open(h)?
+    assert !mep_has(mep_findings(t.c, t.measures), "mep_controls")
+}
+
+test "Electrical findings: dangling circuit, kind, height, room and power" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "l_liv1" { n.circuit = "ghost".clone() } }
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    assert mep_has(mep_findings(t.c, t.measures), "mep_node_circuit")
+
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "l_liv1" { n.system = "cw".clone() } }
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    assert mep_has(mep_findings(t.c, t.measures), "mep_kind_group")
+
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "l_hall" { n.at = [7.0, 4.4, 3.0] } }
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    assert mep_has(mep_findings(t.c, t.measures), "mep_node_height")
+
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "s_b1_0" { n.at = [11.0, 1.0] } }
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    assert mep_has(mep_findings(t.c, t.measures), "mep_node_room")
+
+    let s = mep_systems(base)
+    for n in mut s.nodes {
+        if n.id == "s_liv_0" {
+            n.circuit = "".clone()
+            n.power_w = .Some(500.0)
+        }
+    }
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    assert mep_has(mep_findings(t.c, t.measures), "mep_node_power")
+}
+
+test "Electrical findings: controls cross-level, non-light and different circuit" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"sw_liv1","data":{"controls":["s_liv_0"]}}]"#)?
+    assert mep_has(r.introduced, "mep_controls")
+
+    let t2 = mep_open(MEP_TWO)?
+    let r2 = mep_edit(mut t2, r#"[{"op":"set","type":"system_node","id":"l_g","data":{"system":"elec","kind":"light","level":"ground","room":"groom","at":[1.0,1.0]}},
+        {"op":"set","type":"system_node","id":"sw_f","data":{"system":"elec","kind":"switch","level":"first","room":"froom","at":[1.0,1.0],"controls":["l_g"]}}]"#)?
+    assert mep_has(r2.introduced, "mep_controls")
+    let .Some(f) = mep_find(r2.introduced, "mep_controls") else { assert false; return }
+    assert f.message.contains("another level")
+}
+
+test "Electrical: three-phase voltage drop uses sqrt(3) and 400 V" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"phases":3}},
+        {"op":"set","type":"system_node","id":"vd3","data":{"system":"elec_main","kind":"light","level":"house","room":"hall","at":[7.0,4.4],"circuit":"c1"}},
+        {"op":"set","type":"system_run","id":"rv3","data":{"system":"c1","from":"panel","to":"vd3","path":[[0,0,0],[20,0,0]]}}]"#)?
+    assert !mep_has(r.introduced, "elec_voltage_drop")
+    let .Some(c1) = mep_circuit(t, "c1") else { assert false; return }
+    assert c1.worst_node == "vd3" && (c1.voltage_drop_pct - 1.20).abs() < 0.01
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(g) = find_group(s, "c1") else { assert false; return }
+    assert board_phases(s, g.clone()) == 3 && board_voltage(s, g) == 400.0
+}
+
+test "Electrical: CircuitSummary.load_w sums power_w and overloads against breaker * V" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"pl1","data":{"system":"elec_main","kind":"socket_16a","level":"house","room":"living","at":[5.0,3.0],"circuit":"c2","power_w":1000}},
+        {"op":"set","type":"system_node","id":"pl2","data":{"system":"elec_main","kind":"socket_16a","level":"house","room":"living","at":[5.4,3.0],"circuit":"c2","power_w":2000}}]"#)?
+    assert !mep_has(r.introduced, "elec_circuit_load")
+    let .Some(c2) = mep_circuit(t, "c2") else { assert false; return }
+    assert (c2.load_w - 3000.0).abs() < 0.01
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"pl3","data":{"system":"elec_main","kind":"socket_16a","level":"house","room":"living","at":[5.8,3.0],"circuit":"c2","power_w":1000}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_circuit_load", "error")
+    let .Some(c2) = mep_circuit(t, "c2") else { assert false; return }
+    assert (c2.load_w - 4000.0).abs() < 0.01
+}
+
+test "Electrical: RCD count per board supports sub-panels" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"sub","data":{"kind":"electricity","parent":"elec_main","rcds":0}},
+        {"op":"set","type":"system_group","id":"c6","data":{"kind":"electricity","parent":"sub","circuit_type":"C6","breaker_a":10,"section_mm2":1.5,"conduit_mm":16}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_rcd_count", "error", "sub")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"sub","data":{"rcds":1}}]"#)?
+    assert !mep_has_id_sev(r.introduced, "elec_rcd_count", "error", "sub")
 }
 
 priv fn elec_row(e: ElectricalTakeoff, key: str) -> Option<ElectricalRow> {
