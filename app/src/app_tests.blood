@@ -3076,3 +3076,75 @@ test "mep plan: the panel draws the palette and selected point and pipe cards" {
         assert s.pick == .Some(Pick { kind: .Run, id: "run_bad" })
     }
 }
+
+test "mep layers: toggles mark the plan and the 3D picture dirty" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        send(mut s, .Show(.Plan))
+        s.area = Spot { x: 360.0, y: 260.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        send(mut s, .MepLayer("drainage".clone()))
+        assert !s.mep_mask.drainage && s.mep_mask.cold_water
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        send(mut s, .Show(.Exterior))
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        let k0 = scene_key(s)
+        send(mut s, .MepLayer("cold_water".clone()))
+        assert !s.mep_mask.cold_water && scene_key(s) != k0
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        // The mask is view-only: it never changes the house.
+        let before = std.json.encode(s.ws.house)
+        send(mut s, .MepLayer("vent".clone()))
+        assert !s.mep_mask.vent && std.json.encode(s.ws.house) == before
+        // Leaving and opening another house resets the view-only mask.
+        s.enter(bloodbrick.Workspace.open(s.ws.house.clone())?, "")
+        assert s.mep_mask.cold_water && s.mep_mask.drainage && s.mep_mask.vent && s.mep_mask.hot_water
+    }
+}
+
+test "mep plan: Save plan queues a plan job" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .PlanSave)
+        assert s.job is .None
+        send(mut s, .Discipline(.Plumbing))
+        send(mut s, .PlanSave)
+        if s.job is .Some(.SavePlan) { assert true } else { assert false }
+        assert free_plan_path("/p") == "/p/plan.png"
+    }
+}
+
+test "mep plan: Riser opens from the plumbing panel and redraws with the mask" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Plumbing))
+        send(mut s, .Show(.Plan))
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let btn = ui.key("page_stack").child("root").child("body").child("side").child("mep_title").child("riser_view")
+        assert w.rect_of(btn) is .Some(_)
+        click_app(mut s, mut w, mut sh, btn)
+        assert s.mode == .Riser && s.discipline == .Plumbing
+        s.area = Spot { x: 360.0, y: 260.0 }
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        send(mut s, .MepLayer("drainage".clone()))
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        // Leaving to the plan and coming back keeps the plumbing panel.
+        send(mut s, .Show(.Plan))
+        assert s.mode == .Plan && s.discipline == .Plumbing
+        send(mut s, .Show(.Riser))
+        assert s.mode == .Riser
+    }
+}

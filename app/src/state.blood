@@ -1,7 +1,7 @@
 /// What the window knows, and what each action does to it. No drawing, files or processes here.
 namespace bloodbrick_app
 
-@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices, Walk }
+@derive(Copy, Eq) pub enum Mode { Exterior, Cutaway, Plan, Plot, Frame, Ground, Prices, Walk, Riser }
 /// What the ground view shows.
 @derive(Copy, Eq) pub enum Chart { Natural, Finished, Dig, Footings, Section }
 @derive(Copy, Eq) pub enum Tab { Details, Problems, Price, Solar, Materials }
@@ -75,7 +75,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan, Handle(u64) }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Update, ConnectClaude, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto }
+pub enum Job { Save, Load(str), Survey(str), Example, Update, ConnectClaude, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto, SavePlan }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -219,6 +219,9 @@ pub enum Msg {
     MepHeight(str)
     MepDnStep(i64)
     MepStart
+    /// Toggle one view-only plumbing layer: cold_water, hot_water, drainage or vent.
+    MepLayer(str)
+    PlanSave
     /// Photo mode: take a picture, run or pause it, choose quality, save or leave.
     Photo
     PhotoRun(bool)
@@ -314,6 +317,8 @@ pub struct State {
     pub dirty: bool = false
     pub mode: Mode = .Exterior
     pub discipline: bloodbrick.Discipline = .House
+    /// View-only layer switches of the four plumbing systems. Never saved in the house.
+    pub mep_mask: bloodbrick.MepMask = bloodbrick.MepMask {}
     /// MEP plan editor state: armed placement, system, join and selected handle.
     pub mep: MepUi = MepUi {}
     pub tab: Tab = .Details
@@ -443,7 +448,7 @@ pub struct State {
 pub struct Fit { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub s: bloodbrick.Scale }
 
 /// The image is a plan, not a 3D view.
-pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Prices || (s.mode == .Frame && s.flat) }
+pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Prices || s.mode == .Riser || (s.mode == .Frame && s.flat) }
 
 /// Width taken by the list of houses.
 pub fn State.left_width(s: State) -> f32 { if s.left_open { LEFT_SIDE } else { 0.0 } }
@@ -942,7 +947,7 @@ pub fn State.lay(mut s: State, file: str, text: str) {
 
 /// True in the modes drawn as a flat zoomable sheet.
 pub fn State.is_flat_drawing(s: State) -> bool {
-    s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || (s.mode == .Frame && s.flat)
+    s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Riser || (s.mode == .Frame && s.flat)
 }
 
 /// The Ground drawing actually shown: Pads falls back to the section when there is no structure yet.
@@ -1036,6 +1041,7 @@ priv fn flat_fit(area: Spot, bounds: bloodbrick.Rect, max_ratio: f64, v: View2D)
 }
 
 pub fn State.fit(s: State) -> Fit {
+    if s.mode == .Riser { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
     if s.mode == .Ground { return flat_fit(s.area, s.ground_bounds(), 1.4, s.active_view()) }
     if s.mode == .Plot { return flat_fit(s.area, bloodbrick.site_bounds(s.ws.house), 1.4, s.plot_view) }
     let bounds = bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings)
@@ -1048,7 +1054,7 @@ pub fn State.fit(s: State) -> Fit {
 
 /// Zooms the current flat view around a point of the area, keeping the drawn point under it fixed.
 pub fn State.plan_zoom_at(mut s: State, x: f64, y: f64, dy: f64) {
-    if !s.is_flat_drawing() || dy == 0.0 { return }
+    if !s.is_flat_drawing() || s.mode == .Riser || dy == 0.0 { return }
     let v = s.active_view()
     let old = v.zoom
     let f = (1.0 + dy * 0.0025).clamp(0.5, 2.0)
@@ -1140,7 +1146,7 @@ pub fn State.pick_at(s: State, x: f64, y: f64) -> Option<Pick> {
         let node_d = MEP_PICK_NODE_PTS
         for n in sys.nodes {
             if n.level != lev_id { continue }
-            if !bloodbrick.node_visible(s.discipline, sys, n.clone()) { continue }
+            if !bloodbrick.node_shown(s.discipline, sys, n.clone(), s.mep_mask) { continue }
             let np = bloodbrick.node_pos(s.ws.c, n.clone())
             let (qx, qy) = f.point(np[0], np[1])
             let d = ((px - qx) * (px - qx) + (py - qy) * (py - qy)).sqrt()
@@ -1153,7 +1159,7 @@ pub fn State.pick_at(s: State, x: f64, y: f64) -> Option<Pick> {
         let run_d = MEP_PICK_RUN_PTS
         for r in sys.runs {
             let .Some(g) = bloodbrick.find_group(sys, r.system.clone()) else { continue }
-            if !bloodbrick.group_visible(s.discipline, g) { continue }
+            if !bloodbrick.group_shown(s.discipline, g, s.mep_mask) { continue }
             let pts = bloodbrick.run_plan_points(s.ws.c, sys, r.clone())
             if pts.len() < 2 { continue }
             let d = run_polyline_dist_screen(f, pts, px, py)
@@ -1571,6 +1577,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.section_cut = []
     s.sync_section()
     s.mep = MepUi {}
+    s.mep_mask = bloodbrick.MepMask {}
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
@@ -2578,6 +2585,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if m == .Ground { s.sync_section() }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
             if m == .Frame { s.sync_breakdown() }
+            if m == .Riser && s.discipline == .House { s.discipline = .Plumbing }
             } else { s.say("There is only a plot so far. Ask your agent for a house on it.", false) }
         }
         .Level(i) => {
@@ -2721,7 +2729,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.begin_panning()
             } else if !s.is_flat() { s.grab = .Orbit }
         }
-        .PlanPan { x, y } => if s.is_flat_drawing() {
+        .PlanPan { x, y } => if s.is_flat_drawing() && s.mode != .Riser {
             let p = Spot { x: x.to_f64(), y: y.to_f64() }
             s.from = p
             s.to = p
@@ -2980,6 +2988,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if s.discipline != d {
                 mep_clear_arms(mut s)
                 s.discipline = d
+                if s.mode == .Riser && d == .House { s.mode = .Plan }
                 s.note = "".clone()
                 s.bad = false
             }
@@ -2990,6 +2999,12 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MepKind(kind) => { s.menu = ""; mep_set_kind(mut s, kind) }
         .MepDnStep(dir) => mep_dn_step(mut s, dir)
         .MepStart => mep_start_plumbing(mut s)
+        .MepLayer(kind) => s.mep_mask = s.mep_mask.toggled(kind)
+        .PlanSave => if s.has_house() && s.discipline != .House {
+            s.job = .Some(.SavePlan)
+        } else {
+            s.say("Open a discipline plan to save it.", false)
+        }
         .SunLive(on) => s.sun_active = on
         .Look(l) => if s.render_look != l {
             s.render_look = l

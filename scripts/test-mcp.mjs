@@ -120,13 +120,34 @@ try {
     { op: 'set', type: 'wall_face', level: 'house', room: 'living', side: 'N', material: 'our_tile' },
     { op: 'set', type: 'price', data: { material: 'facade', unit: 'm²', price: 100, covers: 'installed' } },
     { op: 'set', type: 'system_group', id: 'c1', data: { kind: 'electricity', circuit_type: 'C1', breaker_a: 10, section_mm2: 1.5, conduit_mm: 16 } },
-    { op: 'set', type: 'system_node', id: 'light', data: { system: 'c1', kind: 'light', level: 'house', at: [3, 3] } }] })
+    { op: 'set', type: 'system_node', id: 'light', data: { system: 'c1', kind: 'light', level: 'house', at: [3, 3] } },
+    { op: 'set', type: 'system_group', id: 'cw', data: { kind: 'cold_water' } },
+    { op: 'set', type: 'system_node', id: 'cw1', data: { system: 'cw', kind: 'manifold', level: 'house', at: [2, 6] } },
+    { op: 'set', type: 'system_node', id: 'cw2', data: { system: 'cw', kind: 'sink', level: 'house', at: [4, 6] } },
+    { op: 'set', type: 'system_run', id: 'r_cw', data: { system: 'cw', from: 'cw1', to: 'cw2', path: [[2, 6, 0.3], [4, 6, 0.3]], dn_mm: 20 } },
+    { op: 'set', type: 'system_group', id: 'dr', data: { kind: 'drainage' } },
+    { op: 'set', type: 'system_node', id: 'dr1', data: { system: 'dr', kind: 'fixture_out', level: 'house', at: [2, 5] } },
+    { op: 'set', type: 'system_node', id: 'dr2', data: { system: 'dr', kind: 'stack', level: 'house', at: [4, 5], dn_mm: 110 } },
+    { op: 'set', type: 'system_run', id: 'r_dr', data: { system: 'dr', from: 'dr1', to: 'dr2', dn_mm: 50, slope: 0.02 } }] })
   assert.ok(!r.isError, r.content[0].text)
   r = await use('edit', { changes: [{ op: 'move', type: 'system_node', id: 'light', dx: 0.5, dy: 0 }] }); assert.ok(!r.isError, r.content[0].text)
   r = JSON.parse((await use('read')).content[0].text); assert.equal(r.systems.nodes[0].at[0], 3.5); assert.equal(r.budget.price_table.length, 1)
   for (const discipline of ['house', 'plumbing', 'electricity', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
+  // A system filter changes the plan, the sheet writes PNG, and a filtered export carries MEP triangles.
+  const planAll = await use('view', { view: 'plan', discipline: 'plumbing', width: 600 })
+  const planCold = await use('view', { view: 'plan', discipline: 'plumbing', system: 'cold_water', width: 600 })
+  assert.equal(planCold.content[0].mimeType, 'image/png')
+  assert.notEqual(planCold.content[0].data, planAll.content[0].data)
+  assert.equal((await use('view', { view: 'sheet', discipline: 'plumbing', width: 600, height: 400 })).content[0].mimeType, 'image/png')
+  assert.equal((await use('view', { view: 'riser', width: 600, height: 400 })).content[0].mimeType, 'image/png')
+  assert.equal((await use('view', { view: 'riser', system: 'drainage', width: 600, height: 400 })).content[0].mimeType, 'image/png')
+  assert.ok((await use('view', { view: 'plan', discipline: 'plumbing', system: 'gas' })).isError)
+  r = await use('export', { file: 'drain.glb', discipline: 'plumbing', system: 'drainage' })
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  const dg = readFileSync(join(dir, 'drain.glb')), dl = dg.readUInt32LE(12), dj = JSON.parse(dg.subarray(20, 20 + dl))
+  assert.ok(dj.materials.some(m => Math.abs(m.pbrMetallicRoughness.roughnessFactor - 0.55) < 1e-6 && m.pbrMetallicRoughness.baseColorFactor[0] > m.pbrMetallicRoughness.baseColorFactor[1] && m.pbrMetallicRoughness.baseColorFactor[1] > m.pbrMetallicRoughness.baseColorFactor[2]))
   assert.ok((await use('view', { discipline: 'gas' })).isError)
-  const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.discipline.enum.length === 4)
+  const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.view.enum.includes('riser') && inputSchema.properties.discipline.enum.length === 4)
   assert.ok(tools.find(t => t.name === 'edit').inputSchema.properties.message)
   assert.ok(tools.find(t => t.name === 'open').inputSchema.properties.app)
   assert.ok(inputSchema.properties.look.enum.includes('drawing') && inputSchema.properties.look.enum.includes('realistic'))
