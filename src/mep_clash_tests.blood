@@ -175,3 +175,234 @@ test "clash: crossing runs fail once with their ids in order" {
     assert f.is_error() && f.ids.len() == 2 && f.ids[0] == "r1" && f.ids[1] == "r2"
     assert f.at.len() == 2 && f.z is .Some(_)
 }
+
+// ---------------------------------------------------------------------------
+// #143: clearances, wall and slab fit, and load-bearing chases
+
+priv const CLASH_PARTITION: str = r#"{
+  "name": "clash partition",
+  "plot": { "outline": [[-5, -5], [15, -5], [15, 15], [-5, 15]], "terrain": { "z": 0 } },
+  "site": { "x": 0, "y": 0 },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 8, 6]],
+    "rooms": [
+      { "id": "r1", "use": "garage", "r": [0.3, 0.3, 3.95, 5.7] },
+      { "id": "r2", "use": "garage", "r": [4.05, 0.3, 7.7, 5.7] }
+    ]
+  }]
+}"#
+
+priv const CLASH_CHASE: str = r#"{
+  "name": "clash chase",
+  "plot": { "outline": [[-5, -5], [15, -5], [15, 15], [-5, 15]], "terrain": { "z": 0 } },
+  "site": { "x": 0, "y": 0 },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 8, 6]],
+    "rooms": [{ "id": "r", "use": "garage", "r": [0.3, 0.3, 7.7, 5.7] }]
+  }],
+  "structure": {
+    "loads": "manual", "slab": 4, "flat_roof": 2.5, "snow": 1, "facades": false,
+    "beams": [{ "id": "b1", "level": "g", "a": [4, 0.2], "b": [4, 5.8], "section": "IPE 360" }],
+    "columns": [
+      { "id": "c1", "level": "g", "at": [4, 0.2], "section": "HEB 140" },
+      { "id": "c2", "level": "g", "at": [4, 3], "section": "HEB 140" },
+      { "id": "c3", "level": "g", "at": [4, 5.8], "section": "HEB 140" }
+    ],
+    "walls": [{ "id": "bw1", "level": "g", "a": [5.0, 0.5], "b": [5.0, 5.5], "thickness": 0.115 }]
+  }
+}"#
+
+priv fn cb_grp(id: str, kind: str) -> SystemGroup {
+    SystemGroup { id: id.clone(), kind: kind.clone() }
+}
+
+priv fn cb_elec(id: str, conduit: f64) -> SystemGroup {
+    SystemGroup { id: id.clone(), kind: "electricity".clone(), conduit_mm: .Some(conduit) }
+}
+
+priv fn cb_node_kind(gk: str) -> str {
+    match gk {
+        "cold_water" | "hot_water" | "heating" => "shutoff".clone(),
+        "drainage" => "fixture_in".clone(),
+        "vent" => "vent_terminal".clone(),
+        "electricity" => "junction_box".clone(),
+        "ventilation" => "vent_terminal".clone(),
+        _ => "shutoff".clone(),
+    }
+}
+
+priv fn cb_add_run(mut s: Systems, id: str, system: str, gk: str, move path: Vec<Vec<f64>>, dn: f64) {
+    let na = "${id}_a".clone()
+    let nb = "${id}_b".clone()
+    let nk = cb_node_kind(gk)
+    let last = path.len() - 1
+    s.nodes.push(SystemNode { id: na.clone(), system: system.clone(), kind: nk.clone(), level: "g".clone(), at: [path[0][0], path[0][1], path[0][2]] })
+    s.nodes.push(SystemNode { id: nb.clone(), system: system.clone(), kind: nk.clone(), level: "g".clone(), at: [path[last][0], path[last][1], path[last][2]] })
+    s.runs.push(SystemRun { id: id.clone(), system: system.clone(), from: na, to: nb, path, dn_mm: .Some(dn) })
+}
+
+priv fn cb_add_line(mut s: Systems, id: str, system: str, gk: str, ps: [f64; 6], dn: f64) {
+    cb_add_run(mut s, id, system, gk, cb_path(ps), dn)
+}
+
+priv fn cb_open_sys(h: House, s: Systems) -> Workspace fails { Invalid, std.json.Bad } {
+    let out = h.clone()
+    out.systems = .Some(s.clone())
+    Workspace.open(out)?
+}
+
+test "separation: parallel water and electricity at 0.29 m fails and 0.31 m passes" {
+    let h = cb_decode(CLASH_BASE)?
+    // 20 mm water and 20 mm conduit: radius 0.01 m each, so centerlines 0.31 and 0.33 m apart give 0.29 and 0.31 m between outer surfaces.
+    let s1 = Systems { groups: [cb_grp("cw", "cold_water"), cb_elec("e", 20.0)] }
+    cb_add_line(mut s1, "w1", "cw", "cold_water", [1.0, 3.0, 1.2, 6.0, 3.0, 1.2], 20.0)
+    cb_add_line(mut s1, "e1", "e", "electricity", [1.0, 3.31, 1.2, 6.0, 3.31, 1.2], 20.0)
+    let t1 = cb_open_sys(h.clone(), s1)?
+    assert cb_count(t1.report.findings, "mep_separation") == 1
+    let .Some(f) = cb_find(t1.report.findings, "mep_separation") else { assert false; return }
+    assert f.is_error() && f.ids.len() == 2 && f.ids[0] == "w1" && f.ids[1] == "e1"
+    assert f.measured is .Some(m) && (m - 0.29).abs() < 0.001 && f.limit == .Some(0.30)
+    assert f.at.len() == 2 && f.z is .Some(_)
+
+    let s2 = Systems { groups: [cb_grp("cw", "cold_water"), cb_elec("e", 20.0)] }
+    cb_add_line(mut s2, "w1", "cw", "cold_water", [1.0, 3.0, 1.2, 6.0, 3.0, 1.2], 20.0)
+    cb_add_line(mut s2, "e1", "e", "electricity", [1.0, 3.33, 1.2, 6.0, 3.33, 1.2], 20.0)
+    let t2 = cb_open_sys(h, s2)?
+    assert cb_count(t2.report.findings, "mep_separation") == 0
+}
+
+test "separation: crossing water must stay below electricity" {
+    let h = cb_decode(CLASH_BASE)?
+    let s1 = Systems { groups: [cb_grp("cw", "cold_water"), cb_elec("e", 20.0)] }
+    cb_add_line(mut s1, "w1", "cw", "cold_water", [1.0, 3.0, 1.2, 7.0, 3.0, 1.2], 20.0)
+    cb_add_line(mut s1, "e1", "e", "electricity", [4.0, 1.0, 1.0, 4.0, 5.0, 1.0], 20.0)
+    let t1 = cb_open_sys(h.clone(), s1)?
+    let .Some(f) = cb_find(t1.report.findings, "mep_separation") else { assert false; return }
+    assert f.is_error() && f.message.contains("above") && f.ids.len() == 2
+
+    let s2 = Systems { groups: [cb_grp("cw", "cold_water"), cb_elec("e", 20.0)] }
+    cb_add_line(mut s2, "w1", "cw", "cold_water", [1.0, 3.0, 0.8, 7.0, 3.0, 0.8], 20.0)
+    cb_add_line(mut s2, "e1", "e", "electricity", [4.0, 1.0, 1.0, 4.0, 5.0, 1.0], 20.0)
+    let t2 = cb_open_sys(h, s2)?
+    assert cb_count(t2.report.findings, "mep_separation") == 0
+}
+
+test "separation: cold and hot water need 0.04 m with cold below hot" {
+    let h = cb_decode(CLASH_BASE)?
+    // 20 mm pipes: radius 0.01 m each. Centerline gaps 0.05 and 0.065 m give 0.03 and 0.045 m between outer surfaces.
+    let s1 = Systems { groups: [cb_grp("cw", "cold_water"), cb_grp("hw", "hot_water")] }
+    cb_add_line(mut s1, "cw1", "cw", "cold_water", [1.0, 2.0, 1.0, 6.0, 2.0, 1.0], 20.0)
+    cb_add_line(mut s1, "hw1", "hw", "hot_water", [1.0, 2.0, 1.05, 6.0, 2.0, 1.05], 20.0)
+    let t1 = cb_open_sys(h.clone(), s1)?
+    let .Some(f) = cb_find(t1.report.findings, "mep_separation") else { assert false; return }
+    assert f.is_error() && f.measured is .Some(m) && (m - 0.03).abs() < 0.001 && f.limit == .Some(0.04)
+
+    let s2 = Systems { groups: [cb_grp("cw", "cold_water"), cb_grp("hw", "hot_water")] }
+    cb_add_line(mut s2, "cw1", "cw", "cold_water", [1.0, 2.0, 1.0, 6.0, 2.0, 1.0], 20.0)
+    cb_add_line(mut s2, "hw1", "hw", "hot_water", [1.0, 2.0, 1.065, 6.0, 2.0, 1.065], 20.0)
+    let t2 = cb_open_sys(h.clone(), s2)?
+    assert cb_count(t2.report.findings, "mep_separation") == 0
+
+    let s3 = Systems { groups: [cb_grp("cw", "cold_water"), cb_grp("hw", "hot_water")] }
+    cb_add_line(mut s3, "cw1", "cw", "cold_water", [1.0, 2.0, 1.065, 6.0, 2.0, 1.065], 20.0)
+    cb_add_line(mut s3, "hw1", "hw", "hot_water", [1.0, 2.0, 1.0, 6.0, 2.0, 1.0], 20.0)
+    let t3 = cb_open_sys(h, s3)?
+    let .Some(f3) = cb_find(t3.report.findings, "mep_separation") else { assert false; return }
+    assert f3.is_error() && f3.message.contains("above")
+}
+
+test "separation: drainage 0.02 m from an electrical cable fails" {
+    let h = cb_decode(CLASH_BASE)?
+    let s = Systems { groups: [cb_grp("dr", "drainage"), cb_elec("e", 20.0)] }
+    // 50 mm drain (radius 0.025) and 20 mm conduit (radius 0.01): centerline gap 0.055 gives 0.02 m between outer surfaces.
+    cb_add_line(mut s, "dr1", "dr", "drainage", [1.0, 3.0, 1.0, 6.0, 3.0, 1.0], 50.0)
+    cb_add_line(mut s, "e1", "e", "electricity", [1.0, 3.055, 1.0, 6.0, 3.055, 1.0], 20.0)
+    let t = cb_open_sys(h, s)?
+    let .Some(f) = cb_find(t.report.findings, "mep_separation") else { assert false; return }
+    assert f.is_error() && f.measured is .Some(m) && (m - 0.02).abs() < 0.001 && f.limit == .Some(0.03)
+}
+
+test "fit: 100 mm drain in a 100 mm partition fails fit_wall and 20 mm pipe centred passes" {
+    let h = cb_decode(CLASH_PARTITION)?
+    let s = Systems { groups: [cb_grp("dr", "drainage")] }
+    cb_add_line(mut s, "d100", "dr", "drainage", [4.0, 3.0, 0.2, 4.0, 3.0, 2.0], 100.0)
+    let t = cb_open_sys(h.clone(), s)?
+    let .Some(f) = cb_find(t.report.findings, "fit_wall") else { assert false; return }
+    assert f.is_error() && f.ids.len() == 2 && f.ids[0] == "d100" && f.ids[1] == "wall"
+    assert f.measured is .Some(m) && (m - 0.05).abs() < 0.001 && ((f.limit ?? 0.0) - 0.06).abs() < 0.001
+    assert cb_count(t.report.findings, "plumb_embedded_register") == 0
+
+    let s2 = Systems { groups: [cb_grp("cw", "cold_water")] }
+    cb_add_line(mut s2, "w20", "cw", "cold_water", [4.0, 3.0, 0.2, 4.0, 3.0, 2.0], 20.0)
+    let t2 = cb_open_sys(h, s2)?
+    assert cb_count(t2.report.findings, "fit_wall") == 0
+    let .Some(r) = cb_find(t2.report.findings, "plumb_embedded_register") else { assert false; return }
+    assert r.severity == "warning" && r.ids.len() == 1 && r.ids[0] == "w20"
+    assert r.message.contains("registers") && r.fix.contains("registrable shaft") && r.fix.contains("ceiling void")
+}
+
+test "fit: drain near the face of a slab fails fit_slab and a vertical crossing is a hole" {
+    let h = cb_decode(CLASH_BASE)?
+    let s = Systems { groups: [cb_grp("dr", "drainage")] }
+    // Slab is z -0.30..0; 100 mm drain axis at z -0.27 is only 0.03 m from the bottom face.
+    cb_add_line(mut s, "ds", "dr", "drainage", [1.0, 3.0, -0.27, 6.0, 3.0, -0.27], 100.0)
+    let t = cb_open_sys(h.clone(), s)?
+    let .Some(f) = cb_find(t.report.findings, "fit_slab") else { assert false; return }
+    assert f.is_error() && f.ids[0] == "ds" && f.ids[1] == "slab"
+    assert f.measured is .Some(m) && (m - 0.03).abs() < 0.001 && ((f.limit ?? 0.0) - 0.06).abs() < 0.001
+    let msg = f.message
+    // Drain water cover is an assumed design rule.
+    assert msg.contains("assumed design rule")
+
+    let s2 = Systems { groups: [cb_grp("cw", "cold_water")] }
+    cb_add_line(mut s2, "vs", "cw", "cold_water", [4.0, 3.0, -0.5, 4.0, 3.0, 2.0], 20.0)
+    let t2 = cb_open_sys(h, s2)?
+    assert cb_count(t2.report.findings, "fit_slab") == 0 && cb_count(t2.report.findings, "fit_wall") == 0
+}
+
+test "chase: 16 mm conduit vertically in a 115 mm bearing wall passes and horizontal fails" {
+    let h = cb_decode(CLASH_CHASE)?
+    let s = Systems { groups: [cb_elec("c1", 16.0)] }
+    cb_add_line(mut s, "v16", "c1", "electricity", [5.0, 3.0, 0.2, 5.0, 3.0, 2.0], 20.0)
+    let t = cb_open_sys(h.clone(), s)?
+    assert cb_count(t.report.findings, "chase_wall") == 0
+
+    let s2 = Systems { groups: [cb_elec("c1", 16.0)] }
+    cb_add_line(mut s2, "h16", "c1", "electricity", [5.0, 1.5, 1.0, 5.0, 4.5, 1.0], 20.0)
+    let t2 = cb_open_sys(h, s2)?
+    let .Some(f) = cb_find(t2.report.findings, "chase_wall") else { assert false; return }
+    assert f.is_error() && f.ids.len() == 2 && f.ids[0] == "h16" && f.ids[1] == "bw1"
+}
+
+test "chase: 32 mm conduit gives a 42 mm vertical chase and fails chase_wall" {
+    let h = cb_decode(CLASH_CHASE)?
+    let s = Systems { groups: [cb_elec("c1", 32.0)] }
+    cb_add_line(mut s, "v32", "c1", "electricity", [5.0, 3.0, 0.2, 5.0, 3.0, 2.0], 20.0)
+    let t = cb_open_sys(h, s)?
+    let .Some(f) = cb_find(t.report.findings, "chase_wall") else { assert false; return }
+    assert f.is_error() && f.ids[0] == "v32" && f.ids[1] == "bw1"
+    assert f.measured is .Some(m) && (m - 0.042).abs() < 0.01 && f.limit == .Some(0.03)
+}
+
+test "clearance: schematic runs stay clean" {
+    let h = cb_decode(CLASH_CHASE)?
+    let s = Systems {
+        groups: [cb_grp("cw", "cold_water"), cb_elec("c1", 32.0)],
+        nodes: [
+            SystemNode { id: "a".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "g".clone(), at: [5.0, 3.0, 1.0] },
+            SystemNode { id: "b".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "g".clone(), at: [6.0, 3.0, 1.0] },
+            SystemNode { id: "c".clone(), system: "c1".clone(), kind: "junction_box".clone(), level: "g".clone(), at: [5.0, 3.0, 1.1] },
+            SystemNode { id: "d".clone(), system: "c1".clone(), kind: "junction_box".clone(), level: "g".clone(), at: [6.0, 3.0, 1.1] },
+        ],
+        runs: [
+            SystemRun { id: "sch_cw".clone(), system: "cw".clone(), from: "a".clone(), to: "b".clone(), dn_mm: .Some(20.0) },
+            SystemRun { id: "sch_e".clone(), system: "c1".clone(), from: "c".clone(), to: "d".clone() },
+        ],
+    }
+    let t = cb_open_sys(h, s)?
+    let f = t.report.findings
+    assert cb_count(f, "mep_separation") == 0 && cb_count(f, "fit_wall") == 0 && cb_count(f, "fit_slab") == 0
+    assert cb_count(f, "chase_wall") == 0 && cb_count(f, "plumb_embedded_register") == 0
+}
