@@ -19,13 +19,13 @@ pub fn system_discipline(kind: str) -> str {
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 40] = [
+pub const SYSTEM_NODE_KINDS: [str; 44] = [
     "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
     "septic_tank", "treatment_unit", "rainwater_tank", "soakaway", "well", "garden_tap",
-    "check_valve",
+    "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -92,6 +92,18 @@ pub struct SystemGroup {
     /// Distribution heat-loss percentage added to the daily demand; 0 by default.
     @std.Json(omit_empty)
     pub loss_pct: Option<f64> = .None
+    /// Underfloor-heating supply temperature in degrees Celsius, below 90.
+    @std.Json(omit_empty)
+    pub supply_temp_c: Option<f64> = .None
+    /// Underfloor-heating design temperature drop in kelvin, from 0 to 30.
+    @std.Json(omit_empty)
+    pub delta_t_k: Option<f64> = .None
+    /// Heat-pump coefficient of performance.
+    @std.Json(omit_empty)
+    pub cop: Option<f64> = .None
+    /// Insulation, pipe and screed height of the heated floor in millimetres.
+    @std.Json(omit_empty)
+    pub floor_buildup_mm: Option<f64> = .None
 }
 
 /// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
@@ -120,6 +132,8 @@ pub struct SystemNode {
     pub flow_l_s: Option<f64> = .None
     /// True when the point was placed automatically; a manual change clears it.
     pub auto: bool = false
+    /// Number of loops or ports on an underfloor-heating manifold.
+    pub circuits: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -154,6 +168,8 @@ priv struct SystemNodeJson {
     pub flow_l_s: Option<f64> = .None
     @std.Json(omit_empty)
     pub auto: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub circuits: Option<u64> = .None
 }
 
 impl std.Json for SystemNode {
@@ -164,7 +180,7 @@ impl std.Json for SystemNode {
             id: x.id.clone(), system: x.system.clone(), kind: x.kind.clone(), level: x.level.clone(),
             room: x.room.clone(), at: x.at.clone(), fixture: x.fixture.clone(), circuit: x.circuit.clone(),
             dn_mm: x.dn_mm, controls: x.controls.clone(), ud: x.ud, capacity_l: x.capacity_l, size_cm: x.size_cm,
-            size_m3: x.size_m3, piped_15m: piped, flow_l_s: x.flow_l_s, auto,
+            size_m3: x.size_m3, piped_15m: piped, flow_l_s: x.flow_l_s, auto, circuits: x.circuits,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemNode fails { std.json.Bad } {
@@ -176,7 +192,7 @@ impl std.Json for SystemNode {
             id: j.id, system: j.system, kind: j.kind, level: j.level, room: j.room, at: j.at,
             fixture: j.fixture, circuit: j.circuit, dn_mm: j.dn_mm, controls: j.controls, ud: j.ud,
             capacity_l: j.capacity_l, size_cm: j.size_cm, size_m3: j.size_m3, piped_15m: j.piped_15m ?? false,
-            flow_l_s: j.flow_l_s, auto: j.auto ?? false,
+            flow_l_s: j.flow_l_s, auto: j.auto ?? false, circuits: j.circuits,
         }
     }
     fn absent() -> SystemNode fails { std.json.Bad } {
@@ -198,6 +214,14 @@ pub struct SystemRun {
     pub material: str = ""
     /// True when the run was placed automatically; a manual change clears it.
     pub auto: bool = false
+    /// Underfloor-heating zone served by the loop, for example living or bath.
+    pub zone: str = ""
+    /// Underfloor-heating pipe spacing in millimetres.
+    pub pitch_mm: Option<f64> = .None
+    /// Underfloor-heating heated area in square metres.
+    pub heated_area_m2: Option<f64> = .None
+    /// Floor covering thermal resistance in m2*K/W.
+    pub floor_r_m2k_w: Option<f64> = .None
 }
 
 @derive(std.Json)
@@ -220,6 +244,14 @@ priv struct SystemRunJson {
     pub material: str = ""
     @std.Json(omit_empty)
     pub auto: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub zone: str = ""
+    @std.Json(omit_empty)
+    pub pitch_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub heated_area_m2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub floor_r_m2k_w: Option<f64> = .None
 }
 
 impl std.Json for SystemRun {
@@ -228,7 +260,8 @@ impl std.Json for SystemRun {
         std.Json.to_json(SystemRunJson {
             id: x.id.clone(), system: x.system.clone(), from: x.from.clone(), to: x.to.clone(),
             path: x.path.clone(), dn_mm: x.dn_mm, section_mm2: x.section_mm2, slope: x.slope,
-            buried: x.buried, material: x.material.clone(), auto,
+            buried: x.buried, material: x.material.clone(), auto, zone: x.zone.clone(),
+            pitch_mm: x.pitch_mm, heated_area_m2: x.heated_area_m2, floor_r_m2k_w: x.floor_r_m2k_w,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemRun fails { std.json.Bad } {
@@ -239,7 +272,8 @@ impl std.Json for SystemRun {
         SystemRun {
             id: j.id, system: j.system, from: j.from, to: j.to, path: j.path, dn_mm: j.dn_mm,
             section_mm2: j.section_mm2, slope: j.slope, buried: j.buried, material: j.material,
-            auto: j.auto ?? false,
+            auto: j.auto ?? false, zone: j.zone, pitch_mm: j.pitch_mm, heated_area_m2: j.heated_area_m2,
+            floor_r_m2k_w: j.floor_r_m2k_w,
         }
     }
     fn absent() -> SystemRun fails { std.json.Bad } {
@@ -425,6 +459,10 @@ pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
         "water_meter" => 1.00,
         "light" | "vent_terminal" => level_height,
         "valve" | "trap" | "pump" | "recirculation_pump" | "check_valve" => 0.30,
+        "thermostat" => 1.50,
+        "ufh_manifold" => 0.60,
+        "buffer_tank" => 0.0,
+        "radiator" => 0.40,
         _ => 0.0,
     }
 }
@@ -455,6 +493,7 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
             "fixture_in", "fixture_out", "sink", "cooktop", "vent_terminal",
+            "thermostat", "ufh_manifold", "buffer_tank", "radiator",
         ]),
         "ventilation" => kind_list(["vent_terminal", "pump", "junction_box"]),
         _ => [],
@@ -1750,6 +1789,18 @@ pub struct SystemGroupView {
     pub material: str = ""
     @std.Json(omit_empty)
     pub has_return_loop: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub heat_source: str = ""
+    @std.Json(omit_empty)
+    pub power_kw: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub supply_temp_c: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub delta_t_k: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub cop: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub floor_buildup_mm: Option<f64> = .None
 }
 
 /// Compact node row in `systems_view`.
@@ -1776,6 +1827,8 @@ pub struct SystemNodeView {
     pub capacity_l: Option<f64> = .None
     @std.Json(omit_empty)
     pub auto: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub circuits: Option<u64> = .None
 }
 
 /// Compact run row in `systems_view`, with its length rounded to cm.
@@ -1800,6 +1853,14 @@ pub struct SystemRunView {
     pub path_points: Option<u64> = .None
     @std.Json(omit_empty)
     pub auto: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub zone: str = ""
+    @std.Json(omit_empty)
+    pub pitch_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub heated_area_m2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub floor_r_m2k_w: Option<f64> = .None
 }
 
 /// A MEP finding in `systems_view`.
@@ -1837,7 +1898,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             id: n.id.clone(), kind: n.kind.clone(), system: n.system.clone(), level: n.level.clone(),
             room: n.room.clone(), fixture: n.fixture.clone(), at: n.at.clone(), circuit: n.circuit.clone(),
             dn_mm: n.dn_mm, controls: n.controls.clone(), ud: n.ud, capacity_l: n.capacity_l,
-            auto: if n.auto { .Some(true) } else { .None },
+            auto: if n.auto { .Some(true) } else { .None }, circuits: n.circuits,
         })
     }
     let run_ids: Vec<str> = []
@@ -1854,6 +1915,8 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             buried: if r.buried { .Some(true) } else { .None },
             material: r.material.clone(), path_points: points,
             auto: if r.auto { .Some(true) } else { .None },
+            zone: r.zone.clone(), pitch_mm: r.pitch_mm, heated_area_m2: r.heated_area_m2,
+            floor_r_m2k_w: r.floor_r_m2k_w,
         })
     }
     let refs: Vec<str> = []
@@ -1878,6 +1941,8 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             breaker_a: g.breaker_a, section_mm2: g.section_mm2, conduit_mm: g.conduit_mm,
             default_dn_mm: g.default_dn_mm, min_slope: g.min_slope, material: g.material.clone(),
             has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
+            heat_source: g.heat_source.clone(), power_kw: g.power_kw, supply_temp_c: g.supply_temp_c,
+            delta_t_k: g.delta_t_k, cop: g.cop, floor_buildup_mm: g.floor_buildup_mm,
         })
     }
     if by_level && !by_system {
@@ -1895,6 +1960,8 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
                         breaker_a: g.breaker_a, section_mm2: g.section_mm2, conduit_mm: g.conduit_mm,
                         default_dn_mm: g.default_dn_mm, min_slope: g.min_slope, material: g.material.clone(),
                         has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
+                        heat_source: g.heat_source.clone(), power_kw: g.power_kw, supply_temp_c: g.supply_temp_c,
+                        delta_t_k: g.delta_t_k, cop: g.cop, floor_buildup_mm: g.floor_buildup_mm,
                     })
                     grew = true
                 }
