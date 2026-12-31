@@ -3,8 +3,9 @@
 namespace bloodbrick
 
 /// Kinds of system group. The first five are checked; heating, ventilation and structure are reserved.
-pub const SYSTEM_GROUP_KINDS: [str; 9] = [
+pub const SYSTEM_GROUP_KINDS: [str; 11] = [
     "cold_water", "hot_water", "drainage", "vent", "electricity", "rainwater", "heating", "ventilation", "structure",
+    "solar_dc", "solar_ac",
 ]
 
 /// Services allowance discipline of a system group kind: plumbing, electricity, ventilation
@@ -12,21 +13,21 @@ pub const SYSTEM_GROUP_KINDS: [str; 9] = [
 pub fn system_discipline(kind: str) -> str {
     match kind {
         "cold_water" | "hot_water" | "drainage" | "vent" => "plumbing".clone(),
-        "electricity" => "electricity".clone(),
+        "electricity" | "solar_dc" | "solar_ac" => "electricity".clone(),
         "ventilation" => "ventilation".clone(),
         _ => "",
     }
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 49] = [
-    "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
+pub const SYSTEM_NODE_KINDS: [str; 53] = [
+    "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box", "meter_box", "gate_motor",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
     "septic_tank", "treatment_unit", "rainwater_tank", "soakaway", "well", "garden_tap",
     "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator",
-    "bonding", "solar_panel", "sensor", "tv", "data",
+    "bonding", "solar_panel", "solar_inverter", "battery", "sensor", "tv", "data",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -50,7 +51,7 @@ pub struct SystemGroup {
     pub rcds: Option<u64> = .None
     @std.Json(omit_empty)
     pub rcd_id: str = ""
-    /// RCD type of a circuit: AC, A or B; empty when unknown.
+    /// Type of the RCD serving this group: AC, A or B; empty when unknown.
     @std.Json(omit_empty)
     pub rcd_type: str = ""
     pub dedicated_rcd: bool = false
@@ -186,6 +187,8 @@ pub struct SystemNode {
     pub panel_wp: Option<f64> = .None
     /// True to export surplus solar energy; false to curtail it; true when missing.
     pub surplus: Option<bool> = .None
+    /// Storage capacity in kWh of a `battery`.
+    pub capacity_kwh: Option<f64> = .None
 }
 
 @derive(std.Json)
@@ -240,6 +243,8 @@ priv struct SystemNodeJson {
     pub panel_wp: Option<f64> = .None
     @std.Json(omit_empty)
     pub surplus: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub capacity_kwh: Option<f64> = .None
 }
 
 impl std.Json for SystemNode {
@@ -255,6 +260,7 @@ impl std.Json for SystemNode {
             size_m3: x.size_m3, piped_15m: piped, flow_l_s: x.flow_l_s, auto, circuits: x.circuits,
             outlets: x.outlets, dimmer, load_control, power_w: x.power_w, ip: x.ip,
             roof: x.roof.clone(), count: x.count, panel_wp: x.panel_wp, surplus: x.surplus,
+            capacity_kwh: x.capacity_kwh,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemNode fails { std.json.Bad } {
@@ -270,6 +276,7 @@ impl std.Json for SystemNode {
             outlets: j.outlets, dimmer: j.dimmer ?? false, load_control: j.load_control ?? false,
             power_w: j.power_w, ip: j.ip,
             roof: j.roof, count: j.count, panel_wp: j.panel_wp, surplus: j.surplus,
+            capacity_kwh: j.capacity_kwh,
         }
     }
     fn absent() -> SystemNode fails { std.json.Bad } {
@@ -370,6 +377,9 @@ pub struct Systems {
     pub nodes: Vec<SystemNode> = []
     @std.Json(omit_empty)
     pub runs: Vec<SystemRun> = []
+    /// Automatic point ids the person removed; automatic proposers skip them until reset.
+    @std.Json(omit_empty)
+    pub dismissed_auto: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -388,7 +398,7 @@ pub struct CircuitSummary {
     pub voltage_drop_pct: f64
     @std.Json(omit_empty)
     pub rcd_id: str = ""
-    /// RCD type of the circuit (AC, A or B), when set.
+    /// Type of the RCD serving this group: AC, A or B; empty when unknown.
     @std.Json(omit_empty)
     pub rcd_type: str = ""
     pub dedicated_rcd: bool = false
@@ -572,9 +582,45 @@ pub fn find_run(sys: Systems, id: str) -> Option<SystemRun> {
     .None
 }
 
+/// True for a named outdoor or auxiliary circuit: an electricity group under a board
+/// with no C-type, carrying its own breaker or cable section.
+pub fn named_electrical_circuit(g: SystemGroup) -> bool {
+    g.kind == "electricity" && g.circuit_type.is_empty() && !g.parent.is_empty()
+        && (g.breaker_a is .Some(_) || g.section_mm2 is .Some(_))
+}
+
+/// True when a group is an electrical circuit: a C-type group or a named circuit group.
+pub fn is_circuit_group(g: SystemGroup) -> bool {
+    g.kind == "electricity" && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone()))
+}
+
+/// The main electrical board: the first electricity board without parent or circuit type.
+pub fn main_electrical_board(sys: Systems) -> Option<SystemGroup> {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() { return .Some(g.clone()) }
+    }
+    for g in sys.groups { if g.kind == "electricity" && g.circuit_type.is_empty() { return .Some(g.clone()) } }
+    for g in sys.groups { if g.kind == "electricity" { return .Some(g.clone()) } }
+    .None
+}
+
 /// The electrical board of a group: itself when it is a board, or the parent board of a circuit or sub-panel.
 pub fn board_for_group(sys: Systems, g: SystemGroup) -> Option<SystemGroup> {
+    if g.kind == "solar_ac" {
+        if !g.parent.is_empty() {
+            if find_group(sys, g.parent.clone()) is .Some(p) {
+                if p.kind == "electricity" && p.circuit_type.is_empty() { return .Some(p) }
+            }
+        }
+        return main_electrical_board(sys)
+    }
     if g.kind != "electricity" { return .None }
+    if named_electrical_circuit(g.clone()) {
+        let .Some(p) = find_group(sys, g.parent.clone()) else { return .None }
+        if p.kind != "electricity" { return .None }
+        if p.circuit_type.is_empty() && !named_electrical_circuit(p.clone()) { return .Some(p) }
+        return board_for_group(sys, p)
+    }
     let cur = g.clone()
     for _ in 0..sys.groups.len() + 2 {
         if cur.kind != "electricity" { return .None }
@@ -653,6 +699,8 @@ pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
         "sensor" => 2.20,
         "tv" | "data" => 0.30,
         "panel" => 1.60,
+        "meter_box" => 1.20,
+        "gate_motor" => 0.30,
         "water_meter" => 1.00,
         "light" | "vent_terminal" => level_height,
         "valve" | "trap" | "pump" | "recirculation_pump" | "check_valve" => 0.30,
@@ -660,6 +708,8 @@ pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
         "ufh_manifold" => 0.60,
         "buffer_tank" => 0.0,
         "radiator" => 0.40,
+        "solar_inverter" => 1.40,
+        "battery" => 0.50,
         _ => 0.0,
     }
 }
@@ -685,9 +735,11 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "rainwater" => kind_list(["gutter", "downpipe", "roof_drain", "manhole", "rainwater_tank", "soakaway"]),
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
-            "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
-            "bonding", "solar_panel", "sensor", "tv", "data",
+            "junction_box", "meter_box", "gate_motor", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
+            "bonding", "solar_panel", "solar_inverter", "battery", "sensor", "tv", "data",
         ]),
+        "solar_dc" => kind_list(["solar_panel", "solar_inverter", "battery", "junction_box"]),
+        "solar_ac" => kind_list(["solar_inverter", "junction_box"]),
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
             "fixture_in", "fixture_out", "sink", "cooktop", "vent_terminal",
@@ -860,9 +912,14 @@ pub fn is_fixture_node(c: Compiled, n: SystemNode) -> bool {
 
 /// Circuit group named by a node: by circuit group id, or by an unambiguous circuit_type on its board.
 pub fn node_circuit_group(sys: Systems, n: SystemNode) -> Option<SystemGroup> {
-    if n.circuit.is_empty() { return .None }
+    if n.circuit.is_empty() {
+        if find_group(sys, n.system.clone()) is .Some(g) {
+            if named_electrical_circuit(g.clone()) { return .Some(g) }
+        }
+        return .None
+    }
     for g in sys.groups {
-        if g.kind == "electricity" && !g.circuit_type.is_empty() && g.id == n.circuit {
+        if g.kind == "electricity" && g.id == n.circuit && is_circuit_group(g.clone()) {
             return .Some(g.clone())
         }
     }
@@ -890,10 +947,13 @@ pub fn node_circuit_group(sys: Systems, n: SystemNode) -> Option<SystemGroup> {
 pub fn node_circuit_type(sys: Systems, n: SystemNode) -> str {
     if !n.circuit.is_empty() {
         if node_circuit_group(sys, n) is .Some(g) { return g.circuit_type.clone() }
+        let any_circuit = false
+        for g in sys.groups { if g.kind == "electricity" && !g.circuit_type.is_empty() { any_circuit = true } }
+        if !any_circuit && includes(CIRCUIT_TYPES, n.circuit) { return n.circuit.clone() }
         return "".clone()
     }
     for g in sys.groups {
-        if g.kind == "electricity" && g.id == n.system && !g.circuit_type.is_empty() { return g.circuit_type.clone() }
+        if g.kind == "electricity" && g.id == n.system && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone())) { return g.circuit_type.clone() }
     }
     match n.kind {
         "light" | "switch" | "bell_push" | "sensor" => "C1".clone(),
@@ -1078,7 +1138,7 @@ pub fn circuit_effective_breaker_a(sys: Systems, g: SystemGroup) -> f64 {
     }
     match circuit_limits(g.circuit_type) {
         .Some(lim) => lim.0,
-        .None => 0.0,
+        .None => if named_electrical_circuit(g.clone()) { 16.0 } else { 0.0 },
     }
 }
 
@@ -1356,7 +1416,7 @@ pub fn voltage_drop_pct(c: Compiled, sys: Systems, run: SystemRun, breaker_a: f6
 /// main electrical group) the circuit type inferred from a non-panel endpoint.
 pub fn circuit_for_run(sys: Systems, r: SystemRun) -> Option<SystemGroup> {
     for g in sys.groups {
-        if g.kind == "electricity" && g.id == r.system && !g.circuit_type.is_empty() { return .Some(g.clone()) }
+        if g.kind == "electricity" && g.id == r.system && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone())) { return .Some(g.clone()) }
     }
     let ends: Vec<str> = [r.from.clone(), r.to.clone()]
     for i in 0..ends.len() {
@@ -1704,7 +1764,7 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
     let ev_info = ev_supply_info(c, m, sys.clone())
     let circuits: Vec<CircuitSummary> = []
     for g in sys.groups {
-        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        if !is_circuit_group(g.clone()) { continue }
         let points = circuit_points(sys, g)
         let max_len = 0.0
         for r in sys.runs {
@@ -2493,6 +2553,8 @@ pub struct SystemNodeView {
     pub surplus: Option<bool> = .None
     @std.Json(omit_empty)
     pub load_control: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub capacity_kwh: Option<f64> = .None
 }
 
 /// Compact run row in `systems_view`, with its length rounded to cm.
@@ -2567,6 +2629,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             auto: if n.auto { .Some(true) } else { .None }, circuits: n.circuits,
             roof: n.roof.clone(), count: n.count, panel_wp: n.panel_wp, surplus: n.surplus,
             load_control: if n.load_control { .Some(true) } else { .None },
+            capacity_kwh: n.capacity_kwh,
         })
     }
     let run_ids: Vec<str> = []

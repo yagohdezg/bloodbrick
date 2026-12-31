@@ -30,9 +30,9 @@ pub fn group_visible(d: Discipline, g: SystemGroup) -> bool {
     match d {
         .House => false,
         .Plumbing => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "rainwater",
-        .Electricity => g.kind == "electricity",
+        .Electricity => g.kind == "electricity" || g.kind == "solar_dc" || g.kind == "solar_ac",
         .Heating => g.kind == "heating",
-        .Coordination => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "electricity" || g.kind == "rainwater" || g.kind == "heating" || g.kind == "ventilation",
+        .Coordination => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "electricity" || g.kind == "solar_dc" || g.kind == "solar_ac" || g.kind == "rainwater" || g.kind == "heating" || g.kind == "ventilation",
     }
 }
 
@@ -140,6 +140,8 @@ pub fn system_style(kind: str, ct: str) -> MepStyle {
             label: if ct.is_empty() { "Electricity".clone() } else { ct.clone() },
             flow_arrows: false,
         },
+        "solar_dc" => MepStyle { color: mep_rgb(230.0, 145.0, 20.0), pattern: .ShortDash, width: 2.2, symbol: .Panel, label: "Solar DC".clone(), flow_arrows: false },
+        "solar_ac" => MepStyle { color: mep_rgb(202.0, 138.0, 4.0), pattern: .Solid, width: 2.4, symbol: .Panel, label: "Solar AC".clone(), flow_arrows: false },
         "heating" => MepStyle { color: mep_rgb(217.0, 70.0, 239.0), pattern: .Solid, width: 2.2, symbol: .Loop, label: "Heating".clone(), flow_arrows: false },
         "ventilation" => MepStyle { color: mep_rgb(13.0, 148.0, 136.0), pattern: .ShortDash, width: 2.0, symbol: .Stack, label: "Ventilation".clone(), flow_arrows: false },
         _ => MepStyle { color: mep_rgb(100.0, 116.0, 139.0), pattern: .Solid, width: 2.4, symbol: .None, label: kind.replace("_", " "), flow_arrows: false },
@@ -257,7 +259,7 @@ pub fn color_u32(c: V3) -> u32 {
 }
 
 pub fn finding_is_mep(code: str) -> bool {
-    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || code.starts_with("heat_") || code.starts_with("earth_") || code.starts_with("lightning_") || code.starts_with("clash_")
+    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || code.starts_with("heat_") || code.starts_with("earth_") || code.starts_with("lightning_") || code.starts_with("solar_") || code.starts_with("clash_")
         || code == "mep_separation" || code == "fit_wall" || code == "fit_slab" || code == "chase_wall" || code == "plumb_embedded_register"
 }
 
@@ -267,7 +269,7 @@ pub fn finding_visible(d: Discipline, code: str) -> bool {
     match d {
         .House => true,
         .Plumbing => code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || shared,
-        .Electricity => code.starts_with("elec_") || code.starts_with("earth_") || code.starts_with("lightning_") || shared,
+        .Electricity => code.starts_with("elec_") || code.starts_with("earth_") || code.starts_with("lightning_") || code.starts_with("solar_") || shared,
         .Heating => code.starts_with("heat_") || shared,
         .Coordination => true,
     }
@@ -353,12 +355,13 @@ pub fn legend_items(sys: Systems, d: Discipline, mask: MepMask) -> Vec<LegendIte
         if !group_shown(d, g.clone(), mask) { continue }
         let st = group_style(g.clone())
         let label = if g.kind == "electricity" {
-            if g.circuit_type.is_empty() { "Panel / board".clone() } else {
+            if named_electrical_circuit(g.clone()) { "Outdoor circuit · ${g.id}".clone() }
+            else if g.circuit_type.is_empty() { "Panel / board".clone() } else {
                 let cn = circuit_name(g.circuit_type.clone())
                 if cn.is_empty() { "${g.circuit_type} · ${g.id}" } else { "${g.circuit_type} · $cn" }
             }
         } else { st.label.clone() }
-        let color = if g.kind == "electricity" && g.circuit_type.is_empty() { circuit_color("") } else { st.color }
+        let color = if g.kind == "electricity" && g.circuit_type.is_empty() && !named_electrical_circuit(g.clone()) { circuit_color("") } else if named_electrical_circuit(g.clone()) { system_style("electricity", "".clone()).color } else { st.color }
         out.push(LegendItem {
             id: g.id.clone(), kind: g.kind.clone(), label, color, pattern: st.pattern, width: st.width,
             symbol: st.symbol, flow_arrows: st.flow_arrows,
@@ -614,9 +617,13 @@ priv fn o_fill_semicircle(mut l: Canvas, o: SymOrient, rad: f64, col: V3) {
     }
 }
 
+priv fn is_electrical_group(kind: str) -> bool {
+    kind == "electricity" || kind == "solar_dc" || kind == "solar_ac"
+}
+
 fn node_is_electric(sys: Systems, n: SystemNode) -> bool {
     match node_group(sys, n) {
-        .Some(g) => g.kind == "electricity",
+        .Some(g) => is_electrical_group(g.kind),
         .None => false,
     }
 }
@@ -642,6 +649,8 @@ pub fn node_label_text(sys: Systems, n: SystemNode, ids: bool) -> str {
         "ac" => "A/C".clone(),
         "panel" => "CGMP".clone(),
         "junction_box" => "JB".clone(),
+        "meter_box" => "".clone(),
+        "gate_motor" => "".clone(),
         _ => "".clone(),
     }
     let s = ""
@@ -670,6 +679,21 @@ fn draw_mep_node_at(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: Syste
         "panel" => {
             l.fill_rect(x - u * 17.0, y - u * 10.0, x + u * 17.0, y + u * 10.0, v3(255.0, 255.0, 255.0), 1.0)
             l.frame(x - u * 17.0, y - u * 10.0, x + u * 17.0, y + u * 10.0, u * 1.8, col)
+        },
+        "meter_box" => {
+            let q = r * 1.02
+            l.fill_rect(x - q, y - q * 0.78, x + q, y + q * 0.78, v3(255.0, 255.0, 255.0), 1.0)
+            l.frame(x - q, y - q * 0.78, x + q, y + q * 0.78, u * 1.8, col)
+            mep_circle(mut l, x, y, q * 0.48, u * 1.6, col)
+            l.line(x - q * 0.28, y, x + q * 0.28, y, u * 1.4, col)
+            label(mut l, x, y + u * 17.0, u * 0.8, if ids { "${n.id} CPM" } else { "CPM" }, col)
+        },
+        "gate_motor" => {
+            let q = r * 0.90
+            l.fill_rect(x - q, y - q, x + q, y + q, v3(255.0, 255.0, 255.0), 0.92)
+            l.frame(x - q, y - q, x + q, y + q, u * 1.8, col)
+            l.text(x - text_width("M", u * 1.45) / 2.0, y - u * 5.0, u * 1.45, "M", col)
+            label(mut l, x, y + u * 17.0, u * 0.8, if ids { "${n.id} GM" } else { "GM" }, col)
         },
         "socket_16a" | "socket_20a" | "socket_25a" => {
             let o = sym_orient(c, n.level.clone(), wx, wy, x, y)
@@ -944,7 +968,7 @@ pub fn run_plan_points(c: Compiled, sys: Systems, r: SystemRun) -> Vec<(f64, f64
         let pa = node_pos(c, a)
         let pb = node_pos(c, b)
         let electrical = match find_group(sys, r.system.clone()) {
-            .Some(g) => g.kind == "electricity",
+            .Some(g) => is_electrical_group(g.kind),
             .None => false,
         }
         pts.push((pa[0], pa[1]))
@@ -1975,7 +1999,7 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
         let col = run_color(sys, r.clone(), g.clone())
         let ct = if g.kind == "electricity" { run_circuit_type(sys, r.clone(), g.clone()) } else { "".clone() }
         let slot = palette_color(mut palette, mep_key(g.kind, ct), col, 1.0, 0.55)
-        let radius = if g.kind == "electricity" { mep_radius_cable(r.clone(), g.clone()) } else { mep_radius_pipe(r.clone(), g.clone()) }
+        let radius = if is_electrical_group(g.kind.clone()) { mep_radius_cable(r.clone(), g.clone()) } else { mep_radius_pipe(r.clone(), g.clone()) }
         let tag = mep_tag(mut tags, if find_node(sys, r.from) is .Some(n) { n.level.clone() } else { "".clone() }, r.id.clone(), "mep run ${r.id}")
         let pts: Vec<V3> = []
         if r.path.len() >= 2 {
@@ -2053,6 +2077,8 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
                 mep_tube(mut tris, sp, r, slot, tag, true, true)
             },
             "panel" => mep_box(mut tris, x, y, z, 0.30, 0.10, 0.34, slot, tag),
+            "meter_box" => mep_box(mut tris, x, y, z + 0.10, 0.24, 0.16, 0.38, slot, tag),
+            "gate_motor" => mep_box(mut tris, x, y, z + 0.12, 0.18, 0.14, 0.22, slot, tag),
             "socket_16a" | "socket_20a" | "socket_25a" | "switch" | "bell_push" => mep_box(mut tris, x, y, z, 0.075, 0.075, 0.075, slot, tag),
             "light" => mep_box(mut tris, x, y, z, 0.12, 0.12, 0.07, slot, tag),
             "shutoff" => mep_box(mut tris, x, y, z, 0.10, 0.10, 0.10, slot, tag),

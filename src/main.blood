@@ -82,6 +82,10 @@ priv const HELP: str = """
                                              turns a land survey into a plot, without a house yet
     bloodbrick ground house.json             how to dig: steps, soil that moves, slopes and trucks
     bloodbrick systems house.json [--full]   MEP systems summary as JSON, or the compact detailed view
+    bloodbrick systems house.json --propose points [--reset] [--apply] [output.json]
+                                             previews electrical points, or places them with --apply/output
+    bloodbrick systems house.json --place-points [--reset] [output.json]
+                                             places lights, switches, sockets, panel and bonding
     bloodbrick solar house.json [day]        solar resource, shading, PV arrays and yearly energy balance as JSON
     bloodbrick example                       prints an example house
     bloodbrick guide                         house format
@@ -301,6 +305,86 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.
             0
         }
         "systems" => {
+            let what = "".clone()
+            let reset = false
+            let apply_now = false
+            let hot_washer = false
+            let out = "".clone()
+            let i: u64 = 2
+            while i < a.len() {
+                let arg = a[i].clone()
+                if arg == "--full" || arg == "full" {
+                    i += 1
+                } else if arg == "--propose" || arg == "propose" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--propose` needs what to lay out: points, water or heating" } }
+                    what = a[i + 1].clone()
+                    i += 2
+                } else if arg.starts_with("--propose=") {
+                    what = arg.replace("--propose=", "").trim()
+                    i += 1
+                } else if arg == "--place-points" || arg == "place-points" {
+                    what = "points".clone()
+                    i += 1
+                } else if arg == "--reset" || arg == "reset" {
+                    reset = true
+                    i += 1
+                } else if arg == "--apply" || arg == "apply" {
+                    apply_now = true
+                    i += 1
+                } else if arg == "--hot-washer" {
+                    hot_washer = true
+                    i += 1
+                } else if out.is_empty() {
+                    out = arg.clone()
+                    i += 1
+                } else {
+                    fail Invalid { message: "too many arguments for systems" }
+                }
+            }
+            if !what.is_empty() {
+                if what != "points" && what != "water" && what != "heating" {
+                    fail Invalid { message: "unknown what \"${what}\": use points, water or heating" }
+                }
+                let base = match t.house.systems { .Some(s) => s.clone(), .None => Systems {} }
+                let save = apply_now || !out.is_empty()
+                if what == "points" {
+                    let plan = propose_points(t.c, .Some(base.clone()), reset)
+                    if save {
+                        let house = t.house.clone()
+                        house.systems = .Some(apply_proposal(base, plan.systems.clone()))
+                        let path = if !out.is_empty() { out.clone() } else { a[1].clone() }
+                        std.sys.Fs.write_atomic(path, std.json.format_pretty(std.json.encode(house))?)?
+                        plan.applied = true
+                        plan.systems = match house.systems { .Some(s) => s.clone(), .None => Systems {} }
+                    }
+                    say(std.json.format_pretty(std.json.encode(plan))?)?
+                    return 0
+                }
+                if what == "water" {
+                    let plan = propose_water(t.c, base.clone(), WaterOptions { hot_washer })
+                    if save {
+                        let house = t.house.clone()
+                        house.systems = .Some(apply_proposal(base, plan.systems.clone()))
+                        let path = if !out.is_empty() { out.clone() } else { a[1].clone() }
+                        std.sys.Fs.write_atomic(path, std.json.format_pretty(std.json.encode(house))?)?
+                        plan.applied = true
+                        plan.systems = match house.systems { .Some(s) => s.clone(), .None => Systems {} }
+                    }
+                    say(std.json.format_pretty(std.json.encode(plan))?)?
+                    return 0
+                }
+                let plan = propose_heating(t.c, base.clone())
+                if save {
+                    let house = t.house.clone()
+                    house.systems = .Some(apply_proposal(base, plan.systems.clone()))
+                    let path = if !out.is_empty() { out.clone() } else { a[1].clone() }
+                    std.sys.Fs.write_atomic(path, std.json.format_pretty(std.json.encode(house))?)?
+                    plan.applied = true
+                    plan.systems = match house.systems { .Some(s) => s.clone(), .None => Systems {} }
+                }
+                say(std.json.format_pretty(std.json.encode(plan))?)?
+                return 0
+            }
             if a.len() > 2 && (a[2] == "--full" || a[2] == "full") {
                 let text = systems_view(t.c, "", "")
                 if text == "no systems" { say(text)? } else { say(std.json.format_pretty(text)?)? }
