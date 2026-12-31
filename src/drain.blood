@@ -1,0 +1,1107 @@
+/// Automatic drainage layout: wet-room fixtures, stacks and shafts, siphon boxes,
+/// suspended branches and a buried collector to the street sewer outlet.
+namespace bloodbrick
+
+/// Side of the square shaft reserved by every stack in each slab it crosses, in meters.
+pub const DRAIN_SHAFT_SIZE: f64 = 0.18
+/// CTE DB-HS 5 3.3.1.4.1: minimum fall of a suspended collector.
+pub const DRAIN_SUSPENDED_SLOPE: f64 = 0.01
+/// CTE DB-HS 5 3.3.1.4.2: minimum fall of a buried collector.
+pub const DRAIN_BURIED_SLOPE: f64 = 0.02
+/// CTE DB-HS 5 3.3.1.2: fall of fixture branches and siphon-box branches.
+pub const DRAIN_BRANCH_SLOPE: f64 = 0.03
+/// CTE DB-HS 5 3.3.1.2: fall from a siphon box to its stack.
+pub const DRAIN_BOX_SLOPE: f64 = 0.02
+/// Maximum horizontal distance from the WC to its stack, CTE DB-HS 5 3.3.1.2.
+pub const DRAIN_WC_MAX: f64 = 1.00
+/// Maximum horizontal distance from a fixture to its siphon box, CTE DB-HS 5 3.3.1.2.
+pub const DRAIN_BOX_FIXTURE_MAX: f64 = 2.50
+/// Maximum horizontal distance from a siphon box to its stack, CTE DB-HS 5 3.3.1.2.
+pub const DRAIN_BOX_STACK_MAX: f64 = 2.00
+/// Maximum horizontal distance of a fixture branch to a stack, CTE DB-HS 5 3.3.1.2.
+pub const DRAIN_FIXTURE_MAX: f64 = 4.00
+/// Maximum distance between buried manholes or records, CTE DB-HS 5 3.3.1.4.2.
+pub const DRAIN_RECORD_SPACING: f64 = 15.0
+
+pub const DRAIN_FIXTURE_TYPES: [str; 8] = [
+    "wc", "washbasin", "bidet", "shower", "bathtub", "sink", "washer", "dishwasher",
+]
+
+/// A stack shaft reserved in one slab, reported for coordination with the structure.
+@derive(std.Json)
+pub struct DrainShaft {
+    pub stack: str = ""
+    pub level: str = ""
+    pub at: Vec<f64> = []
+    pub size: Vec<f64> = []
+}
+
+/// One proposed or existing drainage run as reported by the proposer.
+@derive(std.Json)
+pub struct DrainRunInfo {
+    pub id: str = ""
+    pub kind: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub level: str = ""
+    pub dn_mm: f64 = 0.0
+    pub slope: f64 = 0.0
+    pub length_m: f64 = 0.0
+    pub drop_m: f64 = 0.0
+    pub depth_m: f64 = 0.0
+    pub clearance_m: f64 = 0.0
+    pub buried: bool = false
+}
+
+/// A wet room the proposer left out, and the plain-language reason.
+@derive(std.Json)
+pub struct DrainSkipped {
+    pub level: str = ""
+    pub room: str = ""
+    pub reason: str = ""
+}
+
+/// Under-slab height needed on one level.
+@derive(std.Json)
+pub struct DrainClearance {
+    pub level: str = ""
+    pub height_m: f64 = 0.0
+}
+
+/// What a drainage proposal did, what it needs under the slabs, and why anything was left out.
+@derive(std.Json)
+pub struct DrainReport {
+    pub clearance_m: f64 = 0.0,
+    pub clearance_by_level: Vec<DrainClearance> = [],
+    pub shafts: Vec<DrainShaft> = [],
+    pub runs: Vec<DrainRunInfo> = [],
+    pub skipped: Vec<DrainSkipped> = [],
+    pub notes: Vec<str> = [],
+    pub outlet: str = "",
+    pub outlet_at: Vec<f64> = [],
+    pub exit_invert_m: f64 = 0.0,
+    pub exit_assumed: bool = false,
+    pub fixtures: u64 = 0,
+    pub stacks: u64 = 0,
+    pub manholes: u64 = 0,
+    pub suspended_collectors: u64 = 0,
+}
+
+priv struct DrainFixture {
+    pub t: str = ""
+    pub furniture: str = ""
+    pub node: str = ""
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub dn: f64 = 0.0
+    pub ud: f64 = 0.0
+}
+
+priv struct WetRoom {
+    pub level_k: u64 = 0
+    pub room_i: u64 = 0
+    pub fixtures: Vec<DrainFixture> = []
+}
+
+priv struct OutletInfo {
+    pub exists: bool = false
+    pub id: str = ""
+    pub px: f64 = 0.0
+    pub py: f64 = 0.0
+    pub hx: f64 = 0.0
+    pub hy: f64 = 0.0
+    pub z: f64 = 0.0
+    pub assumed: bool = false
+    pub node: Option<SystemNode> = .None
+}
+
+priv struct RoomPlan {
+    pub ok: bool = false,
+    pub error: str = "",
+    pub nodes: Vec<SystemNode> = [],
+    pub runs: Vec<SystemRun> = [],
+    pub infos: Vec<DrainRunInfo> = [],
+    pub shafts: Vec<DrainShaft> = [],
+    pub clearance_by_level: Vec<DrainClearance> = [],
+    pub used: Vec<str> = [],
+    pub fixtures: u64 = 0,
+    pub stacks: u64 = 0,
+    pub manholes: u64 = 0,
+    pub collectors: u64 = 0,
+}
+
+priv fn drain_is_fixture_type(t: str) -> bool {
+    match t {
+        "wc" | "washbasin" | "bidet" | "shower" | "bathtub" | "sink" | "washer" | "dishwasher" => true,
+        _ => false,
+    }
+}
+
+priv fn drain_fixture_dn(t: str) -> f64 {
+    match t {
+        "wc" => 100.0,
+        "washbasin" | "bidet" => 32.0,
+        _ => 40.0,
+    }
+}
+
+priv fn drain_fixture_ud(t: str) -> f64 {
+    match t {
+        "washbasin" => 1.0,
+        "bidet" | "shower" => 2.0,
+        "wc" => 4.0,
+        "bathtub" | "sink" | "washer" | "dishwasher" => 3.0,
+        _ => 0.0,
+    }
+}
+
+priv fn drain_fixture_kind(t: str) -> str {
+    if t == "wc" { return "fixture_in".clone() }
+    if t == "sink" { return "sink".clone() }
+    "fixture_out".clone()
+}
+
+priv fn drain_group_kind(sys: Systems, id: str) -> str {
+    for g in sys.groups { if g.id == id { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn drain_xy_dist(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Finds a drainage group id in the existing systems, or reserves `dr`.
+priv fn drain_group_id(now: Systems, mut used: Vec<str>) -> (str, bool) {
+    for g in now.groups {
+        if g.kind == "drainage" { return (g.id.clone(), false) }
+    }
+    if !includes(used, "dr".clone()) {
+        used.push("dr".clone())
+        return ("dr".clone(), true)
+    }
+    (clear(mut used, "dr"), true)
+}
+
+/// Collects the fixtures of one wet room from furniture and from manual drainage fixture nodes.
+priv fn drain_room_fixtures(c: Compiled, k: u64, room: Room, base_nodes: [SystemNode], drainage_ids: [str]) -> Vec<DrainFixture> {
+    let out: Vec<DrainFixture> = []
+    let lev = c.levels[k]
+    let level_id = lev.n.id.clone()
+    let used_manual: Vec<str> = []
+    for m in lev.n.furniture {
+        let t = m.t.clone()
+        if !drain_is_fixture_type(t.clone()) { continue }
+        let r = m.r()
+        if !in_any(room.r.rs, r.cx(), r.cy()) { continue }
+        let node_id = "".clone()
+        let fx = r.cx()
+        let fy = r.cy()
+        if !m.id.is_empty() {
+            for n in base_nodes {
+                if n.level != level_id || n.fixture != m.id || !includes(drainage_ids, n.system) { continue }
+                let nt = node_fixture_type(c, n.clone())
+                if drain_is_fixture_type(nt) {
+                    let p = node_pos(c, n.clone())
+                    node_id = n.id.clone()
+                    fx = p[0]
+                    fy = p[1]
+                    used_manual.push(n.id.clone())
+                    break
+                }
+            }
+        }
+        out.push(DrainFixture {
+            t: t.clone(), furniture: m.id.clone(), node: node_id, x: fx, y: fy,
+            dn: drain_fixture_dn(t.clone()), ud: drain_fixture_ud(t),
+        })
+    }
+    for n in base_nodes {
+        if n.level != level_id || !includes(drainage_ids, n.system) { continue }
+        if includes(used_manual, n.id.clone()) { continue }
+        let nt = node_fixture_type(c, n.clone())
+        if !drain_is_fixture_type(nt) { continue }
+        let p = node_pos(c, n.clone())
+        let in_room = in_any(room.r.rs, p[0], p[1]) || n.room == room.id
+        if !in_room { continue }
+        if !n.fixture.is_empty() {
+            let tied = false
+            for f in out { if f.furniture == n.fixture { tied = true } }
+            if tied { continue }
+        }
+        used_manual.push(n.id.clone())
+        out.push(DrainFixture {
+            t: nt.clone(), furniture: n.fixture.clone(), node: n.id.clone(), x: p[0], y: p[1],
+            dn: drain_fixture_dn(nt.clone()), ud: drain_fixture_ud(nt),
+        })
+    }
+    out
+}
+
+/// Wet rooms in ascending level height order, with their fixtures.
+priv fn drain_wet_rooms(c: Compiled, base_nodes: [SystemNode], drainage_ids: [str]) -> Vec<WetRoom> {
+    let order: Vec<u64> = []
+    for i in 0..c.levels.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let za = c.levels[a].n.z
+        let zb = c.levels[b].n.z
+        if za < zb { Ordering.Less }
+        else if za > zb { Ordering.Greater }
+        else if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    let out: Vec<WetRoom> = []
+    for k in order {
+        let lev = c.levels[k]
+        for j in 0..lev.n.rooms.len() {
+            let room = lev.n.rooms[j].clone()
+            let wet = is_wet_use(room.use.clone()) || is_kitchen_room(lev.n.clone(), room.clone())
+            if !wet { continue }
+            let fixtures = drain_room_fixtures(c, k, room.clone(), base_nodes, drainage_ids)
+            if fixtures.len() == 0 { continue }
+            out.push(WetRoom { level_k: k, room_i: j, fixtures })
+        }
+    }
+    out
+}
+
+/// Candidate stack lines along the room walls, from a 0.1 m grid.
+priv fn drain_stack_candidates(room: Room) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for r in room.r.rs {
+        let nx = (((r.x1 - r.x0) / 0.1).ceil().max(1.0)).to_u64()
+        for i in 0..=nx {
+            let x = r.x0 + (r.x1 - r.x0) * i.to_f64() / nx.to_f64()
+            out.push((x, r.y0))
+            out.push((x, r.y1))
+        }
+        let ny = (((r.y1 - r.y0) / 0.1).ceil().max(1.0)).to_u64()
+        for i in 0..=ny {
+            let y = r.y0 + (r.y1 - r.y0) * i.to_f64() / ny.to_f64()
+            out.push((r.x0, y))
+            out.push((r.x1, y))
+        }
+    }
+    out
+}
+
+/// Whether a stack can pass through every level it crosses, clearing openings and furniture.
+priv fn drain_stack_clear(c: Compiled, k: u64, x: f64, y: f64, exit_z: Option<f64>) -> bool {
+    let target_z = c.levels[k].n.z
+    let low = match exit_z { .Some(z) => z, .None => -UNBOUNDED }
+    let any = false
+    for j in 0..c.levels.len() {
+        let lev = c.levels[j]
+        let lz = lev.n.z
+        if lz > target_z + 0.001 || lz < low - 0.001 { continue }
+        any = true
+        if !in_any(lev.footings, x, y) { return false }
+        for h in lev.openings {
+            if h.r.grow(0.15).touches(x, y) { return false }
+        }
+        for m in lev.n.furniture {
+            if catalog(m.t) is .Some(f) && !f.loose && m.r().grow(0.05).touches(x, y) { return false }
+        }
+    }
+    any
+}
+
+/// Chooses the stack point: WC within 1 m first, then other fixtures, then the wall.
+priv fn drain_choose_stack(c: Compiled, k: u64, room: Room, fixtures: [DrainFixture], exit_z: Option<f64>) -> Option<(f64, f64)> {
+    let best_x = 0.0
+    let best_y = 0.0
+    let found = false
+    let b_wc = UNBOUNDED
+    let b_other = UNBOUNDED
+    let b_sum = UNBOUNDED
+    let pts = drain_stack_candidates(room)
+    for p in pts {
+        let x = p.0
+        let y = p.1
+        if !drain_stack_clear(c, k, x, y, exit_z) { continue }
+        let has_wc = false
+        for f in fixtures { if f.t == "wc" { has_wc = true } }
+        let wc: f64 = 0.0
+        let other: f64 = 0.0
+        let sum: f64 = 0.0
+        let ok = true
+        for f in fixtures {
+            let d = drain_xy_dist(f.x, f.y, x, y)
+            if f.t == "wc" {
+                if d > DRAIN_WC_MAX + 0.00001 { ok = false; break }
+                wc = wc.max(d)
+            } else {
+                other = other.max(d)
+                sum += d
+            }
+        }
+        if !ok { continue }
+        let _ = has_wc
+        let better = if !found { true }
+            else if wc < b_wc - 0.000001 { true }
+            else if wc > b_wc + 0.000001 { false }
+            else if other < b_other - 0.000001 { true }
+            else if other > b_other + 0.000001 { false }
+            else if sum < b_sum - 0.000001 { true }
+            else if sum > b_sum + 0.000001 { false }
+            else if x < best_x - 0.000001 { true }
+            else if x > best_x + 0.000001 { false }
+            else { y < best_y }
+        if better {
+            found = true
+            best_x = x
+            best_y = y
+            b_wc = wc
+            b_other = other
+            b_sum = sum
+        }
+    }
+    if found { .Some((best_x, best_y)) } else { .None }
+}
+
+/// Chooses one siphon box per room with a WC, minimising its longest branch.
+priv fn drain_choose_box(c: Compiled, k: u64, room: Room, fixtures: [DrainFixture], sx: f64, sy: f64) -> Option<(f64, f64)> {
+    let nonwc: Vec<DrainFixture> = []
+    for f in fixtures { if f.t != "wc" { nonwc.push(f.clone()) } }
+    if nonwc.len() == 0 { return .None }
+    let lev = c.levels[k]
+    let best_x = 0.0
+    let best_y = 0.0
+    let found = false
+    let best_long = UNBOUNDED
+    let best_sum = UNBOUNDED
+    let best_stack = UNBOUNDED
+    for r in room.r.rs {
+        let w = r.width()
+        let d = r.depth()
+        if w <= 0.0 || d <= 0.0 { continue }
+        let nx = ((w / 0.1).floor().max(1.0)).to_u64()
+        let ny = ((d / 0.1).floor().max(1.0)).to_u64()
+        let stepx = if nx > 1 { (w - 0.1) / (nx - 1).to_f64() } else { 0.0 }
+        let stepy = if ny > 1 { (d - 0.1) / (ny - 1).to_f64() } else { 0.0 }
+        for ix in 0..nx {
+            let x = if nx > 1 { r.x0 + 0.05 + stepx * ix.to_f64() } else { r.cx() }
+            for iy in 0..ny {
+                let y = if ny > 1 { r.y0 + 0.05 + stepy * iy.to_f64() } else { r.cy() }
+                if !in_any(lev.footings, x, y) { continue }
+                let to_stack = drain_xy_dist(x, y, sx, sy)
+                if to_stack > DRAIN_BOX_STACK_MAX + 0.00001 { continue }
+                let longest: f64 = 0.0
+                let sum: f64 = 0.0
+                let ok = true
+                let near = false
+                for f in nonwc {
+                    let dist = drain_xy_dist(x, y, f.x, f.y)
+                    if dist > DRAIN_BOX_FIXTURE_MAX + 0.00001 { ok = false; break }
+                    if dist < 0.03 { near = true }
+                    longest = longest.max(dist)
+                    sum += dist
+                }
+                if !ok { continue }
+                let cost_eq = if near { 1000.0 } else { 0.0 }
+                let better = if !found { true }
+                    else if longest + cost_eq < best_long - 0.000001 { true }
+                    else if longest + cost_eq > best_long + 0.000001 { false }
+                    else if sum < best_sum - 0.000001 { true }
+                    else if sum > best_sum + 0.000001 { false }
+                    else if to_stack < best_stack - 0.000001 { true }
+                    else if to_stack > best_stack + 0.000001 { false }
+                    else if x < best_x - 0.000001 { true }
+                    else if x > best_x + 0.000001 { false }
+                    else { y < best_y }
+                if better {
+                    found = true
+                    best_x = x
+                    best_y = y
+                    best_long = longest + cost_eq
+                    best_sum = sum
+                    best_stack = to_stack
+                }
+            }
+        }
+    }
+    if found { .Some((best_x, best_y)) } else { .None }
+}
+
+priv fn drain_level_order(c: Compiled) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..c.levels.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let za = c.levels[a].n.z
+        let zb = c.levels[b].n.z
+        if za < zb { Ordering.Less }
+        else if za > zb { Ordering.Greater }
+        else if a < b { Ordering.Less }
+        else if a > b { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    order
+}
+
+/// The lowest level at or below `k` and not below the outlet invert that holds the point.
+priv fn drain_foot_level(c: Compiled, k: u64, x: f64, y: f64, exit_z: Option<f64>) -> Option<u64> {
+    let target_z = c.levels[k].n.z
+    let low = match exit_z { .Some(z) => z, .None => -UNBOUNDED }
+    let best: Option<u64> = .None
+    let bz = UNBOUNDED
+    for j in 0..c.levels.len() {
+        let lev = c.levels[j]
+        if lev.n.z > target_z + 0.001 || lev.n.z < low - 0.001 { continue }
+        if !in_any(lev.footings, x, y) { continue }
+        if best is .None || lev.n.z < bz {
+            best = .Some(j)
+            bz = lev.n.z
+        }
+    }
+    best
+}
+
+/// Plans one wet room. The plan is kept local so a room that cannot drain leaves no partial work.
+priv fn drain_plan_room(
+    c: Compiled,
+    room_wet: WetRoom,
+    used0: Vec<str>,
+    group_id: str,
+    outlet: OutletInfo,
+) -> RoomPlan {
+    let out = RoomPlan { used: used0.clone() }
+    let k = room_wet.level_k
+    let lev = c.levels[k]
+    let level_id = lev.n.id.clone()
+    let room = lev.n.rooms[room_wet.room_i].clone()
+    let room_id = room.id.clone()
+    let is_kitchen = is_kitchen_room(lev.n.clone(), room.clone())
+    let level_z = lev.n.z
+
+    if outlet.exists && level_z < outlet.z - 0.0001 {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has its floor at ${dec(level_z)} m, below the sewer outlet at ${dec(outlet.z)} m; no gravity route exists.".clone()
+        return out
+    }
+
+    let fixtures = room_wet.fixtures.clone()
+    let .Some(stack_pos) = drain_choose_stack(c, k, room.clone(), fixtures.clone(), if outlet.exists { .Some(outlet.z) } else { .None }) else {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has no clear place for a stack within the CTE DB-HS 5 distances.".clone()
+        return out
+    }
+    let sx = stack_pos.0
+    let sy = stack_pos.1
+    let .Some(foot_k) = drain_foot_level(c, k, sx, sy, if outlet.exists { .Some(outlet.z) } else { .None }) else {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has no level the stack can reach inside the building.".clone()
+        return out
+    }
+    let foot_z = c.levels[foot_k].n.z
+    let foot_id = c.levels[foot_k].n.id.clone()
+
+    let has_wc = false
+    let ud: f64 = 0.0
+    for f in fixtures {
+        if f.t == "wc" { has_wc = true }
+        ud += f.ud
+    }
+    let stack_dn = if has_wc { 110.0 } else if ud > 360.0 { 125.0 } else if ud > 135.0 { 110.0 } else { 90.0 }
+
+    let use_box = has_wc && !is_kitchen
+    let box_pos: Option<(f64, f64)> = if use_box { drain_choose_box(c, k, room.clone(), fixtures.clone(), sx, sy) } else { .None }
+    let has_nonwc = false
+    for f in fixtures { if f.t != "wc" { has_nonwc = true } }
+    if use_box && has_nonwc && box_pos is .None {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has no place for a siphon box within 2.50 m of its fixtures and 2.00 m of the stack.".clone()
+        return out
+    }
+
+    // Feasibility of the buried run to the outlet, before committing anything from this room.
+    let buried_len = if outlet.exists { (sx - outlet.hx).abs() + (sy - outlet.hy).abs() } else { 0.0 }
+    let start_invert = if outlet.exists { outlet.z + DRAIN_BURIED_SLOPE * buried_len } else { foot_z - SLAB - stack_dn / 1000.0 }
+    if outlet.exists && start_invert > foot_z + 0.0001 {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has its floor at ${dec(foot_z)} m, below the ${dec(outlet.z)} m sewer outlet with the 2% fall needed; no gravity route exists.".clone()
+        return out
+    }
+
+    let mut_used = used0.clone()
+    let mut_fixtures = fixtures.clone()
+    let mut_nodes: Vec<SystemNode> = []
+    let mut_runs: Vec<SystemRun> = []
+    let mut_infos: Vec<DrainRunInfo> = []
+    let mut_shafts: Vec<DrainShaft> = []
+    let clearance_by_level: Vec<DrainClearance> = []
+
+    // Fixture nodes, reusing manual fixture points when they already exist.
+    for i in 0..mut_fixtures.len() {
+        let t = mut_fixtures[i].t.clone()
+        if mut_fixtures[i].node.is_empty() {
+            let id = clear(mut mut_used, "dr_f")
+            mut_fixtures[i].node = id.clone()
+            let z_rel = -SLAB - mut_fixtures[i].dn / 1000.0
+            mut_nodes.push(SystemNode {
+                id: id.clone(), system: group_id.clone(), kind: drain_fixture_kind(t.clone()),
+                level: level_id.clone(), room: room_id.clone(),
+                at: [mut_fixtures[i].x, mut_fixtures[i].y, z_rel].to_vec(),
+                fixture: mut_fixtures[i].furniture.clone(), dn_mm: .Some(mut_fixtures[i].dn),
+                ud: .Some(mut_fixtures[i].ud), auto: true
+            })
+        }
+    }
+
+    // The siphon box of a room with a WC (never a kitchen).
+    let box_id = "".clone()
+    let bx = 0.0
+    let by = 0.0
+    if box_pos is .Some(p) {
+        bx = p.0
+        by = p.1
+        box_id = clear(mut mut_used, "dr_b")
+        let z_rel = -SLAB - 50.0 / 1000.0
+        mut_nodes.push(SystemNode {
+            id: box_id.clone(), system: group_id.clone(), kind: "siphon_box".clone(),
+            level: level_id.clone(), room: room_id.clone(),
+            at: [bx, by, z_rel].to_vec(), dn_mm: .Some(50.0), auto: true
+        })
+    }
+
+    // Stack nodes from the wet room's level down to its foot.
+    let crossed: Vec<u64> = []
+    for idx in drain_level_order(c) {
+        let lz = c.levels[idx].n.z
+        if lz >= foot_z - 0.001 && lz <= level_z + 0.001 { crossed.push(idx) }
+    }
+    // Descending z, so the runs point down the stack.
+    let crossed_desc: Vec<u64> = []
+    for i in 0..crossed.len() { crossed_desc.push(crossed[crossed.len() - 1 - i]) }
+    let stack_nodes: Vec<str> = []
+    let stack_z_rel = -SLAB - stack_dn / 1000.0
+    for idx in crossed_desc.clone() {
+        let lid = c.levels[idx].n.id.clone()
+        let sid = clear(mut mut_used, "dr_s")
+        let r_id = match room_at(c.levels[idx].n.clone(), sx, sy) {
+            .Some(ri) => c.levels[idx].n.rooms[ri].id.clone(),
+            .None => "".clone(),
+        }
+        mut_nodes.push(SystemNode {
+            id: sid.clone(), system: group_id.clone(), kind: "stack".clone(),
+            level: lid.clone(), room: r_id,
+            at: [sx, sy, stack_z_rel].to_vec(), dn_mm: .Some(stack_dn), auto: true
+        })
+        stack_nodes.push(sid.clone())
+        mut_shafts.push(DrainShaft {
+            stack: sid.clone(), level: lid.clone(),
+            at: [sx, sy].to_vec(), size: [DRAIN_SHAFT_SIZE, DRAIN_SHAFT_SIZE].to_vec(),
+        })
+    }
+    let top_stack_id = if stack_nodes.len() > 0 { stack_nodes[0].clone() } else { "".clone() }
+    if top_stack_id.is_empty() {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has no stack path through the building.".clone()
+        return out
+    }
+    let bottom_stack_id = stack_nodes[stack_nodes.len() - 1].clone()
+
+    // Vertical stack runs, upper to lower, so upstream UDs reach the foot.
+    for i in 0..stack_nodes.len() - 1 {
+        let from_id = stack_nodes[i].clone()
+        let to_id = stack_nodes[i + 1].clone()
+        let upper = crossed_desc[i]
+        let lower = crossed_desc[i + 1]
+        let zu = c.levels[upper].n.z + stack_z_rel
+        let zl = c.levels[lower].n.z + stack_z_rel
+        let rid = clear(mut mut_used, "dr_r")
+        let run = SystemRun {
+            id: rid.clone(), system: group_id.clone(), from: from_id.clone(), to: to_id.clone(),
+            path: [[sx, sy, zu].to_vec(), [sx, sy, zl].to_vec()],
+            dn_mm: .Some(stack_dn), slope: .None, buried: false, auto: true
+        }
+        mut_runs.push(run)
+        mut_infos.push(DrainRunInfo {
+            id: rid, kind: "stack".clone(), from: from_id, to: to_id,
+            level: c.levels[upper].n.id.clone(), dn_mm: stack_dn, slope: 0.0,
+            length_m: cm((zu - zl).abs()), drop_m: cm((zu - zl).abs()), depth_m: 0.0,
+            clearance_m: 0.0, buried: false,
+        })
+    }
+
+    // Fixture branches.
+    let loop_ok = true
+    let branch_error = "".clone()
+    for f in mut_fixtures.clone() {
+        let to_box = box_pos is .Some(_) && f.t != "wc" && !is_kitchen
+        let to_id = if to_box { box_id.clone() } else { top_stack_id.clone() }
+        let tx = if to_box { bx } else { sx }
+        let ty = if to_box { by } else { sy }
+        let dist = drain_xy_dist(f.x, f.y, tx, ty)
+        let slope = DRAIN_BRANCH_SLOPE
+        let limit = if to_box { DRAIN_BOX_FIXTURE_MAX } else if f.t == "wc" { DRAIN_WC_MAX } else { DRAIN_FIXTURE_MAX }
+        if dist > limit + 0.0001 {
+            loop_ok = false
+            branch_error = "Fixture ${f.t} in ${room_id} on ${level_id} is ${dec(dist)} m from its ${if to_box { "siphon box" } else { "stack" }}; the limit is ${dec(limit)} m.".clone()
+            break
+        }
+        let z0 = level_z - SLAB - f.dn / 1000.0
+        let z1 = z0 - slope * dist
+        let rid = clear(mut mut_used, "dr_r")
+        mut_runs.push(SystemRun {
+            id: rid.clone(), system: group_id.clone(), from: f.node.clone(), to: to_id.clone(),
+            path: [[f.x, f.y, z0].to_vec(), [tx, ty, z1].to_vec()],
+            dn_mm: .Some(f.dn), slope: .Some(slope), buried: false, auto: true
+        })
+        let clearance = dist * slope + f.dn / 1000.0
+        mut_infos.push(DrainRunInfo {
+            id: rid, kind: "branch".clone(), from: f.node.clone(), to: to_id.clone(),
+            level: level_id.clone(), dn_mm: f.dn, slope: slope,
+            length_m: cm((dist * dist + (slope * dist) * (slope * dist)).sqrt()),
+            drop_m: cm(slope * dist), depth_m: 0.0, clearance_m: clearance, buried: false,
+        })
+        let _ = f.node
+    }
+    if !loop_ok {
+        out.ok = false
+        out.error = branch_error
+        return out
+    }
+
+    if box_pos is .Some(_) {
+        let dist = drain_xy_dist(bx, by, sx, sy)
+        if dist > DRAIN_BOX_STACK_MAX + 0.0001 {
+            out.ok = false
+            out.error = "Siphon box in ${room_id} on ${level_id} is ${dec(dist)} m from its stack; the limit is ${dec(DRAIN_BOX_STACK_MAX)} m.".clone()
+            return out
+        }
+        let slope = DRAIN_BOX_SLOPE
+        let z0 = level_z - SLAB - 50.0 / 1000.0
+        let z1 = z0 - slope * dist
+        let rid = clear(mut mut_used, "dr_r")
+        mut_runs.push(SystemRun {
+            id: rid.clone(), system: group_id.clone(), from: box_id.clone(), to: top_stack_id.clone(),
+            path: [[bx, by, z0].to_vec(), [sx, sy, z1].to_vec()],
+            dn_mm: .Some(50.0), slope: .Some(slope), buried: false, auto: true
+        })
+        let clearance = dist * slope + 50.0 / 1000.0
+        mut_infos.push(DrainRunInfo {
+            id: rid, kind: "box_to_stack".clone(), from: box_id.clone(), to: top_stack_id.clone(),
+            level: level_id.clone(), dn_mm: 50.0, slope,
+            length_m: cm((dist * dist + (slope * dist) * (slope * dist)).sqrt()),
+            drop_m: cm(slope * dist), depth_m: 0.0, clearance_m: clearance, buried: false,
+        })
+    }
+
+    // Manhole at the stack foot.
+    let manhole_id = clear(mut mut_used, "dr_m")
+    let manhole_abs = if outlet.exists { start_invert } else { foot_z - SLAB - stack_dn / 1000.0 }
+    mut_nodes.push(SystemNode {
+        id: manhole_id.clone(), system: group_id.clone(), kind: "manhole".clone(),
+        level: foot_id.clone(), room: "".clone(),
+        at: [sx, sy, manhole_abs - foot_z].to_vec(), dn_mm: .Some(stack_dn), auto: true
+    })
+    let stack_bottom_abs = foot_z + stack_z_rel
+    let foot_run_id = clear(mut mut_used, "dr_r")
+    mut_runs.push(SystemRun {
+        id: foot_run_id.clone(), system: group_id.clone(), from: bottom_stack_id.clone(), to: manhole_id.clone(),
+        path: [[sx, sy, stack_bottom_abs].to_vec(), [sx, sy, manhole_abs].to_vec()],
+        dn_mm: .Some(stack_dn), slope: .None, buried: false, auto: true
+    })
+    mut_infos.push(DrainRunInfo {
+        id: foot_run_id, kind: "stack_to_manhole".clone(), from: bottom_stack_id.clone(), to: manhole_id.clone(),
+        level: foot_id.clone(), dn_mm: stack_dn, slope: 0.0,
+        length_m: cm((stack_bottom_abs - manhole_abs).abs()), drop_m: cm((stack_bottom_abs - manhole_abs).abs()),
+        depth_m: cm(c.ground_at_house(sx, sy) - manhole_abs), clearance_m: 0.0, buried: false,
+    })
+
+    // Buried collector to the sewer outlet, with manholes at turns and every 15 m.
+    let mut_manholes = 1u64
+    if outlet.exists {
+        let collector_dn = if stack_dn >= 110.0 { stack_dn } else { 90.0 }
+        let ox = outlet.hx
+        let oy = outlet.hy
+        // Orthogonal path: x first, then y. Each original segment is subdivided to at most 15 m.
+        let seg_pts: Vec<(f64, f64)> = []
+        seg_pts.push((sx, sy))
+        if (ox - sx).abs() > 0.0001 && (oy - sy).abs() > 0.0001 {
+            seg_pts.push((ox, sy))
+        }
+        seg_pts.push((ox, oy))
+        let total_len = (ox - sx).abs() + (oy - sy).abs()
+        let total_drop = start_invert - outlet.z
+        let actual_slope = if total_len > 0.0001 { total_drop / total_len } else { DRAIN_BURIED_SLOPE }
+        // Walk the polyline and create a manhole at each turn and every <= 15 m.
+        let chain_ids: Vec<str> = []
+        let chain_x: Vec<f64> = []
+        let chain_y: Vec<f64> = []
+        let chain_z: Vec<f64> = []
+        chain_ids.push(manhole_id.clone())
+        chain_x.push(sx)
+        chain_y.push(sy)
+        chain_z.push(start_invert)
+        let mut_cum = 0.0
+        for si in 0..seg_pts.len() - 1 {
+            let ax = seg_pts[si].0
+            let ay = seg_pts[si].1
+            let bx = seg_pts[si + 1].0
+            let by = seg_pts[si + 1].1
+            let slen = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+            if slen <= 0.0001 { continue }
+            let n = (slen / DRAIN_RECORD_SPACING).ceil().max(1.0).to_u64()
+            let last_seg = si == seg_pts.len() - 2
+            for step in 1..=n {
+                let t = step.to_f64() / n.to_f64()
+                let px = ax + (bx - ax) * t
+                let py = ay + (by - ay) * t
+                let pcum = mut_cum + slen * t
+                let pz = start_invert - actual_slope * pcum
+                if last_seg && step == n {
+                    chain_ids.push(outlet.id.clone())
+                    chain_x.push(ox)
+                    chain_y.push(oy)
+                    chain_z.push(outlet.z)
+                } else {
+                    let mid = clear(mut mut_used, "dr_m")
+                    let zrel = pz - foot_z
+                    mut_nodes.push(SystemNode {
+                        id: mid.clone(), system: group_id.clone(), kind: "manhole".clone(),
+                        level: foot_id.clone(), room: "".clone(),
+                        at: [px, py, zrel].to_vec(), dn_mm: .Some(collector_dn), auto: true
+                    })
+                    chain_ids.push(mid)
+                    chain_x.push(px)
+                    chain_y.push(py)
+                    chain_z.push(pz)
+                    mut_manholes += 1
+                }
+            }
+            mut_cum += slen
+        }
+        for ci in 0..chain_ids.len() - 1 {
+            let rid = clear(mut mut_used, "dr_r")
+            let ax = chain_x[ci]
+            let ay = chain_y[ci]
+            let az = chain_z[ci]
+            let bx = chain_x[ci + 1]
+            let by = chain_y[ci + 1]
+            let bz = chain_z[ci + 1]
+            let h = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+            mut_runs.push(SystemRun {
+                id: rid.clone(), system: group_id.clone(), from: chain_ids[ci].clone(), to: chain_ids[ci + 1].clone(),
+                path: [[ax, ay, az].to_vec(), [bx, by, bz].to_vec()],
+                dn_mm: .Some(collector_dn), slope: .Some(DRAIN_BURIED_SLOPE), buried: true, auto: true
+            })
+            mut_infos.push(DrainRunInfo {
+                id: rid, kind: "buried".clone(), from: chain_ids[ci].clone(), to: chain_ids[ci + 1].clone(),
+                level: foot_id.clone(), dn_mm: collector_dn, slope: DRAIN_BURIED_SLOPE,
+                length_m: cm((h * h + (az - bz) * (az - bz)).sqrt()), drop_m: cm(az - bz),
+                depth_m: cm(c.ground_at_house(ax, ay) - az), clearance_m: 0.0, buried: true,
+            })
+        }
+    } else {
+        let _ = outlet
+    }
+
+    // Worst under-slab clearance on this level.
+    let clr: f64 = 0.0
+    for info in mut_infos { clr = clr.max(info.clearance_m) }
+
+    out.ok = true
+    out.nodes = mut_nodes
+    out.runs = mut_runs
+    out.infos = mut_infos
+    out.shafts = mut_shafts
+    out.used = mut_used
+    out.fixtures = mut_fixtures.len()
+    out.stacks = 1u64
+    out.manholes = mut_manholes
+    out.collectors = 0u64
+    out.clearance_by_level = [DrainClearance { level: level_id, height_m: clr }].to_vec()
+    out
+}
+
+/// Nearest point on the plot boundary to any street, nudged just inside the plot.
+priv fn drain_nearest_street_point(c: Compiled) -> Option<(f64, f64)> {
+    let .Some(ctx) = c.house.context else { return .None }
+    if ctx.streets.len() == 0 { return .None }
+    let ol = c.house.plot.outline
+    let n = ol.len()
+    if n < 3 { return .None }
+    let cx = 0.0
+    let cy = 0.0
+    for p in ol { cx += p[0]; cy += p[1] }
+    cx = cx / n.to_f64()
+    cy = cy / n.to_f64()
+    let best_x = 0.0
+    let best_y = 0.0
+    let best_d = UNBOUNDED
+    let found = false
+    for i in 0..n {
+        let a = ol[i]
+        let b = ol[(i + 1) % n]
+        if a.len() < 2 || b.len() < 2 { continue }
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        let slen = (dx * dx + dy * dy).sqrt()
+        if slen <= 0.0001 { continue }
+        let steps = (slen / 0.1).ceil().max(1.0).to_u64()
+        for k in 0..=steps {
+            let t = k.to_f64() / steps.to_f64()
+            let ex = a[0] + dx * t
+            let ey = a[1] + dy * t
+            let vx = cx - ex
+            let vy = cy - ey
+            let vl = (vx * vx + vy * vy).sqrt()
+            let px0 = if vl > 0.000001 { ex + vx / vl * 0.12 } else { ex }
+            let py0 = if vl > 0.000001 { ey + vy / vl * 0.12 } else { ey }
+            let px1 = if vl > 0.000001 { ex + vx / vl * 0.03 } else { ex }
+            let py1 = if vl > 0.000001 { ey + vy / vl * 0.03 } else { ey }
+            let px = if in_plot(c.house.plot, px0, py0) { px0 } else { px1 }
+            let py = if in_plot(c.house.plot, px0, py0) { py0 } else { py1 }
+            if !in_plot(c.house.plot, px, py) { continue }
+            let d = UNBOUNDED
+            for s in ctx.streets {
+                let sd = site_street_distance(s.clone(), px, py)
+                if sd < d { d = sd }
+            }
+            let better = if !found { true }
+                else if d < best_d - 0.000001 { true }
+                else if d > best_d + 0.000001 { false }
+                else if px < best_x - 0.000001 { true }
+                else if px > best_x + 0.000001 { false }
+                else { py < best_y }
+            if better {
+                found = true
+                best_x = px
+                best_y = py
+                best_d = d
+            }
+        }
+    }
+    if found { .Some((best_x, best_y)) } else { .None }
+}
+
+/// The street sewer connection, or the existing sewer_out when there is one.
+priv fn drain_outlet(c: Compiled, existing: Option<SystemNode>, mut used: Vec<str>) -> OutletInfo {
+    let info = OutletInfo {}
+    let .Some(o) = existing else {
+        let .Some(p) = drain_nearest_street_point(c) else {
+            return info
+        }
+        let z = c.ground_at(p.0, p.1) - SEWER_OUT_ASSUMED_DEPTH
+        let h = c.frame.to_house(p.0, p.1)
+        let id = clear(mut used, "dr_o")
+        let node = SystemNode {
+            id: id.clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: "plot".clone(),
+            room: "".clone(), at: [p.0, p.1, z].to_vec(), auto: true
+        }
+        return OutletInfo {
+            exists: true, id, px: p.0, py: p.1, hx: h.x, hy: h.y, z,
+            assumed: true, node: .Some(node),
+        }
+    }
+    let on_plot = node_on_plot(c, o.clone())
+    let hx = node_pos(c, o.clone())[0]
+    let hy = node_pos(c, o.clone())[1]
+    let (z, assumed) = node_invert(c, o.clone())
+    let q = c.frame.to_plot(hx, hy)
+    info = OutletInfo {
+        exists: true, id: o.id.clone(), px: q.x, py: q.y, hx, hy, z, assumed, node: .None,
+    }
+    if o.auto {
+        // Recreate the automatic outlet with an explicit invert so the depth is never silently assumed.
+        let at = if o.at.len() >= 3 && !on_plot { o.at.clone() } else { [q.x, q.y, z].to_vec() }
+        let lvl = if on_plot { "plot".clone() } else { o.level.clone() }
+        let node = SystemNode {
+            id: o.id.clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: lvl,
+            room: "".clone(), at, auto: true
+        }
+        info.node = .Some(node)
+    }
+    info
+}
+
+/// Lays out drainage. Pure and deterministic: replaces only `auto` drainage nodes and runs,
+/// keeps water, electricity and manual drainage, and reports what it needed and what it skipped.
+pub fn propose_drainage(c: Compiled, now: Systems) -> (Systems, DrainReport) {
+    let report = DrainReport {}
+
+    // Existing ids by system group kind.
+    let drainage_ids: Vec<str> = []
+    for g in now.groups { if g.kind == "drainage" { drainage_ids.push(g.id.clone()) } }
+
+    let existing_out: Option<SystemNode> = .None
+    let existing_out_auto = false
+    for n in now.nodes {
+        if existing_out is .None && n.kind == "sewer_out" && drain_group_kind(now.clone(), n.system.clone()) == "drainage" {
+            existing_out = .Some(n.clone())
+            existing_out_auto = n.auto
+        }
+    }
+
+    // Preserve everything except auto drainage parts.
+    let base_groups: Vec<SystemGroup> = []
+    for g in now.groups { base_groups.push(g.clone()) }
+    let base_nodes: Vec<SystemNode> = []
+    for n in now.nodes {
+        let gk = drain_group_kind(now.clone(), n.system.clone())
+        if n.auto && (gk == "drainage" || includes(drainage_ids, n.system)) { continue }
+        base_nodes.push(n.clone())
+    }
+    let base_runs: Vec<SystemRun> = []
+    for r in now.runs {
+        let gk = drain_group_kind(now.clone(), r.system.clone())
+        if r.auto && (gk == "drainage" || includes(drainage_ids, r.system)) { continue }
+        base_runs.push(r.clone())
+    }
+
+    let used: Vec<str> = []
+    for g in base_groups { used.push(g.id.clone()) }
+    for n in base_nodes { used.push(n.id.clone()) }
+    for r in base_runs { used.push(r.id.clone()) }
+    if existing_out is .Some(o) && existing_out_auto && !includes(used, o.id.clone()) {
+        used.push(o.id.clone())
+    }
+
+    let group_used = used.clone()
+    let (group_id, new_group) = drain_group_id(now.clone(), mut group_used)
+    let used_group = used.clone()
+    if new_group && !includes(used_group, group_id.clone()) { used_group.push(group_id.clone()) }
+
+    // Collect wet rooms with fixtures.
+    let wet_rooms = drain_wet_rooms(c, base_nodes.clone(), drainage_ids.clone())
+    if wet_rooms.len() == 0 {
+        let preserved_runs = filter_runs_to_nodes(base_runs.clone(), base_nodes.clone())
+        report.notes.push("No wet-room fixtures were found, so no drains were proposed.".clone())
+        return (Systems { groups: base_groups, nodes: base_nodes, runs: preserved_runs }, report)
+    }
+
+    // Outlet and its assumed depth/position.
+    let outlet_used = used_group.clone()
+    let outlet_info = drain_outlet(c, existing_out.clone(), mut outlet_used)
+    let outlet = outlet_info
+    let used_all = used_group.clone()
+    if outlet.exists && !includes(used_all, outlet.id.clone()) { used_all.push(outlet.id.clone()) }
+
+    let generated_nodes: Vec<SystemNode> = []
+    let generated_runs: Vec<SystemRun> = []
+    let report_shafts: Vec<DrainShaft> = []
+    let report_runs: Vec<DrainRunInfo> = []
+    let report_skipped: Vec<DrainSkipped> = []
+    let report_notes: Vec<str> = []
+    let report_clearance: Vec<DrainClearance> = []
+    let planned_fixtures = 0u64
+    let planned_stacks = 0u64
+    let planned_manholes = 0u64
+    let planned_collectors = 0u64
+    let any_planned = false
+
+    if !outlet.exists {
+        report_notes.push("There is no street or sewer outlet, so the drains cannot be taken out of the house.".clone())
+    } else if outlet.assumed {
+        report_notes.push("The sewer outlet invert is assumed ${dec(SEWER_OUT_ASSUMED_DEPTH)} m below the ground.".clone())
+    }
+    if outlet.exists && !outlet.id.is_empty() {
+        report.outlet = outlet.id.clone()
+        report.outlet_at = [outlet.px, outlet.py, outlet.z].to_vec()
+        report.exit_invert_m = cm(outlet.z)
+        report.exit_assumed = outlet.assumed
+    }
+
+    let used_now = used_all.clone()
+    for wr in wet_rooms {
+        let room = c.levels[wr.level_k].n.rooms[wr.room_i].clone()
+        let level_id = c.levels[wr.level_k].n.id.clone()
+        let plan = drain_plan_room(c, wr.clone(), used_now.clone(), group_id.clone(), outlet.clone())
+        if !plan.ok {
+            report_skipped.push(DrainSkipped { level: level_id.clone(), room: room.id.clone(), reason: plan.error.clone() })
+            report_notes.push("${room.id} was left out: ${plan.error}".clone())
+            continue
+        }
+        any_planned = true
+        used_now = plan.used.clone()
+        for n in plan.nodes.clone() { generated_nodes.push(n.clone()) }
+        for r in plan.runs.clone() { generated_runs.push(r.clone()) }
+        for info in plan.infos.clone() { report_runs.push(info.clone()) }
+        for sh in plan.shafts.clone() { report_shafts.push(sh.clone()) }
+        for cl in plan.clearance_by_level.clone() {
+            let found_idx: Option<u64> = .None
+            for idx in 0..report_clearance.len() {
+                if report_clearance[idx].level == cl.level {
+                    found_idx = .Some(idx)
+                    break
+                }
+            }
+            if found_idx is .Some(idx) {
+                if cl.height_m > report_clearance[idx].height_m { report_clearance[idx].height_m = cl.height_m }
+            } else {
+                report_clearance.push(cl.clone())
+            }
+        }
+        planned_fixtures += plan.fixtures
+        planned_stacks += plan.stacks
+        planned_manholes += plan.manholes
+        planned_collectors += plan.collectors
+    }
+
+    if any_planned && outlet.node is .Some(node) {
+        let nd = node.clone()
+        nd.system = group_id.clone()
+        generated_nodes.push(nd)
+    }
+
+    let clr: f64 = 0.0
+    for cl in report_clearance.clone() { clr = clr.max(cl.height_m) }
+    report.clearance_m = clr
+    if clr > 0.0001 {
+        report_notes.push("Suspended drains need up to ${dec(clr)} m under the slab.".clone())
+    }
+    report.clearance_by_level = sort_clearance(report_clearance.clone(), c)
+    report.shafts = report_shafts
+    report.runs = report_runs
+    report.skipped = report_skipped
+    report.notes = report_notes
+    report.fixtures = planned_fixtures
+    report.stacks = planned_stacks
+    report.manholes = planned_manholes
+    report.suspended_collectors = planned_collectors
+
+    let groups = base_groups
+    if any_planned && new_group {
+        groups.push(SystemGroup { id: group_id.clone(), kind: "drainage".clone(), material: "pvc".clone() })
+    }
+    let final_nodes = base_nodes
+    if any_planned {
+        for n in generated_nodes { final_nodes.push(n.clone()) }
+    }
+    let all_runs = base_runs
+    if any_planned {
+        for r in generated_runs { all_runs.push(r.clone()) }
+    }
+    let final_runs = filter_runs_to_nodes(all_runs, final_nodes)
+    (Systems { groups, nodes: final_nodes, runs: final_runs }, report)
+}
+
+// Small helpers used at the end of the proposal.
+
+priv fn node_id_present(nodes: [SystemNode], id: str) -> bool {
+    for n in nodes { if n.id == id { return true } }
+    false
+}
+
+priv fn filter_runs_to_nodes(runs: Vec<SystemRun>, nodes: [SystemNode]) -> Vec<SystemRun> {
+    let out: Vec<SystemRun> = []
+    for r in runs {
+        if node_id_present(nodes, r.from.clone()) && node_id_present(nodes, r.to.clone()) { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn sort_clearance(items: Vec<DrainClearance>, c: Compiled) -> Vec<DrainClearance> {
+    let out: Vec<DrainClearance> = []
+    for idx in drain_level_order(c) {
+        let lid = c.levels[idx].n.id.clone()
+        for it in items {
+            if it.level == lid && it.height_m > 0.0 { out.push(it.clone()) }
+        }
+    }
+    out
+}
+
