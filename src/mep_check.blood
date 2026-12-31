@@ -12,6 +12,7 @@ pub fn mep_findings_with(c: Compiled, m: Measures, frame: Option<Skeleton>) -> V
     let v: Vec<Finding> = []
     let .Some(sys) = c.house.systems else { return v }
     check_node_groups(c, sys, mut v)
+    check_solar_panels(c, sys, mut v)
     if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
     if has_plumbing(sys) { check_plumbing(c, m, sys, mut v) }
     if has_plumbing(sys) { check_street_connections(c, sys, mut v) }
@@ -21,6 +22,48 @@ pub fn mep_findings_with(c: Compiled, m: Measures, frame: Option<Skeleton>) -> V
     for h in clash_findings(c, frame.clone()) { v.push(h.clone()) }
     for h in clearance_findings(c, frame) { v.push(h.clone()) }
     v
+}
+
+priv fn solar_roof_area(c: Compiled, level: str, roof: str) -> f64 {
+    if roof.is_empty() {
+        for k in 0..c.levels.len() {
+            if c.levels[k].n.id == level { return level_flat_area(c, k) }
+        }
+        return 0.0
+    }
+    for k in c.levels {
+        if k.n.id != level { continue }
+        for f in k.n.roof_planes {
+            if f.id == roof && !f.hidden {
+                let p1 = if f.p.len() > 1 { f.p[1] } else { 0.0 }
+                let p2 = if f.p.len() > 2 { f.p[2] } else { 0.0 }
+                return f.r.area() * (1.0 + p1 * p1 + p2 * p2).sqrt()
+            }
+        }
+    }
+    0.0
+}
+
+/// Checks that the declared solar panel footprint on each roof stays within 75% of its area.
+priv fn check_solar_panels(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for n in sys.nodes {
+        if n.kind != "solar_panel" { continue }
+        let area = solar_roof_area(c, n.level.clone(), n.roof.clone())
+        if area <= EPS { continue }
+        let footprint: f64 = 0.0
+        for o in sys.nodes {
+            if o.kind != "solar_panel" || o.level != n.level || o.roof != n.roof { continue }
+            let count = match o.count { .Some(x) => x.to_f64(), .None => 1.0 }
+            footprint += count * PANEL_AREA_M2
+        }
+        let limit = area * SOLAR_ROOF_FIT_FRACTION
+        if footprint > limit + EPS {
+            let roof_label = if n.roof.is_empty() { "flat roof".clone() } else { "roof plane ${n.roof}" }
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("solar_roof_fit", "error", n.level.clone(), [n.id.clone(), if n.roof.is_empty() { "flat_roof".clone() } else { n.roof.clone() }], "Solar array ${n.id} needs ${dec(footprint)} m² on ${n.level} ${roof_label} (${dec(area)} m²); the limit is 75% (${dec(limit)} m²).", "Use fewer panels on this roof or move some to another roof plane.")
+            v.push(set_at(set_ml(move h, footprint, limit), x, y))
+        }
+    }
 }
 
 /// A node whose kind is not valid for the kind of its group is a finding, never a load error.

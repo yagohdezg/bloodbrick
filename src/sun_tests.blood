@@ -209,3 +209,110 @@ test "solar report is fast" {
     dbg(best)
     assert best < 100.0
 }
+
+priv fn sun_panel_house(count: u64, panel_wp: Option<f64>, surplus: Option<bool>, demand: Option<f64>, roof: str) -> House fails { std.json.Bad } {
+    let h = sun_example_house()?
+    h.systems = .Some(Systems {
+        groups: [SystemGroup { id: "elec".clone(), kind: "electricity".clone(), demand_kwh: demand }],
+        nodes: [SystemNode {
+            id: "pv".clone(), system: "elec".clone(), kind: "solar_panel".clone(), level: "house".clone(),
+            at: [4.0, 2.0], roof: roof.clone(), count: .Some(count), panel_wp, surplus,
+        }],
+        runs: [],
+    })
+    h
+}
+
+test "panels: a house without solar_panel keeps the whole-roof report unchanged" {
+    let c = compile(sun_example_house()?)
+    let rep = solar_report(c)
+    assert rep.arrays.len() == 0 && rep.balance is .None
+    assert solar_balance(c) is .None
+    let enc = std.json.encode(rep)
+    assert !enc.contains("\"arrays\"") && !enc.contains("\"balance\"")
+}
+
+test "panels: array kWp and yearly kWh use the roof resource and panel fields" {
+    let c = compile(sun_panel_house(10, .Some(420.0), .None, .None, "south".clone())?)
+    let rep = solar_report(c)
+    assert rep.arrays.len() == 1
+    let a = rep.arrays[0]
+    assert a.id == "pv" && a.level == "house" && a.roof == "south" && a.count == 10
+    assert (a.kwp - 4.2).abs() < 0.001
+    assert (a.area_m2 - 20.0).abs() < 0.001
+    assert a.roof_usable_m2 > 0.0
+    assert a.annual_kwh > 0.0
+    let .Some(south) = sun_roof(rep, "south") else { assert false; return }
+    assert (a.annual_kwh - south.kwh_m2_year * a.kwp * 0.80).abs() < 5.0
+    assert rep.balance is .Some(_)
+    let .Some(b) = solar_balance(c) else { assert false; return }
+    let .Some(rb) = rep.balance else { assert false; return }
+    assert b.made_kwh == rb.made_kwh && b.demand_kwh == 3500.0
+}
+
+test "panels: an empty roof uses the flat roof of its level" {
+    let h = sun_panel_house(8, .None, .None, .None, "".clone())?
+    h.levels[0].roof_planes = []
+    let rep = solar_report(compile(h))
+    assert rep.arrays.len() == 1
+    assert rep.arrays[0].roof.is_empty() && rep.arrays[0].roof_usable_m2 > 0.0 && rep.arrays[0].annual_kwh > 0.0
+}
+
+test "panels: an array over 75 percent of its roof triggers solar_roof_fit" {
+    let c = compile(sun_panel_house(25, .None, .None, .None, "south".clone())?)
+    let f = mep_findings(c, measure(c))
+    let found = false
+    for h in f {
+        if h.code == "solar_roof_fit" { found = true; assert h.severity == "error" }
+    }
+    assert found
+}
+
+test "panels: validation rejects unknown roof, count 0, panel_wp 0 and demand 0" {
+    let bad_roof = validate(sun_panel_house(10, .None, .None, .None, "nope".clone())?)
+    assert bad_roof.len() > 0
+    let bad_count = validate(sun_panel_house(0, .None, .None, .None, "south".clone())?)
+    assert bad_count.len() > 0
+    let bad_wp = validate(sun_panel_house(10, .Some(0.0), .None, .None, "south".clone())?)
+    assert bad_wp.len() > 0
+    let bad_demand = validate(sun_panel_house(10, .None, .None, .Some(0.0), "south".clone())?)
+    assert bad_demand.len() > 0
+    assert validate(sun_panel_house(10, .None, .None, .None, "south".clone())?).len() == 0
+}
+
+test "panels: yearly balance adds up, defaults sell surplus and assumptions name clear sky and demand" {
+    let c = compile(sun_panel_house(20, .None, .None, .None, "south".clone())?)
+    let rep = solar_report(c)
+    let .Some(b) = rep.balance else { assert false; return }
+    assert b.made_kwh > b.demand_kwh
+    assert b.used_kwh > 0.0 && b.sold_kwh > 0.0 && b.curtailed_kwh == 0.0
+    assert (b.used_kwh + b.sold_kwh + b.curtailed_kwh - b.made_kwh).abs() < 0.02
+    assert b.assumptions.len() == 5
+    assert includes(b.assumptions, "Clear-sky irradiance (overestimates real cloudy-year output)".clone())
+    assert includes(b.assumptions, "PR 0.80".clone())
+    assert includes(b.assumptions, "No tree shading".clone())
+    assert includes(b.assumptions, "Annual demand 3500 kWh/yr (fixed residential hourly shape)".clone())
+    assert includes(b.assumptions, "2.0 m² per panel".clone())
+}
+
+test "panels: surplus false curtails instead of selling and survives JSON round-trip" {
+    let h = sun_panel_house(20, .None, .Some(false), .None, "south".clone())?
+    let enc = std.json.encode(h)
+    assert enc.contains("\"surplus\":false")
+    assert std.json.encode(std.json.decode<House>(enc)?) == enc
+    let rep = solar_report(compile(h))
+    let .Some(b) = rep.balance else { assert false; return }
+    assert b.sold_kwh == 0.0 && b.curtailed_kwh > 0.0 && b.used_kwh > 0.0
+    assert (b.used_kwh + b.sold_kwh + b.curtailed_kwh - b.made_kwh).abs() < 0.02
+}
+
+test "panels: custom demand_kwh changes used energy and appears in assumptions" {
+    let c_low = compile(sun_panel_house(20, .None, .None, .Some(1500.0), "south".clone())?)
+    let c_high = compile(sun_panel_house(20, .None, .None, .Some(7000.0), "south".clone())?)
+    let .Some(low) = solar_report(c_low).balance else { assert false; return }
+    let .Some(high) = solar_report(c_high).balance else { assert false; return }
+    assert high.used_kwh > low.used_kwh
+    assert low.demand_kwh == 1500.0 && high.demand_kwh == 7000.0
+    assert includes(low.assumptions, "Annual demand 1500 kWh/yr (fixed residential hourly shape)".clone())
+    assert includes(high.assumptions, "Annual demand 7000 kWh/yr (fixed residential hourly shape)".clone())
+}

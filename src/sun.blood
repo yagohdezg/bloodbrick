@@ -87,6 +87,31 @@ pub struct HourlySolar {
     pub roofs: Vec<RoofHourSolar>,
 }
 
+/// One declared solar array on a roof.
+@derive(std.Json)
+pub struct PanelArrayReport {
+    pub id: str,
+    pub level: str,
+    /// Roof plane id; empty for the flat roof of its level.
+    pub roof: str = "",
+    pub count: u64,
+    pub kwp: f64,
+    pub annual_kwh: f64,
+    pub area_m2: f64,
+    pub roof_usable_m2: f64,
+}
+
+/// Yearly energy balance of the declared solar arrays against the house demand.
+@derive(std.Json)
+pub struct SolarBalance {
+    pub made_kwh: f64,
+    pub demand_kwh: f64,
+    pub used_kwh: f64,
+    pub sold_kwh: f64,
+    pub curtailed_kwh: f64,
+    pub assumptions: Vec<str>,
+}
+
 /// Solar resource, shading and PV estimate for the whole house.
 @derive(std.Json)
 pub struct SolarReport {
@@ -99,6 +124,12 @@ pub struct SolarReport {
     /// What the estimate leaves out, when the house has trees.
     @std.Json(omit_empty)
     pub note: str = "",
+    /// Explicit solar arrays on roofs, when any `solar_panel` node is declared.
+    @std.Json(omit_empty)
+    pub arrays: Vec<PanelArrayReport> = [],
+    /// Yearly energy balance of those arrays, when any `solar_panel` node is declared.
+    @std.Json(omit_empty)
+    pub balance: Option<SolarBalance> = .None,
 }
 
 priv const ALBEDO: f64 = 0.20
@@ -106,6 +137,21 @@ priv const PV_USABLE_AREA: f64 = 0.75
 priv const PV_W_PER_M2: f64 = 210.0
 priv const PV_PR: f64 = 0.80
 priv const LINKE_TURBIDITY: f64 = 3.0
+
+/// Area of one solar panel in square metres.
+pub const PANEL_AREA_M2: f64 = 2.0
+/// Nominal power of one solar panel in Wp when the node does not say.
+pub const PANEL_WP_DEFAULT: f64 = 420.0
+/// Maximum share of a roof covered by declared solar panels.
+pub const SOLAR_ROOF_FIT_FRACTION: f64 = 0.75
+/// Yearly residential electricity demand in kWh when the main electricity group does not say.
+pub const SOLAR_DEMAND_DEFAULT_KWH: f64 = 3500.0
+/// Fixed residential hourly demand shape, 0 to 23 h. Normalized in the balance calculation.
+priv const DEMAND_SHAPE: [f64; 24] = [
+    0.032, 0.026, 0.023, 0.022, 0.023, 0.028, 0.038, 0.047,
+    0.042, 0.035, 0.032, 0.032, 0.035, 0.033, 0.032, 0.034,
+    0.041, 0.050, 0.060, 0.066, 0.064, 0.056, 0.048, 0.037,
+]
 
 /// Representative days recommended by Klein (mid-month) in a non-leap year.
 priv const REP_DAYS: [u64; 12] = [17, 47, 75, 105, 135, 162, 198, 228, 258, 288, 318, 344]
@@ -635,6 +681,154 @@ pub fn solar_day(c: Compiled, day_of_year: u64) -> Vec<DaySolar> {
     out
 }
 
+priv struct PanelSpec {
+    id: str,
+    level: str,
+    roof: str,
+    count: u64,
+    kwp: f64,
+    area_m2: f64,
+    surplus: bool,
+    roof_idx: Option<u64>,
+    roof_usable_m2: f64,
+}
+
+priv fn has_solar_panels(c: Compiled) -> bool {
+    let .Some(sys) = c.house.systems else { return false }
+    for n in sys.nodes { if n.kind == "solar_panel" { return true } }
+    false
+}
+
+priv fn roof_match_index(sc: SolarScene, level: str, roof: str) -> Option<u64> {
+    for i in 0..sc.roofs.len() {
+        let r = sc.roofs[i]
+        if r.level != level { continue }
+        if roof.is_empty() {
+            if r.id == "${level}:flat_roof" { return .Some(i) }
+        } else if r.id == roof {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn panel_specs(c: Compiled, sc: SolarScene) -> Vec<PanelSpec> {
+    let out: Vec<PanelSpec> = []
+    let .Some(sys) = c.house.systems else { return out }
+    for n in sys.nodes {
+        if n.kind != "solar_panel" { continue }
+        let count = match n.count { .Some(x) => x, .None => 1u64 }
+        let wp = n.panel_wp ?? PANEL_WP_DEFAULT
+        let kwp = count.to_f64() * wp / 1000.0
+        let idx = roof_match_index(sc, n.level.clone(), n.roof.clone())
+        let usable = match idx { .Some(i) => sc.roofs[i].area * PV_USABLE_AREA, .None => 0.0 }
+        out.push(PanelSpec {
+            id: n.id.clone(), level: n.level.clone(), roof: n.roof.clone(), count,
+            kwp, area_m2: count.to_f64() * PANEL_AREA_M2, surplus: n.surplus ?? true,
+            roof_idx: idx, roof_usable_m2: usable,
+        })
+    }
+    out
+}
+
+priv fn main_electricity_group(sys: Systems) -> Option<SystemGroup> {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() { return .Some(g.clone()) }
+    }
+    for g in sys.groups { if g.kind == "electricity" && g.circuit_type.is_empty() { return .Some(g.clone()) } }
+    for g in sys.groups { if g.kind == "electricity" { return .Some(g.clone()) } }
+    .None
+}
+
+priv fn electricity_demand_kwh(c: Compiled) -> f64 {
+    let .Some(sys) = c.house.systems else { return SOLAR_DEMAND_DEFAULT_KWH }
+    let .Some(g) = main_electricity_group(sys) else { return SOLAR_DEMAND_DEFAULT_KWH }
+    g.demand_kwh ?? SOLAR_DEMAND_DEFAULT_KWH
+}
+
+priv fn demand_label(x: f64) -> str {
+    if (x - x.round()).abs() < 0.0005 { "${x.round().to_i64()}" } else { std.text.fmt_f64_fixed(x, 1) }
+}
+
+priv fn balance_core(c: Compiled, sc: SolarScene, loc: Location, specs: [PanelSpec]) -> SolarBalance {
+    let demand = electricity_demand_kwh(c)
+    let shape_sum: f64 = 0.0
+    for w in DEMAND_SHAPE { shape_sum += w }
+    let daily = demand / 365.0
+    let made_raw: f64 = 0.0
+    let used_raw: f64 = 0.0
+    let sold_raw: f64 = 0.0
+    let curtailed_raw: f64 = 0.0
+    for m in 0..12u64 {
+        let day = REP_DAYS[m]
+        let days = MONTH_DAYS[m].to_f64()
+        for h in 0..24u64 {
+            let hour = h.to_f64() + 0.5
+            let pos = sun_position(loc, day, hour)
+            let irr = if pos.above_horizon {
+                clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
+            } else {
+                Irradiance { ghi_wm2: 0.0, dni_wm2: 0.0, dhi_wm2: 0.0 }
+            }
+            let made_hours: Vec<f64> = []
+            let total_hours: f64 = 0.0
+            for i in 0..specs.len() {
+                let s = specs[i]
+                let kwh = match s.roof_idx {
+                    .Some(ri) => poa_wm2(sc.idx, sc.roofs[ri], pos, irr) / 1000.0 * s.kwp * PV_PR,
+                    .None => 0.0,
+                }
+                made_hours.push(kwh)
+                total_hours += kwh
+            }
+            let demand_h = daily * DEMAND_SHAPE[h] / shape_sum
+            let used_h = total_hours.min(demand_h)
+            let surplus_h = (total_hours - used_h).max(0.0)
+            made_raw += total_hours * days
+            used_raw += used_h * days
+            if total_hours > 0.000000001 && surplus_h > 0.0 {
+                let scale = surplus_h / total_hours
+                for i in 0..specs.len() {
+                    let share = made_hours[i] * scale * days
+                    if specs[i].surplus { sold_raw += share } else { curtailed_raw += share }
+                }
+            }
+        }
+    }
+    let made_r = cm(made_raw)
+    let used_r = cm(used_raw)
+    let surplus_r = cm(made_r - used_r).max(0.0)
+    let sold_r = if sold_raw > 0.0000001 {
+        if curtailed_raw > 0.0000001 { cm(sold_raw).min(surplus_r) } else { surplus_r }
+    } else { 0.0 }
+    let curtailed_r = cm(surplus_r - sold_r).max(0.0)
+    let assumptions: Vec<str> = [
+        "Clear-sky irradiance (overestimates real cloudy-year output)".clone(),
+        "PR 0.80".clone(),
+        "No tree shading".clone(),
+        "Annual demand ${demand_label(demand)} kWh/yr (fixed residential hourly shape)".clone(),
+        "2.0 m² per panel".clone(),
+    ]
+    SolarBalance {
+        made_kwh: made_r,
+        demand_kwh: cm(demand),
+        used_kwh: used_r,
+        sold_kwh: sold_r,
+        curtailed_kwh: curtailed_r,
+        assumptions,
+    }
+}
+
+/// Yearly energy balance of the declared solar arrays, or None when the house has no `solar_panel` node.
+pub fn solar_balance(c: Compiled) -> Option<SolarBalance> {
+    if !has_solar_panels(c) { return .None }
+    let loc = house_location(c.house)
+    let sc = solar_scene(c)
+    let specs = panel_specs(c, sc)
+    if specs.len() == 0 { return .None }
+    .Some(balance_core(c, sc, loc, specs))
+}
+
 pub fn solar_report(c: Compiled) -> SolarReport {
     report_core(c, .None)
 }
@@ -648,6 +842,7 @@ priv fn report_core(c: Compiled, curve_day: Option<u64>) -> SolarReport {
     let loc = house_location(c.house)
     let sc = solar_scene(c)
     let roofs_out: Vec<RoofSolar> = []
+    let roof_annual: Vec<f64> = []
     let total_kwp: f64 = 0.0
     let total_kwh: f64 = 0.0
     for i in 0..sc.roofs.len() {
@@ -671,6 +866,7 @@ priv fn report_core(c: Compiled, curve_day: Option<u64>) -> SolarReport {
         let area = sc.roofs[i].area
         let pv_kwp = area * PV_USABLE_AREA * PV_W_PER_M2 / 1000.0
         let pv_kwh = annual * pv_kwp * PV_PR
+        roof_annual.push(annual)
         total_kwp += pv_kwp
         total_kwh += pv_kwh
         roofs_out.push(RoofSolar {
@@ -688,6 +884,18 @@ priv fn report_core(c: Compiled, curve_day: Option<u64>) -> SolarReport {
             monthly_kwh_m2_day: monthly,
         })
     }
+    let specs = panel_specs(c, sc)
+    let arrays_out: Vec<PanelArrayReport> = []
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let annual_resource = match s.roof_idx { .Some(ri) => roof_annual[ri], .None => 0.0 }
+        arrays_out.push(PanelArrayReport {
+            id: s.id.clone(), level: s.level.clone(), roof: s.roof.clone(), count: s.count,
+            kwp: cm(s.kwp), annual_kwh: cm(annual_resource * s.kwp * PV_PR),
+            area_m2: cm(s.area_m2), roof_usable_m2: cm(s.roof_usable_m2),
+        })
+    }
+    let balance: Option<SolarBalance> = if specs.len() > 0 { .Some(balance_core(c, sc, loc, specs)) } else { .None }
     let day_curve: Option<Vec<HourlySolar>> = match curve_day {
         .Some(d) => .Some(day_profile_scene(sc, c, loc, d)),
         .None => .None,
@@ -700,5 +908,7 @@ priv fn report_core(c: Compiled, curve_day: Option<u64>) -> SolarReport {
         total_pv_kwh_year: cm(total_kwh),
         day_curve,
         note,
+        arrays: arrays_out,
+        balance,
     }
 }

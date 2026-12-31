@@ -19,13 +19,13 @@ pub fn system_discipline(kind: str) -> str {
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 44] = [
+pub const SYSTEM_NODE_KINDS: [str; 45] = [
     "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
     "septic_tank", "treatment_unit", "rainwater_tank", "soakaway", "well", "garden_tap",
-    "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator",
+    "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator", "solar_panel",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -104,6 +104,9 @@ pub struct SystemGroup {
     /// Insulation, pipe and screed height of the heated floor in millimetres.
     @std.Json(omit_empty)
     pub floor_buildup_mm: Option<f64> = .None
+    /// Yearly electricity demand of the house in kWh, with a fixed hourly residential shape; 3500 when missing.
+    @std.Json(omit_empty)
+    pub demand_kwh: Option<f64> = .None
 }
 
 /// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
@@ -134,6 +137,14 @@ pub struct SystemNode {
     pub auto: bool = false
     /// Number of loops or ports on an underfloor-heating manifold.
     pub circuits: Option<u64> = .None
+    /// Roof plane id for a solar array; empty for the flat roof of its level.
+    pub roof: str = ""
+    /// Number of panels in a solar array; 1 when missing.
+    pub count: Option<u64> = .None
+    /// Nominal power of each panel in Wp; 420 when missing.
+    pub panel_wp: Option<f64> = .None
+    /// True to export surplus solar energy; false to curtail it; true when missing.
+    pub surplus: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -170,6 +181,14 @@ priv struct SystemNodeJson {
     pub auto: Option<bool> = .None
     @std.Json(omit_empty)
     pub circuits: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub roof: str = ""
+    @std.Json(omit_empty)
+    pub count: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub panel_wp: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub surplus: Option<bool> = .None
 }
 
 impl std.Json for SystemNode {
@@ -181,6 +200,7 @@ impl std.Json for SystemNode {
             room: x.room.clone(), at: x.at.clone(), fixture: x.fixture.clone(), circuit: x.circuit.clone(),
             dn_mm: x.dn_mm, controls: x.controls.clone(), ud: x.ud, capacity_l: x.capacity_l, size_cm: x.size_cm,
             size_m3: x.size_m3, piped_15m: piped, flow_l_s: x.flow_l_s, auto, circuits: x.circuits,
+            roof: x.roof.clone(), count: x.count, panel_wp: x.panel_wp, surplus: x.surplus,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemNode fails { std.json.Bad } {
@@ -193,6 +213,7 @@ impl std.Json for SystemNode {
             fixture: j.fixture, circuit: j.circuit, dn_mm: j.dn_mm, controls: j.controls, ud: j.ud,
             capacity_l: j.capacity_l, size_cm: j.size_cm, size_m3: j.size_m3, piped_15m: j.piped_15m ?? false,
             flow_l_s: j.flow_l_s, auto: j.auto ?? false, circuits: j.circuits,
+            roof: j.roof, count: j.count, panel_wp: j.panel_wp, surplus: j.surplus,
         }
     }
     fn absent() -> SystemNode fails { std.json.Bad } {
@@ -491,7 +512,7 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "rainwater" => kind_list(["gutter", "downpipe", "roof_drain", "manhole", "rainwater_tank", "soakaway"]),
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
-            "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
+            "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop", "solar_panel",
         ]),
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
@@ -1811,6 +1832,9 @@ pub struct SystemGroupView {
     pub cop: Option<f64> = .None
     @std.Json(omit_empty)
     pub floor_buildup_mm: Option<f64> = .None
+    /// Yearly electricity demand in kWh, when set on the main electricity group.
+    @std.Json(omit_empty)
+    pub demand_kwh: Option<f64> = .None
 }
 
 /// Compact node row in `systems_view`.
@@ -1839,6 +1863,14 @@ pub struct SystemNodeView {
     pub auto: Option<bool> = .None
     @std.Json(omit_empty)
     pub circuits: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub roof: str = ""
+    @std.Json(omit_empty)
+    pub count: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub panel_wp: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub surplus: Option<bool> = .None
 }
 
 /// Compact run row in `systems_view`, with its length rounded to cm.
@@ -1909,6 +1941,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             room: n.room.clone(), fixture: n.fixture.clone(), at: n.at.clone(), circuit: n.circuit.clone(),
             dn_mm: n.dn_mm, controls: n.controls.clone(), ud: n.ud, capacity_l: n.capacity_l,
             auto: if n.auto { .Some(true) } else { .None }, circuits: n.circuits,
+            roof: n.roof.clone(), count: n.count, panel_wp: n.panel_wp, surplus: n.surplus,
         })
     }
     let run_ids: Vec<str> = []
@@ -1953,6 +1986,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
             heat_source: g.heat_source.clone(), power_kw: g.power_kw, supply_temp_c: g.supply_temp_c,
             delta_t_k: g.delta_t_k, cop: g.cop, floor_buildup_mm: g.floor_buildup_mm,
+            demand_kwh: g.demand_kwh,
         })
     }
     if by_level && !by_system {
@@ -1972,6 +2006,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
                         has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
                         heat_source: g.heat_source.clone(), power_kw: g.power_kw, supply_temp_c: g.supply_temp_c,
                         delta_t_k: g.delta_t_k, cop: g.cop, floor_buildup_mm: g.floor_buildup_mm,
+                        demand_kwh: g.demand_kwh,
                     })
                     grew = true
                 }
