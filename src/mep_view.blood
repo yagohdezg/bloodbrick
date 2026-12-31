@@ -30,9 +30,9 @@ pub fn group_visible(d: Discipline, g: SystemGroup) -> bool {
     match d {
         .House => false,
         .Plumbing => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "rainwater",
-        .Electricity => g.kind == "electricity",
+        .Electricity => g.kind == "electricity" || g.kind == "solar_dc" || g.kind == "solar_ac",
         .Heating => g.kind == "heating",
-        .Coordination => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "electricity" || g.kind == "rainwater" || g.kind == "heating" || g.kind == "ventilation",
+        .Coordination => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "electricity" || g.kind == "solar_dc" || g.kind == "solar_ac" || g.kind == "rainwater" || g.kind == "heating" || g.kind == "ventilation",
     }
 }
 
@@ -140,6 +140,8 @@ pub fn system_style(kind: str, ct: str) -> MepStyle {
             label: if ct.is_empty() { "Electricity".clone() } else { ct.clone() },
             flow_arrows: false,
         },
+        "solar_dc" => MepStyle { color: mep_rgb(230.0, 145.0, 20.0), pattern: .ShortDash, width: 2.2, symbol: .Panel, label: "Solar DC".clone(), flow_arrows: false },
+        "solar_ac" => MepStyle { color: mep_rgb(202.0, 138.0, 4.0), pattern: .Solid, width: 2.4, symbol: .Panel, label: "Solar AC".clone(), flow_arrows: false },
         "heating" => MepStyle { color: mep_rgb(217.0, 70.0, 239.0), pattern: .Solid, width: 2.2, symbol: .Loop, label: "Heating".clone(), flow_arrows: false },
         "ventilation" => MepStyle { color: mep_rgb(13.0, 148.0, 136.0), pattern: .ShortDash, width: 2.0, symbol: .Stack, label: "Ventilation".clone(), flow_arrows: false },
         _ => MepStyle { color: mep_rgb(100.0, 116.0, 139.0), pattern: .Solid, width: 2.4, symbol: .None, label: kind.replace("_", " "), flow_arrows: false },
@@ -257,7 +259,7 @@ pub fn color_u32(c: V3) -> u32 {
 }
 
 pub fn finding_is_mep(code: str) -> bool {
-    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || code.starts_with("heat_") || code.starts_with("earth_") || code.starts_with("lightning_") || code.starts_with("clash_")
+    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || code.starts_with("heat_") || code.starts_with("earth_") || code.starts_with("lightning_") || code.starts_with("solar_") || code.starts_with("clash_")
         || code == "mep_separation" || code == "fit_wall" || code == "fit_slab" || code == "chase_wall" || code == "plumb_embedded_register"
 }
 
@@ -267,7 +269,7 @@ pub fn finding_visible(d: Discipline, code: str) -> bool {
     match d {
         .House => true,
         .Plumbing => code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || shared,
-        .Electricity => code.starts_with("elec_") || code.starts_with("earth_") || code.starts_with("lightning_") || shared,
+        .Electricity => code.starts_with("elec_") || code.starts_with("earth_") || code.starts_with("lightning_") || code.starts_with("solar_") || shared,
         .Heating => code.starts_with("heat_") || shared,
         .Coordination => true,
     }
@@ -353,12 +355,13 @@ pub fn legend_items(sys: Systems, d: Discipline, mask: MepMask) -> Vec<LegendIte
         if !group_shown(d, g.clone(), mask) { continue }
         let st = group_style(g.clone())
         let label = if g.kind == "electricity" {
-            if g.circuit_type.is_empty() { "Panel / board".clone() } else {
+            if named_electrical_circuit(g.clone()) { "Outdoor circuit · ${g.id}".clone() }
+            else if g.circuit_type.is_empty() { "Panel / board".clone() } else {
                 let cn = circuit_name(g.circuit_type.clone())
                 if cn.is_empty() { "${g.circuit_type} · ${g.id}" } else { "${g.circuit_type} · $cn" }
             }
         } else { st.label.clone() }
-        let color = if g.kind == "electricity" && g.circuit_type.is_empty() { circuit_color("") } else { st.color }
+        let color = if g.kind == "electricity" && g.circuit_type.is_empty() && !named_electrical_circuit(g.clone()) { circuit_color("") } else if named_electrical_circuit(g.clone()) { system_style("electricity", "".clone()).color } else { st.color }
         out.push(LegendItem {
             id: g.id.clone(), kind: g.kind.clone(), label, color, pattern: st.pattern, width: st.width,
             symbol: st.symbol, flow_arrows: st.flow_arrows,
@@ -614,9 +617,13 @@ priv fn o_fill_semicircle(mut l: Canvas, o: SymOrient, rad: f64, col: V3) {
     }
 }
 
+priv fn is_electrical_group(kind: str) -> bool {
+    kind == "electricity" || kind == "solar_dc" || kind == "solar_ac"
+}
+
 fn node_is_electric(sys: Systems, n: SystemNode) -> bool {
     match node_group(sys, n) {
-        .Some(g) => g.kind == "electricity",
+        .Some(g) => is_electrical_group(g.kind),
         .None => false,
     }
 }
@@ -642,6 +649,8 @@ pub fn node_label_text(sys: Systems, n: SystemNode, ids: bool) -> str {
         "ac" => "A/C".clone(),
         "panel" => "CGMP".clone(),
         "junction_box" => "JB".clone(),
+        "meter_box" => "".clone(),
+        "gate_motor" => "".clone(),
         _ => "".clone(),
     }
     let s = ""
@@ -670,6 +679,21 @@ fn draw_mep_node_at(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: Syste
         "panel" => {
             l.fill_rect(x - u * 17.0, y - u * 10.0, x + u * 17.0, y + u * 10.0, v3(255.0, 255.0, 255.0), 1.0)
             l.frame(x - u * 17.0, y - u * 10.0, x + u * 17.0, y + u * 10.0, u * 1.8, col)
+        },
+        "meter_box" => {
+            let q = r * 1.02
+            l.fill_rect(x - q, y - q * 0.78, x + q, y + q * 0.78, v3(255.0, 255.0, 255.0), 1.0)
+            l.frame(x - q, y - q * 0.78, x + q, y + q * 0.78, u * 1.8, col)
+            mep_circle(mut l, x, y, q * 0.48, u * 1.6, col)
+            l.line(x - q * 0.28, y, x + q * 0.28, y, u * 1.4, col)
+            label(mut l, x, y + u * 17.0, u * 0.8, if ids { "${n.id} CPM" } else { "CPM" }, col)
+        },
+        "gate_motor" => {
+            let q = r * 0.90
+            l.fill_rect(x - q, y - q, x + q, y + q, v3(255.0, 255.0, 255.0), 0.92)
+            l.frame(x - q, y - q, x + q, y + q, u * 1.8, col)
+            l.text(x - text_width("M", u * 1.45) / 2.0, y - u * 5.0, u * 1.45, "M", col)
+            label(mut l, x, y + u * 17.0, u * 0.8, if ids { "${n.id} GM" } else { "GM" }, col)
         },
         "socket_16a" | "socket_20a" | "socket_25a" => {
             let o = sym_orient(c, n.level.clone(), wx, wy, x, y)
@@ -944,7 +968,7 @@ pub fn run_plan_points(c: Compiled, sys: Systems, r: SystemRun) -> Vec<(f64, f64
         let pa = node_pos(c, a)
         let pb = node_pos(c, b)
         let electrical = match find_group(sys, r.system.clone()) {
-            .Some(g) => g.kind == "electricity",
+            .Some(g) => is_electrical_group(g.kind),
             .None => false,
         }
         pts.push((pa[0], pa[1]))
@@ -1628,6 +1652,195 @@ pub fn wall_face(c: Compiled, level: str, x: f64, y: f64) -> Option<WallFace> {
     best
 }
 
+/// A wall point snapped to the 5 cm grid along a room-facing wall face.
+pub struct WallPoint {
+    pub x: f64
+    pub y: f64
+    pub nx: f64
+    pub ny: f64
+    pub horizontal: bool
+    pub lo: f64
+    pub hi: f64
+    pub room: str
+}
+
+/// A floor point inside a room, with the room it belongs to.
+pub struct RoomPoint {
+    pub x: f64
+    pub y: f64
+    pub room: str
+}
+
+fn mv_snap5(v: f64) -> f64 { (v * 20.0).round() / 20.0 }
+fn mv_ceil5(v: f64) -> f64 { ((v * 20.0 - 0.000001).ceil()) / 20.0 }
+fn mv_floor5(v: f64) -> f64 { ((v * 20.0 + 0.000001).floor()) / 20.0 }
+
+priv fn mv_level(c: Compiled, level: str) -> Option<BuiltLevel> {
+    for lv in c.levels { if lv.n.id == level { return .Some(lv.clone()) } }
+    .None
+}
+
+priv fn wall_segment_of(lv: BuiltLevel, f: WallFace) -> Option<(f64, f64, bool, str)> {
+    let horizontal = f.nx.abs() < 0.5
+    let rx = f.fx + f.nx * 0.05
+    let ry = f.fy + f.ny * 0.05
+    let .Some(ri) = room_at(lv.n, rx, ry) else { return .None }
+    let room = lv.n.rooms[ri]
+    for r in room.r.rs {
+        if horizontal {
+            let near_edge = if f.ny > 0.0 { (r.y0 - f.fy).abs() < 0.06 } else { (r.y1 - f.fy).abs() < 0.06 }
+            if near_edge && f.fx >= r.x0 - 0.06 && f.fx <= r.x1 + 0.06 {
+                return .Some((r.x0, r.x1, true, room.id.clone()))
+            }
+        } else {
+            let near_edge = if f.nx > 0.0 { (r.x0 - f.fx).abs() < 0.06 } else { (r.x1 - f.fx).abs() < 0.06 }
+            if near_edge && f.fy >= r.y0 - 0.06 && f.fy <= r.y1 + 0.06 {
+                return .Some((r.y0, r.y1, false, room.id.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn opening_blocks(lv: BuiltLevel, horizontal: bool, x: f64, y: f64, z_above: f64) -> bool {
+    let z = lv.n.z + z_above
+    for h in lv.openings {
+        if h.horizontal != horizontal { continue }
+        if z < h.z0 - 0.0001 || z > h.z1 + 0.0001 { continue }
+        if horizontal {
+            if x > h.r.x0 - 0.0001 && x < h.r.x1 + 0.0001 && y >= h.r.y0 - 0.02 && y <= h.r.y1 + 0.02 { return true }
+        } else {
+            if y > h.r.y0 - 0.0001 && y < h.r.y1 + 0.0001 && x >= h.r.x0 - 0.02 && x <= h.r.x1 + 0.02 { return true }
+        }
+    }
+    false
+}
+
+priv fn wall_point_on(lv: BuiltLevel, f: WallFace, raw: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some((lo, hi, horizontal, room)) = wall_segment_of(lv, f) else { return .None }
+    let qmin = mv_ceil5(lo + 0.15)
+    let qmax = mv_floor5(hi - 0.15)
+    if qmin > qmax + 0.0001 { return .None }
+    let q = mv_snap5(raw)
+    if q < qmin { q = qmin }
+    if q > qmax { q = qmax }
+    let x = if horizontal { q } else { f.fx }
+    let y = if horizontal { f.fy } else { q }
+    if opening_blocks(lv, horizontal, x, y, z_above) { return .None }
+    .Some(WallPoint { x, y, nx: f.nx, ny: f.ny, horizontal, lo, hi, room })
+}
+
+/// Nearest room-facing wall face within 0.35 m, snapped to the 5 cm grid at least 0.15 m from
+/// corners and never inside an opening at `z_above` above the floor.
+pub fn wall_snap(c: Compiled, level: str, px: f64, py: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some(f) = wall_face(c, level, px, py) else { return .None }
+    let dx = px - f.fx
+    let dy = py - f.fy
+    if dx * dx + dy * dy > 0.35 * 0.35 { return .None }
+    let raw = if f.nx.abs() < 0.5 { f.fx } else { f.fy }
+    wall_point_on(lv, f, raw, z_above)
+}
+
+/// Slides a wall point along its original wall face, clamped before the corners and clear of openings.
+pub fn wall_slide(c: Compiled, level: str, ox: f64, oy: f64, px: f64, py: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some(f) = wall_face(c, level, ox, oy) else { return wall_snap(c, level, px, py, z_above) }
+    let horizontal = f.nx.abs() < 0.5
+    let raw = if horizontal { px } else { py }
+    wall_point_on(lv, f, raw, z_above)
+}
+
+/// The next 0.30 m along the same wall face on the 5 cm grid, clamped before the corner and clear of openings.
+pub fn wall_duplicate(c: Compiled, level: str, ox: f64, oy: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some(f) = wall_face(c, level, ox, oy) else { return .None }
+    let .Some((lo, hi, horizontal, room)) = wall_segment_of(lv, f) else { return .None }
+    let qmin = mv_ceil5(lo + 0.15)
+    let qmax = mv_floor5(hi - 0.15)
+    if qmin > qmax + 0.0001 { return .None }
+    let old_t = if horizontal { ox } else { oy }
+    let q = mv_snap5(old_t + 0.30)
+    if q > qmax { q = qmax }
+    if q < qmin { q = qmin }
+    let x = if horizontal { q } else { f.fx }
+    let y = if horizontal { f.fy } else { q }
+    // Step back clear of an opening rather than placing inside it.
+    let tries: u64 = 0
+    while tries < 12u64 && opening_blocks(lv, horizontal, x, y, z_above) && q > qmin + 0.0001 {
+        q = mv_snap5(q - 0.05)
+        x = if horizontal { q } else { f.fx }
+        y = if horizontal { f.fy } else { q }
+        tries += 1
+    }
+    if opening_blocks(lv, horizontal, x, y, z_above) { return .None }
+    .Some(WallPoint { x, y, nx: f.nx, ny: f.ny, horizontal, lo, hi, room })
+}
+
+priv fn room_rect_at(lv: BuiltLevel, x: f64, y: f64) -> Option<(Room, Rect)> {
+    for room in lv.n.rooms {
+        for r in room.r.rs {
+            if r.inside(x, y, 0.0) { return .Some((room.clone(), r)) }
+        }
+    }
+    .None
+}
+
+/// A light point: snaps to the room centre near it, otherwise to the 5 cm grid inside the room.
+pub fn light_snap(c: Compiled, level: str, px: f64, py: f64) -> Option<RoomPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some((room, r)) = room_rect_at(lv, px, py) else { return .None }
+    let cx = (r.x0 + r.x1) / 2.0
+    let cy = (r.y0 + r.y1) / 2.0
+    let dx = px - cx
+    let dy = py - cy
+    if dx * dx + dy * dy <= 0.75 * 0.75 {
+        return .Some(RoomPoint { x: cx, y: cy, room: room.id.clone() })
+    }
+    let xmin = mv_ceil5(r.x0 + 0.05)
+    let xmax = mv_floor5(r.x1 - 0.05)
+    let ymin = mv_ceil5(r.y0 + 0.05)
+    let ymax = mv_floor5(r.y1 - 0.05)
+    if xmin > xmax || ymin > ymax { return .Some(RoomPoint { x: cx, y: cy, room: room.id.clone() }) }
+    let x = mv_snap5(px).max(xmin).min(xmax)
+    let y = mv_snap5(py).max(ymin).min(ymax)
+    .Some(RoomPoint { x, y, room: room.id.clone() })
+}
+
+/// Moves a light freely inside its room on the 5 cm grid; clamps at the room edge.
+pub fn light_move(c: Compiled, level: str, room_id: str, ox: f64, oy: f64, px: f64, py: f64) -> Option<RoomPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let anchor: Option<Rect> = .None
+    for room in lv.n.rooms {
+        if room.id != room_id { continue }
+        for r in room.r.rs {
+            if r.inside(ox, oy, 0.0) { anchor = .Some(r) }
+            if r.inside(px, py, 0.0) {
+                let xmin = mv_ceil5(r.x0 + 0.05)
+                let xmax = mv_floor5(r.x1 - 0.05)
+                let ymin = mv_ceil5(r.y0 + 0.05)
+                let ymax = mv_floor5(r.y1 - 0.05)
+                if xmin <= xmax && ymin <= ymax {
+                    return .Some(RoomPoint { x: mv_snap5(px).max(xmin).min(xmax), y: mv_snap5(py).max(ymin).min(ymax), room: room_id.clone() })
+                }
+            }
+        }
+    }
+    let .Some(r) = anchor else { return .None }
+    let xmin = mv_ceil5(r.x0 + 0.05)
+    let xmax = mv_floor5(r.x1 - 0.05)
+    let ymin = mv_ceil5(r.y0 + 0.05)
+    let ymax = mv_floor5(r.y1 - 0.05)
+    if xmin > xmax || ymin > ymax { return .None }
+    .Some(RoomPoint { x: mv_snap5(px).max(xmin).min(xmax), y: mv_snap5(py).max(ymin).min(ymax), room: room_id.clone() })
+}
+
+/// The plan position of a node in house axes, shared by the app canvas.
+pub fn node_plan_xy(c: Compiled, n: SystemNode) -> (f64, f64) {
+    let p = node_pos(c, n)
+    (p[0], p[1])
+}
+
 priv fn palette_color(mut p: Palette, key: str, color: V3, opacity: f64, roughness: f64) -> u16 {
     for i in 0..p.ids.len() {
         if p.ids[i] == key { return (22 + i).to_u16() }
@@ -1975,7 +2188,7 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
         let col = run_color(sys, r.clone(), g.clone())
         let ct = if g.kind == "electricity" { run_circuit_type(sys, r.clone(), g.clone()) } else { "".clone() }
         let slot = palette_color(mut palette, mep_key(g.kind, ct), col, 1.0, 0.55)
-        let radius = if g.kind == "electricity" { mep_radius_cable(r.clone(), g.clone()) } else { mep_radius_pipe(r.clone(), g.clone()) }
+        let radius = if is_electrical_group(g.kind.clone()) { mep_radius_cable(r.clone(), g.clone()) } else { mep_radius_pipe(r.clone(), g.clone()) }
         let tag = mep_tag(mut tags, if find_node(sys, r.from) is .Some(n) { n.level.clone() } else { "".clone() }, r.id.clone(), "mep run ${r.id}")
         let pts: Vec<V3> = []
         if r.path.len() >= 2 {
@@ -2053,6 +2266,8 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
                 mep_tube(mut tris, sp, r, slot, tag, true, true)
             },
             "panel" => mep_box(mut tris, x, y, z, 0.30, 0.10, 0.34, slot, tag),
+            "meter_box" => mep_box(mut tris, x, y, z + 0.10, 0.24, 0.16, 0.38, slot, tag),
+            "gate_motor" => mep_box(mut tris, x, y, z + 0.12, 0.18, 0.14, 0.22, slot, tag),
             "socket_16a" | "socket_20a" | "socket_25a" | "switch" | "bell_push" => mep_box(mut tris, x, y, z, 0.075, 0.075, 0.075, slot, tag),
             "light" => mep_box(mut tris, x, y, z, 0.12, 0.12, 0.07, slot, tag),
             "shutoff" => mep_box(mut tris, x, y, z, 0.10, 0.10, 0.10, slot, tag),

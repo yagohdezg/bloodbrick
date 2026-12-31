@@ -1,0 +1,284 @@
+/// Electrical panel planning: main breakers, RCD groups, SPD and enclosure modules.
+/// The module pitch and spare-space rule are design choices, not REBT requirements.
+namespace bloodbrick
+
+/// DIN 43880 device width in 18 mm modules.
+/// Each 2-pole device (IGA, RCD, SPD, breaker or sub-panel feed breaker) uses 2 modules;
+/// this 2-module width is our design choice, not a REBT requirement.
+pub fn device_modules(kind: str) -> u64 {
+    match kind {
+        "iga" | "rcd" | "spd" | "breaker" | "feed_breaker" => 2,
+        _ => 0,
+    }
+}
+
+/// One circuit branch in a panel plan: breaker rating, cable section and modules.
+@derive(std.Json)
+pub struct PanelCircuitEntry {
+    pub id: str
+    pub circuit_type: str = ""
+    pub breaker_a: f64 = 0.0
+    pub section_mm2: f64 = 0.0
+    pub points: u64 = 0
+    pub modules: u64 = 2
+}
+
+/// One 30 mA RCD and the circuits it protects.
+@derive(std.Json)
+pub struct PanelRcdGroup {
+    pub id: str
+    /// Sensitivity in mA; 30 mA for every domestic RCD here.
+    pub rating_ma: u64 = 30
+    /// RCD type: "A" for C13 (EV charger), "AC" otherwise.
+    pub rcd_type: str = "AC"
+    pub label: str = ""
+    pub modules: u64 = 2
+    pub c13: bool = false
+    pub circuits: Vec<PanelCircuitEntry> = []
+}
+
+/// Complete plan of one electrical board, ready for a one-line diagram.
+@derive(std.Json)
+pub struct PanelPlan {
+    pub board_id: str
+    pub is_main: bool
+    @std.Json(omit_empty)
+    pub parent: str = ""
+    /// underground, overhead or not stated.
+    pub supply: str = "not stated"
+    /// natural (underground), controlled (overhead) or not stated (ITC-BT-23).
+    pub situation: str = "not stated"
+    /// "iga" on the main board, "feed_breaker" on a sub-panel.
+    pub incoming_kind: str = "iga"
+    @std.Json(omit_empty)
+    pub incoming_a: Option<f64> = .None
+    pub incoming_modules: u64 = 0
+    pub incoming_label: str = ""
+    @std.Json(omit_empty)
+    pub iga_a: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub feed_breaker_a: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub feed_section_mm2: Option<f64> = .None
+    pub spd: bool = false
+    pub spd_required: bool = false
+    pub spd_modules: u64 = 0
+    pub spd_label: str = ""
+    pub rcds: Vec<PanelRcdGroup> = []
+    pub rcd_modules: u64 = 0
+    pub breaker_modules: u64 = 0
+    pub used_modules: u64 = 0
+    pub required_spare_modules: u64 = 0
+    pub box_modules: u64 = 0
+    pub box_explicit: bool = false
+    pub spare_modules: u64 = 0
+    pub box_overflow: bool = false
+    pub box_spare_short: bool = false
+    pub circuits: u64 = 0
+    pub required_rcds: u64 = 0
+    pub rcd_groups: u64 = 0
+    pub rcds_declared: u64 = 0
+    pub rcd_overloaded: bool = false
+    pub rcd_distinct_short: bool = false
+    pub rcds_declared_low: bool = false
+    pub c13_shared: bool = false
+    pub c13_not_dedicated: bool = false
+    @std.Json(omit_empty)
+    pub c13_circuit: str = ""
+    pub notes: Vec<str> = []
+}
+
+priv fn panel_breaker_a(g: SystemGroup) -> f64 {
+    match g.breaker_a {
+        .Some(b) => b,
+        .None => match circuit_spec(g.circuit_type.clone()) {
+            .Some(spec) => spec.nominal_a,
+            .None => 0.0,
+        },
+    }
+}
+
+/// Smallest standard enclosure (12, 24, 36 or 48 modules, then multiples of 12).
+pub fn standard_box_modules(needed: u64) -> u64 {
+    if needed <= 12 { 12 }
+    else if needed <= 24 { 24 }
+    else if needed <= 36 { 36 }
+    else if needed <= 48 { 48 }
+    else { ((needed + 11) / 12) * 12 }
+}
+
+/// Plan one electrical board from the systems model, or `.None` when the id is not a board.
+pub fn panel_plan(sys: Systems, board_id: str) -> Option<PanelPlan> {
+    let .Some(b) = find_group(sys.clone(), board_id.clone()) else { return .None }
+    if b.kind != "electricity" || !b.circuit_type.is_empty() { return .None }
+    let is_main = b.parent.is_empty()
+    let supply = if b.supply.is_empty() { "not stated".clone() } else { b.supply.clone() }
+    let situation = if b.supply == "underground" { "natural".clone() }
+        else if b.supply == "overhead" { "controlled".clone() }
+        else { "not stated".clone() }
+    let spd_required = b.supply == "overhead"
+
+    let rcds: Vec<PanelRcdGroup> = []
+    let n_circuits: u64 = 0
+    let breaker_modules: u64 = 0
+    let c13_shared = false
+    let c13_not_dedicated = false
+    let c13_circuit = "".clone()
+    let c13_id = "".clone()
+
+    for g in sys.groups {
+        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        let same_board = match board_for_group(sys.clone(), g.clone()) {
+            .Some(bd) => bd.id == board_id,
+            .None => false,
+        }
+        if !same_board { continue }
+        n_circuits += 1
+        let ct = g.circuit_type.clone()
+        let is_c13 = ct == "C13"
+        let fallback = if !b.rcd_id.is_empty() { b.rcd_id.clone() } else { "rcd1".clone() }
+        let key = if is_c13 {
+            if !g.rcd_id.is_empty() { g.rcd_id.clone() } else { "C13".clone() }
+        } else if !g.rcd_id.is_empty() { g.rcd_id.clone() } else { fallback.clone() }
+        if is_c13 {
+            c13_circuit = g.id.clone()
+            c13_id = key.clone()
+            if !g.dedicated_rcd { c13_not_dedicated = true }
+        }
+        let entry = PanelCircuitEntry {
+            id: g.id.clone(),
+            circuit_type: ct.clone(),
+            breaker_a: panel_breaker_a(g.clone()),
+            section_mm2: circuit_effective_section(g.clone()),
+            points: circuit_points(sys.clone(), g.clone()),
+            modules: device_modules("breaker"),
+        }
+        breaker_modules += entry.modules
+        let found = false
+        for i in 0..rcds.len() {
+            if rcds[i].id == key {
+                if is_c13 || rcds[i].c13 { c13_shared = true }
+                if is_c13 {
+                    rcds[i].c13 = true
+                    rcds[i].rcd_type = "A".clone()
+                    rcds[i].label = "${key} (30 mA, type A)".clone()
+                }
+                rcds[i].circuits.push(entry.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            let rcd_type = if is_c13 { "A".clone() } else { "AC".clone() }
+            let label = if is_c13 { "${key} (30 mA, type A)".clone() } else { "${key} (30 mA)".clone() }
+            let circuits: Vec<PanelCircuitEntry> = []
+            circuits.push(entry.clone())
+            rcds.push(PanelRcdGroup {
+                id: key.clone(), rating_ma: 30, rcd_type, label, modules: device_modules("rcd"),
+                c13: is_c13, circuits,
+            })
+        }
+    }
+
+    let required_rcds = if n_circuits == 0 { 0 } else { (n_circuits + 4) / 5 }
+    let rcd_groups: u64 = rcds.len()
+    let rcd_overloaded = false
+    for grp in rcds {
+        if grp.circuits.len() > 5 { rcd_overloaded = true }
+    }
+    let rcd_distinct_short = rcd_groups < required_rcds
+    let declared = b.rcds ?? 0
+    let rcds_declared_low = n_circuits > 0 && declared < required_rcds
+    let rcd_physical = if declared > rcd_groups { declared } else { rcd_groups }
+    let rcd_modules = rcd_physical * device_modules("rcd")
+
+    let iga_a: Option<f64> = if is_main { b.iga_a } else { .None }
+    let feed_breaker_a: Option<f64> = if is_main { .None } else { b.breaker_a }
+    let feed_section_mm2: Option<f64> = if is_main { .None } else { b.section_mm2 }
+    let incoming_a: Option<f64> = if is_main { b.iga_a } else { b.breaker_a }
+    let incoming_modules = match incoming_a {
+        .Some(_) => device_modules(if is_main { "iga" } else { "feed_breaker" }),
+        .None => 0,
+    }
+    let incoming_label = if is_main {
+        match b.iga_a {
+            .Some(a) => "Main switch (IGA) ${plumbing_dn_text(a)} A".clone(),
+            .None => "Main switch (IGA) missing".clone(),
+        }
+    } else {
+        match b.breaker_a {
+            .Some(a) => {
+                let section_text = match b.section_mm2 {
+                    .Some(s) => " on ${plumbing_dn_text(s)} mm²".clone(),
+                    .None => "".clone(),
+                }
+                "Sub-panel feed breaker ${plumbing_dn_text(a)} A${section_text}".clone()
+            }
+            .None => "Sub-panel feed breaker missing".clone(),
+        }
+    }
+
+    let spd = b.spd
+    let spd_modules = if spd { device_modules("spd") } else { 0 }
+    let spd_label = if spd {
+        "Surge protective device (SPD) between IGA and RCDs".clone()
+    } else if spd_required {
+        "SPD required (missing)".clone()
+    } else {
+        "".clone()
+    }
+
+    let used = incoming_modules + spd_modules + rcd_modules + breaker_modules
+    let required_spare = if used == 0 { 0 } else { (used + 3) / 4 }
+    let box_explicit = b.box_modules is .Some(_)
+    let box = match b.box_modules {
+        .Some(m) => m,
+        .None => standard_box_modules(used + required_spare),
+    }
+    let spare = if box > used { box - used } else { 0 }
+    let box_overflow = box_explicit && box < used
+    let box_spare_short = box_explicit && !box_overflow && spare < required_spare
+
+    let notes: Vec<str> = []
+    notes.push("RCD grouping rule: one 30 mA RCD per 5 circuits (ITC-BT-25 2.3.2); C13 always gets its own exclusive RCD.".clone())
+    notes.push("DIN 43880 device widths (18 mm pitch, 2 modules per 2-pole IGA, RCD, SPD or breaker) are a design choice, not a REBT requirement.".clone())
+    notes.push("25% spare space rounded up (${required_spare} modules here) is a design choice, not a REBT requirement.".clone())
+    if supply == "not stated" {
+        notes.push("Supply line type is not stated; the ITC-BT-23 SPD situation is unknown and no SPD requirement is inferred.".clone())
+    } else if b.supply == "underground" {
+        notes.push("Underground supply: natural situation (ITC-BT-23 3.1); no SPD required.".clone())
+    } else {
+        notes.push("Overhead supply: controlled situation (ITC-BT-23 3.2); SPD required between IGA and RCDs.".clone())
+    }
+    if box_explicit {
+        notes.push("Enclosure ${box} modules set by `box_modules`: ${used} used, ${spare} spare (${required_spare} recommended by the 25% design choice).".clone())
+    } else {
+        notes.push("Enclosure ${box} modules chosen automatically for ${used} used modules: ${used} used + ${spare} spare (25% spare design choice asks for ${required_spare}).".clone())
+    }
+
+    .Some(PanelPlan {
+        board_id: b.id.clone(), is_main, parent: b.parent.clone(), supply, situation,
+        incoming_kind: if is_main { "iga".clone() } else { "feed_breaker".clone() },
+        incoming_a, incoming_modules, incoming_label,
+        iga_a, feed_breaker_a, feed_section_mm2,
+        spd, spd_required, spd_modules, spd_label,
+        rcds, rcd_modules, breaker_modules, used_modules: used, required_spare_modules: required_spare,
+        box_modules: box, box_explicit, spare_modules: spare, box_overflow, box_spare_short,
+        circuits: n_circuits, required_rcds, rcd_groups, rcds_declared: declared,
+        rcd_overloaded, rcd_distinct_short, rcds_declared_low, c13_shared, c13_not_dedicated, c13_circuit,
+        notes,
+    })
+}
+
+/// Plans for every electrical board (main board and sub-panels) in group order.
+pub fn all_panel_plans(sys: Systems) -> Vec<PanelPlan> {
+    let out: Vec<PanelPlan> = []
+    for g in sys.groups {
+        if g.kind != "electricity" || !g.circuit_type.is_empty() { continue }
+        match panel_plan(sys.clone(), g.id.clone()) {
+            .Some(p) => out.push(p),
+            .None => {}
+        }
+    }
+    out
+}

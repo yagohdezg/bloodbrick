@@ -3,8 +3,9 @@
 namespace bloodbrick
 
 /// Kinds of system group. The first five are checked; heating, ventilation and structure are reserved.
-pub const SYSTEM_GROUP_KINDS: [str; 9] = [
+pub const SYSTEM_GROUP_KINDS: [str; 11] = [
     "cold_water", "hot_water", "drainage", "vent", "electricity", "rainwater", "heating", "ventilation", "structure",
+    "solar_dc", "solar_ac",
 ]
 
 /// Services allowance discipline of a system group kind: plumbing, electricity, ventilation
@@ -12,21 +13,21 @@ pub const SYSTEM_GROUP_KINDS: [str; 9] = [
 pub fn system_discipline(kind: str) -> str {
     match kind {
         "cold_water" | "hot_water" | "drainage" | "vent" => "plumbing".clone(),
-        "electricity" => "electricity".clone(),
+        "electricity" | "solar_dc" | "solar_ac" => "electricity".clone(),
         "ventilation" => "ventilation".clone(),
         _ => "",
     }
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 49] = [
-    "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
+pub const SYSTEM_NODE_KINDS: [str; 53] = [
+    "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box", "meter_box", "gate_motor",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
     "septic_tank", "treatment_unit", "rainwater_tank", "soakaway", "well", "garden_tap",
     "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator",
-    "bonding", "solar_panel", "sensor", "tv", "data",
+    "bonding", "solar_panel", "solar_inverter", "battery", "sensor", "tv", "data",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -50,6 +51,9 @@ pub struct SystemGroup {
     pub rcds: Option<u64> = .None
     @std.Json(omit_empty)
     pub rcd_id: str = ""
+    /// Type of the RCD serving this group: AC, A or B; empty when unknown.
+    @std.Json(omit_empty)
+    pub rcd_type: str = ""
     pub dedicated_rcd: bool = false
     @std.Json(omit_empty)
     pub breaker_a: Option<f64> = .None
@@ -120,6 +124,14 @@ pub struct SystemGroup {
     /// Names of the board RCDs; when empty and rcds > 0, the names are rcd1..rcdN.
     @std.Json(omit_empty)
     pub rcd_ids: Vec<str> = []
+    /// Supply line type for ITC-BT-23 SPD rules: underground, overhead or empty when unknown.
+    @std.Json(omit_empty)
+    pub supply: str = ""
+    /// True when the board has a surge protective device between the IGA and the RCDs.
+    pub spd: bool = false
+    /// Explicit enclosure size in DIN 43880 modules; absent auto-sizes the box.
+    @std.Json(omit_empty)
+    pub box_modules: Option<u64> = .None
     /// Buried bare copper earthing ring section in mm² (default 35 mm²; minimum 25 mm² unprotected).
     @std.Json(omit_empty)
     pub earth_ring_mm2: Option<f64> = .None
@@ -169,6 +181,8 @@ pub struct SystemNode {
     pub outlets: Option<u64> = .None
     /// True for a dimmer switch; stays a switch for room counts.
     pub dimmer: bool = false
+    /// True when an EV charger has dynamic load control (SPL).
+    pub load_control: bool = false
     /// Appliance load in watts for this point.
     pub power_w: Option<f64> = .None
     /// Two-digit IP rating from 0 to 69.
@@ -181,6 +195,8 @@ pub struct SystemNode {
     pub panel_wp: Option<f64> = .None
     /// True to export surplus solar energy; false to curtail it; true when missing.
     pub surplus: Option<bool> = .None
+    /// Storage capacity in kWh of a `battery`.
+    pub capacity_kwh: Option<f64> = .None
 }
 
 @derive(std.Json)
@@ -222,6 +238,8 @@ priv struct SystemNodeJson {
     @std.Json(omit_empty)
     pub dimmer: Option<bool> = .None
     @std.Json(omit_empty)
+    pub load_control: Option<bool> = .None
+    @std.Json(omit_empty)
     pub power_w: Option<f64> = .None
     @std.Json(omit_empty)
     pub ip: Option<u64> = .None
@@ -233,6 +251,8 @@ priv struct SystemNodeJson {
     pub panel_wp: Option<f64> = .None
     @std.Json(omit_empty)
     pub surplus: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub capacity_kwh: Option<f64> = .None
 }
 
 impl std.Json for SystemNode {
@@ -240,13 +260,15 @@ impl std.Json for SystemNode {
         let auto: Option<bool> = if x.auto { .Some(true) } else { .None }
         let piped: Option<bool> = if x.piped_15m { .Some(true) } else { .None }
         let dimmer: Option<bool> = if x.dimmer { .Some(true) } else { .None }
+        let load_control: Option<bool> = if x.load_control { .Some(true) } else { .None }
         std.Json.to_json(SystemNodeJson {
             id: x.id.clone(), system: x.system.clone(), kind: x.kind.clone(), level: x.level.clone(),
             room: x.room.clone(), at: x.at.clone(), fixture: x.fixture.clone(), circuit: x.circuit.clone(),
             dn_mm: x.dn_mm, controls: x.controls.clone(), ud: x.ud, capacity_l: x.capacity_l, size_cm: x.size_cm,
             size_m3: x.size_m3, piped_15m: piped, flow_l_s: x.flow_l_s, auto, circuits: x.circuits,
-            outlets: x.outlets, dimmer, power_w: x.power_w, ip: x.ip,
+            outlets: x.outlets, dimmer, load_control, power_w: x.power_w, ip: x.ip,
             roof: x.roof.clone(), count: x.count, panel_wp: x.panel_wp, surplus: x.surplus,
+            capacity_kwh: x.capacity_kwh,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemNode fails { std.json.Bad } {
@@ -259,8 +281,10 @@ impl std.Json for SystemNode {
             fixture: j.fixture, circuit: j.circuit, dn_mm: j.dn_mm, controls: j.controls, ud: j.ud,
             capacity_l: j.capacity_l, size_cm: j.size_cm, size_m3: j.size_m3, piped_15m: j.piped_15m ?? false,
             flow_l_s: j.flow_l_s, auto: j.auto ?? false, circuits: j.circuits,
-            outlets: j.outlets, dimmer: j.dimmer ?? false, power_w: j.power_w, ip: j.ip,
+            outlets: j.outlets, dimmer: j.dimmer ?? false, load_control: j.load_control ?? false,
+            power_w: j.power_w, ip: j.ip,
             roof: j.roof, count: j.count, panel_wp: j.panel_wp, surplus: j.surplus,
+            capacity_kwh: j.capacity_kwh,
         }
     }
     fn absent() -> SystemNode fails { std.json.Bad } {
@@ -387,7 +411,22 @@ pub struct CircuitSummary {
     pub voltage_drop_pct: f64
     @std.Json(omit_empty)
     pub rcd_id: str = ""
+    /// Type of the RCD serving this group: AC, A or B; empty when unknown.
+    @std.Json(omit_empty)
+    pub rcd_type: str = ""
     pub dedicated_rcd: bool = false
+    /// EV charging mode note for C13: Mode 3 above 3.7 kW, Mode 2 allowed up to 3.7 kW.
+    @std.Json(omit_empty)
+    pub ev_mode: str = ""
+    /// True when the EV charger on C13 has dynamic load control (SPL).
+    @std.Json(omit_empty)
+    pub load_control: Option<bool> = .None
+    /// Remaining power under contracted power with dynamic load control, in watts.
+    @std.Json(omit_empty)
+    pub ev_headroom_w: Option<f64> = .None
+    /// Remaining current under contracted power with dynamic load control, in amperes.
+    @std.Json(omit_empty)
+    pub ev_headroom_a: Option<f64> = .None
     /// Sum of `power_w` on this circuit, in watts.
     pub load_w: f64 = 0.0
     /// Estimated circuit demand from ITC-BT-25, in watts.
@@ -531,6 +570,9 @@ pub struct MepSummary {
     /// Orderable electrical quantities, present when electrical circuits exist.
     @std.Json(omit_empty)
     pub electrical: Option<ElectricalTakeoff> = .None
+    /// Electrical panel plans for the main board and every sub-panel.
+    @std.Json(omit_empty)
+    pub panels: Vec<PanelPlan> = []
     /// Earthing estimate when an electricity group exists.
     @std.Json(omit_empty)
     pub earth: Option<EarthingSummary> = .None
@@ -556,9 +598,45 @@ pub fn find_run(sys: Systems, id: str) -> Option<SystemRun> {
     .None
 }
 
+/// True for a named outdoor or auxiliary circuit: an electricity group under a board
+/// with no C-type, carrying its own breaker or cable section.
+pub fn named_electrical_circuit(g: SystemGroup) -> bool {
+    g.kind == "electricity" && g.circuit_type.is_empty() && !g.parent.is_empty()
+        && (g.breaker_a is .Some(_) || g.section_mm2 is .Some(_))
+}
+
+/// True when a group is an electrical circuit: a C-type group or a named circuit group.
+pub fn is_circuit_group(g: SystemGroup) -> bool {
+    g.kind == "electricity" && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone()))
+}
+
+/// The main electrical board: the first electricity board without parent or circuit type.
+pub fn main_electrical_board(sys: Systems) -> Option<SystemGroup> {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() { return .Some(g.clone()) }
+    }
+    for g in sys.groups { if g.kind == "electricity" && g.circuit_type.is_empty() { return .Some(g.clone()) } }
+    for g in sys.groups { if g.kind == "electricity" { return .Some(g.clone()) } }
+    .None
+}
+
 /// The electrical board of a group: itself when it is a board, or the parent board of a circuit or sub-panel.
 pub fn board_for_group(sys: Systems, g: SystemGroup) -> Option<SystemGroup> {
+    if g.kind == "solar_ac" {
+        if !g.parent.is_empty() {
+            if find_group(sys, g.parent.clone()) is .Some(p) {
+                if p.kind == "electricity" && p.circuit_type.is_empty() { return .Some(p) }
+            }
+        }
+        return main_electrical_board(sys)
+    }
     if g.kind != "electricity" { return .None }
+    if named_electrical_circuit(g.clone()) {
+        let .Some(p) = find_group(sys, g.parent.clone()) else { return .None }
+        if p.kind != "electricity" { return .None }
+        if p.circuit_type.is_empty() && !named_electrical_circuit(p.clone()) { return .Some(p) }
+        return board_for_group(sys, p)
+    }
     let cur = g.clone()
     for _ in 0..sys.groups.len() + 2 {
         if cur.kind != "electricity" { return .None }
@@ -632,10 +710,13 @@ pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
     if n.at.len() >= 3 { return n.at[2] }
     match n.kind {
         "socket_16a" | "socket_25a" | "socket_20a" | "bonding" => 0.30,
+        "ev_charger" => 1.20,
         "switch" | "washer_tap" => 1.10,
         "sensor" => 2.20,
         "tv" | "data" => 0.30,
         "panel" => 1.60,
+        "meter_box" => 1.20,
+        "gate_motor" => 0.30,
         "water_meter" => 1.00,
         "light" | "vent_terminal" => level_height,
         "valve" | "trap" | "pump" | "recirculation_pump" | "check_valve" => 0.30,
@@ -643,6 +724,8 @@ pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
         "ufh_manifold" => 0.60,
         "buffer_tank" => 0.0,
         "radiator" => 0.40,
+        "solar_inverter" => 1.40,
+        "battery" => 0.50,
         _ => 0.0,
     }
 }
@@ -668,9 +751,11 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "rainwater" => kind_list(["gutter", "downpipe", "roof_drain", "manhole", "rainwater_tank", "soakaway"]),
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
-            "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
-            "bonding", "solar_panel", "sensor", "tv", "data",
+            "junction_box", "meter_box", "gate_motor", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
+            "bonding", "solar_panel", "solar_inverter", "battery", "sensor", "tv", "data",
         ]),
+        "solar_dc" => kind_list(["solar_panel", "solar_inverter", "battery", "junction_box"]),
+        "solar_ac" => kind_list(["solar_inverter", "junction_box"]),
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
             "fixture_in", "fixture_out", "sink", "cooktop", "vent_terminal",
@@ -843,9 +928,14 @@ pub fn is_fixture_node(c: Compiled, n: SystemNode) -> bool {
 
 /// Circuit group named by a node: by circuit group id, or by an unambiguous circuit_type on its board.
 pub fn node_circuit_group(sys: Systems, n: SystemNode) -> Option<SystemGroup> {
-    if n.circuit.is_empty() { return .None }
+    if n.circuit.is_empty() {
+        if find_group(sys, n.system.clone()) is .Some(g) {
+            if named_electrical_circuit(g.clone()) { return .Some(g) }
+        }
+        return .None
+    }
     for g in sys.groups {
-        if g.kind == "electricity" && !g.circuit_type.is_empty() && g.id == n.circuit {
+        if g.kind == "electricity" && g.id == n.circuit && is_circuit_group(g.clone()) {
             return .Some(g.clone())
         }
     }
@@ -879,7 +969,7 @@ pub fn node_circuit_type(sys: Systems, n: SystemNode) -> str {
         return "".clone()
     }
     for g in sys.groups {
-        if g.kind == "electricity" && g.id == n.system && !g.circuit_type.is_empty() { return g.circuit_type.clone() }
+        if g.kind == "electricity" && g.id == n.system && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone())) { return g.circuit_type.clone() }
     }
     match n.kind {
         "light" | "switch" | "bell_push" | "sensor" => "C1".clone(),
@@ -1009,12 +1099,74 @@ pub fn circuit_effective_section(g: SystemGroup) -> f64 {
     }
 }
 
+/// Default EV charger power in watts when `power_w` is absent (3.7 kW, ITC-BT-52).
+pub const EV_DEFAULT_POWER_W: f64 = 3700.0
+/// EV chargers above 3.7 kW need Mode 3 (ITC-BT-52).
+pub const EV_MODE3_ABOVE_W: f64 = 3700.0
+/// Maximum declared load of one C8 (heating) or C9 (air conditioning) circuit, ITC-BT-25 Table 1.
+pub const HVAC_MAX_CIRCUIT_W: f64 = 5750.0
+
+/// Power of an EV charger node in watts: its `power_w`, or 3700 W when missing.
+pub fn ev_charger_power_w(n: SystemNode) -> f64 {
+    match n.power_w {
+        .Some(p) => p,
+        .None => EV_DEFAULT_POWER_W,
+    }
+}
+
+/// Standard single-phase ITC-BT-52 breaker step in amperes for an EV charger power in watts.
+pub fn ev_required_breaker_a(power_w: f64) -> f64 {
+    if power_w <= 2300.0 + EPS { return 10.0 }
+    if power_w <= 3700.0 + EPS { return 16.0 }
+    if power_w <= 4600.0 + EPS { return 20.0 }
+    if power_w <= 7400.0 + EPS { return 32.0 }
+    if power_w <= 9200.0 + EPS { return 40.0 }
+    let need = (power_w / 230.0).ceil()
+    let steps: [f64; 9] = [50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0]
+    for s in steps { if s >= need - EPS { return s } }
+    315.0
+}
+
+/// Sum of EV charger powers on a circuit in watts.
+pub fn circuit_ev_power_w(sys: Systems, g: SystemGroup) -> f64 {
+    let s = 0.0
+    for n in sys.nodes {
+        if n.kind == "ev_charger" && node_in_circuit(sys, n.clone(), g.clone()) { s += ev_charger_power_w(n) }
+    }
+    s
+}
+
+/// True when any EV charger on a circuit has dynamic load control.
+pub fn circuit_ev_has_load_control(sys: Systems, g: SystemGroup) -> bool {
+    for n in sys.nodes {
+        if n.kind == "ev_charger" && n.load_control && node_in_circuit(sys, n.clone(), g.clone()) { return true }
+    }
+    false
+}
+
+/// Effective breaker of a circuit in amperes: declared `breaker_a`, or for C13 the ITC-BT-52 step for its EV load,
+/// otherwise the ITC-BT-25 Table 1 nominal.
+pub fn circuit_effective_breaker_a(sys: Systems, g: SystemGroup) -> f64 {
+    if g.breaker_a is .Some(b) { return b }
+    if g.circuit_type == "C13" {
+        let p = circuit_ev_power_w(sys.clone(), g.clone())
+        if p > 0.0 { return ev_required_breaker_a(p) }
+    }
+    match circuit_limits(g.circuit_type) {
+        .Some(lim) => lim.0,
+        .None => if named_electrical_circuit(g.clone()) { 16.0 } else { 0.0 },
+    }
+}
+
 /// Design power of a circuit in watts. Standard circuits use P = n * p_take_w * Fs * Fu.
 /// C8, C9 and C11 are fixed-load circuits: their declared `power_w` sum is used when present,
 /// otherwise their nominal maximum (5750 W for C8/C9, 2300 W for C11), never doubled by points.
 pub fn circuit_power_w(sys: Systems, g: SystemGroup) -> f64 {
-    let .Some(spec) = circuit_spec(g.circuit_type) else { return 0.0 }
     let ct = g.circuit_type.clone()
+    if ct == "C13" {
+        return circuit_ev_power_w(sys, g)
+    }
+    let .Some(spec) = circuit_spec(ct.clone()) else { return 0.0 }
     if ct == "C8" || ct == "C9" || ct == "C11" {
         let explicit = circuit_load_w(sys, g.clone())
         if explicit > 0.0 { return explicit }
@@ -1174,6 +1326,84 @@ pub fn electrical_main_summary(c: Compiled, m: Measures, sys: Systems) -> Option
     })
 }
 
+/// Supply, demand and EV load-control headroom of the electrical installation (ITC-BT-52 scheme 4a).
+pub struct EvSupply {
+    /// Reference contracted power in watts, from `contracted_kw` or derived from `iga_a`.
+    pub contracted_w: Option<f64>,
+    /// True when contracted power was derived from `iga_a` because `contracted_kw` is missing.
+    pub from_iga: bool,
+    /// House demand without the EV load, in watts.
+    pub base_demand_w: f64,
+    /// Total EV charger power, in watts.
+    pub ev_power_w: f64,
+    /// House demand plus the EV load at factor 1.0, in watts.
+    pub total_demand_w: f64,
+    /// Remaining power under contracted power for the EV load, in watts.
+    pub headroom_w: Option<f64>,
+    /// Remaining current under contracted power for the EV load, in amperes.
+    pub headroom_a: Option<f64>,
+    /// True when every EV charger has dynamic load control.
+    pub all_load_controlled: bool,
+}
+
+/// ITC-BT-25 Table 1 demand of the house without C13, floored at the ITC-BT-10 grade minimum.
+pub fn electrical_base_demand_w(c: Compiled, m: Measures, sys: Systems) -> f64 {
+    let total: f64 = 0.0
+    for g in sys.groups {
+        if g.kind == "electricity" && !g.circuit_type.is_empty() && g.circuit_type != "C13" {
+            total += circuit_power_w(sys.clone(), g.clone())
+        }
+    }
+    let elevated = electrical_grade(c, m, sys) == "elevated"
+    total.max(if elevated { 9200.0 } else { 5750.0 })
+}
+
+/// Total EV charger power over all nodes in watts.
+pub fn ev_chargers_power_w(sys: Systems) -> f64 {
+    let s = 0.0
+    for n in sys.nodes { if n.kind == "ev_charger" { s += ev_charger_power_w(n) } }
+    s
+}
+
+/// EV supply reference power, demand and load-control headroom; `.None` when there is no electrical board.
+pub fn ev_supply_info(c: Compiled, m: Measures, sys: Systems) -> Option<EvSupply> {
+    let .Some(main) = main_electrical_group(sys.clone()) else { return .None }
+    let base = electrical_base_demand_w(c, m, sys.clone())
+    let ev_power = ev_chargers_power_w(sys.clone())
+    let total = base + ev_power
+    let phases = board_phases(sys.clone(), main.clone())
+    let voltage = board_voltage(sys.clone(), main.clone())
+    let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0 }
+    let contracted: Option<f64> = if main.contracted_kw is .Some(kw) {
+        .Some(kw * 1000.0)
+    } else if main.iga_a is .Some(iga) {
+        .Some(iga * factor * voltage)
+    } else {
+        .None
+    }
+    let from_iga = main.contracted_kw is .None && main.iga_a is .Some(_)
+    let headroom_w: Option<f64> = match contracted {
+        .Some(cw) => .Some((cw - base).max(0.0)),
+        .None => .None,
+    }
+    let headroom_a: Option<f64> = match headroom_w {
+        .Some(hw) => if voltage > 0.0 { .Some(hw / (factor * voltage)) } else { .None },
+        .None => .None,
+    }
+    let any_ev = false
+    let all_lc = true
+    for n in sys.nodes {
+        if n.kind == "ev_charger" {
+            any_ev = true
+            if !n.load_control { all_lc = false }
+        }
+    }
+    .Some(EvSupply {
+        contracted_w: contracted, from_iga, base_demand_w: base, ev_power_w: ev_power,
+        total_demand_w: total, headroom_w, headroom_a, all_load_controlled: any_ev && all_lc,
+    })
+}
+
 pub fn voltage_drop_segment_pct(length: f64, breaker_a: f64, section_mm2: f64) -> f64 {
     voltage_drop_segment_pct_at(length, breaker_a, section_mm2, 1, 230.0)
 }
@@ -1203,7 +1433,7 @@ pub fn voltage_drop_pct(c: Compiled, sys: Systems, run: SystemRun, breaker_a: f6
 /// main electrical group) the circuit type inferred from a non-panel endpoint.
 pub fn circuit_for_run(sys: Systems, r: SystemRun) -> Option<SystemGroup> {
     for g in sys.groups {
-        if g.kind == "electricity" && g.id == r.system && !g.circuit_type.is_empty() { return .Some(g.clone()) }
+        if g.kind == "electricity" && g.id == r.system && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone())) { return .Some(g.clone()) }
     }
     let ends: Vec<str> = [r.from.clone(), r.to.clone()]
     for i in 0..ends.len() {
@@ -1243,10 +1473,7 @@ pub fn circuit_path(c: Compiled, sys: Systems, g: SystemGroup) -> CircuitPath {
         if cg.id == g.id { runs.push(r.clone()) }
     }
     if runs.len() == 0 { return empty }
-    let breaker = match g.breaker_a {
-        .Some(b) => b,
-        .None => match circuit_limits(g.circuit_type) { .Some(lim) => lim.0, .None => 0.0 },
-    }
+    let breaker = circuit_effective_breaker_a(sys.clone(), g.clone())
     let phases = board_phases(sys, g.clone())
     let voltage = board_voltage(sys, g.clone())
     let ids: Vec<str> = []
@@ -1552,9 +1779,10 @@ pub fn rain_summary(c: Compiled, sys: Systems) -> Option<RainSummary> {
 /// Circuit and pipe quantities, rounded for display.
 pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
     let .Some(sys) = c.house.systems else { return .None }
+    let ev_info = ev_supply_info(c, m, sys.clone())
     let circuits: Vec<CircuitSummary> = []
     for g in sys.groups {
-        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        if !is_circuit_group(g.clone()) { continue }
         let points = circuit_points(sys, g)
         let max_len = 0.0
         for r in sys.runs {
@@ -1565,12 +1793,36 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
             if l > max_len { max_len = l }
         }
         let path = circuit_path(c, sys, g.clone())
+        let is_c13 = g.circuit_type == "C13"
+        let p_circuit = circuit_power_w(sys.clone(), g.clone())
+        let ev_mode = if is_c13 {
+            if p_circuit > EV_MODE3_ABOVE_W + EPS { "Mode 3 required".clone() } else { "Mode 2 allowed".clone() }
+        } else {
+            "".clone()
+        }
+        let has_lc = is_c13 && circuit_ev_has_load_control(sys.clone(), g.clone())
+        let hw: Option<f64> = if has_lc {
+            match ev_info {
+                .Some(e) => e.headroom_w,
+                .None => .None,
+            }
+        } else { .None }
+        let ha: Option<f64> = if has_lc {
+            match ev_info {
+                .Some(e) => e.headroom_a,
+                .None => .None,
+            }
+        } else { .None }
         circuits.push(CircuitSummary {
             id: g.id.clone(), circuit_type: g.circuit_type.clone(), breaker_a: g.breaker_a, section_mm2: g.section_mm2,
             points, max_length: round2(max_len), path_length: round2(path.length), worst_node: path.worst_node.clone(),
-            voltage_drop_pct: round2(path.drop_pct), rcd_id: g.rcd_id.clone(), dedicated_rcd: g.dedicated_rcd,
+            voltage_drop_pct: round2(path.drop_pct), rcd_id: g.rcd_id.clone(), rcd_type: g.rcd_type.clone(),
+            dedicated_rcd: g.dedicated_rcd, ev_mode,
+            load_control: if has_lc { .Some(true) } else { .None },
+            ev_headroom_w: match hw { .Some(v) => .Some(round2(v)), .None => .None },
+            ev_headroom_a: match ha { .Some(v) => .Some(round2(v)), .None => .None },
             load_w: round2(circuit_load_w(sys, g.clone())),
-            power_w: round2(circuit_power_w(sys, g.clone())),
+            power_w: round2(p_circuit),
             current_a: round2(circuit_current_a(sys, g.clone())),
             iz_a: round2(circuit_iz_a(sys, g.clone())),
             conduit_min_mm: round2(circuit_conduit_min_mm(sys, g.clone())),
@@ -1644,13 +1896,14 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
     }
     let electrical_main = electrical_main_summary(c, m, sys.clone())
     let electrical = electrical_takeoff(c)
+    let panels = all_panel_plans(sys.clone())
     let earth = earthing_summary(c, sys)
     let lightning = lightning_risk(c)
     .Some(MepSummary {
         groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage,
         rain, rainwater_tank_m3,
         water_runs, worst_fixture: wr.worst_fixture.clone(), worst_pressure_kpa: wr.worst_pressure_kpa,
-        min_kpa: wr.min_kpa, dhw, heat_load, electrical_main, electrical, earth, lightning, assumed,
+        min_kpa: wr.min_kpa, dhw, heat_load, electrical_main, electrical, panels, earth, lightning, assumed,
     })
 }
 
@@ -2250,7 +2503,15 @@ pub struct SystemGroupView {
     @std.Json(omit_empty)
     pub rcd_id: str = ""
     @std.Json(omit_empty)
+    pub rcd_type: str = ""
+    @std.Json(omit_empty)
     pub dedicated_rcd: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub supply: str = ""
+    @std.Json(omit_empty)
+    pub spd: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub box_modules: Option<u64> = .None
     @std.Json(omit_empty)
     pub breaker_a: Option<f64> = .None
     @std.Json(omit_empty)
@@ -2316,6 +2577,10 @@ pub struct SystemNodeView {
     pub panel_wp: Option<f64> = .None
     @std.Json(omit_empty)
     pub surplus: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub load_control: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub capacity_kwh: Option<f64> = .None
 }
 
 /// Compact run row in `systems_view`, with its length rounded to cm.
@@ -2391,6 +2656,8 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             dn_mm: n.dn_mm, controls: n.controls.clone(), ud: n.ud, capacity_l: n.capacity_l,
             auto: if n.auto { .Some(true) } else { .None }, circuits: n.circuits,
             roof: n.roof.clone(), count: n.count, panel_wp: n.panel_wp, surplus: n.surplus,
+            load_control: if n.load_control { .Some(true) } else { .None },
+            capacity_kwh: n.capacity_kwh,
         })
     }
     let run_ids: Vec<str> = []
@@ -2428,8 +2695,9 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
         group_ids.push(g.id.clone())
         groups.push(SystemGroupView {
             id: g.id.clone(), kind: g.kind.clone(), parent: g.parent.clone(), circuit_type: g.circuit_type.clone(),
-            iga_a: g.iga_a, rcds: g.rcds, rcd_id: g.rcd_id.clone(),
+            iga_a: g.iga_a, rcds: g.rcds, rcd_id: g.rcd_id.clone(), rcd_type: g.rcd_type.clone(),
             dedicated_rcd: if g.dedicated_rcd { .Some(true) } else { .None },
+            supply: g.supply.clone(), spd: if g.spd { .Some(true) } else { .None }, box_modules: g.box_modules,
             breaker_a: g.breaker_a, section_mm2: g.section_mm2, conduit_mm: g.conduit_mm,
             default_dn_mm: g.default_dn_mm, min_slope: g.min_slope, material: g.material.clone(),
             has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
@@ -2448,8 +2716,9 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
                     group_ids.push(g.id.clone())
                     groups.push(SystemGroupView {
                         id: g.id.clone(), kind: g.kind.clone(), parent: g.parent.clone(), circuit_type: g.circuit_type.clone(),
-                        iga_a: g.iga_a, rcds: g.rcds, rcd_id: g.rcd_id.clone(),
+                        iga_a: g.iga_a, rcds: g.rcds, rcd_id: g.rcd_id.clone(), rcd_type: g.rcd_type.clone(),
                         dedicated_rcd: if g.dedicated_rcd { .Some(true) } else { .None },
+                        supply: g.supply.clone(), spd: if g.spd { .Some(true) } else { .None }, box_modules: g.box_modules,
                         breaker_a: g.breaker_a, section_mm2: g.section_mm2, conduit_mm: g.conduit_mm,
                         default_dn_mm: g.default_dn_mm, min_slope: g.min_slope, material: g.material.clone(),
                         has_return_loop: if g.has_return_loop { .Some(true) } else { .None },

@@ -224,6 +224,21 @@ pub enum Msg {
     MepStartHeat
     /// Toggle one view-only plumbing layer: cold_water, hot_water, drainage or vent.
     MepLayer(str)
+    /// Electrical plan editor: highlight a circuit, circuit of a point or room, socket rating,
+    /// height steps, switch-to-light controls and duplicate.
+    MepCircuit(str)
+    MepAssignRoom
+    MepSetCircuit(str)
+    MepAssignRoomPoints
+    MepRating(str)
+    MepHeightStep(i64)
+    MepHeightReset
+    MepLink
+    MepUnlink
+    MepUnlinkLight
+    MepDuplicate
+    /// Pointer moved over the plan while an electrical tile is armed.
+    Hover { x: f32, y: f32 }
     PlanSave
 
     ProposeWater
@@ -1859,6 +1874,9 @@ priv fn State.move_by(mut s: State, dx: f64, dy: f64) {
         if p.kind == .Run { return }
         if p.kind == .Point && !mep_editable(s) { return }
     }
+    if s.pick is .Some(p) && p.kind == .Point && s.discipline == .Electricity && mep_editable(s) {
+        if mep_move_electrical(mut s, p.id.clone(), dx, dy) { return }
+    }
     if s.change("move") is .Some(c) {
         let q = c.clone()
         q.dx = dx
@@ -2894,9 +2912,21 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.grab = .None
             s.clear_panning()
             let plain = (s.to.x - s.from.x).abs() < CLICK_SLOP && (s.to.y - s.from.y).abs() < CLICK_SLOP
-            if s.mode == .Plan && plain && g == .None && !s.mep.placing.is_empty() && mep_discipline_editable(s.discipline) {
-                mep_place_click(mut s, s.to.x, s.to.y)
-            } else {
+            let handled = false
+            if s.mode == .Plan && plain {
+                if s.mep.link_light && !s.mep.link_from.is_empty() {
+                    let _ = mep_link_click(mut s, s.to.x, s.to.y)
+                    handled = true
+                } else if s.mep.assign_room && !s.mep.elec_circuit.is_empty() {
+                    let (hx, hy) = s.fit().house(s.to.x, s.to.y)
+                    mep_assign_room_click(mut s, hx, hy)
+                    handled = true
+                } else if g == .None && !s.mep.placing.is_empty() && mep_discipline_editable(s.discipline) {
+                    mep_place_click(mut s, s.to.x, s.to.y)
+                    handled = true
+                }
+            }
+            if !handled {
                 match g {
                     .Move => s.move_by(d.0, d.1),
                     .Handle(i) => mep_move_handle(mut s, i, d.0, d.1),
@@ -2978,8 +3008,11 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if !s.note_escape() {
                 if s.proposal is .Some(_) {
                     s.proposal = .None
-                } else if !s.mep.placing.is_empty() || s.mep.joining || s.mep.handle is .Some(_) {
-                    mep_clear_arms(mut s)
+                } else if !s.mep.placing.is_empty() || s.mep.joining || s.mep.handle is .Some(_)
+                    || s.mep.link_light || !s.mep.link_from.is_empty() || s.mep.assign_room {
+                    mep_clear_placement(mut s)
+                } else if !s.mep.elec_circuit.is_empty() {
+                    s.mep.elec_circuit = "".clone()
                 } else {
                 s.pick = .None
                 if s.ground_step is .Some(_) {
@@ -3144,6 +3177,20 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MepJoin => mep_join_arm(mut s)
         .MepKind(kind) => { s.menu = ""; mep_set_kind(mut s, kind) }
         .MepDnStep(dir) => mep_dn_step(mut s, dir)
+        .MepCircuit(id) => { s.menu = ""; mep_select_circuit(mut s, id) }
+        .MepAssignRoom => mep_arm_assign_room(mut s)
+        .MepSetCircuit(id) => { s.menu = ""; mep_set_node_circuit(mut s, id) }
+        .MepAssignRoomPoints => mep_assign_room_points(mut s)
+        .MepRating(kind) => mep_set_socket_rating(mut s, kind)
+        .MepHeightStep(dir) => mep_height_step(mut s, dir)
+        .MepHeightReset => mep_height_reset(mut s)
+        .MepLink => mep_link_arm(mut s)
+        .MepUnlink => mep_unlink_controls(mut s)
+        .MepUnlinkLight => mep_unlink_light_selected(mut s)
+        .MepDuplicate => mep_duplicate(mut s)
+        .Hover { x, y } => {
+            s.to = Spot { x: x.to_f64(), y: y.to_f64() }
+        }
         .MepStart => if s.discipline == .Heating { mep_start_heating(mut s) } else { mep_start_plumbing(mut s) }
         .MepStartHeat => mep_start_heating(mut s)
         .MepLayer(kind) => s.mep_mask = s.mep_mask.toggled(kind)
