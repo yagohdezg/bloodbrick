@@ -2878,3 +2878,164 @@ test "Lightning 164: risk only with location, high Ng gives protection level" {
     let .Some(l2) = m2.lightning else { assert false; return }
     assert l2.ng_assumed && (l2.ng - 4.0).abs() < 0.001 && l2.note.contains("assumed")
 }
+
+priv fn issue163_outdoor_systems() -> Systems fails { std.json.Bad } {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = mep_systems(base)
+    sys.groups.push(SystemGroup {
+        id: "garden".clone(), kind: "electricity".clone(), parent: "elec_main".clone(),
+        breaker_a: .Some(16.0), section_mm2: .Some(2.5), conduit_mm: .Some(20.0), rcd_id: "rcd1".clone(),
+    })
+    sys.nodes.push(SystemNode {
+        id: "g_light".clone(), system: "elec_main".clone(), kind: "light".clone(),
+        level: "plot".clone(), at: [10.0, 4.0, 0.5], circuit: "garden".clone(),
+    })
+    sys
+}
+
+test "Power 163: meter box sits at the plot boundary within reading height" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = mep_systems(base)
+    sys.nodes.push(SystemNode { id: "meter_box".clone(), system: "elec_main".clone(), kind: "meter_box".clone(), level: "plot".clone(), at: [10.0, 0.5, 1.2] })
+    let h = base.clone()
+    h.systems = .Some(sys.clone())
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    assert !mep_has(mep_findings(t.c, t.measures), "elec_meter_location")
+
+    // Default height on a plot node is the 1.20 m reading height.
+    let sys0 = mep_systems(base)
+    sys0.nodes.push(SystemNode { id: "meter_box".clone(), system: "elec_main".clone(), kind: "meter_box".clone(), level: "plot".clone(), at: [10.0, 0.5] })
+    let h0 = base.clone()
+    h0.systems = .Some(sys0)
+    let t0 = Workspace.open(h0)?
+    assert !mep_has(mep_findings(t0.c, t0.measures), "elec_meter_location")
+
+    // Outside the plot fails validation.
+    let sys_out = mep_systems(base)
+    sys_out.nodes.push(SystemNode { id: "meter_box".clone(), system: "elec_main".clone(), kind: "meter_box".clone(), level: "plot".clone(), at: [25.0, 0.5, 1.2] })
+    let h_out = base.clone()
+    h_out.systems = .Some(sys_out)
+    assert validate(h_out).len() > 0
+
+    // Six metres inside the plot fails the boundary rule.
+    let sys_in = mep_systems(base)
+    sys_in.nodes.push(SystemNode { id: "meter_box".clone(), system: "elec_main".clone(), kind: "meter_box".clone(), level: "plot".clone(), at: [10.0, 6.5, 1.2] })
+    let h_in = base.clone()
+    h_in.systems = .Some(sys_in)
+    let t_in = Workspace.open(h_in)?
+    assert mep_has_sev(mep_findings(t_in.c, t_in.measures), "elec_meter_location", "error")
+
+    for z in [0.5f64, 2.0] {
+        let s = mep_systems(base)
+        s.nodes.push(SystemNode { id: "meter_box".clone(), system: "elec_main".clone(), kind: "meter_box".clone(), level: "plot".clone(), at: [10.0, 0.5, z] })
+        let hz = base.clone()
+        hz.systems = .Some(s)
+        let tz = Workspace.open(hz)?
+        assert mep_has_sev(mep_findings(tz.c, tz.measures), "elec_meter_location", "error")
+    }
+
+    // A meter far from a street warns but does not error on distance alone.
+    let s2 = mep_systems(base)
+    s2.nodes.push(SystemNode { id: "meter_box".clone(), system: "elec_main".clone(), kind: "meter_box".clone(), level: "plot".clone(), at: [10.0, 18.0, 1.2] })
+    let h2 = base.clone()
+    h2.context = .Some(street_ctx()?)
+    h2.systems = .Some(s2)
+    let t2 = Workspace.open(h2)?
+    assert mep_has_sev(mep_findings(t2.c, t2.measures), "elec_meter_location", "warning")
+}
+
+priv fn issue163_supply(sec: f64, conduit: Option<f64>, len: f64) -> Workspace fails { Invalid, std.json.Bad } {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = mep_systems(base)
+    sys.nodes.push(SystemNode { id: "meter_box".clone(), system: "elec_main".clone(), kind: "meter_box".clone(), level: "plot".clone(), at: [10.0, 0.5, 1.2] })
+    sys.runs.push(SystemRun {
+        id: "supply".clone(), system: "elec_main".clone(), from: "meter_box".clone(), to: "panel".clone(),
+        section_mm2: .Some(sec), conduit_mm: conduit, path: [[5.0, -4.5, 0.5], [5.0, -4.5 + len, 0.5]],
+    })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    Workspace.open(h)?
+}
+
+test "Power 163: individual supply line drop, section and conduit (ITC-BT-15)" {
+    // 25 m at 40 A: 6 mm² drops 3.0% and fails 1.5%; 16 mm² drops 1.1% and passes.
+    let shallow = issue163_supply(6.0, .Some(32.0), 25.0)?
+    assert mep_has_sev(mep_findings(shallow.c, shallow.measures), "elec_supply_drop", "error")
+    let big = issue163_supply(16.0, .Some(32.0), 25.0)?
+    assert !mep_has(mep_findings(big.c, big.measures), "elec_supply_drop")
+
+    // 4 mm² copper fails the 6 mm² minimum.
+    let thin = issue163_supply(4.0, .Some(32.0), 4.0)?
+    assert mep_has_sev(mep_findings(thin.c, thin.measures), "elec_supply_section", "error")
+
+    // A 25 mm conduit fails the 32 mm minimum.
+    let narrow = issue163_supply(16.0, .Some(25.0), 4.0)?
+    assert mep_has_sev(mep_findings(narrow.c, narrow.measures), "elec_supply_section", "error")
+
+    // An omitted conduit checks cleanly.
+    let unset = issue163_supply(16.0, .None, 4.0)?
+    assert !mep_has(mep_findings(unset.c, unset.measures), "elec_supply_section")
+}
+
+priv fn issue163_garden_house(z: f64, len: f64) -> House fails { std.json.Bad } {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = issue163_outdoor_systems()?
+    sys.runs.push(SystemRun {
+        id: "run_garden".clone(), system: "garden".clone(), from: "panel".clone(), to: "g_light".clone(),
+        path: [[7.5, 4.4, z], [7.5, 4.4 + len, z]], buried: true,
+    })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    h
+}
+
+test "Power 163: buried electrical runs keep at least 0.40 m below finished ground" {
+    let shallow = Workspace.open(issue163_garden_house(-0.2, 2.5)?)?
+    assert mep_has_sev(mep_findings(shallow.c, shallow.measures), "elec_buried_depth", "error")
+    let deep = Workspace.open(issue163_garden_house(-0.6, 2.5)?)?
+    assert !mep_has(mep_findings(deep.c, deep.measures), "elec_buried_depth")
+}
+
+test "Power 163: named outdoor circuit checks voltage drop, RCD and gate motor" {
+    // A 30 m outdoor circuit at 16 A and 2.5 mm² drops 3.5% and fails 3%.
+    let long = Workspace.open(issue163_garden_house(-0.6, 30.0)?)?
+    assert mep_has_sev(mep_findings(long.c, long.measures), "elec_voltage_drop", "error")
+
+    // Without RCD protection the outdoor circuit errors.
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = issue163_outdoor_systems()?
+    for g in mut sys.groups { if g.id == "garden" { g.rcd_id = "".clone() } }
+    let h = base.clone()
+    h.systems = .Some(sys)
+    let t = Workspace.open(h)?
+    assert mep_has_sev(mep_findings(t.c, t.measures), "elec_outdoor_circuit", "error")
+
+    // A gate motor 0.5 m from a gate passes; 8 m away fails.
+    let base2 = std.json.decode<House>(MEP_CLEAN)?
+    let sys2 = issue163_outdoor_systems()?
+    sys2.nodes.push(SystemNode { id: "gate_m".clone(), system: "elec_main".clone(), kind: "gate_motor".clone(), level: "plot".clone(), at: [10.0, 0.5, 0.3], circuit: "garden".clone() })
+    let h2 = base2.clone()
+    h2.boundary = .Some(Boundary { style: "hedge".clone(), height: 1.4, gates: [Gate { id: "g1".clone(), at: [10.0, 0.0], width: 1.5 }] })
+    h2.systems = .Some(sys2)
+    let t2 = Workspace.open(h2)?
+    assert !mep_has_sev(mep_findings(t2.c, t2.measures), "elec_outdoor_circuit", "error")
+
+    let base3 = std.json.decode<House>(MEP_CLEAN)?
+    let sys3 = issue163_outdoor_systems()?
+    sys3.nodes.push(SystemNode { id: "gate_m".clone(), system: "elec_main".clone(), kind: "gate_motor".clone(), level: "plot".clone(), at: [15.0, 8.0, 0.3], circuit: "garden".clone() })
+    let h3 = base3.clone()
+    h3.boundary = .Some(Boundary { style: "hedge".clone(), height: 1.4, gates: [Gate { id: "g1".clone(), at: [10.0, 0.0], width: 1.5 }] })
+    h3.systems = .Some(sys3)
+    let t3 = Workspace.open(h3)?
+    assert mep_has_sev(mep_findings(t3.c, t3.measures), "elec_outdoor_circuit", "error")
+
+    // An outdoor light with no dedicated circuit also flags elec_outdoor_circuit.
+    let base4 = std.json.decode<House>(MEP_CLEAN)?
+    let sys4 = mep_systems(base4)
+    sys4.nodes.push(SystemNode { id: "bare_light".clone(), system: "elec_main".clone(), kind: "light".clone(), level: "plot".clone(), at: [10.0, 4.0, 0.5] })
+    let h4 = base4.clone()
+    h4.systems = .Some(sys4)
+    let t4 = Workspace.open(h4)?
+    assert mep_has_sev(mep_findings(t4.c, t4.measures), "elec_outdoor_circuit", "error")
+}

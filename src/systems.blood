@@ -19,8 +19,8 @@ pub fn system_discipline(kind: str) -> str {
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 49] = [
-    "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
+pub const SYSTEM_NODE_KINDS: [str; 51] = [
+    "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box", "meter_box", "gate_motor",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
@@ -519,9 +519,27 @@ pub fn find_run(sys: Systems, id: str) -> Option<SystemRun> {
     .None
 }
 
+/// True for a named outdoor or auxiliary circuit: an electricity group under a board
+/// with no C-type, carrying its own breaker or cable section.
+pub fn named_electrical_circuit(g: SystemGroup) -> bool {
+    g.kind == "electricity" && g.circuit_type.is_empty() && !g.parent.is_empty()
+        && (g.breaker_a is .Some(_) || g.section_mm2 is .Some(_))
+}
+
+/// True when a group is an electrical circuit: a C-type group or a named circuit group.
+pub fn is_circuit_group(g: SystemGroup) -> bool {
+    g.kind == "electricity" && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone()))
+}
+
 /// The electrical board of a group: itself when it is a board, or the parent board of a circuit or sub-panel.
 pub fn board_for_group(sys: Systems, g: SystemGroup) -> Option<SystemGroup> {
     if g.kind != "electricity" { return .None }
+    if named_electrical_circuit(g.clone()) {
+        let .Some(p) = find_group(sys, g.parent.clone()) else { return .None }
+        if p.kind != "electricity" { return .None }
+        if p.circuit_type.is_empty() && !named_electrical_circuit(p.clone()) { return .Some(p) }
+        return board_for_group(sys, p)
+    }
     let cur = g.clone()
     for _ in 0..sys.groups.len() + 2 {
         if cur.kind != "electricity" { return .None }
@@ -599,6 +617,8 @@ pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
         "sensor" => 2.20,
         "tv" | "data" => 0.30,
         "panel" => 1.60,
+        "meter_box" => 1.20,
+        "gate_motor" => 0.30,
         "water_meter" => 1.00,
         "light" | "vent_terminal" => level_height,
         "valve" | "trap" | "pump" | "recirculation_pump" | "check_valve" => 0.30,
@@ -631,8 +651,8 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "rainwater" => kind_list(["gutter", "downpipe", "roof_drain", "manhole", "rainwater_tank", "soakaway"]),
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
-            "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
-            "bonding", "solar_panel", "sensor", "tv", "data",
+            "junction_box", "meter_box", "gate_motor", "ev_charger", "heater", "ac", "pump",
+            "sink", "cooktop", "bonding", "solar_panel", "sensor", "tv", "data",
         ]),
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
@@ -806,9 +826,14 @@ pub fn is_fixture_node(c: Compiled, n: SystemNode) -> bool {
 
 /// Circuit group named by a node: by circuit group id, or by an unambiguous circuit_type on its board.
 pub fn node_circuit_group(sys: Systems, n: SystemNode) -> Option<SystemGroup> {
-    if n.circuit.is_empty() { return .None }
+    if n.circuit.is_empty() {
+        if find_group(sys, n.system.clone()) is .Some(g) {
+            if named_electrical_circuit(g.clone()) { return .Some(g) }
+        }
+        return .None
+    }
     for g in sys.groups {
-        if g.kind == "electricity" && !g.circuit_type.is_empty() && g.id == n.circuit {
+        if g.kind == "electricity" && g.id == n.circuit && is_circuit_group(g.clone()) {
             return .Some(g.clone())
         }
     }
@@ -839,7 +864,7 @@ pub fn node_circuit_type(sys: Systems, n: SystemNode) -> str {
         return "".clone()
     }
     for g in sys.groups {
-        if g.kind == "electricity" && g.id == n.system && !g.circuit_type.is_empty() { return g.circuit_type.clone() }
+        if g.kind == "electricity" && g.id == n.system && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone())) { return g.circuit_type.clone() }
     }
     match n.kind {
         "light" | "switch" | "bell_push" | "sensor" => "C1".clone(),
@@ -943,7 +968,7 @@ pub fn voltage_drop_pct(c: Compiled, sys: Systems, run: SystemRun, breaker_a: f6
 /// main electrical group) the circuit type inferred from a non-panel endpoint.
 pub fn circuit_for_run(sys: Systems, r: SystemRun) -> Option<SystemGroup> {
     for g in sys.groups {
-        if g.kind == "electricity" && g.id == r.system && !g.circuit_type.is_empty() { return .Some(g.clone()) }
+        if g.kind == "electricity" && g.id == r.system && (!g.circuit_type.is_empty() || named_electrical_circuit(g.clone())) { return .Some(g.clone()) }
     }
     let ends: Vec<str> = [r.from.clone(), r.to.clone()]
     for i in 0..ends.len() {
@@ -984,7 +1009,10 @@ pub fn circuit_path(c: Compiled, sys: Systems, g: SystemGroup) -> CircuitPath {
     if runs.len() == 0 { return empty }
     let breaker = match g.breaker_a {
         .Some(b) => b,
-        .None => match circuit_limits(g.circuit_type) { .Some(lim) => lim.0, .None => 0.0 },
+        .None => match circuit_limits(g.circuit_type) {
+            .Some(lim) => lim.0,
+            .None => if named_electrical_circuit(g.clone()) { 16.0 } else { 0.0 },
+        },
     }
     let phases = board_phases(sys, g.clone())
     let voltage = board_voltage(sys, g.clone())
@@ -1293,7 +1321,7 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
     let .Some(sys) = c.house.systems else { return .None }
     let circuits: Vec<CircuitSummary> = []
     for g in sys.groups {
-        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        if !is_circuit_group(g.clone()) { continue }
         let points = circuit_points(sys, g)
         let max_len = 0.0
         for r in sys.runs {

@@ -397,11 +397,12 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
     check_wet_zones(c, sys, mut v)
 
     // 7. Voltage drop to the farthest point, ITC-BT-19 and ITC-BT-52 (C13).
+    // Named outdoor or auxiliary circuits count too when they carry a breaker and section.
     for g in sys.groups {
-        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        if !is_circuit_group(g.clone()) { continue }
         let path = circuit_path(c, sys, g.clone())
         if path.worst_node.is_empty() { continue }
-        let limit = voltage_drop_limit_pct(g.circuit_type)
+        let limit = voltage_drop_limit_pct(g.circuit_type.clone())
         if path.drop_pct > limit + 0.0001 {
             let severity = if path.routed { "error".clone() } else { "warning".clone() }
             let level = "".clone()
@@ -413,8 +414,192 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
                 at_x = x
                 at_y = y
             }
-            let h = mep_finding("elec_voltage_drop", severity, level, [path.worst_node.clone(), g.id.clone()], "Circuit ${g.id} (${g.circuit_type}) to ${path.worst_node} has ${dec(path.drop_pct)}% voltage drop over ${dec(path.length)} m (limit ${dec(limit)}%).", "Use a larger `section_mm2`, shorten the route, or split the circuit.")
+            let what = if g.circuit_type.is_empty() { "Circuit ${g.id}".clone() } else { "Circuit ${g.id} (${g.circuit_type})".clone() }
+            let h = mep_finding("elec_voltage_drop", severity, level, [path.worst_node.clone(), g.id.clone()], "${what} to ${path.worst_node} has ${dec(path.drop_pct)}% voltage drop over ${dec(path.length)} m (limit ${dec(limit)}%).", "Use a larger `section_mm2`, shorten the route, or split the circuit.")
             v.push(set_at(set_ml(move h, path.drop_pct, limit), at_x, at_y))
+        }
+    }
+
+    // 8. Meter box at the plot boundary, individual supply line and outdoor circuits.
+    check_meter_and_supply(c, sys, mut v)
+    check_outdoor_circuits(c, sys, mut v)
+    check_buried_electrical(c, sys, mut v)
+}
+
+priv fn elec_seg_distance(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l2 = dx * dx + dy * dy
+    let t = if l2 > 0.000000001 { (((x - ax) * dx + (y - ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+    let ex = x - ax - t * dx
+    let ey = y - ay - t * dy
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// Meter box placement (ITC-BT-12/13/16), individual supply line (ITC-BT-15) and buried depth (ITC-BT-21).
+priv fn check_meter_and_supply(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for n in sys.nodes {
+        if n.kind != "meter_box" || !node_on_plot(c, n.clone()) { continue }
+        let (px, py) = node_plot_xy(c, n.clone())
+        let (x, y) = node_xy(c, n.clone())
+        let bound = boundary_distance(c.house.plot, px, py)
+        if bound > 1.0 + EPS {
+            let h = mep_finding("elec_meter_location", "error", n.level.clone(), [n.id.clone(), "boundary".clone()], "Meter box ${n.id} is ${dec(bound)} m from the plot boundary; a single user's CGP/meter box sits within 1.00 m of the boundary between public and private land (ITC-BT-12/13).", "Move the meter_box to the plot edge, within 1 m of the plot boundary.")
+            v.push(set_at(set_ml(move h, bound, 1.0), x, y))
+        }
+        let ground = c.ground_at(px, py)
+        let hgt = if n.at.len() >= 3 { n.at[2] - ground } else { node_height(n.clone(), 0.0) }
+        if hgt < 0.70 - EPS || hgt > 1.80 + EPS {
+            let lim = if hgt < 0.70 - EPS { 0.70 } else { 1.80 }
+            let h = mep_finding("elec_meter_location", "error", n.level.clone(), [n.id.clone(), "height".clone()], "Meter box ${n.id} is at ${dec(hgt)} m above finished ground; the CPM reading height is 0.70-1.80 m.", "Place the meter_box between 0.70 and 1.80 m above finished ground.")
+            v.push(set_at(set_ml(move h, hgt, lim), x, y))
+        }
+        let .Some(ctx) = c.house.context else { continue }
+        if ctx.streets.len() == 0 { continue }
+        let .Some(d) = nearest_street_surface(c, px, py) else { continue }
+        if d > 5.0 + EPS {
+            let h = mep_finding("elec_meter_location", "warning", n.level.clone(), [n.id.clone(), "street".clone()], "Meter box ${n.id} is ${dec(d)} m from the nearest street; keep it within 5.00 m of the street when a connection is possible.", "Move the meter_box closer to the street edge, or confirm with the utility company.")
+            v.push(set_at(set_ml(move h, d, 5.0), x, y))
+        }
+    }
+    for r in sys.runs {
+        let .Some(g) = find_group(sys, r.system.clone()) else { continue }
+        if g.kind != "electricity" || is_circuit_group(g.clone()) { continue }
+        let .Some(fr) = find_node(sys, r.from.clone()) else { continue }
+        let .Some(to) = find_node(sys, r.to.clone()) else { continue }
+        let is_supply = (fr.kind == "meter_box" && to.kind == "panel") || (fr.kind == "panel" && to.kind == "meter_box")
+        if !is_supply { continue }
+        let (x, y) = node_xy(c, fr.clone())
+        let level = fr.level.clone()
+        let section_opt: Option<f64> = match r.section_mm2 { .Some(s) => .Some(s), .None => g.section_mm2 }
+        match section_opt {
+            .Some(s) => if s < 6.0 - EPS {
+                let h = mep_finding("elec_supply_section", "error", level.clone(), [r.id.clone(), "section".clone()], "Individual supply line ${r.id} uses ${dec(s)} mm² copper; ITC-BT-15 requires at least 6 mm².", "Increase `section_mm2` on the supply line to at least 6 mm² copper.")
+                v.push(set_at(set_ml(move h, s, 6.0), x, y))
+            },
+            .None => {
+                let h = mep_finding("elec_supply_section", "error", level.clone(), [r.id.clone(), "section".clone()], "Individual supply line ${r.id} has no copper section; ITC-BT-15 requires at least 6 mm².", "Set `section_mm2` on the supply line to at least 6 mm² copper.")
+                v.push(set_at(move h, x, y))
+            },
+        }
+        let conduit_opt: Option<f64> = match r.conduit_mm { .Some(c) => .Some(c), .None => g.conduit_mm }
+        if conduit_opt is .Some(con) {
+            if con < 32.0 - EPS {
+                let h = mep_finding("elec_supply_section", "error", level.clone(), [r.id.clone(), "conduit".clone()], "Individual supply line ${r.id} uses a ${dec(con)} mm conduit; ITC-BT-15 requires at least 32 mm.", "Increase `conduit_mm` on the supply line to at least 32 mm.")
+                v.push(set_at(set_ml(move h, con, 32.0), x, y))
+            }
+        }
+        let section = section_opt ?? 0.0
+        if section > 0.0 {
+            let breaker = 40.0
+            if board_for_group(sys, g.clone()) is .Some(b) {
+                if b.iga_a is .Some(a) { breaker = a }
+            }
+            let drop = voltage_drop_pct(c, sys, r.clone(), breaker, section)
+            if drop > 1.5 + 0.0001 {
+                let severity = if r.path.len() >= 2 { "error".clone() } else { "warning".clone() }
+                let len = run_length(c, sys, r.clone())
+                let h = mep_finding("elec_supply_drop", severity, level.clone(), [r.id.clone(), "drop".clone()], "Individual supply line ${r.id} has ${dec(drop)}% voltage drop over ${dec(len)} m at ${dec(breaker)} A with ${dec(section)} mm² Cu; ITC-BT-15 allows at most 1.50% for a single user without LGA.", "Use a larger `section_mm2`, shorten the supply route, or move the meter box closer to the panel.")
+                v.push(set_at(set_ml(move h, drop, 1.5), x, y))
+            }
+        }
+    }
+}
+
+priv fn outdoor_circuit_of(sys: Systems, n: SystemNode) -> Option<SystemGroup> {
+    if !n.circuit.is_empty() {
+        if node_circuit_group(sys, n.clone()) is .Some(g) {
+            if named_electrical_circuit(g.clone()) { return .Some(g) }
+        }
+        return .None
+    }
+    if find_group(sys, n.system.clone()) is .Some(g) {
+        if named_electrical_circuit(g.clone()) { return .Some(g) }
+    }
+    .None
+}
+
+/// Outdoor points belong to a dedicated named circuit under the main board, protected by a 30 mA RCD;
+/// a gate motor also stays within 1 m of a boundary gate.
+priv fn check_outdoor_circuits(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for n in sys.nodes {
+        if !node_on_plot(c, n.clone()) { continue }
+        if group_kind(sys, n.system.clone()) != "electricity" { continue }
+        if !(n.kind == "light" || n.kind == "socket_16a" || n.kind == "gate_motor" || n.kind == "pump") { continue }
+        let (x, y) = node_xy(c, n.clone())
+        match outdoor_circuit_of(sys, n.clone()) {
+            .None => {
+                let h = mep_finding("elec_outdoor_circuit", "error", n.level.clone(), [n.id.clone(), "circuit".clone()], "Outdoor point ${n.id} is not on a dedicated outdoor electrical circuit under the main board.", "Add an electricity group under the main board with `breaker_a`, `section_mm2`, `conduit_mm`, no C-type, and set this point's `circuit` to it.")
+                v.push(set_at(move h, x, y))
+            },
+            .Some(cg) => {
+                let missing: Vec<str> = []
+                if cg.breaker_a is .None { missing.push("breaker_a".clone()) }
+                if cg.section_mm2 is .None { missing.push("section_mm2".clone()) }
+                if cg.conduit_mm is .None { missing.push("conduit_mm".clone()) }
+                if missing.len() > 0 {
+                    let h = mep_finding("elec_outdoor_circuit", "error", n.level.clone(), [n.id.clone(), cg.id.clone()], "Outdoor circuit ${cg.id} is missing ${std.text.join(missing, ", ")}.", "Set `breaker_a`, `section_mm2` and `conduit_mm` on the outdoor circuit group ${cg.id}.")
+                    v.push(set_at(move h, x, y))
+                }
+                let rcd_ok = cg.dedicated_rcd || !cg.rcd_id.is_empty()
+                if !rcd_ok {
+                    let h = mep_finding("elec_outdoor_circuit", "error", n.level.clone(), [n.id.clone(), cg.id.clone(), "rcd".clone()], "Outdoor circuit ${cg.id} has no 30 mA RCD protection.", "Assign its `rcd_id` to a 30 mA RCD of the board, or set `dedicated_rcd: true`.")
+                    v.push(set_at(move h, x, y))
+                }
+            },
+        }
+        if n.kind == "gate_motor" {
+            let gs = gate_placements(c)
+            if gs.len() > 0 {
+                let (px, py) = node_plot_xy(c, n.clone())
+                let best = UNBOUNDED
+                for g in gs {
+                    let half = g.width * 0.5
+                    let ax = g.cx - g.dx * half
+                    let ay = g.cy - g.dy * half
+                    let bx = g.cx + g.dx * half
+                    let by = g.cy + g.dy * half
+                    let d = elec_seg_distance(ax, ay, bx, by, px, py)
+                    if d < best { best = d }
+                }
+                if best > 1.0 + EPS {
+                    let h = mep_finding("elec_outdoor_circuit", "error", n.level.clone(), [n.id.clone(), "gate".clone()], "Gate motor ${n.id} is ${dec(best)} m from the nearest boundary gate; keep it within 1.00 m of its gate.", "Move the gate_motor next to a boundary gate, or add a gate at its location.")
+                    v.push(set_at(set_ml(move h, best, 1.0), x, y))
+                }
+            }
+        }
+    }
+}
+
+/// Buried electrical runs stay at least 0.40 m below finished ground (ITC-BT-21 guide: 0.45 m under paving, 0.60 m elsewhere).
+priv fn check_buried_electrical(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for r in sys.runs {
+        if group_kind(sys, r.system.clone()) != "electricity" || !r.buried { continue }
+        let worst = UNBOUNDED
+        let wx = 0.0
+        let wy = 0.0
+        let level = "".clone()
+        let counted = false
+        if r.path.len() >= 2 {
+            for p in r.path {
+                if p.len() < 3 { continue }
+                let d = c.ground_at_house(p[0], p[1]) - p[2]
+                if d < worst { worst = d; wx = p[0]; wy = p[1] }
+                counted = true
+            }
+        } else {
+            for id in [r.from.clone(), r.to.clone()] {
+                let .Some(n) = find_node(sys, id) else { continue }
+                let pos = node_pos(c, n.clone())
+                let d = c.ground_at_house(pos[0], pos[1]) - pos[2]
+                if d < worst { worst = d; wx = pos[0]; wy = pos[1] }
+                if level.is_empty() { level = n.level.clone() }
+                counted = true
+            }
+        }
+        if counted && worst < 0.40 - EPS {
+            let h = mep_finding("elec_buried_depth", "error", level, [r.id.clone(), "depth".clone()], "Buried electrical run ${r.id} is only ${dec(worst)} m below finished ground; ITC-BT-21 requires at least 0.40 m (guide 0.45 m under paving and 0.60 m elsewhere).", "Lower the buried electrical run to at least 0.40 m below finished ground (0.45 m under paving, 0.60 m elsewhere).")
+            v.push(set_at(set_ml(move h, worst, 0.40), wx, wy))
         }
     }
 }
