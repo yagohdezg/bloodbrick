@@ -55,6 +55,30 @@ pub struct SystemGroup {
     pub inlet_pressure_kpa: Option<f64> = .None
     /// Height of the cold-water inlet in house axes, metres.
     pub inlet_z: f64 = 0.0
+    /// Hot-water heat source: heat_pump, gas, electric, solar or district.
+    @std.Json(omit_empty)
+    pub heat_source: str = ""
+    /// Seasonal coefficient of performance of a hot-water heat pump.
+    @std.Json(omit_empty)
+    pub scop_dhw: Option<f64> = .None
+    /// Hot-water heater nominal power in kW.
+    @std.Json(omit_empty)
+    pub power_kw: Option<f64> = .None
+    /// Hot-water tank capacity in litres.
+    @std.Json(omit_empty)
+    pub tank_l: Option<f64> = .None
+    /// Share of hot water covered by solar thermal, from 0 to 1.
+    @std.Json(omit_empty)
+    pub solar_fraction: Option<f64> = .None
+    /// Cold-water network temperature in degrees Celsius, below 60.
+    @std.Json(omit_empty)
+    pub t_network_c: Option<f64> = .None
+    /// Explicit number of occupants; otherwise taken from the bedrooms.
+    @std.Json(omit_empty)
+    pub occupants: Option<f64> = .None
+    /// Distribution heat-loss percentage added to the daily demand; 0 by default.
+    @std.Json(omit_empty)
+    pub loss_pct: Option<f64> = .None
 }
 
 /// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
@@ -269,6 +293,25 @@ pub struct WaterRun {
     pub pressure_end_kpa: f64
 }
 
+/// Domestic hot-water demand, storage and renewable share (CTE DB-HE Annex F and DB-HE 4).
+@derive(std.Json)
+pub struct DhwSummary {
+    pub bedrooms: u64
+    pub occupants: f64
+    pub litres_day: f64
+    pub kwh_day: f64
+    pub kwh_year: f64
+    pub t_network_c: f64
+    pub loss_pct: f64
+    pub required_pct: f64
+    pub renewable_pct: f64
+    pub applies: bool
+    pub tank_needed_l: f64
+    pub power_needed_kw: f64
+    @std.Json(omit_empty)
+    pub assumed: Vec<str> = []
+}
+
 @derive(std.Json)
 pub struct MepSummary {
     pub groups: u64 = 0
@@ -286,6 +329,8 @@ pub struct MepSummary {
     pub worst_fixture: str = ""
     pub worst_pressure_kpa: f64 = 0.0
     pub min_kpa: f64 = 0.0
+    @std.Json(omit_empty)
+    pub dhw: Option<DhwSummary> = .None
     @std.Json(omit_empty)
     pub assumed: Vec<str> = []
 }
@@ -669,7 +714,7 @@ pub fn circuit_path(c: Compiled, sys: Systems, g: SystemGroup) -> CircuitPath {
 fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
 
 /// Circuit and pipe quantities, rounded for display.
-pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
+pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
     let .Some(sys) = c.house.systems else { return .None }
     let circuits: Vec<CircuitSummary> = []
     for g in sys.groups {
@@ -739,10 +784,17 @@ pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
     }
     let assumed: Vec<str> = []
     for t in wr.assumed { assumed.push(t.clone()) }
+    let dhw: Option<DhwSummary> = .None
+    for g in sys.groups {
+        if g.kind != "hot_water" || dhw is .Some(_) { continue }
+        let d = dhw_calc(m, g.clone()).summary
+        for t in d.assumed { assumed.push(t.clone()) }
+        dhw = .Some(d)
+    }
     .Some(MepSummary {
         groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage,
         water_runs, worst_fixture: wr.worst_fixture.clone(), worst_pressure_kpa: wr.worst_pressure_kpa,
-        min_kpa: wr.min_kpa, assumed,
+        min_kpa: wr.min_kpa, dhw, assumed,
     })
 }
 
@@ -1206,4 +1258,98 @@ pub fn water_size(c: Compiled, sys: Systems) -> WaterResult {
         runs, pressures, worst_fixture, worst_pressure_kpa: worst_p, min_kpa,
         assumed, pressure_assumed, inlet_group, inlet_pressure_kpa: inlet_pressure,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Domestic hot water (CTE DB-HE Annex F and DB-HE 4).
+
+/// Litres of hot water at 60 °C per person and day (CTE DB-HE Annex F).
+pub const DHW_LITRES_PER_PERSON_DAY: f64 = 28.0
+/// Cold-water network temperature in degrees Celsius when not given.
+pub const DHW_NETWORK_TEMP_C: f64 = 15.0
+/// Minimum heat-pump SCOP for its share to count as renewable.
+pub const DHW_MIN_SCOP: f64 = 2.5
+/// Minimum daily hot-water demand for the DB-HE 4 renewable share to apply, in litres.
+pub const DHW_MIN_LITRES: f64 = 100.0
+/// Daily demand above which the renewable share rises from 60% to 70%, in litres.
+pub const DHW_HIGH_LITRES: f64 = 5000.0
+pub const DHW_REQUIRED_PCT: f64 = 60.0
+pub const DHW_REQUIRED_HIGH_PCT: f64 = 70.0
+/// Hours assumed to recover the daily hot-water demand with the heater.
+pub const DHW_RECOVERY_HOURS: f64 = 3.0
+
+/// Minimum occupancy by number of bedrooms (CTE DB-HE Annex F Table a).
+pub fn dhw_occupants(bedrooms: u64) -> f64 {
+    match bedrooms {
+        0 | 1 => 1.5,
+        2 => 3.0,
+        3 => 4.0,
+        4 => 5.0,
+        5 => 6.0,
+        6 => 6.0,
+        _ => 7.0,
+    }
+}
+
+/// Detailed hot-water result, used by the checks and the summary.
+pub struct DhwCalc {
+    pub summary: DhwSummary
+    pub missing_heat_source: bool
+    pub renewable_assumed: bool
+}
+
+/// Hot-water demand, tank and heater rules of thumb, and renewable share of one hot-water group.
+pub fn dhw_calc(m: Measures, g: SystemGroup) -> DhwCalc {
+    let assumed: Vec<str> = []
+    assumed.push("Tank size and heater power are rules of thumb: one day of storage at 60 °C and a 3 h recovery.".clone())
+    let occupants: f64 = dhw_occupants(m.bedrooms)
+    if g.occupants is .Some(x) { occupants = x }
+    let t_net: f64 = DHW_NETWORK_TEMP_C
+    if g.t_network_c is .Some(x) {
+        t_net = x
+    } else {
+        assumed.push("The cold-water network temperature is assumed at 15 °C; set `t_network_c` on the hot-water group.".clone())
+    }
+    let loss = g.loss_pct ?? 0.0
+    let litres_day = occupants * DHW_LITRES_PER_PERSON_DAY
+    let kwh_day = litres_day * (60.0 - t_net) * 4.186 / 3600.0 * (1.0 + loss / 100.0)
+    let kwh_year = kwh_day * 365.0
+    let tank_needed_l = litres_day
+    let power_needed_kw = kwh_day / DHW_RECOVERY_HOURS
+    let applies = litres_day > DHW_MIN_LITRES
+    let required_pct = if applies { if litres_day < DHW_HIGH_LITRES { DHW_REQUIRED_PCT } else { DHW_REQUIRED_HIGH_PCT } } else { 0.0 }
+    let missing_heat_source = g.heat_source.is_empty()
+    if missing_heat_source {
+        assumed.push("The hot-water heat source is missing; set `heat_source` on the hot-water group to check the CTE DB-HE 4 renewable share.".clone())
+    }
+    let renewable_assumed = false
+    let hp_share: f64 = 0.0
+    if g.heat_source == "heat_pump" {
+        if g.scop_dhw is .Some(s) {
+            if s >= DHW_MIN_SCOP { hp_share = 1.0 - 1.0 / s }
+        } else {
+            renewable_assumed = true
+            assumed.push("The hot-water heat-pump SCOP is missing: 0% renewable is assumed; set `scop_dhw`.".clone())
+        }
+    }
+    let solar: Option<f64> = g.solar_fraction
+    let s: f64 = solar ?? 0.0
+    if g.heat_source == "solar" && solar is .None {
+        renewable_assumed = true
+        assumed.push("The solar fraction is missing: 0% renewable is assumed; set `solar_fraction`.".clone())
+    }
+    let share: f64 = if g.heat_source == "solar" {
+        s
+    } else if solar is .Some(_) {
+        s + (1.0 - s) * hp_share
+    } else {
+        hp_share
+    }
+    let summary = DhwSummary {
+        bedrooms: m.bedrooms, occupants: round2(occupants), litres_day: round2(litres_day),
+        kwh_day: round2(kwh_day), kwh_year: round2(kwh_year), t_network_c: t_net, loss_pct: loss,
+        required_pct, renewable_pct: round2(share * 100.0), applies,
+        tank_needed_l: round2(tank_needed_l), power_needed_kw: round2(power_needed_kw), assumed,
+    }
+    DhwCalc { summary, missing_heat_source, renewable_assumed }
 }

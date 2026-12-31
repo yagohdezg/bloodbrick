@@ -8,7 +8,7 @@ pub fn mep_findings(c: Compiled, m: Measures) -> Vec<Finding> {
     let .Some(sys) = c.house.systems else { return v }
     check_node_groups(sys, mut v)
     if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
-    if has_plumbing(sys) { check_plumbing(c, sys, mut v) }
+    if has_plumbing(sys) { check_plumbing(c, m, sys, mut v) }
     v
 }
 
@@ -527,7 +527,7 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
 // ---------------------------------------------------------------------------
 // Plumbing and drainage (CTE DB-HS 4 and DB-HS 5)
 
-priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+priv fn check_plumbing(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Finding>) {
     // 8. Independent cold and hot shutoffs in each wet room, HS 4 3.2.1.3.
     for i in 0..c.levels.len() {
         let k = c.levels[i]
@@ -579,6 +579,7 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     }
 
     check_water_sizing(c, sys, mut v)
+    check_dhw(m, sys, mut v)
 
     // 10. Hot-water return loop for long runs, HS 4 3.2.2.1.
     for g in sys.groups {
@@ -637,6 +638,35 @@ priv fn check_water_sizing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     if wr.pressure_assumed && wr.pressures.len() > 0 {
         let h = mep_finding("plumb_pressure_assumed", "warning", "", [wr.inlet_group.clone(), "inlet_pressure".clone()], "The street water pressure is not given: 300 kPa is assumed at the cold-water inlet.", "Ask the water company for the pressure and set `inlet_pressure_kpa` on the cold-water group.")
         v.push(h)
+    }
+}
+
+/// Hot-water demand, tank and heater rules of thumb, and the CTE DB-HE 4 renewable share.
+priv fn check_dhw(m: Measures, sys: Systems, mut v: Vec<Finding>) {
+    let group: Option<SystemGroup> = .None
+    for g in sys.groups { if g.kind == "hot_water" && group is .None { group = .Some(g.clone()) } }
+    let .Some(g) = group else { return }
+    let calc = dhw_calc(m, g.clone())
+    let d = calc.summary
+    if calc.missing_heat_source {
+        let h = mep_finding("plumb_dhw_heat_source", "warning", "", [g.id.clone(), "heat_source".clone()], "The hot-water heat source is missing; the CTE DB-HE 4 renewable share is not checked.", "Set `heat_source` on the hot-water group: heat_pump, gas, electric, solar or district.")
+        v.push(h)
+    } else if d.applies && d.renewable_pct < d.required_pct - 0.01 {
+        let severity = if calc.renewable_assumed { "warning".clone() } else { "error".clone() }
+        let h = mep_finding("plumb_dhw_renewable", severity, "", [g.id.clone(), "heat_source".clone()], "Hot water has ${dec(d.renewable_pct)}% renewable energy; CTE DB-HE 4 requires ${dec(d.required_pct)}% for ${dec(d.litres_day)} l/day.", "Use a heat pump with SCOP 2.5 or more, add solar thermal with `solar_fraction`, or choose another renewable heat source.")
+        v.push(set_ml(move h, d.renewable_pct, d.required_pct))
+    }
+    if g.tank_l is .Some(x) {
+        if x < d.tank_needed_l - 0.01 {
+            let h = mep_finding("plumb_dhw_storage", "warning", "", [g.id.clone(), "tank_l".clone()], "The hot-water tank has ${dec(x)} l; about ${dec(d.tank_needed_l)} l is needed for one day at 60 °C (rule of thumb).", "Use a tank of at least ${dec(d.tank_needed_l)} l or reduce the demand.")
+            v.push(set_ml(move h, x, d.tank_needed_l))
+        }
+    }
+    if g.power_kw is .Some(x) {
+        if x < d.power_needed_kw - 0.01 {
+            let h = mep_finding("plumb_dhw_storage", "warning", "", [g.id.clone(), "power_kw".clone()], "The hot-water heater has ${dec(x)} kW; about ${dec(d.power_needed_kw)} kW is needed to recover the daily demand in 3 h (rule of thumb).", "Use a heater of at least ${dec(d.power_needed_kw)} kW or reduce the demand.")
+            v.push(set_ml(move h, x, d.power_needed_kw))
+        }
     }
 }
 
