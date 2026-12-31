@@ -1,0 +1,170 @@
+/// Orderable heating and underfloor-heating quantities measured from the MEP systems graph.
+namespace bloodbrick
+
+/// One orderable heating item: pipe, insulation, screed, edge strip, manifold, actuator,
+/// thermostat, buffer tank or heat pump.
+@derive(std.Json)
+pub struct HeatingRow {
+    pub key: str,
+    pub label: str,
+    pub unit: str,
+    pub qty: f64,
+    pub bucket: str,
+}
+
+priv fn h_add(mut acc: Vec<HeatingRow>, key: str, label: str, unit: str, qty: f64) {
+    if qty <= 0.0 { return }
+    for i in 0..acc.len() {
+        if acc[i].key == key {
+            acc[i].qty += qty
+            return
+        }
+    }
+    acc.push(HeatingRow { key: key.clone(), label: label.clone(), unit: unit.clone(), qty, bucket: "heating".clone() })
+}
+
+priv fn heating_group_ids(sys: Systems) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in sys.groups {
+        if g.kind == "heating" { out.push(g.id.clone()) }
+    }
+    out
+}
+
+/// A heating run is an underfloor loop when it declares a spacing, a heated area or a zone.
+/// Other heating runs are feeder mains.
+pub fn is_ufh_loop(r: SystemRun) -> bool {
+    r.pitch_mm is .Some(_) || r.heated_area_m2 is .Some(_) || !r.zone.is_empty()
+}
+
+/// A heating run is an underfloor loop when it declares a spacing, a heated area, a zone
+/// or reaches a room thermostat. Other heating runs are feeder mains.
+priv fn heating_run_is_ufh(sys: Systems, r: SystemRun) -> bool {
+    if is_ufh_loop(r.clone()) { return true }
+    if find_node(sys, r.to.clone()) is .Some(n) && n.kind == "thermostat" { return true }
+    if find_node(sys, r.from.clone()) is .Some(n) && n.kind == "thermostat" { return true }
+    false
+}
+
+/// Diameter of a heating run, and whether it had to be assumed: 16 mm for UFH loops,
+/// 25 mm for feeder mains.
+pub fn heating_run_dn(sys: Systems, r: SystemRun) -> RunDn {
+    if r.dn_mm is .Some(x) { return RunDn { dn_mm: x, assumed: false } }
+    for g in sys.groups {
+        if g.id == r.system && g.default_dn_mm is .Some(x) { return RunDn { dn_mm: x, assumed: false } }
+    }
+    if find_node(sys, r.to.clone()) is .Some(n) && n.dn_mm is .Some(x) { return RunDn { dn_mm: x, assumed: false } }
+    if find_node(sys, r.from.clone()) is .Some(n) && n.dn_mm is .Some(x) { return RunDn { dn_mm: x, assumed: false } }
+    let fallback = if heating_run_is_ufh(sys, r.clone()) { 16.0 } else { 25.0 }
+    RunDn { dn_mm: fallback, assumed: true }
+}
+
+priv struct UfhLoopEstimate {
+    zone: str,
+    area: f64,
+}
+
+/// Quantities of heating and underfloor-heating work from the MEP systems, grouped per orderable item.
+pub fn heating_takeoff(c: Compiled) -> Vec<HeatingRow> {
+    let out: Vec<HeatingRow> = []
+    let .Some(sys) = c.house.systems else { return out }
+    let gids = heating_group_ids(sys)
+    if gids.len() == 0 { return out }
+
+    let loop_count: u64 = 0
+    let heated_area: f64 = 0.0
+    let loops: Vec<UfhLoopEstimate> = []
+    for r in sys.runs {
+        if !includes(gids, r.system.clone()) { continue }
+        let ufh = heating_run_is_ufh(sys, r.clone())
+        if ufh {
+            loop_count += 1
+            let a: Option<f64> = r.heated_area_m2
+            let area = match a { .Some(x) => x, .None => 0.0 }
+            if area > 0.0 { heated_area += area }
+            loops.push(UfhLoopEstimate { zone: r.zone.clone(), area })
+        }
+        let total = run_length(c, sys, r.clone())
+        let rd = heating_run_dn(sys, r.clone())
+        let d = plumbing_dn_text(rd.dn_mm)
+        if ufh {
+            let base = "UFH pipe Ø${d} mm".clone()
+            let label = if rd.assumed { "${base} (assumed DN)".clone() } else { base }
+            h_add(mut out, "ufh_pipe_${d}".clone(), label, "m", total)
+        } else {
+            let base = "Heating pipe Ø${d} mm".clone()
+            let label = if rd.assumed { "${base} (assumed DN)".clone() } else { base }
+            h_add(mut out, "heating_pipe_${d}".clone(), label, "m", total)
+        }
+    }
+
+    if heated_area > 0.0 {
+        h_add(mut out, "ufh_insulation".clone(), "UFH insulation panels", "m²", heated_area)
+        h_add(mut out, "ufh_screed".clone(), "UFH screed and additive", "m²", heated_area)
+    }
+
+    // Perimeter edge strip: sum the perimeter of the heated rooms named by loop zones,
+    // deduplicated, and fall back to an equal-area square for loops without a named room.
+    let edge: f64 = 0.0
+    let used_rooms: Vec<str> = []
+    for lp in loops {
+        let z = ascii_lower(lp.zone.trim())
+        let matched = false
+        if !z.is_empty() && z != "perimeter" {
+            for li in 0..c.levels.len() {
+                let lv = c.levels[li]
+                for ri in 0..lv.n.rooms.len() {
+                    let rm = lv.n.rooms[ri]
+                    let idl = ascii_lower(rm.id.trim())
+                    let usel = ascii_lower(rm.use.trim())
+                    let prefix_ok = z.len() >= 4 && !usel.is_empty() && usel.starts_with(z.clone())
+                    if idl == z || usel == z || prefix_ok {
+                        matched = true
+                        let tag = "${li}|${ri}".clone()
+                        if !includes(used_rooms, tag.clone()) {
+                            used_rooms.push(tag)
+                            let a = lv.m2[ri]
+                            if a > 0.0 { edge += 4.0 * a.sqrt() }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched && lp.area > 0.0 { edge += 4.0 * lp.area.sqrt() }
+    }
+    h_add(mut out, "ufh_edge_strip".clone(), "UFH perimeter edge strip", "m", edge)
+
+    let heaters: u64 = 0
+    let referenced_fixtures: Vec<str> = []
+    let declared_circuits: u64 = 0
+    for n in sys.nodes {
+        if !includes(gids, n.system.clone()) { continue }
+        if n.kind == "ufh_manifold" || n.kind == "manifold" {
+            h_add(mut out, "ufh_manifold".clone(), "UFH manifold", "pcs", 1.0)
+            if n.circuits is .Some(k) { declared_circuits += k }
+        } else if n.kind == "thermostat" {
+            h_add(mut out, "ufh_thermostat".clone(), "Room thermostat", "pcs", 1.0)
+        } else if n.kind == "buffer_tank" {
+            h_add(mut out, "heating_buffer_tank".clone(), "Buffer tank", "pcs", 1.0)
+        } else if n.kind == "heater" {
+            heaters += 1
+            if !n.fixture.is_empty() && !includes(referenced_fixtures, n.fixture.clone()) {
+                referenced_fixtures.push(n.fixture.clone())
+            }
+        }
+    }
+    let actuators = if declared_circuits > 0 { declared_circuits } else { loop_count }
+    h_add(mut out, "ufh_actuator".clone(), "Thermal actuator", "pcs", actuators.to_f64())
+
+    let heat_pumps: u64 = heaters
+    for lv in c.levels {
+        for fw in lv.n.furniture {
+            if fw.t != "heat_pump" { continue }
+            if !fw.id.is_empty() && includes(referenced_fixtures, fw.id.clone()) { continue }
+            heat_pumps += 1
+        }
+    }
+    h_add(mut out, "heating_heat_pump".clone(), "Heat pump or heater", "pcs", heat_pumps.to_f64())
+
+    out
+}

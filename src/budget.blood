@@ -34,6 +34,8 @@ pub struct Prices {
     pub stair: f64 = 5000.0
     pub heating: f64 = 7800.0
     pub heating_m2: f64 = 56.0
+    /// A detailed heating design drops the reserve for work that is not designed yet.
+    pub heating_complete: bool = false
     pub office_wiring: f64 = 650.0
     /// Fractions: 0.1 is 10%.
     pub contingency: f64 = 0.1
@@ -348,6 +350,61 @@ pub fn plumbing_definition(key: str) -> Option<PlumbingDefinition> {
     .None
 }
 
+/// One heating item definition: unit, waste, pack, reference labor and default price.
+@derive(std.Json)
+pub struct HeatingDefinition {
+    pub key: str,
+    pub label: str,
+    pub unit: str,
+    pub waste: f64,
+    pub pack_size: Option<f64> = .None,
+    pub ref_labor: Option<f64> = .None,
+    pub default_price: Option<f64> = .None,
+    pub source: str = "assumed",
+}
+
+priv fn hdef(key: str, label: str, unit: str, waste: f64, pack_size: Option<f64>, ref_labor: Option<f64>, default_price: Option<f64>, source: str) -> HeatingDefinition {
+    HeatingDefinition { key: key.clone(), label: label.clone(), unit: unit.clone(), waste, pack_size, ref_labor, default_price, source: source.clone() }
+}
+
+/// Built-in definitions for the keys the heating takeoff produces. All prices are assumed defaults.
+pub fn heating_definitions() -> Vec<HeatingDefinition> {
+    let v: Vec<HeatingDefinition> = []
+    // Underfloor-heating loops and feeder mains.
+    v.push(hdef("ufh_pipe_16".clone(), "UFH pipe Ø16 mm".clone(), "m".clone(), 0.05, .Some(100.0), .Some(4.5), .Some(1.8), "assumed".clone()))
+    v.push(hdef("ufh_pipe_20".clone(), "UFH pipe Ø20 mm".clone(), "m".clone(), 0.05, .Some(100.0), .Some(5.0), .Some(2.4), "assumed".clone()))
+    for dn in [16.0f64, 20.0, 25.0, 32.0, 40.0, 50.0] {
+        let d = plumbing_dn_text(dn)
+        let price = if dn < 18.0 { 2.6 } else if dn < 23.0 { 3.4 } else if dn < 28.0 { 4.0 } else if dn < 36.0 { 5.2 } else if dn < 45.0 { 6.4 } else { 8.0 }
+        let labor = if dn < 18.0 { 4.5 } else if dn < 23.0 { 5.0 } else if dn < 28.0 { 6.0 } else { 7.0 }
+        v.push(hdef("heating_pipe_${d}".clone(), "Heating pipe Ø${d} mm".clone(), "m".clone(), 0.05, .Some(50.0), .Some(labor), .Some(price), "assumed".clone()))
+    }
+    // Underfloor-heating layers and controls.
+    v.push(hdef("ufh_insulation".clone(), "UFH insulation panels".clone(), "m²".clone(), 0.08, .Some(5.0), .Some(8.0), .Some(12.0), "assumed".clone()))
+    v.push(hdef("ufh_screed".clone(), "UFH screed and additive".clone(), "m²".clone(), 0.05, .None, .Some(12.0), .Some(16.0), "assumed".clone()))
+    v.push(hdef("ufh_edge_strip".clone(), "UFH perimeter edge strip".clone(), "m".clone(), 0.05, .Some(25.0), .Some(1.5), .Some(1.2), "assumed".clone()))
+    v.push(hdef("ufh_manifold".clone(), "UFH manifold".clone(), "pcs".clone(), 0.0, .None, .Some(120.0), .Some(420.0), "assumed".clone()))
+    v.push(hdef("ufh_actuator".clone(), "Thermal actuator".clone(), "pcs".clone(), 0.0, .None, .Some(12.0), .Some(28.0), "assumed".clone()))
+    v.push(hdef("ufh_thermostat".clone(), "Room thermostat".clone(), "pcs".clone(), 0.0, .None, .Some(20.0), .Some(65.0), "assumed".clone()))
+    v.push(hdef("heating_buffer_tank".clone(), "Buffer tank".clone(), "pcs".clone(), 0.0, .None, .Some(250.0), .Some(1200.0), "assumed".clone()))
+    v.push(hdef("heating_heat_pump".clone(), "Heat pump or heater".clone(), "pcs".clone(), 0.0, .None, .Some(600.0), .Some(4500.0), "assumed".clone()))
+    v
+}
+
+/// Heating definition for a key, including generic patterned pipe keys.
+pub fn heating_definition(key: str) -> Option<HeatingDefinition> {
+    let k = budget_key_for(key)
+    for d in heating_definitions() { if d.key == key { return .Some(d.clone()) } }
+    for d in heating_definitions() { if d.key == k { return .Some(d.clone()) } }
+    if k.starts_with("ufh_pipe_") {
+        return .Some(hdef(k.clone(), k.clone(), "m".clone(), 0.05, .Some(100.0), .Some(4.5), .Some(1.8), "assumed".clone()))
+    }
+    if k.starts_with("heating_pipe_") {
+        return .Some(hdef(k.clone(), k.clone(), "m".clone(), 0.05, .Some(50.0), .Some(6.0), .Some(4.0), "assumed".clone()))
+    }
+    .None
+}
+
 pub fn quality_factor(c: str) -> Option<f64> {
     match c {
         "basic" => .Some(0.86),
@@ -491,6 +548,7 @@ pub fn expected_price_unit(house: House, material: str) -> Option<str> {
         return .Some("m²")
     }
     if plumbing_definition(key.clone()) is .Some(d) { return .Some(d.unit.clone()) }
+    if heating_definition(key.clone()) is .Some(d) { return .Some(d.unit.clone()) }
     match key {
         "excavate" | "haul_away" | "backfill" | "bring_soil" => .Some("m³"),
         "earth_wall" | "structure" | "top_slab" | "basement" | "garage" | "unfinished" | "services" => .Some("m²"),
@@ -513,6 +571,9 @@ pub fn price_reference_labor(house: House, material: str) -> Option<f64> {
         if m.id == key && m.ref_labor is .Some(r) { return .Some(r) }
     }
     if plumbing_definition(key.clone()) is .Some(d) {
+        if d.ref_labor is .Some(r) { return .Some(r) }
+    }
+    if heating_definition(key.clone()) is .Some(d) {
         if d.ref_labor is .Some(r) { return .Some(r) }
     }
     match key {
@@ -619,13 +680,21 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
     for e in q.price_table { if e.active { active.push(e.clone()) } }
     let mut_installed_services = false
     let mut_material_services: Option<PriceEntry> = .None
+    let mut_installed_heating = false
+    let heating_group = false
+    if c.house.systems is .Some(sys) {
+        for g in sys.groups { if g.kind == "heating" { heating_group = true } }
+    }
     for e in active {
+        if budget_key_for(e.material.clone()) == "heating" && e.covers == "installed" { mut_installed_heating = true }
         if e.material != "services" { continue }
         if e.covers == "installed" { mut_installed_services = true }
         else if e.covers == "material" && mut_material_services is .None { mut_material_services = .Some(e.clone()) }
     }
     let split_services = c.house.systems is .Some(_) && !mut_installed_services
     let pl_rows: Vec<PlumbingRow> = if split_services { plumbing_takeoff(c) } else { [] }
+    let heating_detail = heating_group && !mut_installed_heating
+    let ht_rows: Vec<HeatingRow> = if heating_detail { heating_takeoff(c) } else { [] }
     let services_qty = habitable + (garage + m.below_ground) * 0.5
     let v: Vec<CalcRow> = [
         calc_priced("excavate", "Groundworks", "Excavation", dug, "m³", p.excavate),
@@ -680,6 +749,21 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
             })
         }
     }
+    if heating_detail {
+        for row in ht_rows {
+            if row.bucket != "heating" { continue }
+            let .Some(def) = heating_definition(row.key.clone()) else { continue }
+            let .Some(price) = def.default_price else { continue }
+            let amount = (row.qty * price).round()
+            v.push(CalcRow {
+                row: Row {
+                    group: "Services".clone(), text: row.label.clone(), quantity: .Some(row.qty), unit: row.unit.clone(),
+                    price: .Some(price), amount, material: row.key.clone(), source: def.source.clone(),
+                },
+                key: row.key.clone(), keep: true, exact_material: .None, exact_labor: .None,
+            })
+        }
+    }
     for x in q.items { v.push(calc_fixed("", x.group, x.text, x.amount)) }
 
     // Price table: installed prices replace a whole work row; material prices replace only the material
@@ -723,6 +807,7 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
         }
         if service_detail_entry && mut_installed_services { continue }
         if mut_installed_services && plumbing_definition(e.material.clone()) is .Some(_) { continue }
+        if mut_installed_heating && heating_definition(e.material.clone()) is .Some(_) { continue }
         let bk = budget_key_for(e.material)
         let bi: Option<u64> = .None
         for i in 0..v.len() { if v[i].key == bk { bi = .Some(i) } }
@@ -730,6 +815,8 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
         for i in 0..m.takeoffs.len() { if m.takeoffs[i].material == e.material { ti = .Some(i) } }
         let pi: Option<u64> = .None
         for i in 0..pl_rows.len() { if pl_rows[i].key == bk { pi = .Some(i) } }
+        let hi: Option<u64> = .None
+        for i in 0..ht_rows.len() { if ht_rows[i].key == bk { hi = .Some(i) } }
         let unit_net = unit_price_net(e)
         if e.covers == "installed" {
             if bi is .Some(i) {
@@ -777,6 +864,20 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
                 v.push(CalcRow { row, key: bk, keep: true, exact_material: .None, exact_labor: .None })
                 applied_any = true
                 if e.source == "ours" { ours_total += amount }
+            } else if hi is .Some(hi_i) {
+                let h = ht_rows[hi_i]
+                let qty = h.qty
+                let amount = (qty * unit_net).round()
+                let text = if !e.label.is_empty() { e.label.clone() } else { h.label.clone() }
+                let unit = if e.unit.is_empty() { h.unit.clone() } else { e.unit.clone() }
+                let row = Row {
+                    group: "Services".clone(), text, quantity: .Some(qty), unit, price: .Some(unit_net), amount,
+                    material: e.material.clone(), source: e.source.clone(), covers: "installed".clone(), supplier: e.supplier.clone(),
+                    date: e.date.clone(), vat_rate: .Some(e.vat_rate),
+                }
+                v.push(CalcRow { row, key: bk, keep: true, exact_material: .None, exact_labor: .None })
+                applied_any = true
+                if e.source == "ours" { ours_total += amount }
             }
         } else if e.covers == "material" {
             let found = false
@@ -809,22 +910,36 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
                 base_text = if !e.label.is_empty() { e.label.clone() } else { p.label.clone() }
                 base_unit = if e.unit.is_empty() { p.unit.clone() } else { e.unit.clone() }
                 found = true
+            } else if hi is .Some(hi_i) {
+                let h = ht_rows[hi_i]
+                qty = h.qty
+                base_group = "Services".clone()
+                base_text = if !e.label.is_empty() { e.label.clone() } else { h.label.clone() }
+                base_unit = if e.unit.is_empty() { h.unit.clone() } else { e.unit.clone() }
+                found = true
             }
             if !found { continue }
             let spec = find_material(c.house, e.material)
             let pdef = plumbing_definition(e.material.clone())
+            let hdef = heating_definition(e.material.clone())
             let waste = match e.waste {
                 .Some(w) => w,
                 .None => match spec {
                     .Some(s) => s.waste,
-                    .None => match pdef { .Some(d) => d.waste, .None => 0.0 },
+                    .None => match pdef {
+                        .Some(d) => d.waste,
+                        .None => match hdef { .Some(d) => d.waste, .None => 0.0 },
+                    },
                 },
             }
             let pack_size: Option<f64> = match e.pack_size {
                 .Some(ps) => .Some(ps),
                 .None => match spec {
                     .Some(s) => s.pack_size,
-                    .None => match pdef { .Some(d) => d.pack_size, .None => .None },
+                    .None => match pdef {
+                        .Some(d) => d.pack_size,
+                        .None => match hdef { .Some(d) => d.pack_size, .None => .None },
+                    },
                 },
             }
             let gross = qty * (1.0 + waste)
@@ -903,6 +1018,32 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
         }
         v = kept
     }
+    if heating_detail {
+        let ht_keys: Vec<str> = []
+        for h in ht_rows { if !includes(ht_keys, h.key.clone()) { ht_keys.push(h.key.clone()) } }
+        let detailed_heating: f64 = 0.0
+        for cr in v {
+            if !cr.key.is_empty() && includes(ht_keys, cr.key.clone()) { detailed_heating += cr.row.amount }
+        }
+        let allowance = (p.heating + habitable * p.heating_m2).round()
+        let residual = if p.heating_complete { 0.0 } else { (allowance - detailed_heating).max(0.0) }
+        let kept_heat: Vec<CalcRow> = []
+        for cr in v {
+            if cr.key == "heating" {
+                if residual > 0.0 {
+                    let row = cr.row.clone()
+                    row.text = "Heating (not designed yet)".clone()
+                    row.amount = residual.round()
+                    row.material = "heating".clone()
+                    row.source = "assumed".clone()
+                    kept_heat.push(CalcRow { row, key: "heating".clone(), keep: true, exact_material: .None, exact_labor: .None })
+                }
+            } else {
+                kept_heat.push(cr.clone())
+            }
+        }
+        v = kept_heat
+    }
     let lines: Vec<CalcRow> = []
     for f in v { if f.keep || f.row.amount.abs() >= 50.0 { lines.push(f.clone()) } }
     let rows: Vec<Row> = []
@@ -970,10 +1111,26 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
             if !overridden { assumed_plumbing.push(p.key.clone()) }
         }
     }
+    let assumed_heating: Vec<str> = []
+    let assumed_heating_dn = false
+    if heating_detail {
+        for h in ht_rows {
+            if h.label.contains("(assumed DN)") { assumed_heating_dn = true }
+            if includes(assumed_heating, h.key.clone()) { continue }
+            let .Some(def) = heating_definition(h.key.clone()) else { continue }
+            if def.source != "assumed" { continue }
+            if def.default_price is .None { continue }
+            let overridden = false
+            for e in active { if budget_key_for(e.material.clone()) == h.key { overridden = true } }
+            if !overridden { assumed_heating.push(h.key.clone()) }
+        }
+    }
     let notes: Vec<str> = ["The price of the plot is not included. This is an estimate to compare ideas, not a quote."]
     if split_services { notes.push("The split of services into plumbing, electricity and ventilation is assumed. Change the shares or mark a discipline complete in `budget.prices`.") }
     if assumed_plumbing.len() > 0 { notes.push("${assumed_plumbing.len()} plumbing prices are assumed: ask for quotes and add them to the price table.") }
     if assumed_dn { notes.push("Some pipe diameters were assumed: 20 mm for water and 50 mm for drainage and vent.") }
+    if assumed_heating.len() > 0 { notes.push("${assumed_heating.len()} heating prices are assumed: ask for quotes and add them to the price table.") }
+    if assumed_heating_dn { notes.push("Some heating pipe diameters were assumed: 16 mm for underfloor loops and 25 mm for feeders.") }
     if q.items.len() == 0 { notes.push("Nothing on the plot is counted: add the fence, utility connections, terraces and other outdoor work in `budget.items`.") }
     for n in incomplete_notes { notes.push(n.clone()) }
     if earth is .Some(e) {

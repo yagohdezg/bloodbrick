@@ -122,3 +122,37 @@ test "shopping: plumbing takeoff rows appear with systems, including fittings an
     let _ = sh_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":9.0,"covers":"installed"}}]"##)?
     assert !sh_has(shopping_list(t.c), "pex_20")
 }
+
+test "shopping: heating takeoff rows appear only with a heating group" {
+    let plain = sh_open(SHOP_TILE)?
+    let plain_items = shopping_list(plain.c)
+    assert !sh_has(plain_items, "ufh_pipe_16") && !sh_has(plain_items, "ufh_manifold") && !sh_has(plain_items, "heating_heat_pump")
+    let t = sh_open(SHOP_TILE)?
+    let _ = sh_batch(mut t, r##"[
+      {"op":"set","type":"system_group","id":"heat","data":{"kind":"heating","heat_source":"heat_pump"}},
+      {"op":"set","type":"system_node","id":"man","data":{"system":"heat","kind":"ufh_manifold","level":"g","at":[1,1],"circuits":2}},
+      {"op":"set","type":"system_node","id":"th","data":{"system":"heat","kind":"thermostat","level":"g","at":[2,1]}},
+      {"op":"set","type":"system_node","id":"buf","data":{"system":"heat","kind":"buffer_tank","level":"g","at":[1,2]}},
+      {"op":"set","type":"system_node","id":"hp","data":{"system":"heat","kind":"heater","level":"g","at":[2,2]}},
+      {"op":"set","type":"system_run","id":"lp","data":{"system":"heat","from":"man","to":"th","path":[[1,1,0],[11,1,0]],"zone":"utility","pitch_mm":150,"heated_area_m2":14.4}},
+      {"op":"set","type":"system_run","id":"fd","data":{"system":"heat","from":"man","to":"buf","path":[[1,1,0],[1,4,0]]}}
+    ]"##)?
+    let items = shopping_list(t.c)
+    let pipe = sh_item(items, "ufh_pipe_16")?
+    assert (pipe.net_qty - 10.0).abs() < 0.001 && pipe.unit == "m"
+    assert pipe.pack_size is .Some(p) && (p - 100.0).abs() < 0.001 && pipe.packs is .Some(1)
+    let feed = sh_item(items, "heating_pipe_25")?
+    assert (feed.net_qty - 3.0).abs() < 0.001
+    assert sh_item(items, "ufh_insulation")?.unit == "m²"
+    assert sh_item(items, "ufh_screed")?.unit == "m²"
+    assert sh_has(items, "ufh_edge_strip") && sh_has(items, "ufh_actuator")
+    assert sh_has(items, "ufh_manifold") && sh_has(items, "ufh_thermostat")
+    assert sh_has(items, "heating_buffer_tank") && sh_has(items, "heating_heat_pump")
+    let csv = shopping_list_csv(t.c)
+    let back = parse_shopping_csv(csv)
+    assert sh_has(back, "ufh_pipe_16") && sh_has(back, "heating_heat_pump")
+    // An installed heating price covers the whole heating package.
+    let _ = sh_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"heating","unit":"lump","price":5000.0,"covers":"installed"}}]"##)?
+    let covered = shopping_list(t.c)
+    assert !sh_has(covered, "ufh_pipe_16") && !sh_has(covered, "heating_heat_pump") && !sh_has(covered, "ufh_manifold")
+}

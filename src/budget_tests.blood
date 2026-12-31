@@ -578,3 +578,146 @@ test "budget prices: plumbing key CSV round trip and unit/labor lookup" {
     let applied = apply_prices_csv(house, exported, true)
     assert validate(applied).len() == 0
 }
+
+priv const HEAT_SYSTEM: str = r##"[
+  {"op":"set","type":"system_group","id":"heat","data":{"kind":"heating","heat_source":"heat_pump"}},
+  {"op":"set","type":"system_node","id":"man","data":{"system":"heat","kind":"ufh_manifold","level":"g","at":[1,1],"circuits":3}},
+  {"op":"set","type":"system_node","id":"th","data":{"system":"heat","kind":"thermostat","level":"g","at":[2,1]}},
+  {"op":"set","type":"system_node","id":"buf","data":{"system":"heat","kind":"buffer_tank","level":"g","at":[1,2]}},
+  {"op":"set","type":"system_node","id":"hp","data":{"system":"heat","kind":"heater","level":"g","at":[2,2]}},
+  {"op":"set","type":"system_run","id":"lp","data":{"system":"heat","from":"man","to":"th","path":[[1,1,0],[11,1,0]],"zone":"utility","pitch_mm":150,"heated_area_m2":14.4}},
+  {"op":"set","type":"system_run","id":"fd","data":{"system":"heat","from":"man","to":"buf","path":[[1,1,0],[1,4,0]]}}
+]"##
+
+priv fn b_with_heating() -> Workspace fails { Invalid, std.json.Bad } {
+    let t = b_open(B_TILE)?
+    let _ = b_batch(mut t, HEAT_SYSTEM)?
+    t
+}
+
+priv fn b_heating_detail(est: Estimate) -> f64 {
+    let s: f64 = 0.0
+    for r in est.rows {
+        if r.material.is_empty() || r.material == "heating" { continue }
+        if heating_definition(r.material.clone()) is .Some(_) { s += r.amount }
+    }
+    s
+}
+
+test "budget heating: without a heating group the legacy heating row is unchanged" {
+    let t = b_open(B_TILE)?
+    let q = t.report.estimate
+    let row = b_row_any(q, "Heat pump and underfloor heating")?
+    let qty: f64 = 19.32
+    assert (row.amount - (7800.0 + qty * 56.0).round()).abs() < 0.0001
+    assert row.material.is_empty() && row.source.is_empty() && row.covers.is_empty()
+    assert row.quantity is .None && row.price is .None
+    assert !b_has_row(q, "heating")
+
+    let with_systems = b_with_systems()?
+    let q2 = with_systems.report.estimate
+    let row2 = b_row_any(q2, "Heat pump and underfloor heating")?
+    assert row2.amount == row.amount && row2.material.is_empty()
+}
+
+test "budget heating: detailed items are credited against the heating allowance" {
+    let t = b_with_heating()?
+    let q = t.report.estimate
+    let qty: f64 = 19.32
+    let allowance = (7800.0 + qty * 56.0).round()
+    let p16 = b_row(q, "ufh_pipe_16")?
+    assert p16.quantity is .Some(x) && (x - 10.0).abs() < 0.001
+    assert p16.unit == "m" && p16.source == "assumed"
+    let p25 = b_row(q, "heating_pipe_25")?
+    assert p25.quantity is .Some(x) && (x - 3.0).abs() < 0.001
+    assert p25.text.contains("(assumed DN)")
+    let ins = b_row(q, "ufh_insulation")?
+    assert ins.quantity is .Some(x) && (x - 14.4).abs() < 0.001 && ins.unit == "m²"
+    let scr = b_row(q, "ufh_screed")?
+    assert scr.quantity is .Some(x) && (x - 14.4).abs() < 0.001 && scr.unit == "m²"
+    let edge = b_row(q, "ufh_edge_strip")?
+    assert edge.quantity is .Some(x) && (x - 15.1788).abs() < 0.01 && edge.unit == "m"
+    assert b_row(q, "ufh_manifold")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "ufh_actuator")?.quantity is .Some(x) && (x - 3.0).abs() < 0.001
+    assert b_row(q, "ufh_thermostat")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "heating_buffer_tank")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "heating_heat_pump")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    let detail = b_heating_detail(q)
+    assert detail > 0.0 && detail < allowance
+    let reserve = b_row(q, "heating")?
+    assert reserve.text == "Heating (not designed yet)" && reserve.source == "assumed"
+    assert (reserve.amount - (allowance - detail)).abs() < 0.0001
+    // Detailed rows plus the reserve equal the old allowance: nothing counted twice.
+    assert (detail + reserve.amount - allowance).abs() < 0.0001
+    let noted = false
+    for n in q.notes { if n.contains("heating prices are assumed") { noted = true } }
+    assert noted
+}
+
+test "budget heating: complete switch drops the reserve; installed heating overrides details" {
+    let t = b_with_heating()?
+    let _ = b_batch(mut t, r##"[{"op":"set","type":"house","data":{"budget":{"prices":{"heating_complete":true}}}}]"##)?
+    let q = t.report.estimate
+    assert !b_has_row(q, "heating")
+    assert b_has_row(q, "ufh_pipe_16") && b_has_row(q, "heating_heat_pump")
+
+    let u = b_with_heating()?
+    let _ = b_batch(mut u, r##"[{"op":"set","type":"price","data":{"material":"heating","label":"Heat pump package","unit":"lump","price":5000.0,"covers":"installed","vat_rate":0.21,"source":"ours"}}]"##)?
+    let qu = u.report.estimate
+    let row = b_row(qu, "heating")?
+    assert row.covers == "installed" && row.source == "ours" && row.amount == 5000.0
+    assert !b_has_row(qu, "ufh_pipe_16") && !b_has_row(qu, "heating_heat_pump")
+}
+
+test "budget heating: material and installed overrides use packs, reference labor and mixed VAT" {
+    let t = b_with_heating()?
+    let changes = r##"[
+      {"op":"set","type":"price","data":{"material":"ufh_pipe_16","unit":"m","price":2.0,"covers":"material","vat_rate":0.21,"source":"ours"}},
+      {"op":"set","type":"price","data":{"material":"ufh_manifold","label":"Manifold quote","unit":"pcs","price":500.0,"covers":"installed","vat_rate":0.10,"source":"ours"}}
+    ]"##
+    let _ = b_batch(mut t, changes)?
+    let q = t.report.estimate
+    let pipe = b_row(q, "ufh_pipe_16")?
+    assert pipe.covers == "material" && pipe.source == "mixed"
+    assert pipe.quantity is .Some(x) && (x - 10.0).abs() < 0.001
+    assert pipe.waste is .Some(w) && (w - 0.05).abs() < 0.001
+    assert pipe.packs is .Some(k) && k == 1
+    assert pipe.labor_amount is .Some(l) && (l - 45.0).abs() < 0.001
+    assert pipe.amount == 245.0
+    let manifold = b_row(q, "ufh_manifold")?
+    assert manifold.covers == "installed" && manifold.source == "ours" && manifold.amount == 500.0
+    assert manifold.waste is .None && manifold.packs is .None && manifold.labor_amount is .None
+    assert b_vat_line(q.vat_breakdown, 0.21) is .Some(_) && b_vat_line(q.vat_breakdown, 0.10) is .Some(_)
+    let detail = b_heating_detail(q)
+    let allowance: f64 = (7800.0f64 + 19.32 * 56.0).round()
+    let reserve = b_row(q, "heating")?
+    assert (detail + reserve.amount - allowance).abs() < 0.0001
+    let count: u64 = 0
+    for n in q.notes { if n.contains("heating prices are assumed") { count += 1 } }
+    assert count == 1
+}
+
+test "budget heating: definitions, units, reference labor and CSV round trip" {
+    let house = std.json.decode<House>(EXAMPLE)?
+    for key in ["ufh_pipe_16".clone(), "ufh_pipe_20".clone(), "heating_pipe_25".clone(), "ufh_insulation".clone(), "ufh_screed".clone(), "ufh_edge_strip".clone(), "ufh_manifold".clone(), "ufh_actuator".clone(), "ufh_thermostat".clone(), "heating_buffer_tank".clone(), "heating_heat_pump".clone()] {
+        let .Some(d) = heating_definition(key.clone()) else { assert false; return }
+        assert d.source == "assumed" && d.default_price is .Some(_)
+        let .Some(u) = expected_price_unit(house, key.clone()) else { assert false; return }
+        assert u == d.unit
+        let labor = price_reference_labor(house, key.clone())
+        assert labor is .Some(x) && x > 0.0
+    }
+    let csv = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nufh_pipe_16,Durable UFH pipe,m,2.2,material,0.21,false,Heat Co,2026-01-01,ours,,\n"
+    let parsed = parse_prices_csv(csv)
+    assert parsed.errors.len() == 0 && parsed.entries.len() == 1
+    let e = parsed.entries[0]
+    assert e.material == "ufh_pipe_16" && e.unit == "m" && (e.price - 2.2).abs() < 0.000001
+    assert expected_price_unit(house, "ufh_pipe_16") is .Some("m")
+    let exported = export_prices_csv(parsed.entries)
+    let back = parse_prices_csv(exported)
+    assert back.errors.len() == 0 && back.entries.len() == 1
+    let b = back.entries[0]
+    assert b.material == "ufh_pipe_16" && b.unit == "m" && (b.price - 2.2).abs() < 0.000001 && b.source == "ours"
+    let applied = apply_prices_csv(house, exported, true)
+    assert validate(applied).len() == 0
+}
