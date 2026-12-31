@@ -45,6 +45,10 @@ pub struct Notes {
     pub edit_text: str = ""
     /// The box of the note has just appeared and has to get the keyboard.
     pub focus: bool = false
+    /// The box already has words that must stay: what comes next goes after them instead of replacing them.
+    pub keep_text: bool = false
+    /// Something was pasted over the view while drawing; the main loop reads the clipboard.
+    pub paste: bool = false
     pub drawing: bool = false
     pub strokes: Vec<Stroke> = []
     pub drawing_down: bool = false
@@ -68,6 +72,9 @@ pub enum NoteMsg {
     Edit(u64)
     EditLastPin
     Type(str)
+    /// Words that arrive while drawing, when the view has the keyboard and not the box.
+    Say(str)
+    Paste
     Save
     Cancel
     Remove(u64)
@@ -82,20 +89,24 @@ pub enum NoteMsg {
     Send
 }
 
-/// The field id of the note text box, in its row of the list.
+/// The field id of the note text box: in its row of the list, or under it while drawing.
 pub fn note_field_id(s: State) -> Option<ui.Id> {
+    if s.notes.drawing { return .Some(ui.key("page_stack").child("root").child("body").child("side").child("notes_card").child("draft")) }
     let .Some(n) = s.notes.edit else { return .None }
     .Some(ui.key("page_stack").child("root").child("body").child("side").child("notes_card").child("notes_scroll").child("note_${n}").child("text"))
 }
 
-/// Keeps a note at most 500 bytes, without cutting a character in two.
+/// The longest text of a note, in bytes: about two minutes of speech.
+pub const NOTE_TEXT_MAX: u64 = 2000
+
+/// Keeps a note at most `NOTE_TEXT_MAX` bytes, without cutting a character in two.
 pub fn clip_note_text(text: str) -> str {
-    if text.len() <= 500u64 { return text.clone() }
+    if text.len() <= NOTE_TEXT_MAX { return text.clone() }
     let out = ""
     let n = 0u64
     for ch in text.chars() {
         let one = std.text.from_scalar(ch)
-        if n + one.len() > 500u64 { break }
+        if n + one.len() > NOTE_TEXT_MAX { break }
         out.push(one)
         n += one.len()
     }
@@ -231,7 +242,14 @@ pub fn State.note_add_pin(mut s: State, hit: bloodbrick.PickHit, open: bool) {
 pub fn State.note_finish_drawing(mut s: State) {
     if !s.notes.drawing { return }
     let drawn = s.notes.strokes.clone()
+    let said = s.notes.edit_text.clone()
+    if drawn.len() == 0 && !said.trim().is_empty() {
+        s.say("Draw on the view first, or press Escape to cancel.", false)
+        return
+    }
     s.notes.drawing = false
+    s.notes.edit_text = ""
+    s.notes.focus = false
     s.notes.drawing_down = false
     s.notes.strokes = []
     if drawn.len() == 0 { return }
@@ -240,9 +258,30 @@ pub fn State.note_finish_drawing(mut s: State) {
     s.notes.next += 1u64
     let note = Note { number: num, kind: .Drawing, strokes: drawn, elements: els, cam: note_camera_now(s) }
     s.notes.list.push(note)
+    // It stays open: a dictation tool writes the last words a moment after they are said.
     s.notes.edit = .Some(num)
-    s.notes.edit_text = ""
+    s.notes.edit_text = said
     s.notes.focus = true
+    s.notes.keep_text = true
+}
+
+/// Adds words to the note being drawn. A phrase is kept apart from what was there.
+pub fn State.note_say(mut s: State, text: str) {
+    if !s.notes.drawing && s.notes.edit is .None { return }
+    let line = std.text.replace(std.text.replace(text, "\r", ""), "\n", " ")
+    let old = s.notes.edit_text.clone()
+    let apart = line.len() > 1 && !old.is_empty() && !old.ends_with(" ") && !line.starts_with(" ")
+    s.notes.edit_text = clip_note_text(if apart { "$old $line" } else { "$old$line" })
+}
+
+/// The keys that arrive at the view while drawing, when a press on it has taken the keyboard from the box.
+pub fn note_draw_key(key: ui.KeyIn, mods: ui.Mods) -> ui.Reply<Msg> {
+    if ui.edit_key(key, mods) is .Paste { return .Send(.Note(.Paste)) }
+    match key {
+        .Space => .Send(.Note(.Say(" ".clone()))),
+        .Enter => .Send(.Note(.DrawDone)),
+        _ => .Pass,
+    }
 }
 
 /// Finds the elements under the strokes, without repeats, at most 8.
@@ -389,6 +428,7 @@ pub fn State.note_start_edit(mut s: State, num: u64, focus: bool) {
             s.notes.edit = .Some(num)
             s.notes.edit_text = n.text.clone()
             s.notes.focus = focus
+            s.notes.keep_text = false
             return
         }
     }
@@ -461,11 +501,16 @@ pub fn State.note_draw_start(mut s: State) {
     s.notes.drawing_down = false
     s.notes.strokes = []
     s.notes.press3d = false
+    // The box is there from the start, to say what is wanted while drawing it.
+    s.notes.edit_text = ""
+    s.notes.focus = true
     if s.mode == .Walk { s.release_capture() }
 }
 
 /// Ends drawing mode without making a note.
 pub fn State.note_draw_cancel(mut s: State) {
+    s.notes.edit_text = ""
+    s.notes.focus = false
     s.notes.drawing = false
     s.notes.drawing_down = false
     s.notes.strokes = []
@@ -497,6 +542,8 @@ pub fn State.note_stroke_move(mut s: State, x: f32, y: f32) {
 
 /// A pointer release while drawing.
 pub fn State.note_stroke_up(mut s: State) {
+    // The press took the keyboard to the view: back to the box.
+    if s.notes.drawing && s.notes.drawing_down { s.notes.focus = true }
     s.notes.drawing_down = false
 }
 
@@ -552,9 +599,7 @@ pub fn State.note_apply_agent(mut s: State, num: u64, done: Option<bool>, answer
 /// Clicking a note in the list goes back to its camera.
 pub fn State.note_go(mut s: State, cam: NoteCamera) {
     s.notes.press3d = false
-    s.notes.drawing = false
-    s.notes.drawing_down = false
-    s.notes.strokes = []
+    if s.notes.drawing { s.note_draw_cancel() }
     s.note_save()
     if cam.view == .Walk {
         if s.mode != .Walk {
@@ -601,6 +646,8 @@ pub fn State.note_msg(mut s: State, move m: NoteMsg) {
         .Edit(num) => s.note_start_edit(num, true),
         .EditLastPin => s.note_edit_last_pin(),
         .Type(text) => s.note_type(text),
+        .Say(text) => s.note_say(text),
+        .Paste => s.notes.paste = true,
         .Save => s.note_save(),
         .Cancel => s.note_cancel(),
         .Remove(num) => s.note_remove(num),
@@ -615,8 +662,9 @@ pub fn State.note_msg(mut s: State, move m: NoteMsg) {
         .StrokeDown { x, y } => s.note_stroke_down(x, y),
         .StrokeMove { x, y } => s.note_stroke_move(x, y),
         .StrokeUp => s.note_stroke_up(),
-        .Copy => { s.note_save(); s.notes.copy = true; s.notes.copy_seq += 1u64 },
+        .Copy => { s.note_finish_drawing(); s.note_save(); s.notes.copy = true; s.notes.copy_seq += 1u64 },
         .Send => {
+            s.note_finish_drawing()
             s.note_save()
             s.notes.send = true
             s.say("Sent. Your agent gets it when it looks at the app.", false)

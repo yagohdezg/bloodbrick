@@ -2352,9 +2352,9 @@ test "notes: copied text for an agent, numbering, undo and another house" {
         assert s.notes.list.len() == 0 && s.notes.next == 1u64
         s.note_add_pin(note_test_hit(.Furniture, "sofa".clone(), "g".clone(), "living".clone(), "".clone(), "sofa sofa".clone(), 1.0, 1.0, 0.5), false)
         assert s.notes.list[0].number == 1u64
-        // Text is capped at 500 bytes.
-        let long = "a".repeat(600u64)
-        assert clip_note_text(long).len() == 500u64
+        // Text is capped.
+        let long = "a".repeat(NOTE_TEXT_MAX + 100u64)
+        assert clip_note_text(long).len() == NOTE_TEXT_MAX
     }
 }
 
@@ -2503,6 +2503,81 @@ test "notes: a pin inside the house is not marked on its walls from outside, and
         assert text.contains("1. sofa `sofa`") && !text.trim().ends_with(":")
         assert s.note_apply_agent(1u64, .Some(true), .None)
         assert !note_copy_text(s, "/p.png").contains("sofa")
+    }
+}
+
+test "notes: what is said while drawing is kept in the note" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        for mode in [Mode.Exterior, Mode.Walk] {
+            let s = open()?
+            s.mode = mode
+            if mode == .Walk { s.enter_walk() }
+            s.resize(1280.0, 800.0)
+            send(mut s, .Note(.DrawStart))
+            assert s.notes.focus
+            let app = FrameApp { s }
+            let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+            let sh = ui.Window.headless(.Light)
+            let _ = w.step_with(app.s, mut sh, ui.OutlineText {}, app_see)
+            let .Some(id) = note_field_id(app.s) else { assert false; return }
+            // The box is there before the first stroke, and takes what a dictation tool types.
+            click_app(mut app.s, mut w, mut sh, id)
+            app.s.notes.focus = false
+            let said: [u8] = "this wall"
+            for ch in said {
+                let _ = sh.route_event_with(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 0u64 }, mut w, mut app, frame_see, frame_on)
+            }
+            assert app.s.notes.edit_text == "this wall"
+            // With the button down the view has the keyboard: typed and pasted words still arrive.
+            let x = (app.s.area.x * 0.5 + 300.0).round().to_i32() * 16
+            let y = (app.s.area.y * 0.5 + 60.0).round().to_i32() * 16
+            let down = ui.engine.HostEvent { kind: 4u32, mods: 0u32, a: x, b: y, t_ns: 0u64 }
+            let _ = sh.route_event_with(down, mut w, mut app, frame_see, frame_on)
+            for m in std.mem.replace(mut app.queue, Vec.new<Msg>()) { send(mut app.s, m.clone()) }
+            assert app.s.notes.drawing_down && app.s.notes.strokes.len() == 1u64
+            w.invalidate()
+            let _ = w.step_with(app.s, mut sh, ui.OutlineText {}, app_see)
+            let more: [u8] = " x"
+            for ch in more {
+                let e = if ch == ' ' { ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 32, b: 0, t_ns: 0u64 } } else { ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 0u64 } }
+                let _ = sh.route_event_with(e, mut w, mut app, frame_see, frame_on)
+            }
+            assert app.s.notes.edit_text == "this wall x"
+            let _ = sh.route_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118, b: 0, t_ns: 0u64 }, mut w, mut app, frame_see, frame_on)
+            for m in std.mem.replace(mut app.queue, Vec.new<Msg>()) { send(mut app.s, m.clone()) }
+            assert app.s.notes.paste
+            app.s.note_say("in brick\r\nplease")
+            // Once the button is up the box gets the keyboard back.
+            send(mut app.s, .Note(.StrokeUp))
+            assert app.s.notes.focus
+            send(mut app.s, .Note(.DrawDone))
+            assert !app.s.notes.drawing && app.s.notes.keep_text && app.s.notes.edit == .Some(1u64)
+            // The last words arrive after Done.
+            app.s.note_say("thanks")
+            send(mut app.s, .Note(.Save))
+            assert app.s.notes.list.len() == 1u64 && app.s.notes.list[0].text == "this wall x in brick please thanks"
+        }
+    }
+}
+
+test "notes: words without a drawing are not lost, and sending ends the drawing" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        s.mode = .Exterior
+        s.resize(1280.0, 800.0)
+        send(mut s, .Note(.DrawStart))
+        s.note_say("make it bigger")
+        send(mut s, .Note(.DrawDone))
+        assert s.notes.drawing && s.notes.edit_text == "make it bigger" && s.notes.list.len() == 0
+        send(mut s, .Note(.StrokeDown { x: 400.0, y: 300.0 }))
+        send(mut s, .Note(.StrokeUp))
+        send(mut s, .Note(.Send))
+        assert !s.notes.drawing && s.notes.send && s.notes.list.len() == 1 && s.notes.list[0].text == "make it bigger"
+        // Escape throws away the drawing and what was said.
+        send(mut s, .Note(.DrawStart))
+        s.note_say("no")
+        send(mut s, .Clear)
+        assert !s.notes.drawing && s.notes.edit_text.is_empty() && s.notes.list.len() == 1
     }
 }
 

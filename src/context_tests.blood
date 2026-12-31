@@ -262,3 +262,87 @@ test "site plan draws streets and neighbors without panics" {
     }
     assert seen.len() > 20
 }
+
+priv fn ctx_streets(text: str) -> StreetPlan fails { std.json.Bad } {
+    let h = ctx_house()?
+    h.context = .Some(std.json.decode<SiteContext>(text)?)
+    street_plan(compile(h))
+}
+
+/// How many pieces hold a point.
+priv fn ctx_over(ps: [StreetPiece], x: f64, y: f64) -> u64 {
+    let n: u64 = 0
+    for p in ps { if poly_holds(p.poly, x, y, 0.0) { n += 1 } }
+    n
+}
+
+/// Nothing is drawn twice, and the curb is only where roadway and sidewalk touch.
+priv fn ctx_clean(q: StreetPlan, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    let y = y0 + 0.0137
+    while y < y1 {
+        let x = x0 + 0.0171
+        while x < x1 {
+            if ctx_over(q.road, x, y) + ctx_over(q.walk, x, y) > 1 { return false }
+            x += 0.23
+        }
+        y += 0.23
+    }
+    for f in q.faces {
+        if f.low < 0.01 { continue }
+        let mx = (f.a.x + f.b.x) / 2.0
+        let my = (f.a.y + f.b.y) / 2.0
+        if ctx_over(q.road, mx + f.out.x * 0.03, my + f.out.y * 0.03) == 0 { return false }
+        if ctx_over(q.walk, mx - f.out.x * 0.03, my - f.out.y * 0.03) == 0 { return false }
+    }
+    true
+}
+
+test "a street that stops short of another one reaches it, through its sidewalk" {
+    // Straight, at an angle, and drawn a little too far.
+    for end in ["[0, 6.2]", "[-3, 5]", "[4, 4.4]", "[0, 1.5]"] {
+        let q = ctx_streets("{\"streets\":[{\"path\":[[-30,0],[30,0]],\"width\":7,\"sidewalk\":2},{\"path\":[[0,30],${end}],\"width\":6,\"sidewalk\":1.5}]}")?
+        assert ctx_clean(q, -15.0, -7.0, 15.0, 15.0)
+        let part = std.text.split(end[1..end.len() - 1].clone(), ",")
+        let ex = std.num.parse_f64(part[0]) ?? 0.0
+        let ey = std.num.parse_f64(part[1].trim()) ?? 0.0
+        // Down the middle of the side street everything is roadway until the far sidewalk.
+        let y: f64 = -3.4
+        while y < 12.0 {
+            let x = ex * (30.0 - y) / (30.0 - ey) + 0.0123
+            assert ctx_over(q.road, x, y) == 1 && ctx_over(q.walk, x, y) == 0
+            y += 0.31
+        }
+        assert ctx_over(q.walk, 0.3, -4.5) == 1 && ctx_over(q.road, 0.3, -4.5) == 0
+        // Its lane marks stop before the crossing and those of the main street go on.
+        let main = false
+        for d in q.dashes {
+            for p in d.poly { if d.street == 1 { assert p.y > 5.49 } else if p.x.abs() < 3.0 { main = true } }
+        }
+        assert main
+    }
+}
+
+test "the corners of a junction have a rounded curb" {
+    let q = ctx_streets(r#"{"streets":[{"path":[[-30,0],[30,0]],"width":7,"sidewalk":2},{"path":[[0,30],[0,-30]],"width":6,"sidewalk":2}]}"#)?
+    assert ctx_clean(q, -12.0, -12.0, 12.0, 12.0)
+    for sx in [-1.0f64, 1.0] {
+        for sy in [-1.0f64, 1.0] {
+            // The very corner is roadway, and further along the diagonal there is still sidewalk.
+            assert ctx_over(q.road, sx * 3.4, sy * 3.9) == 1
+            assert ctx_over(q.walk, sx * 4.7, sy * 5.2) == 1
+        }
+    }
+    // Nobody paints lines in the crossing.
+    for d in q.dashes { for p in d.poly { assert p.x.abs() > 4.99 || p.y.abs() > 5.49 } }
+}
+
+test "two streets that end together make a bend, and one far away or on a bridge is left alone" {
+    let q = ctx_streets(r#"{"streets":[{"path":[[-30,0],[-0.4,0]],"width":6,"sidewalk":1.5},{"path":[[0,0.5],[0,30]],"width":6,"sidewalk":1.5}]}"#)?
+    assert ctx_clean(q, -12.0, -7.0, 7.0, 12.0)
+    // The outer corner of the roadway and of the sidewalk are filled.
+    assert ctx_over(q.road, 2.8, -2.6) == 1 && ctx_over(q.walk, 4.2, -4.0) == 1 && ctx_over(q.road, -3.3, 3.2) == 1
+    let far = ctx_streets(r#"{"streets":[{"path":[[-30,0],[30,0]],"width":6,"sidewalk":1.5},{"path":[[0,30],[0,12]],"width":6,"sidewalk":1.5}]}"#)?
+    assert ctx_over(far.road, 0.3, 9.0) == 0 && ctx_over(far.walk, 0.3, 4.0) == 1
+    let bridge = ctx_streets(r#"{"streets":[{"path":[[-30,0],[30,0]],"width":6,"sidewalk":1.5},{"path":[[0,30,6],[0,5,6]],"width":6,"sidewalk":1.5}]}"#)?
+    assert ctx_over(bridge.road, 0.3, 3.5) == 0
+}

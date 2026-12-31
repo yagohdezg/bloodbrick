@@ -13,26 +13,18 @@ priv fn site_in_poly(poly: [Vec<f64>], x: f64, y: f64) -> bool {
     inside
 }
 
-priv fn site_seg_dist(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64 {
-    let dx = bx - ax
-    let dy = by - ay
-    let l2 = dx * dx + dy * dy
-    let t = if l2 > 0.000000001 { (((x - ax) * dx + (y - ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
-    let ex = x - ax - t * dx
-    let ey = y - ay - t * dy
-    (ex * ex + ey * ey).sqrt()
-}
-
-priv fn site_street_distance(path: [Vec<f64>], x: f64, y: f64) -> f64 {
-    let best = UNBOUNDED
-    for i in 0..path.len() - 1 {
-        let a = path[i]
-        let b = path[i + 1]
-        if a.len() < 2 || b.len() < 2 { continue }
-        let d = site_seg_dist(a[0], a[1], b[0], b[1], x, y)
-        if d < best { best = d }
+/// Paints the pixels whose center is in a convex polygon of the plot.
+priv fn site_fill(mut l: Canvas, e: Scale, poly: [PlanPt], color: V3) {
+    let (x0, y0, x1, y1) = box_of(poly)
+    let c0 = e.px(x0).floor().max(0.0).to_u64()
+    let c1 = e.px(x1).ceil().clamp(0.0, l.w.to_f64()).to_u64()
+    let r0 = e.py(y1).floor().max(0.0).to_u64()
+    let r1 = e.py(y0).ceil().clamp(0.0, l.h.to_f64()).to_u64()
+    for y in r0..r1 {
+        for x in c0..c1 {
+            if poly_holds(poly, e.x + (x.to_f64() + 0.5) / e.k, e.y - (y.to_f64() + 0.5) / e.k, 0.001) { l.put(x, y, color, 1.0) }
+        }
     }
-    best
 }
 
 priv fn site_dashes(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, dash: f64, gap: f64, g: f64, c: V3) {
@@ -137,23 +129,26 @@ pub fn site_plan(c: Compiled, width: u64) -> image.Image {
             for i in 0..neighbor_polys.len() {
                 if site_in_poly(neighbor_polys[i], px, py) { color = v3(212.0, 216.0, 222.0) }
             }
-            for s in ctx.streets {
-                let d = site_street_distance(s.path, px, py)
-                let half = s.width / 2.0
-                if d <= half { color = v3(156.0, 160.0, 166.0) }
-                else if d <= half + s.sidewalk { color = v3(214.0, 212.0, 205.0) }
-            }
             l.put(x, y, color, 1.0)
         }
     }
+    let surface = street_plan(c)
+    for p in surface.walk { site_fill(mut l, e, p.poly, v3(214.0, 212.0, 205.0)) }
+    for p in surface.road { site_fill(mut l, e, p.poly, v3(156.0, 160.0, 166.0)) }
     // Streets: dashed centerline and name.
-    for s in ctx.streets {
-        for i in 0..s.path.len() - 1 {
-            let a = s.path[i]
-            let b = s.path[i + 1]
-            if a.len() < 2 || b.len() < 2 { continue }
-            site_dashes(mut l, e.px(a[0]), e.py(a[1]), e.px(b[0]), e.py(b[1]), u * 8.0, u * 6.0, u * 1.8, v3(232.0, 232.0, 224.0))
+    for d in surface.dashes {
+        let dx = d.b.x - d.a.x
+        let dy = d.b.y - d.a.y
+        let l2 = (dx * dx + dy * dy).max(0.000001)
+        let (t0, t1) = (1.0f64, 0.0f64)
+        for q in d.poly {
+            let t = ((q.x - d.a.x) * dx + (q.y - d.a.y) * dy) / l2
+            t0 = t0.min(t)
+            t1 = t1.max(t)
         }
+        l.line(e.px(d.a.x + dx * t0), e.py(d.a.y + dy * t0), e.px(d.a.x + dx * t1), e.py(d.a.y + dy * t1), u * 1.8, v3(232.0, 232.0, 224.0))
+    }
+    for s in ctx.streets {
         let txt = if !s.name.is_empty() { s.name.clone() } else { s.id.clone() }
         if !txt.is_empty() && s.path.len() >= 2 {
             let (mx, my) = site_path_mid(s.path)
