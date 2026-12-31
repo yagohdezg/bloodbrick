@@ -77,33 +77,49 @@ priv fn site_path_mid(path: [Vec<f64>]) -> (f64, f64) {
     if last.len() >= 2 { (last[0], last[1]) } else { (0.0, 0.0) }
 }
 
-pub fn site_plan(c: Compiled, width: u64) -> image.Image {
+/// Bounds of the plot with its context, as `site_plan_view` draws it. In plot axes.
+pub fn site_bounds(h: House) -> Rect {
+    let g = plot_bounds(h.plot).grow(1.6)
+    let .Some(q) = h.context else { return g }
+    for e in q.streets {
+        let reach = e.width / 2.0 + e.sidewalk
+        for p in e.path { if p.len() >= 2 { g = rect(g.x0.min(p[0] - reach), g.y0.min(p[1] - reach), g.x1.max(p[0] + reach), g.y1.max(p[1] + reach)) } }
+    }
+    for nb in q.neighbors { for p in neighbor_outline(nb) { g = rect(g.x0.min(p[0]), g.y0.min(p[1]), g.x1.max(p[0]), g.y1.max(p[1])) } }
+    g
+}
+
+/// Meters to pixels for a plot of `g` at `width`, with a height of at most 1.4 times its width.
+pub fn site_scale(g: Rect, width: u64) -> (Scale, u64) { rect_scale(g, width, 1.4) }
+
+/// The view scale of a plot of bounds `g` at a given zoom and pan.
+pub fn site_view_scale(g: Rect, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
+    let (e0, _) = site_scale(g, width)
+    view_scale(e0, width, height, zoom, pan_x, pan_y)
+}
+
+/// The plot-to-pixel mapping of the image `site_plan_view` returns, in that image's output pixels.
+pub fn site_view_pixel_scale(c: Compiled, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
+    rect_view_pixel_scale(site_bounds(c.house), width, height, 1u64, 1.4, zoom, pan_x, pan_y)
+}
+
+/// The plot with its context, zoomed and panned in plot coordinates. It fills a sheet of `width` by `height`,
+/// or as high as the plot needs when `height` is 0. Lines and text keep their size on the screen.
+pub fn site_plan_view(c: Compiled, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
     let ctx: SiteContext = match c.house.context {
         .Some(q) => q.clone(),
         .None => SiteContext {},
     }
     let neighbor_polys: Vec<Vec<Vec<f64>>> = []
     for nb in ctx.neighbors { neighbor_polys.push(neighbor_outline(nb)) }
-    let g = plot_bounds(c.house.plot).grow(1.6)
-    for s in ctx.streets {
-        let reach = s.width / 2.0 + s.sidewalk
-        for p in s.path {
-            if p.len() >= 2 {
-                g = rect(g.x0.min(p[0] - reach), g.y0.min(p[1] - reach), g.x1.max(p[0] + reach), g.y1.max(p[1] + reach))
-            }
-        }
-    }
-    for poly in neighbor_polys {
-        for v in poly {
-            g = rect(g.x0.min(v[0]), g.y0.min(v[1]), g.x1.max(v[0]), g.y1.max(v[1]))
-        }
-    }
+    let g = sheet_bounds(site_bounds(c.house), width.to_f64(), height.to_f64())
     let w = width.to_f64()
-    let scale = (w / g.width()).min(w * 1.4 / g.depth()).max(0.0001)
-    let height = (g.depth() * scale).ceil().max(1.0).to_u64()
+    let (e0, hbase) = site_scale(g, width)
+    let z = zoom.clamp(1.0, 8.0)
+    let e = view_scale(e0, width, hbase, z, pan_x, pan_y)
+    let out_h = hbase
     let u = w / 1200.0
-    let e = Scale { x: g.x0 - (w / scale - g.width()) / 2.0, y: g.y1, k: scale }
-    let l = Canvas.new(width, height, v3(232.0, 232.0, 230.0))
+    let l = Canvas.new(width, out_h, v3(232.0, 232.0, 230.0))
     let setback_m = c.house.rules.setback
     let tiled: Vec<Rect> = []
     let house: Vec<Rect> = []
@@ -112,10 +128,10 @@ pub fn site_plan(c: Compiled, width: u64) -> image.Image {
         for r in n.footings { house.push(r) }
         for f in n.n.roof_planes { if !f.hidden { tiled.push(f.r) } }
     }
-    for y in 0..height {
+    for y in 0..out_h {
         for x in 0..width {
-            let px = e.x + (x.to_f64() + 0.5) / scale
-            let py = e.y - (y.to_f64() + 0.5) / scale
+            let px = e.x + (x.to_f64() + 0.5) / e.k
+            let py = e.y - (y.to_f64() + 0.5) / e.k
             let color = v3(232.0, 232.0, 230.0)
             if in_plot(c.house.plot, px, py) {
                 let q = c.frame.to_house(px, py)
@@ -182,7 +198,7 @@ pub fn site_plan(c: Compiled, width: u64) -> image.Image {
         }
         label(mut l, e.px(cx), e.py(cy), u * 1.35, "${nm} · ${dec(nb.height + nb.ridge_height)} m", v3(70.0, 78.0, 90.0))
     }
-    rulers(mut l, e, g, w, height.to_f64(), u)
+    rulers(mut l, e, g, w, out_h.to_f64(), u)
     let v = c.house.plot.outline
     for i in 0..v.len() {
         let b = v[(i + 1) % v.len()]
@@ -227,4 +243,8 @@ pub fn site_plan(c: Compiled, width: u64) -> image.Image {
     l.disc(e.px(i[0]), e.py(i[1]), u * 12.0, RED)
     label(mut l, e.px(i[0]), e.py(i[1]) - u * 22.0, u * 1.5, "START", RED)
     shrink(l, 1)
+}
+
+pub fn site_plan(c: Compiled, width: u64) -> image.Image {
+    site_plan_view(c, width, 0u64, 1.0, 0.0, 0.0)
 }
