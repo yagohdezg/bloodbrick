@@ -1,0 +1,177 @@
+namespace bloodbrick
+
+priv const CLASH_BASE: str = r#"{
+  "name": "clash test",
+  "plot": { "outline": [[-5, -5], [15, -5], [15, 15], [-5, 15]], "terrain": { "z": 0 } },
+  "site": { "x": 0, "y": 0 },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 8, 6]],
+    "rooms": [{ "id": "r", "use": "garage", "r": [0.3, 0.3, 7.7, 5.7] }]
+  }]
+}"#
+
+priv const CLASH_STRUCTURE: str = r#"{
+  "name": "clash structure",
+  "plot": { "outline": [[-5, -5], [15, -5], [15, 15], [-5, 15]], "terrain": { "z": 0 } },
+  "site": { "x": 0, "y": 0 },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.6, "outline": [[0, 0, 8, 6]],
+    "rooms": [{ "id": "r", "use": "garage", "r": [0.3, 0.3, 7.7, 5.7] }]
+  }],
+  "structure": {
+    "loads": "manual", "slab": 4, "flat_roof": 2.5, "snow": 1, "facades": false,
+    "beams": [{ "id": "b1", "level": "g", "a": [4, 0.2], "b": [4, 5.8], "section": "IPE 360" }],
+    "columns": [
+      { "id": "c1", "level": "g", "at": [4, 0.2], "section": "HEB 140" },
+      { "id": "c2", "level": "g", "at": [4, 3], "section": "HEB 140" },
+      { "id": "c3", "level": "g", "at": [4, 5.8], "section": "HEB 140" }
+    ]
+  }
+}"#
+
+priv fn cb_decode(text: str) -> House fails { std.json.Bad } {
+    std.json.decode<House>(text)?
+}
+
+priv fn cb_with_systems(h: House, move runs: Vec<SystemRun>) -> House {
+    let out = h.clone()
+    let s = Systems {
+        groups: [
+            SystemGroup { id: "cw".clone(), kind: "cold_water".clone() },
+            SystemGroup { id: "hw".clone(), kind: "hot_water".clone() },
+        ],
+        nodes: [
+            SystemNode { id: "a".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "g".clone(), at: [1.0, 1.0, 1.0] },
+            SystemNode { id: "b".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "g".clone(), at: [7.0, 1.0, 1.0] },
+            SystemNode { id: "c".clone(), system: "hw".clone(), kind: "shutoff".clone(), level: "g".clone(), at: [1.0, 2.0, 1.0] },
+            SystemNode { id: "d".clone(), system: "hw".clone(), kind: "shutoff".clone(), level: "g".clone(), at: [7.0, 2.0, 1.0] },
+        ],
+        runs,
+    }
+    out.systems = .Some(s)
+    out
+}
+
+priv fn cb_run(id: str, system: str, from: str, to: str, move path: Vec<Vec<f64>>, dn: f64) -> SystemRun {
+    SystemRun { id: id.clone(), system: system.clone(), from: from.clone(), to: to.clone(), path, dn_mm: .Some(dn) }
+}
+
+priv fn cb_path(ps: [f64; 6]) -> Vec<Vec<f64>> {
+    [[ps[0], ps[1], ps[2]].to_vec(), [ps[3], ps[4], ps[5]].to_vec()]
+}
+
+priv fn cb_path3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Vec<Vec<f64>> {
+    [a.to_vec(), b.to_vec(), c.to_vec()]
+}
+
+priv fn cb_open(h: House) -> Workspace fails { Invalid, std.json.Bad } {
+    Workspace.open(h.clone())?
+}
+
+priv fn cb_find(v: [Finding], code: str) -> Option<Finding> {
+    for f in v { if f.code == code { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn cb_count(v: [Finding], code: str) -> u64 {
+    let k: u64 = 0
+    for f in v { if f.code == code { k += 1 } }
+    k
+}
+
+priv fn cb_has_id(v: [Finding], code: str, id: str) -> bool {
+    for f in v {
+        if f.code != code { continue }
+        for x in f.ids { if x == id { return true } }
+    }
+    false
+}
+
+priv fn cb_has_error(v: [Finding], code: str) -> bool {
+    for f in v { if f.code == code && f.is_error() { return true } }
+    false
+}
+
+priv fn cb_any_clash_error(v: [Finding]) -> bool {
+    for f in v {
+        if f.code.starts_with("clash_") && f.is_error() { return true }
+    }
+    false
+}
+
+test "clash: a routed pipe through a beam gives clash_beam with run, beam, at and z" {
+    let h = cb_decode(CLASH_STRUCTURE)?
+    let run = cb_run("p1", "cw", "a", "b", cb_path([3.5, 4.0, 2.65, 4.5, 4.0, 2.65]), 25.0)
+    let t = cb_open(cb_with_systems(h, [run]))?
+    let .Some(f) = cb_find(t.report.findings, "clash_beam") else { assert false; return }
+    assert f.is_error() && f.ids.len() == 2 && f.ids[0] == "p1" && f.ids[1] == "b1"
+    assert f.at.len() == 2 && f.z is .Some(z) && z > 2.5 && z < 2.9
+    assert f.level == "g"
+}
+
+test "clash: a pipe 20 cm below a beam passes and a schematic run is reported skipped" {
+    let h = cb_decode(CLASH_STRUCTURE)?
+    let below = cb_run("p1", "cw", "a", "b", cb_path([3.5, 4.0, 2.34, 4.5, 4.0, 2.34]), 25.0)
+    let schematic = SystemRun { id: "sch".clone(), system: "cw".clone(), from: "a".clone(), to: "b".clone(), dn_mm: .Some(25.0) }
+    let t = cb_open(cb_with_systems(h, [below, schematic]))?
+    assert !cb_has_error(t.report.findings, "clash_beam") && !cb_any_clash_error(t.report.findings)
+    let .Some(f) = cb_find(t.report.findings, "clash_skipped") else { assert false; return }
+    assert f.severity == "warning" && f.message.contains("1") && f.message.contains("skipped")
+}
+
+test "clash: crossing a door gives clash_opening" {
+    let h = cb_decode(CLASH_BASE)?
+    h.levels[0].openings.push(std.json.decode<Opening>(r#"{"id":"door","type":"door","at":[4,0.15],"dir":"x","width":1.0}"#)?)
+    let run = cb_run("p1", "cw", "a", "b", cb_path([4.0, -0.5, 1.0, 4.0, 0.6, 1.0]), 20.0)
+    let t = cb_open(cb_with_systems(h, [run]))?
+    let .Some(f) = cb_find(t.report.findings, "clash_opening") else { assert false; return }
+    assert f.is_error() && f.ids.len() == 2 && f.ids[0] == "p1" && f.ids[1] == "door"
+}
+
+test "clash: three wall-edge hits give one grouped clash_hole" {
+    let h = cb_decode(CLASH_BASE)?
+    let path4 = cb_path3([0.305, 0.5, 1.0], [0.305, -0.2, 1.0], [0.305, 0.5, 1.0])
+    path4.push([0.305f64, -0.2, 1.0].to_vec())
+    let run = cb_run("p1", "cw", "a", "b", move path4, 20.0)
+    let t = cb_open(cb_with_systems(h, [run]))?
+    assert cb_count(t.report.findings, "clash_hole") == 1
+    let .Some(f) = cb_find(t.report.findings, "clash_hole") else { assert false; return }
+    assert f.is_error() && f.ids.len() == 2 && f.ids[1] == "hole" && f.message.contains("3")
+    assert f.at.len() == 2 && f.z is .Some(_)
+}
+
+test "clash: a vertical stack through a slab passes" {
+    let h = cb_decode(CLASH_BASE)?
+    let run = cb_run("p1", "cw", "a", "b", cb_path([4.0, 3.0, -0.5, 4.0, 3.0, 2.0]), 20.0)
+    let t = cb_open(cb_with_systems(h, [run]))?
+    assert !cb_any_clash_error(t.report.findings)
+    assert cb_count(t.report.findings, "clash_hole") == 0
+}
+
+test "clash: footing and stair hits fail" {
+    let hs = cb_decode(CLASH_STRUCTURE)?
+    let foot = cb_run("pf", "cw", "a", "b", cb_path([3.0, 3.0, -0.65, 5.0, 3.0, -0.65]), 20.0)
+    let tf = cb_open(cb_with_systems(hs, [foot]))?
+    let .Some(ff) = cb_find(tf.report.findings, "clash_footing") else { assert false; return }
+    assert ff.is_error() && ff.ids.len() == 2 && ff.ids[0] == "pf"
+
+    let h = cb_decode(CLASH_BASE)?
+    h.stairs.push(std.json.decode<Stair>(r#"{"id":"s1","from":"g","to":"g","flights":[{"r":[1,1,5,2.5],"up":"+x","z0":0,"z1":2.6,"n":16}]}"#)?)
+    let st = cb_run("ps", "cw", "a", "b", cb_path([3.0, 0.5, 1.0, 3.0, 3.5, 1.0]), 20.0)
+    let ts = cb_open(cb_with_systems(h, [st]))?
+    let .Some(fs) = cb_find(ts.report.findings, "clash_stair") else { assert false; return }
+    assert fs.is_error() && fs.ids.len() == 2 && fs.ids[0] == "ps" && fs.ids[1] == "s1"
+}
+
+test "clash: crossing runs fail once with their ids in order" {
+    let h = cb_decode(CLASH_BASE)?
+    let r1 = cb_run("r1", "cw", "a", "b", cb_path([2.0, 3.0, 1.0, 6.0, 3.0, 1.0]), 20.0)
+    let r2 = cb_run("r2", "hw", "c", "d", cb_path([4.0, 1.0, 1.0, 4.0, 5.0, 1.0]), 20.0)
+    let t = cb_open(cb_with_systems(h, [r1, r2]))?
+    assert cb_count(t.report.findings, "clash_run") == 1
+    let .Some(f) = cb_find(t.report.findings, "clash_run") else { assert false; return }
+    assert f.is_error() && f.ids.len() == 2 && f.ids[0] == "r1" && f.ids[1] == "r2"
+    assert f.at.len() == 2 && f.z is .Some(_)
+}
