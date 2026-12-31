@@ -340,3 +340,35 @@ test "solar: panels on a roof show array cards, yearly balance and clear-sky ass
         assert w.rect_of(page.child("balance").child("balance_assumption_0")) is .Some(_)
     }
 }
+
+test "solar: inverter, battery and RD 244/2019 compensation show in the Solar balance card" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = studio_window()?
+        s.resize(1400.0, 3000.0)
+        send(mut s, .Open(.Solar))
+        s.sync_solar()
+        let w = ui.Scene.open<Msg>(4096u64, 1400.0, 3000.0)
+        let sh = ui.Window.headless(.Dark)
+        let page = ui.key("page_stack").child("root").child("body").child("side").child("page")
+        let changes = std.json.decode<Vec<bloodbrick.Change>>(r#"[
+          {"op":"set","type":"system_group","id":"elec_main","data":{"kind":"electricity","demand_kwh":4200,"rcds":2}},
+          {"op":"set","type":"system_group","id":"sol_ac","data":{"kind":"solar_ac","parent":"elec_main","rcd_type":"A","section_mm2":6}},
+          {"op":"set","type":"system_node","id":"pv_south","data":{"system":"elec_main","kind":"solar_panel","level":"house","at":[4,2],"roof":"south","count":10,"panel_wp":420}},
+          {"op":"set","type":"system_node","id":"inv","data":{"system":"sol_ac","kind":"solar_inverter","level":"house","at":[4,3],"power_w":3000}},
+          {"op":"set","type":"system_node","id":"bat","data":{"system":"elec_main","kind":"battery","level":"house","at":[4,4],"capacity_kwh":10}}
+        ]"#) catch { _ => { assert false; return } }
+        s.apply(changes, "Add solar inverter and battery")
+        s.sync_solar()
+        let .Some(q) = s.solar_report.clone() else { assert false; return }
+        let .Some(b) = q.balance else { assert false; return }
+        assert b.inverter_kw == 3.0 && b.battery_kwh == 10.0 && b.battery_used_kwh > 0.0
+        assert b.regime == "Simplified compensation (RD 244/2019)"
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, see)
+        assert w.rect_of(page.child("balance")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("inverter")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("battery")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("compensation")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("made")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("balance_assumption_0")) is .Some(_)
+    }
+}
