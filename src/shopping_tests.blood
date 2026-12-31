@@ -90,14 +90,14 @@ test "shopping: system pipe and cable lines appear only with systems and carry s
     ]"##)?
     let items = shopping_list(t.c)
     let pipe = sh_item(items, "pex_20")?
-    let cable = sh_item(items, "cu_2_5")?
+    let cable = sh_item(items, "wire_1_5_phase")?
     assert (pipe.net_qty - 10.0).abs() < 0.001 && pipe.packs is .Some(1) && (pipe.order_qty - 50.0).abs() < 0.001
     assert pipe.supplier == "Plumb Co" && cable.supplier.is_empty()
     assert (cable.net_qty - 20.0).abs() < 0.001 && cable.packs is .Some(1) && (cable.order_qty - 100.0).abs() < 0.001
     let csv = shopping_list_csv(t.c)
     let back = parse_shopping_csv(csv)
     assert sh_item(back, "pex_20")?.supplier == "Plumb Co"
-    assert sh_item(back, "cu_2_5")?.order_qty == cable.order_qty
+    assert sh_item(back, "wire_1_5_phase")?.order_qty == cable.order_qty
 }
 
 test "shopping: plumbing takeoff rows appear with systems, including fittings and valves" {
@@ -155,4 +155,46 @@ test "shopping: heating takeoff rows appear only with a heating group" {
     let _ = sh_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"heating","unit":"lump","price":5000.0,"covers":"installed"}}]"##)?
     let covered = shopping_list(t.c)
     assert !sh_has(covered, "ufh_pipe_16") && !sh_has(covered, "heating_heat_pump") && !sh_has(covered, "ufh_manifold")
+}
+
+test "shopping: electrical takeoff rows appear with pack rounding and CSV round-trip" {
+    let plain = sh_open(SHOP_TILE)?
+    let plain_items = shopping_list(plain.c)
+    assert !sh_has(plain_items, "wire_1_5_phase") && !sh_has(plain_items, "conduit_16") && !sh_has(plain_items, "panel_12")
+    let t = sh_open(SHOP_TILE)?
+    let _ = sh_batch(mut t, r##"[
+      {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","circuit_type":"C1","section_mm2":1.5,"conduit_mm":16}},
+      {"op":"set","type":"system_group","id":"c2","data":{"kind":"electricity","circuit_type":"C2","section_mm2":2.5,"conduit_mm":20}},
+      {"op":"set","type":"system_node","id":"p1","data":{"system":"c1","kind":"panel","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"l1","data":{"system":"c1","kind":"light","level":"g","at":[3,0]}},
+      {"op":"set","type":"system_node","id":"sw1","data":{"system":"c1","kind":"switch","level":"g","at":[3,2]}},
+      {"op":"set","type":"system_node","id":"s1","data":{"system":"c2","kind":"socket_16a","level":"g","at":[4,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"c1","from":"p1","to":"l1","path":[[0,0,0],[3,0,0]]}},
+      {"op":"set","type":"system_run","id":"r2","data":{"system":"c1","from":"l1","to":"sw1","path":[[3,0,0],[3,2,0]]}},
+      {"op":"set","type":"system_run","id":"r3","data":{"system":"c2","from":"p1","to":"s1","path":[[0,0,0],[4,0,0]]}},
+      {"op":"set","type":"price","data":{"material":"wire_2_5_phase","unit":"m","price":1.5,"covers":"material","supplier":"Cable Co","vat_rate":0.21,"source":"ours","waste":0.2,"pack_size":200}}
+    ]"##)?
+    let items = shopping_list(t.c)
+    let ph15 = sh_item(items, "wire_1_5_phase")?
+    assert (ph15.net_qty - 7.0).abs() < 0.001 && (ph15.waste - 0.10).abs() < 0.0001
+    assert ph15.pack_size is .Some(p) && (p - 100.0).abs() < 0.001 && ph15.packs is .Some(1) && (ph15.order_qty - 100.0).abs() < 0.001
+    let ph25 = sh_item(items, "wire_2_5_phase")?
+    assert (ph25.net_qty - 4.0).abs() < 0.001 && (ph25.waste - 0.2).abs() < 0.0001 && ph25.supplier == "Cable Co"
+    assert ph25.pack_size is .Some(p) && (p - 200.0).abs() < 0.001 && ph25.packs is .Some(1) && (ph25.order_qty - 200.0).abs() < 0.001
+    let cond = sh_item(items, "conduit_16")?
+    assert (cond.net_qty - 5.0).abs() < 0.001 && cond.pack_size is .Some(p) && (p - 50.0).abs() < 0.001 && cond.packs is .Some(1) && (cond.order_qty - 50.0).abs() < 0.001
+    assert sh_item(items, "box_100x100")?.order_qty == 3.0
+    assert sh_has(items, "switch_basic") && sh_has(items, "light_basic") && sh_has(items, "socket_16a_basic")
+    assert sh_has(items, "panel_12") && sh_has(items, "earth_electrode_kit") && sh_has(items, "earth_cable_16")
+    let csv = shopping_list_csv(t.c)
+    let back = parse_shopping_csv(csv)
+    assert back.len() == items.len()
+    assert sh_item(back, "wire_1_5_phase")?.packs is .Some(1)
+    assert sh_item(back, "wire_2_5_phase")?.supplier == "Cable Co"
+    assert (sh_item(back, "wire_2_5_phase")?.order_qty - 200.0).abs() < 0.001
+    assert sh_item(back, "conduit_16")?.order_qty == cond.order_qty
+    // An installed price for services removes the electrical shopping rows.
+    let _ = sh_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"services","unit":"m²","price":90.0,"covers":"installed"}}]"##)?
+    let covered = shopping_list(t.c)
+    assert !sh_has(covered, "wire_1_5_phase") && !sh_has(covered, "conduit_16") && !sh_has(covered, "panel_12")
 }

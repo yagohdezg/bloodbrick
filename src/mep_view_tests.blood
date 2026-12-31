@@ -101,11 +101,11 @@ test "mep views: parse disciplines, filter groups and color code systems" {
     assert color_u32(system_color(hot)) == 0xdc2626
     assert color_u32(system_color(drain)) == 0x78533b
     assert color_u32(system_color(vent)) == 0x16a34a
-    assert color_u32(circuit_color("C1")) == 0xd97706
-    assert color_u32(circuit_color("C2")) == 0xea580c
-    assert color_u32(circuit_color("C3")) == 0xc026d3
-    assert color_u32(circuit_color("C4")) == 0x7c3aed
-    assert color_u32(circuit_color("C5")) == 0x0891b2
+    assert color_u32(circuit_color("C1")) == 0x1d4ed8
+    assert color_u32(circuit_color("C2")) == 0xb91c1c
+    assert color_u32(circuit_color("C3")) == 0x15803d
+    assert color_u32(circuit_color("C4")) == 0x7e22ce
+    assert color_u32(circuit_color("C5")) == 0xc2410c
     assert color_u32(circuit_color("C1")) != color_u32(circuit_color("C2"))
 
     assert finding_visible(.Plumbing, "plumb_pipe_diameter") && finding_visible(.Plumbing, "drain_slope_diameter")
@@ -142,7 +142,14 @@ test "mep views: 2D discipline plans are non-empty and visibly different" {
 test "mep views: 3D discipline meshes ghost the shell, add MEP geometry and export GLB" {
     let t = mv_open()?
     let plain = tagged_mesh(t.c, Scene {})
-    for tri in plain.tris { assert tri.mat < 22u16 }
+    let (plain_g, plain_m, _) = mv_mep_tris(plain)
+    assert plain_g == 0 && plain_m > 0
+    // A house without systems keeps the ordinary built-in palette only.
+    let base = t.house.clone()
+    base.systems = .None
+    let c0 = compile(base)
+    let bare = tagged_mesh(c0, Scene {})
+    for tri in bare.tris { assert tri.mat < 22u16 }
 
     let (pg, pm, ph) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Plumbing }))
     let (eg, em, eh) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Electricity }))
@@ -731,4 +738,324 @@ test "mep views: coordination plan and GLB show clashes" {
     let g0 = glb(tagged_mesh(t.c, Scene { discipline: .Coordination }))
     let g1 = glb(tagged_mesh(t.c, Scene { discipline: .Coordination, mark: .Some([2.0, 0.0, 1.1]) }))
     assert g0.len() != g1.len() && g1.len() > g0.len()
+}
+
+priv fn mv_lin_channel(v: f64) -> f64 {
+    let s = v / 255.0
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+priv fn mv_contrast_white(c: V3) -> f64 {
+    let lum = 0.2126 * mv_lin_channel(c.x) + 0.7152 * mv_lin_channel(c.y) + 0.0722 * mv_lin_channel(c.z)
+    1.05 / (lum + 0.05)
+}
+
+priv fn mv_elec_node(id: str, kind: str, x: f64, y: f64, circuit: str) -> SystemNode {
+    SystemNode {
+        id: id.clone(), system: "elec".clone(), kind: kind.clone(), level: "g".clone(), room: "r".clone(),
+        at: [x, y].to_vec(), circuit: circuit.clone(),
+    }
+}
+
+priv fn mv_elec_compiled(nodes: Vec<SystemNode>) -> Compiled fails { Invalid, std.json.Bad } {
+    let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
+    let sys = match base.systems { .Some(s) => s.clone(), .None => Systems {} }
+    sys.nodes = nodes.clone()
+    sys.runs = []
+    let h = base.clone()
+    h.systems = .Some(sys)
+    compile(h)
+}
+
+priv fn mv_crop_diff(a: image.Image, acx: i64, acy: i64, b: image.Image, bcx: i64, bcy: i64, rad: i64) -> u64 {
+    let n = 0u64
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            if dx * dx + dy * dy > rad * rad { continue }
+            let xa = acx + dx
+            let ya = acy + dy
+            let xb = bcx + dx
+            let yb = bcy + dy
+            if xa < 0 || ya < 0 || xb < 0 || yb < 0 { continue }
+            if xa >= a.w.to_i64() || ya >= a.h.to_i64() || xb >= b.w.to_i64() || yb >= b.h.to_i64() { continue }
+            let qa = (ya.to_u64() * a.w.to_u64() + xa.to_u64()) * 4
+            let qb = (yb.to_u64() * b.w.to_u64() + xb.to_u64()) * 4
+            if a.pixels[qa] != b.pixels[qb] || a.pixels[qa + 1] != b.pixels[qb + 1] || a.pixels[qa + 2] != b.pixels[qb + 2] { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn mv_slate_world(img: image.Image, e: Scale, x0: f64, y0: f64, x1: f64, y1: f64) -> u64 {
+    let ax = e.px(x0)
+    let bx = e.px(x1)
+    let ay = e.py(y0)
+    let by = e.py(y1)
+    let minx = ax.min(bx).max(0.0).min(img.w.to_f64()).floor().to_i64()
+    let maxx = ax.max(bx).max(0.0).min(img.w.to_f64()).ceil().to_i64()
+    let miny = ay.min(by).max(0.0).min(img.h.to_f64()).floor().to_i64()
+    let maxy = ay.max(by).max(0.0).min(img.h.to_f64()).ceil().to_i64()
+    let n = 0u64
+    for y in miny..maxy {
+        for x in minx..maxx {
+            let q = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            let r = img.pixels[q].to_i64()
+            let g = img.pixels[q + 1].to_i64()
+            let b = img.pixels[q + 2].to_i64()
+            if r < 240 && g >= r && b >= g && b > r + 2 && b - g < 40 && g - r < 30 { n += 1 }
+        }
+    }
+    n
+}
+
+test "mep views: thirteen circuit colors are distinct, readable and named" {
+    let seen: Vec<u32> = []
+    for ct in CIRCUIT_TYPES {
+        let u = color_u32(circuit_color(ct))
+        for q in seen { assert q != u }
+        seen.push(u)
+        assert mv_contrast_white(circuit_color(ct)) >= 3.0
+        assert !circuit_name(ct).is_empty()
+    }
+    assert seen.len() == 13
+    assert circuit_name("C1") == "Lighting" && circuit_name("C2") == "General sockets"
+    assert circuit_name("C3") == "Cooktop & oven" && circuit_name("C5") == "Bath & kitchen sockets"
+    assert circuit_name("C12") == "Extra bath/kitchen" && circuit_name("C13") == "EV charger"
+    let t = mv_open()?
+    let .Some(sys) = t.house.systems else { assert false; return }
+    let rows = circuit_legend(sys.clone())
+    assert rows.len() == 2
+    assert rows[0].label == "C1 · Lighting" && color_u32(rows[0].color) == 0x1d4ed8
+    assert rows[1].label == "C2 · General sockets" && color_u32(rows[1].color) == 0xb91c1c
+    let items = mep_legend_items(sys.clone(), .Electricity, MepMask {})
+    let named = false
+    for it in items { if it.label == "C1 · Lighting" { named = true } }
+    assert named
+    let syms = mep_symbol_legend(.Electricity)
+    assert syms.len() >= 12
+    let has_socket = false
+    let has_panel = false
+    for s in syms {
+        if s.kind == "socket_16a" && s.symbol == .Socket { has_socket = true }
+        if s.kind == "panel" && s.symbol == .Panel { has_panel = true }
+    }
+    assert has_socket && has_panel
+    assert mep_symbol_legend(.Plumbing).len() == 0
+}
+
+test "mep views: electrical points carry circuit codes and socket ratings" {
+    let c = mv_elec_compiled([
+        mv_elec_node("l1", "light", 2.0, 2.0, "c1"),
+        mv_elec_node("s1", "socket_16a", 3.0, 0.5, "c2"),
+        mv_elec_node("s2", "socket_25a", 4.0, 0.5, "c2"),
+    ])?
+    let .Some(sys) = c.house.systems else { assert false; return }
+    let .Some(l) = find_node(sys, "l1".clone()) else { assert false; return }
+    let .Some(s1) = find_node(sys, "s1".clone()) else { assert false; return }
+    let .Some(s2) = find_node(sys, "s2".clone()) else { assert false; return }
+    assert node_label_text(sys, l.clone(), false) == "C1"
+    assert node_label_text(sys, l.clone(), true) == "l1 · C1"
+    assert node_label_text(sys, s1.clone(), false) == "C2"
+    assert node_label_text(sys, s1.clone(), true) == "s1 · C2"
+    assert node_label_text(sys, s2.clone(), false) == "C2 · 25A"
+    assert node_label_text(sys, s2.clone(), true) == "s2 · C2 · 25A"
+    let f: [Finding] = []
+    let boxes = plan_discipline_label_boxes(c, 0, f, false, .Electricity, 900, 0, MepMask {})
+    assert boxes.len() >= 3
+}
+
+test "mep views: wall face rotates sockets on a north vs south wall" {
+    let c = mv_elec_compiled([
+        mv_elec_node("south", "socket_16a", 2.0, 0.5, "c2"),
+        mv_elec_node("north", "socket_16a", 2.0, 3.5, "c2"),
+    ])?
+    let fs = wall_face(c, "g".clone(), 2.0, 0.5)
+    let fn_ = wall_face(c, "g".clone(), 2.0, 3.5)
+    assert fs is .Some(_)
+    assert fn_ is .Some(_)
+    let .Some(sf) = fs else { assert false; return }
+    let .Some(nf) = fn_ else { assert false; return }
+    assert (sf.fy - 0.3).abs() < 0.01 && sf.ny > 0.9 && sf.nx.abs() < 0.01
+    assert (nf.fy - 3.7).abs() < 0.01 && nf.ny < -0.9 && nf.nx.abs() < 0.01
+    assert wall_face(c, "g".clone(), 3.0, 2.0) is .None
+    let f: [Finding] = []
+    let img = plan_discipline(c, 0, f, .Electricity, 800, 0)
+    let e = mv_output_scale(c, 0, f, 800)
+    let rad = (e.k * 0.10).round().max(4.0).to_i64()
+    let diff = mv_crop_diff(img, e.px(2.0).round().to_i64(), e.py(0.5).round().to_i64(), img, e.px(2.0).round().to_i64(), e.py(3.5).round().to_i64(), rad)
+    assert diff > 10
+}
+
+test "mep views: switch and bell push draw different symbols" {
+    let c = mv_elec_compiled([
+        mv_elec_node("sw", "switch", 1.5, 1.5, "c1"),
+        mv_elec_node("bp", "bell_push", 2.5, 1.5, "c1"),
+    ])?
+    let f: [Finding] = []
+    let img = plan_discipline(c, 0, f, .Electricity, 800, 0)
+    let e = mv_output_scale(c, 0, f, 800)
+    let rad = (e.k * 0.12).round().max(5.0).to_i64()
+    let diff = mv_crop_diff(img, e.px(1.5).round().to_i64(), e.py(1.5).round().to_i64(), img, e.px(2.5).round().to_i64(), e.py(1.5).round().to_i64(), rad)
+    assert diff > 10
+}
+
+test "mep views: control arcs follow explicit controls only and are deduplicated" {
+    let light = mv_elec_node("l1", "light", 4.5, 2.5, "c1")
+    let sw0 = mv_elec_node("sw", "switch", 1.5, 2.5, "c1")
+    let sw1 = SystemNode {
+        id: "sw".clone(), system: "elec".clone(), kind: "switch".clone(), level: "g".clone(), room: "r".clone(),
+        at: [1.5f64, 2.5].to_vec(), circuit: "c1".clone(), controls: ["l1".clone()].to_vec(),
+    }
+    let sw2 = SystemNode {
+        id: "sw".clone(), system: "elec".clone(), kind: "switch".clone(), level: "g".clone(), room: "r".clone(),
+        at: [1.5f64, 2.5].to_vec(), circuit: "c1".clone(), controls: ["l1".clone(), "l1".clone()].to_vec(),
+    }
+    let c0 = mv_elec_compiled([sw0, light.clone()].to_vec())?
+    let c1 = mv_elec_compiled([sw1, light.clone()].to_vec())?
+    let c2 = mv_elec_compiled([sw2, light].to_vec())?
+    let f: [Finding] = []
+    let img0 = plan_discipline(c0, 0, f, .Electricity, 800, 0)
+    let img1 = plan_discipline(c1, 0, f, .Electricity, 800, 0)
+    let img2 = plan_discipline(c2, 0, f, .Electricity, 800, 0)
+    let e = mv_output_scale(c1, 0, f, 800)
+    let base_slate = mv_slate_world(img0, e, 2.0, 1.8, 4.0, 3.2)
+    assert base_slate == 0
+    assert mv_slate_world(img1, e, 2.0, 1.8, 4.0, 3.2) > 20
+    assert !mv_diff(img1, img2)
+    assert mv_diff(img0, img1)
+}
+
+test "mep views: schematic electrical runs use an orthogonal L route" {
+    let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
+    let sys = match base.systems { .Some(s) => s.clone(), .None => Systems {} }
+    sys.runs.push(SystemRun { id: "r_l".clone(), system: "c2".clone(), from: "panel".clone(), to: "l2".clone() })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    let c = compile(h)
+    let .Some(sy) = c.house.systems else { assert false; return }
+    let .Some(r) = find_run(sy, "r_l".clone()) else { assert false; return }
+    let pts = run_plan_points(c, sy, r)
+    assert pts.len() == 3
+    assert (pts[0].0 - 5.4).abs() < 0.0001 && (pts[0].1 - 0.5).abs() < 0.0001
+    assert (pts[1].0 - 4.0).abs() < 0.0001 && (pts[1].1 - 0.5).abs() < 0.0001
+    assert (pts[2].0 - 4.0).abs() < 0.0001 && (pts[2].1 - 2.0).abs() < 0.0001
+}
+
+test "mep views: close electrical labels do not overlap" {
+    let c = mv_elec_compiled([
+        mv_elec_node("a", "socket_16a", 3.2, 0.5, "c2"),
+        mv_elec_node("b", "socket_16a", 3.35, 0.5, "c2"),
+        mv_elec_node("c", "socket_16a", 3.5, 0.5, "c2"),
+    ])?
+    let f: [Finding] = []
+    let boxes = plan_discipline_label_boxes(c, 0, f, false, .Electricity, 900, 0, MepMask {})
+    assert boxes.len() >= 3
+    for i in 0..boxes.len() {
+        let a = boxes[i]
+        assert a.x0 >= 0.0 && a.y0 >= 0.0
+        for j in (i + 1)..boxes.len() { assert a.overlap(boxes[j]) == 0.0 }
+    }
+}
+
+test "mep views: house fittings are real tagged geometry below the ceiling" {
+    let t = mv_open()?
+    let tm = tagged_mesh(t.c, Scene {})
+    let custom: u64 = 0
+    let light_tris: u64 = 0
+    let max_z: f64 = -100.0
+    let has_socket_tag = false
+    let has_panel_tag = false
+    let has_switch_tag = false
+    let has_plate = false
+    let has_dark = false
+    let has_diffuser = false
+    let has_panel = false
+    for i in 0..tm.palette.ids.len() {
+        let id = tm.palette.ids[i]
+        if id == "fit_plate" { has_plate = true }
+        if id == "fit_dark" { has_dark = true }
+        if id == "fit_diffuser" { has_diffuser = true }
+        if id == "fit_panel" { has_panel = true }
+    }
+    assert has_plate && has_dark && has_diffuser && has_panel
+    for tri in tm.tris {
+        if tri.mat >= 22u16 {
+            custom += 1
+            let zmax = tri.a.z.max(tri.b.z).max(tri.c.z)
+            if zmax > max_z { max_z = zmax }
+        }
+        let idx = tri.tag.to_u64()
+        if idx < tm.tags.len() {
+            let name = tm.tags[idx].name
+            if name == "socket_16a s1" { has_socket_tag = true }
+            if name == "panel panel" { has_panel_tag = true }
+            if name == "switch sw1" { has_switch_tag = true }
+            if name == "light l1" { light_tris += 1 }
+        }
+    }
+    assert custom > 0 && light_tris > 0
+    assert max_z <= 2.5 + 0.001
+    assert has_socket_tag && has_panel_tag && has_switch_tag
+    // The light rose is flush under the ceiling and has no geometry above it.
+    let top: f64 = -100.0
+    let bottom: f64 = 100.0
+    for tri in tm.tris {
+        let idx = tri.tag.to_u64()
+        if idx >= tm.tags.len() { continue }
+        if tm.tags[idx].name != "light l1" { continue }
+        top = top.max(tri.a.z).max(tri.b.z).max(tri.c.z)
+        bottom = bottom.min(tri.a.z).min(tri.b.z).min(tri.c.z)
+    }
+    assert (top - 2.5).abs() < 0.0001
+    assert bottom < 2.5 - 0.03 && bottom > 2.5 - 0.06
+}
+
+test "mep views: wall_face and sockets snap to south and north walls" {
+    let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
+    let sys = match base.systems { .Some(s) => s.clone(), .None => Systems {} }
+    sys.nodes.push(SystemNode { id: "sn".clone(), system: "elec".clone(), kind: "socket_16a".clone(), level: "g".clone(), room: "r".clone(), at: [2.0f64, 3.5].to_vec() })
+    sys.nodes.push(SystemNode { id: "sfree".clone(), system: "elec".clone(), kind: "socket_16a".clone(), level: "g".clone(), room: "r".clone(), at: [3.0f64, 2.0].to_vec() })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    let c = compile(h)
+    let .Some(sf) = wall_face(c, "g", 1.0, 0.5) else { assert false; return }
+    let .Some(nf) = wall_face(c, "g", 2.0, 3.5) else { assert false; return }
+    assert (sf.fy - 0.3).abs() < 0.0001 && sf.ny > 0.9 && sf.nx.abs() < 0.1
+    assert (nf.fy - 3.7).abs() < 0.0001 && nf.ny < -0.9 && nf.nx.abs() < 0.1
+    assert wall_face(c, "g", 3.0, 2.0) is .None
+
+    let tm = tagged_mesh(c, Scene {})
+    let s_min_y: f64 = 100.0
+    let s_max_y: f64 = -100.0
+    let n_min_y: f64 = 100.0
+    let n_max_y: f64 = -100.0
+    let f_min_y: f64 = 100.0
+    let f_max_y: f64 = -100.0
+    for tri in tm.tris {
+        let idx = tri.tag.to_u64()
+        if idx >= tm.tags.len() { continue }
+        let name = tm.tags[idx].name
+        let y0 = tri.a.y.min(tri.b.y).min(tri.c.y)
+        let y1 = tri.a.y.max(tri.b.y).max(tri.c.y)
+        if name == "socket_16a s1" {
+            if y0 < s_min_y { s_min_y = y0 }
+            if y1 > s_max_y { s_max_y = y1 }
+        }
+        if name == "socket_16a sn" {
+            if y0 < n_min_y { n_min_y = y0 }
+            if y1 > n_max_y { n_max_y = y1 }
+        }
+        if name == "socket_16a sfree" {
+            if y0 < f_min_y { f_min_y = y0 }
+            if y1 > f_max_y { f_max_y = y1 }
+        }
+    }
+    // South wall socket extends +y into the room; north wall socket extends -y.
+    assert (s_min_y - 0.3).abs() < 0.0005
+    assert s_max_y > 0.31 && s_max_y < 0.32
+    assert (n_max_y - 3.7).abs() < 0.0005
+    assert n_min_y < 3.69 && n_min_y > 3.68
+    // A node away from walls faces +y from its own position.
+    assert (f_min_y - 2.0).abs() < 0.0005
+    assert f_max_y > 2.01 && f_max_y < 2.02
 }

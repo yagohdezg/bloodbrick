@@ -19,14 +19,14 @@ pub fn system_discipline(kind: str) -> str {
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 47] = [
+pub const SYSTEM_NODE_KINDS: [str; 49] = [
     "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
     "septic_tank", "treatment_unit", "rainwater_tank", "soakaway", "well", "garden_tap",
     "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator",
-    "sensor", "tv", "data",
+    "bonding", "solar_panel", "sensor", "tv", "data",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -120,6 +120,21 @@ pub struct SystemGroup {
     /// Names of the board RCDs; when empty and rcds > 0, the names are rcd1..rcdN.
     @std.Json(omit_empty)
     pub rcd_ids: Vec<str> = []
+    /// Buried bare copper earthing ring section in mm² (default 35 mm²; minimum 25 mm² unprotected).
+    @std.Json(omit_empty)
+    pub earth_ring_mm2: Option<f64> = .None
+    /// Number of vertical earthing rods; none by default.
+    @std.Json(omit_empty)
+    pub earth_rods: Option<u64> = .None
+    /// Length of each earthing rod in metres; 2.0 m by default.
+    @std.Json(omit_empty)
+    pub rod_length_m: Option<f64> = .None
+    /// Soil resistivity override in ohm·metres; otherwise estimated from the house `ground` boreholes.
+    @std.Json(omit_empty)
+    pub earth_soil_rho: Option<f64> = .None
+    /// Yearly electricity demand of the house in kWh, with a fixed hourly residential shape; 3500 when missing.
+    @std.Json(omit_empty)
+    pub demand_kwh: Option<f64> = .None
 }
 
 /// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
@@ -158,6 +173,14 @@ pub struct SystemNode {
     pub power_w: Option<f64> = .None
     /// Two-digit IP rating from 0 to 69.
     pub ip: Option<u64> = .None
+    /// Roof plane id for a solar array; empty for the flat roof of its level.
+    pub roof: str = ""
+    /// Number of panels in a solar array; 1 when missing.
+    pub count: Option<u64> = .None
+    /// Nominal power of each panel in Wp; 420 when missing.
+    pub panel_wp: Option<f64> = .None
+    /// True to export surplus solar energy; false to curtail it; true when missing.
+    pub surplus: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -202,6 +225,14 @@ priv struct SystemNodeJson {
     pub power_w: Option<f64> = .None
     @std.Json(omit_empty)
     pub ip: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub roof: str = ""
+    @std.Json(omit_empty)
+    pub count: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub panel_wp: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub surplus: Option<bool> = .None
 }
 
 impl std.Json for SystemNode {
@@ -215,6 +246,7 @@ impl std.Json for SystemNode {
             dn_mm: x.dn_mm, controls: x.controls.clone(), ud: x.ud, capacity_l: x.capacity_l, size_cm: x.size_cm,
             size_m3: x.size_m3, piped_15m: piped, flow_l_s: x.flow_l_s, auto, circuits: x.circuits,
             outlets: x.outlets, dimmer, power_w: x.power_w, ip: x.ip,
+            roof: x.roof.clone(), count: x.count, panel_wp: x.panel_wp, surplus: x.surplus,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemNode fails { std.json.Bad } {
@@ -228,6 +260,7 @@ impl std.Json for SystemNode {
             capacity_l: j.capacity_l, size_cm: j.size_cm, size_m3: j.size_m3, piped_15m: j.piped_15m ?? false,
             flow_l_s: j.flow_l_s, auto: j.auto ?? false, circuits: j.circuits,
             outlets: j.outlets, dimmer: j.dimmer ?? false, power_w: j.power_w, ip: j.ip,
+            roof: j.roof, count: j.count, panel_wp: j.panel_wp, surplus: j.surplus,
         }
     }
     fn absent() -> SystemNode fails { std.json.Bad } {
@@ -244,6 +277,7 @@ pub struct SystemRun {
     pub path: Vec<Vec<f64>> = []
     pub dn_mm: Option<f64> = .None
     pub section_mm2: Option<f64> = .None
+    pub conduit_mm: Option<f64> = .None
     pub slope: Option<f64> = .None
     pub buried: bool = false
     pub material: str = ""
@@ -273,6 +307,8 @@ priv struct SystemRunJson {
     @std.Json(omit_empty)
     pub section_mm2: Option<f64> = .None
     @std.Json(omit_empty)
+    pub conduit_mm: Option<f64> = .None
+    @std.Json(omit_empty)
     pub slope: Option<f64> = .None
     pub buried: bool = false
     @std.Json(omit_empty)
@@ -294,7 +330,7 @@ impl std.Json for SystemRun {
         let auto: Option<bool> = if x.auto { .Some(true) } else { .None }
         std.Json.to_json(SystemRunJson {
             id: x.id.clone(), system: x.system.clone(), from: x.from.clone(), to: x.to.clone(),
-            path: x.path.clone(), dn_mm: x.dn_mm, section_mm2: x.section_mm2, slope: x.slope,
+            path: x.path.clone(), dn_mm: x.dn_mm, section_mm2: x.section_mm2, conduit_mm: x.conduit_mm, slope: x.slope,
             buried: x.buried, material: x.material.clone(), auto, zone: x.zone.clone(),
             pitch_mm: x.pitch_mm, heated_area_m2: x.heated_area_m2, floor_r_m2k_w: x.floor_r_m2k_w,
         }, mut out, mut at)
@@ -306,7 +342,7 @@ impl std.Json for SystemRun {
         let j: SystemRunJson = std.Json.from_json_at(bytes, mut at, depth)?
         SystemRun {
             id: j.id, system: j.system, from: j.from, to: j.to, path: j.path, dn_mm: j.dn_mm,
-            section_mm2: j.section_mm2, slope: j.slope, buried: j.buried, material: j.material,
+            section_mm2: j.section_mm2, conduit_mm: j.conduit_mm, slope: j.slope, buried: j.buried, material: j.material,
             auto: j.auto ?? false, zone: j.zone, pitch_mm: j.pitch_mm, heated_area_m2: j.heated_area_m2,
             floor_r_m2k_w: j.floor_r_m2k_w,
         }
@@ -455,6 +491,15 @@ pub struct MepSummary {
     /// Room heating loads, estimated when a `heating` group exists.
     @std.Json(omit_empty)
     pub heat_load: Option<HeatLoadReport> = .None
+    /// Orderable electrical quantities, present when electrical circuits exist.
+    @std.Json(omit_empty)
+    pub electrical: Option<ElectricalTakeoff> = .None
+    /// Earthing estimate when an electricity group exists.
+    @std.Json(omit_empty)
+    pub earth: Option<EarthingSummary> = .None
+    /// Lightning risk from CTE DB-SUA 8, only when the house has a `location`.
+    @std.Json(omit_empty)
+    pub lightning: Option<LightningSummary> = .None
     @std.Json(omit_empty)
     pub assumed: Vec<str> = []
 }
@@ -549,7 +594,7 @@ pub fn is_wet_use(use: str) -> bool { use == "bathroom" || use == "toilet" || us
 pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
     if n.at.len() >= 3 { return n.at[2] }
     match n.kind {
-        "socket_16a" | "socket_25a" | "socket_20a" => 0.30,
+        "socket_16a" | "socket_25a" | "socket_20a" | "bonding" => 0.30,
         "switch" | "washer_tap" => 1.10,
         "sensor" => 2.20,
         "tv" | "data" => 0.30,
@@ -587,7 +632,7 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
             "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
-            "sensor", "tv", "data",
+            "bonding", "solar_panel", "sensor", "tv", "data",
         ]),
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
@@ -1331,11 +1376,14 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
             break
         }
     }
+    let electrical = electrical_takeoff(c)
+    let earth = earthing_summary(c, sys)
+    let lightning = lightning_risk(c)
     .Some(MepSummary {
         groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage,
         rain, rainwater_tank_m3,
         water_runs, worst_fixture: wr.worst_fixture.clone(), worst_pressure_kpa: wr.worst_pressure_kpa,
-        min_kpa: wr.min_kpa, dhw, heat_load, assumed,
+        min_kpa: wr.min_kpa, dhw, heat_load, electrical, earth, lightning, assumed,
     })
 }
 
@@ -1962,6 +2010,9 @@ pub struct SystemGroupView {
     pub cop: Option<f64> = .None
     @std.Json(omit_empty)
     pub floor_buildup_mm: Option<f64> = .None
+    /// Yearly electricity demand in kWh, when set on the main electricity group.
+    @std.Json(omit_empty)
+    pub demand_kwh: Option<f64> = .None
 }
 
 /// Compact node row in `systems_view`.
@@ -1990,6 +2041,14 @@ pub struct SystemNodeView {
     pub auto: Option<bool> = .None
     @std.Json(omit_empty)
     pub circuits: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub roof: str = ""
+    @std.Json(omit_empty)
+    pub count: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub panel_wp: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub surplus: Option<bool> = .None
 }
 
 /// Compact run row in `systems_view`, with its length rounded to cm.
@@ -2004,6 +2063,8 @@ pub struct SystemRunView {
     pub dn_mm: Option<f64> = .None
     @std.Json(omit_empty)
     pub section_mm2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub conduit_mm: Option<f64> = .None
     @std.Json(omit_empty)
     pub slope: Option<f64> = .None
     @std.Json(omit_empty)
@@ -2060,6 +2121,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             room: n.room.clone(), fixture: n.fixture.clone(), at: n.at.clone(), circuit: n.circuit.clone(),
             dn_mm: n.dn_mm, controls: n.controls.clone(), ud: n.ud, capacity_l: n.capacity_l,
             auto: if n.auto { .Some(true) } else { .None }, circuits: n.circuits,
+            roof: n.roof.clone(), count: n.count, panel_wp: n.panel_wp, surplus: n.surplus,
         })
     }
     let run_ids: Vec<str> = []
@@ -2072,7 +2134,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
         let len = cm(run_length(c, sys, r.clone()))
         runs.push(SystemRunView {
             id: r.id.clone(), system: r.system.clone(), from: r.from.clone(), to: r.to.clone(),
-            length_m: len, dn_mm: r.dn_mm, section_mm2: r.section_mm2, slope: r.slope,
+            length_m: len, dn_mm: r.dn_mm, section_mm2: r.section_mm2, conduit_mm: r.conduit_mm, slope: r.slope,
             buried: if r.buried { .Some(true) } else { .None },
             material: r.material.clone(), path_points: points,
             auto: if r.auto { .Some(true) } else { .None },
@@ -2104,6 +2166,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
             has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
             heat_source: g.heat_source.clone(), power_kw: g.power_kw, supply_temp_c: g.supply_temp_c,
             delta_t_k: g.delta_t_k, cop: g.cop, floor_buildup_mm: g.floor_buildup_mm,
+            demand_kwh: g.demand_kwh,
         })
     }
     if by_level && !by_system {
@@ -2123,6 +2186,7 @@ pub fn systems_view(c: Compiled, level: str, system: str) -> str {
                         has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
                         heat_source: g.heat_source.clone(), power_kw: g.power_kw, supply_temp_c: g.supply_temp_c,
                         delta_t_k: g.delta_t_k, cop: g.cop, floor_buildup_mm: g.floor_buildup_mm,
+                        demand_kwh: g.demand_kwh,
                     })
                     grew = true
                 }
