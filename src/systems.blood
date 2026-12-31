@@ -721,3 +721,204 @@ pub fn run_bends(c: Compiled, sys: Systems, r: SystemRun) -> u64 {
     let turns: u64 = (if dx { 1u64 } else { 0u64 }) + (if dy { 1u64 } else { 0u64 }) + (if dz { 1u64 } else { 0u64 })
     if turns > 1 { turns - 1 } else { 0 }
 }
+
+/// Compact group row in `systems_view`: the non-default fields only.
+@derive(std.Json)
+pub struct SystemGroupView {
+    pub id: str
+    pub kind: str
+    @std.Json(omit_empty)
+    pub parent: str = ""
+    @std.Json(omit_empty)
+    pub circuit_type: str = ""
+    @std.Json(omit_empty)
+    pub iga_a: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub rcds: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub rcd_id: str = ""
+    @std.Json(omit_empty)
+    pub dedicated_rcd: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub breaker_a: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub section_mm2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub conduit_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub default_dn_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub min_slope: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub material: str = ""
+    @std.Json(omit_empty)
+    pub has_return_loop: Option<bool> = .None
+}
+
+/// Compact node row in `systems_view`.
+@derive(std.Json)
+pub struct SystemNodeView {
+    pub id: str
+    pub kind: str
+    pub system: str
+    pub level: str
+    @std.Json(omit_empty)
+    pub room: str = ""
+    @std.Json(omit_empty)
+    pub fixture: str = ""
+    pub at: Vec<f64>
+    @std.Json(omit_empty)
+    pub circuit: str = ""
+    @std.Json(omit_empty)
+    pub dn_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub controls: Vec<str> = []
+    @std.Json(omit_empty)
+    pub ud: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub capacity_l: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub auto: Option<bool> = .None
+}
+
+/// Compact run row in `systems_view`, with its length rounded to cm.
+@derive(std.Json)
+pub struct SystemRunView {
+    pub id: str
+    pub system: str
+    pub from: str
+    pub to: str
+    pub length_m: f64
+    @std.Json(omit_empty)
+    pub dn_mm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub section_mm2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub slope: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub buried: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub material: str = ""
+    @std.Json(omit_empty)
+    pub path_points: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub auto: Option<bool> = .None
+}
+
+/// A MEP finding in `systems_view`.
+@derive(std.Json)
+pub struct SystemFindingView {
+    pub code: str
+    pub severity: str
+    pub ids: Vec<str>
+    pub message: str
+    pub fix: str
+}
+
+/// The compact JSON view of the installations, filtered by level and system.
+@derive(std.Json)
+pub struct SystemsView {
+    pub groups: Vec<SystemGroupView>
+    pub nodes: Vec<SystemNodeView>
+    pub runs: Vec<SystemRunView>
+    pub findings: Vec<SystemFindingView>
+}
+
+/// A compact JSON description of the house installations, or "no systems".
+/// `level` keeps nodes on that level and the runs touching them; `system` keeps one group and its nodes and runs.
+pub fn systems_view(c: Compiled, level: str, system: str) -> str {
+    let .Some(sys) = c.house.systems else { return "no systems" }
+    let by_level = !level.is_empty()
+    let by_system = !system.is_empty()
+    let node_ids: Vec<str> = []
+    let nodes: Vec<SystemNodeView> = []
+    for n in sys.nodes {
+        if by_level && n.level != level { continue }
+        if by_system && n.system != system { continue }
+        node_ids.push(n.id.clone())
+        nodes.push(SystemNodeView {
+            id: n.id.clone(), kind: n.kind.clone(), system: n.system.clone(), level: n.level.clone(),
+            room: n.room.clone(), fixture: n.fixture.clone(), at: n.at.clone(), circuit: n.circuit.clone(),
+            dn_mm: n.dn_mm, controls: n.controls.clone(), ud: n.ud, capacity_l: n.capacity_l,
+            auto: if n.auto { .Some(true) } else { .None },
+        })
+    }
+    let run_ids: Vec<str> = []
+    let runs: Vec<SystemRunView> = []
+    for r in sys.runs {
+        if by_system && r.system != system { continue }
+        if by_level && !includes(node_ids, r.from.clone()) && !includes(node_ids, r.to.clone()) { continue }
+        run_ids.push(r.id.clone())
+        let points: Option<u64> = if r.path.len() > 0 { .Some(r.path.len()) } else { .None }
+        let len = cm(run_length(c, sys, r.clone()))
+        runs.push(SystemRunView {
+            id: r.id.clone(), system: r.system.clone(), from: r.from.clone(), to: r.to.clone(),
+            length_m: len, dn_mm: r.dn_mm, section_mm2: r.section_mm2, slope: r.slope,
+            buried: if r.buried { .Some(true) } else { .None },
+            material: r.material.clone(), path_points: points,
+            auto: if r.auto { .Some(true) } else { .None },
+        })
+    }
+    let refs: Vec<str> = []
+    for n in sys.nodes {
+        if !includes(node_ids, n.id.clone()) { continue }
+        if !includes(refs, n.system.clone()) { refs.push(n.system.clone()) }
+        if !n.circuit.is_empty() && !includes(refs, n.circuit.clone()) { refs.push(n.circuit.clone()) }
+    }
+    for r in sys.runs {
+        if includes(run_ids, r.id.clone()) && !includes(refs, r.system.clone()) { refs.push(r.system.clone()) }
+    }
+    let group_ids: Vec<str> = []
+    let groups: Vec<SystemGroupView> = []
+    for g in sys.groups {
+        if by_system && g.id != system { continue }
+        if by_level && !includes(refs, g.id.clone()) { continue }
+        group_ids.push(g.id.clone())
+        groups.push(SystemGroupView {
+            id: g.id.clone(), kind: g.kind.clone(), parent: g.parent.clone(), circuit_type: g.circuit_type.clone(),
+            iga_a: g.iga_a, rcds: g.rcds, rcd_id: g.rcd_id.clone(),
+            dedicated_rcd: if g.dedicated_rcd { .Some(true) } else { .None },
+            breaker_a: g.breaker_a, section_mm2: g.section_mm2, conduit_mm: g.conduit_mm,
+            default_dn_mm: g.default_dn_mm, min_slope: g.min_slope, material: g.material.clone(),
+            has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
+        })
+    }
+    if by_level && !by_system {
+        let grew = true
+        while grew {
+            grew = false
+            for g in sys.groups {
+                if includes(group_ids, g.id.clone()) || g.parent.is_empty() { continue }
+                if includes(group_ids, g.parent.clone()) {
+                    group_ids.push(g.id.clone())
+                    groups.push(SystemGroupView {
+                        id: g.id.clone(), kind: g.kind.clone(), parent: g.parent.clone(), circuit_type: g.circuit_type.clone(),
+                        iga_a: g.iga_a, rcds: g.rcds, rcd_id: g.rcd_id.clone(),
+                        dedicated_rcd: if g.dedicated_rcd { .Some(true) } else { .None },
+                        breaker_a: g.breaker_a, section_mm2: g.section_mm2, conduit_mm: g.conduit_mm,
+                        default_dn_mm: g.default_dn_mm, min_slope: g.min_slope, material: g.material.clone(),
+                        has_return_loop: if g.has_return_loop { .Some(true) } else { .None },
+                    })
+                    grew = true
+                }
+            }
+        }
+    }
+    let known: Vec<str> = []
+    for id in node_ids { known.push(id.clone()) }
+    for id in run_ids { known.push(id.clone()) }
+    for id in group_ids { known.push(id.clone()) }
+    let first = !by_level && !by_system
+    let findings: Vec<SystemFindingView> = []
+    for f in mep_findings(c, measure(c)) {
+        if !first {
+            let level_ok = !by_level || f.level.is_empty() || f.level == level
+            if !level_ok { continue }
+            let hit = f.level == level && !f.level.is_empty()
+            for i in f.ids { if includes(known, i.clone()) { hit = true } }
+            if !hit { continue }
+        }
+        findings.push(SystemFindingView { code: f.code.clone(), severity: f.severity.clone(), ids: f.ids.clone(), message: f.message.clone(), fix: f.fix.clone() })
+    }
+    std.json.encode(SystemsView { groups, nodes, runs, findings })
+}

@@ -19,6 +19,16 @@ struct ReadArgs { level: str = "" }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+struct SystemsArgs {
+    pub action: str = "read"
+    pub level: str = ""
+    pub system: str = ""
+    pub what: str = ""
+    pub apply: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct ViewArgs {
     pub view: str = "plan"
     pub level: str = ""
@@ -197,6 +207,7 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         tool("undo", "Undo", "Goes back to the house before the last edit.", NO_ARGS, false)?,
         tool("diff", "Compare houses", "Compares the open house (after) with another house file in the working folder (before) and lists every difference in plain words.", FILE_SCHEMA, true)?,
         tool("check", "Check", "Every error and warning, with the measured value, the limit and how to fix it, and the meters walked from the street to each room.", NO_ARGS, true)?,
+        tool("systems", "Installations", "Reads the house MEP installations (water, drains and electricity) as compact JSON: groups, nodes, runs with lengths and MEP findings. Optional filters `level` and `system` narrow the result. `propose` with `what` (water, drains, points, circuits or cables) previews an automatic layout and changes the house only with `apply: true`; a proposer that is not available yet says so clearly.", r#"{"type":"object","properties":{"action":{"enum":["read","propose"],"description":"read (default) returns the installations; propose lays out what `what` names"},"level":{"type":"string","description":"For read: only nodes on this level and the runs touching them"},"system":{"type":"string","description":"For read: only this system group and its nodes and runs"},"what":{"enum":["water","drains","points","circuits","cables"],"description":"For propose: what to lay out"},"apply":{"type":"boolean","description":"For propose: false previews without changing the house; true applies as one undo step"}},"additionalProperties":false}"#, false)?,
         tool("measure", "Measure", "Areas per room and level, facade, windows, roof and earthworks.", NO_ARGS, true)?,
         tool("budget", "Budget", "Itemized price, with VAT, fees and taxes. Estimate with Spanish prices for 2026, which can be changed.", NO_ARGS, true)?,
         tool("prices", "Prices", "Price table by material, assembly or budget row key: `catalog` lists built-in materials and assemblies, `list` returns the current table, `import_csv` previews or applies a CSV (apply: true commits with undo), `export_csv` writes or returns the canonical CSV.", r#"{"type":"object","properties":{"action":{"enum":["catalog","list","import_csv","export_csv"],"description":"catalog lists materials; list shows the price table; import_csv reads inline csv or file; export_csv writes file or returns text"},"file":{"type":"string","description":"CSV name inside the working folder, without paths"},"csv":{"type":"string","description":"Inline CSV text for import_csv"},"replace":{"type":"boolean","description":"Replace the whole table instead of merging by material+covers (default true)"},"apply":{"type":"boolean","description":"For import_csv: false previews without changing the house; true applies with undo (default false)"}},"required":["action"],"additionalProperties":false}"#, false)?,
@@ -469,6 +480,10 @@ priv fn mutates_house(name: str, data: str) -> bool {
         "prices" => {
             let p: PricesArgs = std.json.decode<PricesArgs>(data) catch { _ => return false }
             p.action == "import_csv" && p.apply
+        }
+        "systems" => {
+            let p: SystemsArgs = std.json.decode<SystemsArgs>(data) catch { _ => return false }
+            p.action == "propose" && p.apply
         }
         _ => false,
     }
@@ -844,6 +859,31 @@ priv fn with_house(mut t: Workspace, folder: str, name: str, data: str) -> mcp.T
         "check" => {
             let _: NoArgs = parse(data)?
             structured(check_result(t))?
+        }
+        "systems" => {
+            let p: SystemsArgs = parse(data)?
+            let action = if p.action.is_empty() { "read".clone() } else { p.action.clone() }
+            match action {
+                "read" => {
+                    let text = systems_view(t.c, p.level.clone(), p.system.clone())
+                    if text == "no systems" {
+                        mcp.Tool.Result.text(text)
+                    } else {
+                        let view: SystemsView = parse<SystemsView>(text)?
+                        structured(view)?
+                    }
+                },
+                "propose" => {
+                    if p.what.is_empty() {
+                        fail Invalid { message: "`propose` needs `what`: water, drains, points, circuits or cables" }
+                    }
+                    if !includes(["water".clone(), "drains".clone(), "points".clone(), "circuits".clone(), "cables".clone()], p.what.clone()) {
+                        fail Invalid { message: "unknown what \"${p.what}\": use water, drains, points, circuits or cables" }
+                    }
+                    mcp.Tool.Result.text("The ${p.what} proposer is not available yet: this `systems` tool can only read installations for now. The ${p.what} proposal will arrive in a later issue.")
+                }
+                _ => fail Invalid { message: "unknown action \"${action}\": use read or propose" },
+            }
         }
         "measure" => {
             let _: NoArgs = parse(data)?

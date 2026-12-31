@@ -16,7 +16,7 @@ try {
   assert.equal(init.result.serverInfo.name, 'bloodbrick')
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   const { tools } = (await send('tools/list', {})).result
-  assert.deepEqual(tools.map(t => t.name), ['guide', 'app', 'app_show', 'app_note', 'app_wait', 'create', 'open', 'save', 'read', 'edit', 'undo', 'diff', 'check', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
+  assert.deepEqual(tools.map(t => t.name), ['guide', 'app', 'app_show', 'app_note', 'app_wait', 'create', 'open', 'save', 'read', 'edit', 'undo', 'diff', 'check', 'systems', 'measure', 'budget', 'prices', 'structure', 'survey', 'ground', 'view', 'solar', 'export'])
   // With no app running, the live tools explain what to do instead of hanging.
   for (const [name, args] of [['app', {}], ['app_show', { view: 'plan' }], ['app_note', { number: 1 }], ['app_wait', { seconds: 1 }], ['open', { app: true }]]) {
     const r = await use(name, args); assert.ok(r.isError); assert.match(r.content[0].text, /app|not running/i)
@@ -38,6 +38,7 @@ try {
   assert.match((await use('guide')).content[0].text, /# Bloodbrick/)
   let r
   r = await use('create', { example: true }); assert.equal(r.structuredContent.errors, 0)
+  r = await use('systems'); assert.ok(!r.isError); assert.equal(r.content[0].text, 'no systems')
   // Break it, see the finding, read the error of a bad batch and undo.
   r = await use('edit', { changes: [{ op: 'remove', type: 'opening', id: 'd-bed2' }] })
   assert.ok(r.structuredContent.introduced.some(h => h.code === 'unreachable' && h.fix))
@@ -117,13 +118,31 @@ try {
     { op: 'set', type: 'system_group', id: 'c1', data: { kind: 'electricity', circuit_type: 'C1', breaker_a: 10, section_mm2: 1.5, conduit_mm: 16 } },
     { op: 'set', type: 'system_node', id: 'light', data: { system: 'c1', kind: 'light', level: 'house', at: [3, 3] } }] })
   assert.ok(!r.isError, r.content[0].text)
+  assert.ok(r.structuredContent.created.includes('system_group c1'))
+  assert.ok(r.structuredContent.created.includes('system_node light'))
+  let mep = JSON.parse((await use('systems')).content[0].text)
+  assert.ok(mep.groups.some(g => g.id === 'c1' && g.kind === 'electricity' && g.circuit_type === 'C1'))
+  assert.ok(mep.nodes.some(n => n.id === 'light' && n.kind === 'light' && n.system === 'c1' && n.level === 'house' && n.at[0] === 3))
+  assert.ok(Array.isArray(mep.runs) && Array.isArray(mep.findings))
+  assert.ok(!JSON.stringify(mep).includes('"room":""') && !JSON.stringify(mep).includes('"parent":""'))
+  mep = JSON.parse((await use('systems', { action: 'read', system: 'c1' })).content[0].text)
+  assert.equal(mep.groups.length, 1); assert.equal(mep.groups[0].id, 'c1'); assert.ok(mep.nodes.every(n => n.system === 'c1'))
+  mep = JSON.parse((await use('systems', { level: 'house' })).content[0].text)
+  assert.ok(mep.nodes.length >= 1 && mep.nodes.every(n => n.level === 'house'))
+  mep = JSON.parse((await use('systems', { level: 'nope' })).content[0].text)
+  assert.equal(mep.nodes.length, 0)
+  r = await use('systems', { action: 'propose', what: 'water' }); assert.ok(!r.isError); assert.match(r.content[0].text, /not available yet|proposer/i)
+  r = await use('systems', { action: 'propose' }); assert.ok(r.isError)
   r = await use('edit', { changes: [{ op: 'move', type: 'system_node', id: 'light', dx: 0.5, dy: 0 }] }); assert.ok(!r.isError, r.content[0].text)
   r = JSON.parse((await use('read')).content[0].text); assert.equal(r.systems.nodes[0].at[0], 3.5); assert.equal(r.budget.price_table.length, 1)
+  r = await use('edit', { changes: [{ op: 'remove', type: 'system_node', id: 'light' }] }); assert.ok(!r.isError, r.content[0].text); assert.ok(r.structuredContent.removed.includes('system_node light'))
+  await use('undo')
   for (const discipline of ['house', 'plumbing', 'electricity', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
   assert.ok((await use('view', { discipline: 'gas' })).isError)
   const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.discipline.enum.length === 4)
   assert.ok(tools.find(t => t.name === 'edit').inputSchema.properties.message)
   assert.ok(tools.find(t => t.name === 'open').inputSchema.properties.app)
+  const systemsSchema = tools.find(t => t.name === 'systems').inputSchema; assert.ok(systemsSchema.properties.action.enum.includes('propose') && systemsSchema.properties.what.enum.includes('cables') && systemsSchema.properties.apply)
   assert.ok(inputSchema.properties.look.enum.includes('drawing') && inputSchema.properties.look.enum.includes('realistic'))
   r = await use('view', { view: 'exterior', look: 'drawing', width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
   assert.ok((await use('view', { view: 'walk_shot' })).isError)
