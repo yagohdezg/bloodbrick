@@ -976,17 +976,45 @@ pub fn route_straight(c: Compiled, from_level: str, from: Vec<f64>, to_level: st
 // ---------------------------------------------------------------------------
 // Shared Propose → Look → Apply merge
 
-/// Replaces only what is still `auto` in `base` with the proposed layout. Manually edited
-/// nodes and runs (`auto: false`) are kept. Proposed nodes and runs are marked `auto`.
+/// Whether a proposal covers a group, by id or by kind.
+priv fn proposal_covers(base: Systems, group_ids: [str], group_kinds: [str], group_id: str) -> bool {
+    if includes(group_ids, group_id.clone()) { return true }
+    for g in base.groups {
+        if g.id == group_id { return includes(group_kinds, g.kind.clone()) }
+    }
+    false
+}
+
+/// Replaces only what is still `auto` in `base` for the systems the proposal covers.
+/// Manually edited nodes and runs (`auto: false`) are kept, and so are automatic parts of
+/// other systems. Proposed nodes and runs are marked `auto`.
 pub fn apply_proposal(base: Systems, proposal: Systems) -> Systems {
     let prop = proposal.clone()
     for n in mut prop.nodes { n.auto = true }
     for r in mut prop.runs { r.auto = true }
     let groups: Vec<SystemGroup> = []
     for g in base.groups { groups.push(g.clone()) }
-    for g in prop.groups { if find_group(Systems { groups: groups.clone() }, g.id) is .None { groups.push(g.clone()) } }
+    for g in prop.groups {
+        if find_group(Systems { groups: groups.clone() }, g.id) is .None {
+            groups.push(g.clone())
+        } else if g.has_return_loop {
+            for x in mut groups {
+                if x.id == g.id && !x.has_return_loop { x.has_return_loop = true }
+            }
+        }
+    }
+    let prop_group_ids: Vec<str> = []
+    let prop_group_kinds: Vec<str> = []
+    for g in prop.groups {
+        prop_group_ids.push(g.id.clone())
+        prop_group_kinds.push(g.kind.clone())
+    }
     let nodes: Vec<SystemNode> = []
-    for n in base.nodes { if !n.auto { nodes.push(n.clone()) } }
+    for n in base.nodes {
+        if !n.auto || !proposal_covers(base.clone(), prop_group_ids.view_of(), prop_group_kinds.view_of(), n.system.clone()) {
+            nodes.push(n.clone())
+        }
+    }
     let used_ids: Vec<str> = []
     for n in nodes { used_ids.push(n.id.clone()) }
     for n in prop.nodes {
@@ -1000,7 +1028,8 @@ pub fn apply_proposal(base: Systems, proposal: Systems) -> Systems {
     let runs: Vec<SystemRun> = []
     let used_run_ids: Vec<str> = []
     for r in base.runs {
-        if !r.auto && includes(node_ids, r.from.clone()) && includes(node_ids, r.to.clone()) {
+        let covered = proposal_covers(base.clone(), prop_group_ids.view_of(), prop_group_kinds.view_of(), r.system.clone())
+        if (!r.auto || !covered) && includes(node_ids, r.from.clone()) && includes(node_ids, r.to.clone()) {
             runs.push(r.clone())
             used_run_ids.push(r.id.clone())
         }

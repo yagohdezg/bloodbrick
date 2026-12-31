@@ -1,0 +1,229 @@
+namespace bloodbrick
+
+priv fn pw_open() -> Workspace fails { Invalid, std.json.Bad } {
+    Workspace.open(std.json.decode<House>(EXAMPLE)?)?
+}
+
+priv fn pw_base(house: House) -> Systems {
+    match house.systems {
+        .Some(s) => s.clone(),
+        .None => Systems {},
+    }
+}
+
+priv fn pw_merged(base: Systems, plan: WaterPlan) -> Systems {
+    apply_proposal(base, plan.systems)
+}
+
+priv fn pw_house_with(t: Workspace, sys: Systems) -> House {
+    let h = t.house.clone()
+    h.systems = .Some(sys.clone())
+    h
+}
+
+priv fn pw_has_note(notes: [str], part: str) -> bool {
+    for n in notes { if std.text.lower(n.clone()).contains(part) { return true } }
+    false
+}
+
+priv fn pw_find_kind(sys: Systems, kind: str, level: str) -> u64 {
+    let k: u64 = 0
+    for n in sys.nodes {
+        if n.kind == kind && n.level == level { k += 1 }
+    }
+    k
+}
+
+priv fn pw_count_auto(sys: Systems, auto: bool) -> u64 {
+    let k: u64 = 0
+    for n in sys.nodes { if n.auto == auto { k += 1 } }
+    k
+}
+
+priv fn pw_pt_seg(px: f64, py: f64, pz: f64, a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let dz = b[2] - a[2]
+    let l2 = dx * dx + dy * dy + dz * dz
+    let t = if l2 > 0.000000001 { (((px - a[0]) * dx + (py - a[1]) * dy + (pz - a[2]) * dz) / l2).max(0.0).min(1.0) } else { 0.0 }
+    let qx = a[0] + dx * t
+    let qy = a[1] + dy * t
+    let qz = a[2] + dz * t
+    ((px - qx) * (px - qx) + (py - qy) * (py - qy) + (pz - qz) * (pz - qz)).sqrt()
+}
+
+priv fn pw_path_gap(a: [Vec<f64>], b: [Vec<f64>]) -> f64 {
+    let gap = 1.0e30
+    for i in 1..a.len() {
+        for t in [0.0f64, 0.25, 0.5, 0.75, 1.0] {
+            let p = a[i - 1]
+            let q = a[i]
+            let x = p[0] + (q[0] - p[0]) * t
+            let y = p[1] + (q[1] - p[1]) * t
+            let z = p[2] + (q[2] - p[2]) * t
+            for j in 1..b.len() {
+                gap = gap.min(pw_pt_seg(x, y, z, b[j - 1], b[j]))
+            }
+        }
+    }
+    for i in 1..b.len() {
+        for t in [0.0f64, 0.25, 0.5, 0.75, 1.0] {
+            let p = b[i - 1]
+            let q = b[i]
+            let x = p[0] + (q[0] - p[0]) * t
+            let y = p[1] + (q[1] - p[1]) * t
+            let z = p[2] + (q[2] - p[2]) * t
+            for j in 1..a.len() {
+                gap = gap.min(pw_pt_seg(x, y, z, a[j - 1], a[j]))
+            }
+        }
+    }
+    gap
+}
+
+test "water proposal: groups, fixed points, fixtures and clean checks" {
+    let t = pw_open()?
+    let plan = propose_water(t.c, Systems {}, WaterOptions {})
+    let .Some(cw) = find_group(plan.systems, "cw".clone()) else { assert false; return }
+    let .Some(hw) = find_group(plan.systems, "hw".clone()) else { assert false; return }
+    assert cw.kind == "cold_water" && hw.kind == "hot_water"
+    // Entry shutoff, heater, manifolds and wet-room shutoffs.
+    assert pw_find_kind(plan.systems.clone(), "heater", "house") == 1
+    assert pw_find_kind(plan.systems.clone(), "shutoff", "house") >= 5
+    assert pw_find_kind(plan.systems.clone(), "manifold", "house") >= 2
+    assert plan.nodes > 0 && plan.runs > 0 && plan.fixtures >= 5 && plan.shutoffs >= 5
+    // Fixture_in nodes on the room-side face with fixture ids, one cold and one hot for washbasin and shower.
+    let wc_cold: u64 = 0
+    let basin_cold: u64 = 0
+    let basin_hot: u64 = 0
+    let shower_cold: u64 = 0
+    let shower_hot: u64 = 0
+    for n in plan.systems.nodes {
+        if n.kind != "fixture_in" { continue }
+        if n.fixture == "wc" {
+            if n.system == "cw" { wc_cold += 1 } else { assert false }
+        }
+        if n.fixture == "washbasin" {
+            if n.system == "cw" { basin_cold += 1 }
+            if n.system == "hw" { basin_hot += 1 }
+        }
+        if n.fixture == "shower" {
+            if n.system == "cw" { shower_cold += 1 }
+            if n.system == "hw" { shower_hot += 1 }
+        }
+        assert n.auto
+    }
+    assert wc_cold == 1 && basin_cold == 1 && basin_hot == 1 && shower_cold == 1 && shower_hot == 1
+    for n in plan.systems.nodes {
+        if n.kind == "fixture_in" && n.fixture == "washbasin" {
+            assert (n.at[2] - 0.86).abs() < 0.001
+        }
+    }
+    // All generated runs are routed and the merged house passes the plumbing rules.
+    for r in plan.systems.runs {
+        assert r.auto && r.path.len() >= 2 && r.dn_mm is .Some(_)
+    }
+    let h = pw_house_with(t, pw_merged(Systems {}, plan))
+    let next = Workspace.open(h)?
+    let findings = mep_findings(next.c, next.measures)
+    assert findings.len() == 0
+}
+
+test "water proposal: preserves manual points and runs and replaces automatic ones" {
+    let t = pw_open()?
+    let base = Systems {
+        groups: [
+            SystemGroup { id: "cw".clone(), kind: "cold_water".clone() },
+            SystemGroup { id: "hw".clone(), kind: "hot_water".clone() },
+        ],
+        nodes: [
+            SystemNode { id: "manual_m".clone(), system: "cw".clone(), kind: "manifold".clone(), level: "house".clone(), room: "living".clone(), at: [5.0f64, 6.0].to_vec(), auto: false },
+            SystemNode { id: "manual_f".clone(), system: "cw".clone(), kind: "fixture_in".clone(), level: "house".clone(), room: "bath".clone(), fixture: "shower".clone(), at: [6.8f64, 7.3, 2.0].to_vec(), auto: false },
+            SystemNode { id: "auto_old".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "house".clone(), room: "bath".clone(), at: [7.0f64, 5.5].to_vec(), auto: true },
+        ],
+        runs: [
+            SystemRun { id: "manual_run".clone(), system: "cw".clone(), from: "manual_m".clone(), to: "manual_f".clone(), auto: false },
+            SystemRun { id: "auto_old_run".clone(), system: "cw".clone(), from: "auto_old".clone(), to: "manual_m".clone(), auto: true },
+        ],
+    }
+    let plan = propose_water(t.c, base.clone(), WaterOptions {})
+    let merged = pw_merged(base, plan)
+    let .Some(mm) = find_node(merged.clone(), "manual_m".clone()) else { assert false; return }
+    let .Some(mf) = find_node(merged.clone(), "manual_f".clone()) else { assert false; return }
+    assert !mm.auto && !mf.auto && mm.at[0] == 5.0 && mf.fixture == "shower"
+    let .Some(mr) = find_run(merged.clone(), "manual_run".clone()) else { assert false; return }
+    assert !mr.auto
+    assert find_node(merged.clone(), "auto_old".clone()) is .None
+    assert find_run(merged.clone(), "auto_old_run".clone()) is .None
+    assert find_node(merged.clone(), "manual_f".clone()) is .Some(_)
+    // Re-running replaces the old automatic layout and keeps the manual one.
+    let second = propose_water(t.c, merged.clone(), WaterOptions {})
+    let merged2 = apply_proposal(merged.clone(), second.systems)
+    let .Some(mm2) = find_node(merged2.clone(), "manual_m".clone()) else { assert false; return }
+    let .Some(mr2) = find_run(merged2.clone(), "manual_run".clone()) else { assert false; return }
+    assert !mm2.auto && !mr2.auto
+    let auto1 = pw_count_auto(merged, true)
+    let auto2 = pw_count_auto(merged2, true)
+    assert auto1 > 0 && auto2 > 0
+    let h = pw_house_with(t, merged2)
+    let ws = Workspace.open(h)?
+    let fs2 = mep_findings(ws.c, ws.measures)
+    assert fs2.len() == 0
+}
+
+test "water proposal: cold and hot runs keep at least 5 cm apart" {
+    let t = pw_open()?
+    let plan = propose_water(t.c, Systems {}, WaterOptions {})
+    let cold: Vec<SystemRun> = []
+    let hot: Vec<SystemRun> = []
+    for r in plan.systems.runs {
+        if r.system == "cw" { cold.push(r.clone()) }
+        if r.system == "hw" { hot.push(r.clone()) }
+    }
+    assert cold.len() > 0 && hot.len() > 0
+    for a in cold {
+        for b in hot {
+            let gap = pw_path_gap(a.path.view_of(), b.path.view_of())
+            assert gap >= 0.049
+        }
+    }
+}
+
+test "water proposal: counter without sink only adds a note and never invents a sink" {
+    let t = pw_open()?
+    let plan = propose_water(t.c, Systems {}, WaterOptions {})
+    assert pw_has_note(plan.notes.view_of(), "sink")
+    for n in plan.systems.nodes {
+        assert n.kind != "sink"
+    }
+    // The example counter has no sink node, yet the living kitchen still gets its cold and hot shutoffs.
+    let found_living = false
+    for n in plan.systems.nodes {
+        if n.kind == "shutoff" && n.room == "living" { found_living = true }
+    }
+    assert found_living
+}
+
+test "water proposal: deterministic output on repeated runs" {
+    let t = pw_open()?
+    let a = propose_water(t.c, Systems {}, WaterOptions {})
+    let b = propose_water(t.c, Systems {}, WaterOptions {})
+    assert std.json.encode(a.systems.clone()) == std.json.encode(b.systems.clone())
+    assert a.nodes == b.nodes && a.runs == b.runs && a.fixtures == b.fixtures && a.shutoffs == b.shutoffs
+    assert std.text.join(a.notes, "\n") == std.text.join(b.notes, "\n")
+    assert std.text.join(a.changes, "\n") == std.text.join(b.changes, "\n")
+}
+
+test "water proposal: washer gets hot water only with hot_washer" {
+    let t = pw_open()?
+    let h = t.house.clone()
+    h.levels[0].furniture.push(Furniture { id: "washer".clone(), t: "washer".clone(), x: 0.3, y: 5.0, f: "S" })
+    let ws = Workspace.open(h)?
+    let a = propose_water(ws.c, Systems {}, WaterOptions {})
+    let b = propose_water(ws.c, Systems {}, WaterOptions { hot_washer: true })
+    let a_hot: u64 = 0
+    for n in a.systems.nodes { if n.kind == "fixture_in" && n.fixture == "washer" && n.system == "hw" { a_hot += 1 } }
+    let b_hot: u64 = 0
+    for n in b.systems.nodes { if n.kind == "fixture_in" && n.fixture == "washer" && n.system == "hw" { b_hot += 1 } }
+    assert a_hot == 0 && b_hot == 1
+}

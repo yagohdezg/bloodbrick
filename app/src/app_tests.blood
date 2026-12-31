@@ -3094,3 +3094,39 @@ test "mep plan: proposal preview and Cancel change nothing, Apply is one undo st
         assert s.ws.house.systems is .None && !s.ws.can_undo()
     }
 }
+
+test "mep plan: propose water button previews, Cancel changes nothing, Apply is one undo step" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        assert s.ws.house.systems is .None && !s.ws.can_undo()
+        send(mut s, .Discipline(.Plumbing))
+        let rev0 = s.rev
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        // The button lives in the Plumbing panel and opens the shared proposal overlay.
+        let button = ui.key("page_stack").child("root").child("body").child("side").child("none_card").child("propose_water")
+        assert w.rect_of(button) is .Some(_)
+        click_app(mut s, mut w, mut sh, button)
+        let .Some(p) = s.proposal.clone() else { assert false; return }
+        assert p.title.contains("water") && p.nodes > 0 && p.runs > 0
+        assert s.ws.house.systems is .None && s.rev == rev0 && !s.dirty && !s.ws.can_undo()
+        // Cancel leaves the house as it was.
+        send(mut s, .CancelProposal)
+        assert s.proposal is .None && s.ws.house.systems is .None && s.rev == rev0 && !s.dirty && !s.ws.can_undo()
+        // Propose again and Apply: one undo step with automatic water groups and points.
+        send(mut s, .ProposeWater)
+        assert s.proposal is .Some(_)
+        send(mut s, .ApplyProposal)
+        assert s.proposal is .None && s.rev == rev0 + 1 && s.dirty && s.ws.can_undo()
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_group(sys.clone(), "cw".clone()) is .Some(_)
+        assert bloodbrick.find_group(sys.clone(), "hw".clone()) is .Some(_)
+        let auto: u64 = 0
+        for r in sys.runs { if r.auto { auto += 1 } }
+        assert auto > 0
+        send(mut s, .Undo)
+        assert s.ws.house.systems is .None && !s.ws.can_undo()
+    }
+}

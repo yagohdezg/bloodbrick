@@ -1,0 +1,868 @@
+/// Lays out cold and hot water from the furniture, wet rooms and existing points.
+/// It returns a proposal Systems collection plus counts, changes and notes; it changes nothing.
+namespace bloodbrick
+
+/// Separation to keep between cold and hot water runs, in meters (CTE DB-HS 4 3.4.1 minimum is 0.04 m).
+pub const WATER_SEPARATION: f64 = 0.05
+/// Routing plane heights: cold below hot by more than the minimum separation.
+priv const COLD_FLOOR_Z: f64 = 0.05
+priv const HOT_FLOOR_Z: f64 = 0.102
+priv const COLD_CEIL_CLEARANCE: f64 = 0.152
+priv const HOT_CEIL_CLEARANCE: f64 = 0.10
+/// Half of the fixture face spacing: cold at -0.05 and hot at +0.05 along the face.
+priv const FACE_SPLIT: f64 = 0.05
+/// Spacing between the two shutoffs of a wet room.
+priv const ROOM_SHUTOFF_GAP: f64 = 0.12
+/// Spacing between a supply valve or heater and its manifold.
+priv const MANIFOLD_GAP: f64 = 0.20
+/// Hot water path from the heater or manifold that needs a return loop, from CTE DB-HS 4 3.2.2.1.
+pub const WATER_RETURN_LIMIT: f64 = 15.0
+
+@derive(std.Json)
+pub struct WaterOptions {
+    pub hot_washer: bool = false
+}
+
+@derive(std.Json)
+pub struct WaterPlan {
+    pub systems: Systems
+    pub groups: u64
+    pub nodes: u64
+    pub runs: u64
+    pub fixtures: u64
+    pub shutoffs: u64
+    pub notes: Vec<str>
+    pub changes: Vec<str>
+    pub applied: bool = false
+}
+
+priv struct WaterDemand {
+    pub level: str,
+    pub room: str,
+    pub fixture: str,
+    pub kind: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub tangent_x: bool,
+    pub cold: bool,
+    pub hot: bool,
+    pub cold_id: str,
+    pub hot_id: str,
+}
+
+priv struct WetRoom {
+    pub level: str,
+    pub room: str,
+    pub x: f64,
+    pub y: f64,
+    pub cold_shut: str,
+    pub hot_shut: str,
+}
+
+priv struct WaterEntry {
+    pub level: str,
+    pub room: str,
+    pub x: f64,
+    pub y: f64,
+}
+
+priv struct PendingRun {
+    pub side: str,
+    pub system: str,
+    pub from: str,
+    pub to: str,
+    pub main: bool,
+}
+
+priv fn water_group_kind(sys: Systems, id: str) -> str {
+    for g in sys.groups { if g.id == id { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn water_group_id(sys: Systems, kind: str) -> str {
+    for g in sys.groups { if g.kind == kind { return g.id.clone() } }
+    "".clone()
+}
+
+priv fn water_room_at(level: Level, x: f64, y: f64) -> str {
+    match room_at(level, x, y) {
+        .Some(i) => level.rooms[i].id.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv fn water_room_by_id(level: Level, id: str) -> Option<Room> {
+    for r in level.rooms { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn water_node_at(nodes: [SystemNode], id: str) -> Option<SystemNode> {
+    for n in nodes { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn water_node_room(level: Level, n: SystemNode) -> str {
+    if !n.room.is_empty() { return n.room.clone() }
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    water_room_at(level, x, y)
+}
+
+/// Point of the room-side face of a piece of furniture. `tangent` moves along the face, `out` moves into the room.
+priv fn water_face_point(m: Furniture, tangent: f64, out: f64) -> (f64, f64) {
+    let r = m.r()
+    match m.f {
+        "N" => {
+            let half = r.width() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.cx() + t, r.y1 + out)
+        },
+        "E" => {
+            let half = r.depth() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.x1 + out, r.cy() + t)
+        },
+        "W" => {
+            let half = r.depth() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.x0 - out, r.cy() + t)
+        },
+        _ => {
+            let half = r.width() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.cx() + t, r.y0 - out)
+        },
+    }
+}
+
+priv fn water_catalog_height(t: str) -> f64 {
+    match catalog(t) { .Some(sp) => sp.h, .None => 1.0 }
+}
+
+/// Moves a point towards the middle of a room, staying inside it.
+priv fn water_toward_room(e: Room, x: f64, y: f64, dist: f64) -> (f64, f64) {
+    if e.r.rs.len() == 0 { return (x, y) }
+    let r = e.r.rs[0]
+    let cx = r.cx()
+    let cy = r.cy()
+    let dx = cx - x
+    let dy = cy - y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len > 0.001 {
+        let px = x + dx / len * dist
+        let py = y + dy / len * dist
+        if in_any(e.r.rs, px, py) { return (px, py) }
+    }
+    for q in e.r.rs {
+        let px = x.max(q.x0 + 0.05).min(q.x1 - 0.05)
+        let py = y.max(q.y0 + 0.05).min(q.y1 - 0.05)
+        if in_any(e.r.rs, px, py) { return (px, py) }
+    }
+    (x, y)
+}
+
+/// A point just inside a room near one of its openings, or near a corner.
+priv fn water_room_anchor(c: Compiled, k: u64, e: Room) -> (f64, f64) {
+    let lv = c.levels[k]
+    for pass in 0..2 {
+        for h in lv.openings {
+            if !is_passable(h.type) { continue }
+            if pass == 0 && opens_outside(lv.n, h.clone()) { continue }
+            if h.side0 != e.id && h.side1 != e.id { continue }
+            let p = water_toward_room(e.clone(), h.ex, h.ey, 0.55)
+            if in_any(e.r.rs, p.0, p.1) { return p }
+        }
+    }
+    if e.r.rs.len() > 0 {
+        let r = e.r.rs[0]
+        let ix = (r.width() * 0.25).min(0.35).max(0.08)
+        let iy = (r.depth() * 0.25).min(0.35).max(0.08)
+        let x = r.x0 + ix
+        let y = r.y0 + iy
+        if in_any(e.r.rs, x, y) { return (x, y) }
+        return (r.cx(), r.cy())
+    }
+    (0.0, 0.0)
+}
+
+/// A nearby point inside the room, trying a preferred offset and its mirror images.
+priv fn water_shift_room(e: Room, x: f64, y: f64, dx: f64, dy: f64) -> (f64, f64) {
+    for p in [(x + dx, y + dy), (x - dx, y + dy), (x + dx, y - dy), (x - dx, y - dy), (x + dx, y), (x - dx, y), (x, y + dy), (x, y - dy)] {
+        if in_any(e.r.rs, p.0, p.1) { return p }
+    }
+    if e.r.rs.len() == 0 { return (x, y) }
+    let r0 = e.r.rs[0]
+    (r0.cx(), r0.cy())
+}
+
+priv fn water_manual_nodes(now: Systems) -> Vec<SystemNode> {
+    let v: Vec<SystemNode> = []
+    for n in now.nodes {
+        if n.auto { continue }
+        let gk = water_group_kind(now, n.system.clone())
+        if gk == "cold_water" || gk == "hot_water" { v.push(n.clone()) }
+    }
+    v
+}
+
+priv fn water_manual_runs(now: Systems) -> Vec<SystemRun> {
+    let v: Vec<SystemRun> = []
+    for r in now.runs {
+        if r.auto { continue }
+        let gk = water_group_kind(now, r.system.clone())
+        if gk == "cold_water" || gk == "hot_water" { v.push(r.clone()) }
+    }
+    v
+}
+
+priv fn water_has_link(runs: [SystemRun], a: str, b: str) -> bool {
+    for r in runs {
+        if (r.from == a && r.to == b) || (r.from == b && r.to == a) { return true }
+    }
+    false
+}
+
+priv fn water_manual_shutoff(now: Systems, c: Compiled, kind: str, level_id: str, room: Room) -> Option<SystemNode> {
+    for n in now.nodes {
+        if n.auto || n.kind != "shutoff" || n.level != level_id { continue }
+        if water_group_kind(now, n.system.clone()) != kind { continue }
+        let .Some(k) = c.level(level_id.clone()) else { continue }
+        let rid = water_node_room(c.levels[k].n.clone(), n.clone())
+        if rid == room.id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn water_manual_fixture(now: Systems, kind: str, fixture_id: str) -> str {
+    if fixture_id.is_empty() { return "".clone() }
+    for n in now.nodes {
+        if n.auto || n.fixture != fixture_id { continue }
+        if water_group_kind(now, n.system.clone()) != kind { continue }
+        if n.kind == "fixture_in" || n.kind == "sink" || n.kind == "washer_tap" { return n.id.clone() }
+    }
+    "".clone()
+}
+
+priv fn water_manual_manifold(now: Systems, kind: str) -> Option<SystemNode> {
+    for n in now.nodes {
+        if n.auto || n.kind != "manifold" { continue }
+        if water_group_kind(now, n.system.clone()) == kind { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn water_manual_heater(now: Systems) -> Option<SystemNode> {
+    for n in now.nodes {
+        if n.auto || n.kind != "heater" { continue }
+        if water_group_kind(now, n.system.clone()) == "hot_water" { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn water_entry(c: Compiled) -> WaterEntry {
+    let ek: Option<u64> = .None
+    let eh: Option<BuiltOpening> = .None
+    for k in 0..c.levels.len() {
+        for h in c.levels[k].openings {
+            if h.type != "entrance" { continue }
+            let better = match ek {
+                .None => true,
+                .Some(bk) => c.levels[k].n.z < c.levels[bk].n.z - EPS,
+            }
+            if better {
+                ek = .Some(k)
+                eh = .Some(h.clone())
+            }
+        }
+    }
+    if ek is .Some(k) {
+        let .Some(h) = eh else { return WaterEntry { level: "", room: "", x: 0.0, y: 0.0 } }
+        let lv = c.levels[k].n.clone()
+        let rid = "".clone()
+        if water_room_by_id(lv.clone(), h.side0.clone()) is .Some(_) { rid = h.side0.clone() }
+        else if water_room_by_id(lv.clone(), h.side1.clone()) is .Some(_) { rid = h.side1.clone() }
+        let .Some(e) = water_room_by_id(lv.clone(), rid.clone()) else {
+            return WaterEntry { level: lv.id.clone(), room: "", x: h.ex, y: h.ey }
+        }
+        let p = water_toward_room(e, h.ex, h.ey, 0.35)
+        return WaterEntry { level: lv.id.clone(), room: rid, x: p.0, y: p.1 }
+    }
+    // No entrance opening: the lowest level above ground with a room.
+    let pick: Option<u64> = .None
+    for k in 0..c.levels.len() {
+        if c.levels[k].n.rooms.len() == 0 { continue }
+        if c.levels[k].n.underground { continue }
+        let better = match pick { .None => true, .Some(p) => c.levels[k].n.z < c.levels[p].n.z - EPS }
+        if better { pick = .Some(k) }
+    }
+    let k = match pick { .Some(x) => x, .None => if c.levels.len() > 0 { 0u64 } else { return WaterEntry { level: "", room: "", x: 0.0, y: 0.0 } } }
+    let lv = c.levels[k].n.clone()
+    if lv.rooms.len() == 0 { return WaterEntry { level: lv.id.clone(), room: "", x: 0.0, y: 0.0 } }
+    let chosen = lv.rooms[0].clone()
+    for r in lv.rooms {
+        if chosen.use != "hallway" && (r.use == "hallway" || r.use == "garage") { chosen = r.clone() }
+    }
+    let p = water_room_anchor(c, k, chosen.clone())
+    WaterEntry { level: lv.id.clone(), room: chosen.id.clone(), x: p.0, y: p.1 }
+}
+
+priv fn water_fixture_min_dn(c: Compiled, n: SystemNode) -> f64 {
+    let t = node_fixture_type(c, n)
+    if t == "bathtub" || t == "washer" { return 20.0 }
+    12.0
+}
+
+priv fn water_run_dn(c: Compiled, a: SystemNode, b: SystemNode, main: bool) -> f64 {
+    if is_fixture_node(c, a.clone()) || is_fixture_node(c, b.clone()) {
+        let need: f64 = 0.0
+        if is_fixture_node(c, a.clone()) { need = need.max(water_fixture_min_dn(c, a.clone())) }
+        if is_fixture_node(c, b.clone()) { need = need.max(water_fixture_min_dn(c, b.clone())) }
+        if need > 0.0 { return need }
+        return 12.0
+    }
+    if main { return 25.0 }
+    if a.kind == "shutoff" || b.kind == "shutoff" { return 20.0 }
+    25.0
+}
+
+priv fn water_route_one(c: Compiled, nodes: [SystemNode], id: str, p: PendingRun, cold_paths: [Vec<Vec<f64>>]) -> Option<(SystemRun, str)> {
+    let .Some(a) = water_node_at(nodes, p.from.clone()) else { return .None }
+    let .Some(b) = water_node_at(nodes, p.to.clone()) else { return .None }
+    let pa = node_pos(c, a.clone())
+    let pb = node_pos(c, b.clone())
+    let opts = if p.side == "cold" {
+        RouteOptions { floor_clearance: COLD_FLOOR_Z, ceiling_clearance: COLD_CEIL_CLEARANCE }
+    } else {
+        let existing: Vec<Vec<Vec<f64>>> = []
+        for path in cold_paths { existing.push(path.clone()) }
+        RouteOptions { separation: WATER_SEPARATION, floor_clearance: HOT_FLOOR_Z, ceiling_clearance: HOT_CEIL_CLEARANCE, existing }
+    }
+    let rc = route(c, a.level.clone(), [pa[0], pa[1], pa[2]].to_vec(), b.level.clone(), [pb[0], pb[1], pb[2]].to_vec(), opts)
+    let path: Vec<Vec<f64>> = if rc.ok { rc.path.clone() } else { [] }
+    let note = if rc.ok { "".clone() } else { "Could not route ${p.side} water from ${p.from} to ${p.to}: ${rc.error}" }
+    let dn = water_run_dn(c, a, b, p.main)
+    .Some((SystemRun { id: id.clone(), system: p.system.clone(), from: p.from.clone(), to: p.to.clone(), path, dn_mm: .Some(dn), auto: true }, note))
+}
+
+priv fn water_longest_hot(c: Compiled, sys: Systems, group_id: str) -> f64 {
+    let ids: Vec<str> = []
+    for n in sys.nodes {
+        if !includes(ids, n.id.clone()) && water_group_kind(sys, n.system.clone()) == "hot_water" { ids.push(n.id.clone()) }
+    }
+    let runs: Vec<SystemRun> = []
+    for r in sys.runs {
+        if r.system != group_id { continue }
+        runs.push(r.clone())
+        if !includes(ids, r.from.clone()) { ids.push(r.from.clone()) }
+        if !includes(ids, r.to.clone()) { ids.push(r.to.clone()) }
+    }
+    if ids.len() == 0 || runs.len() == 0 { return 0.0 }
+    let dist: Vec<f64> = Vec.filled(ids.len(), -1.0)
+    let sources: Vec<u64> = []
+    for i in 0..ids.len() {
+        let .Some(n) = find_node(sys, ids[i].clone()) else { continue }
+        if n.kind == "manifold" || n.kind == "heater" { sources.push(i) }
+    }
+    if sources.len() == 0 {
+        for i in 0..ids.len() {
+            let is_to = false
+            for r in runs { if r.to == ids[i] { is_to = true } }
+            if !is_to { sources.push(i) }
+        }
+    }
+    for i in sources { dist[i] = 0.0 }
+    for _ in 0..ids.len() {
+        for r in runs {
+            let .Some(a) = water_index_of(ids, r.from.clone()) else { continue }
+            let .Some(b) = water_index_of(ids, r.to.clone()) else { continue }
+            if dist[a] < 0.0 { continue }
+            let nd = dist[a] + run_length(c, sys, r.clone())
+            if nd > dist[b] { dist[b] = nd }
+        }
+    }
+    let far: f64 = 0.0
+    let any_fix = false
+    for i in 0..ids.len() {
+        let .Some(n) = find_node(sys, ids[i].clone()) else { continue }
+        if dist[i] > 0.0 && is_fixture_node(c, n) {
+            any_fix = true
+            far = far.max(dist[i])
+        }
+    }
+    if !any_fix {
+        for d in dist { if d > far { far = d } }
+    }
+    far
+}
+
+priv fn water_index_of(xs: [str], x: str) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == x { return .Some(i) } }
+    .None
+}
+
+/// Lays out cold and hot water from the house and its current systems.
+/// Manual nodes and runs (`auto: false`) are kept and used as fixed points; automatic ones are replaced.
+pub fn propose_water(c: Compiled, now: Systems, opts: WaterOptions) -> WaterPlan {
+    let notes: Vec<str> = []
+    let changes: Vec<str> = []
+
+    // Existing group ids and all ids already in use.
+    let taken: Vec<str> = []
+    for g in now.groups { taken.push(g.id.clone()) }
+    // Automatic water points and runs are replaced; reusing their ids keeps manual runs attached to them.
+    for n in now.nodes {
+        let gk = water_group_kind(now.clone(), n.system.clone())
+        if n.auto && (gk == "cold_water" || gk == "hot_water") { continue }
+        taken.push(n.id.clone())
+    }
+    for r in now.runs {
+        let gk = water_group_kind(now.clone(), r.system.clone())
+        if r.auto && (gk == "cold_water" || gk == "hot_water") { continue }
+        taken.push(r.id.clone())
+    }
+    let cold_id = water_group_id(now.clone(), "cold_water")
+    let hot_id = water_group_id(now.clone(), "hot_water")
+    let cold_gid = cold_id
+    let hot_gid = hot_id
+    if cold_gid.is_empty() {
+        if !includes(taken, "cw".clone()) {
+            cold_gid = "cw".clone()
+            taken.push(cold_gid.clone())
+        } else {
+            cold_gid = clear(mut taken, "cw")
+        }
+        changes.push("Added cold water group ${cold_gid}.".clone())
+    }
+    if hot_gid.is_empty() {
+        if !includes(taken, "hw".clone()) {
+            hot_gid = "hw".clone()
+            taken.push(hot_gid.clone())
+        } else {
+            hot_gid = clear(mut taken, "hw")
+        }
+        changes.push("Added hot water group ${hot_gid}.".clone())
+    }
+
+    let manual_nodes = water_manual_nodes(now.clone())
+    let manual_runs_now = water_manual_runs(now.clone())
+    let nodes: Vec<SystemNode> = []
+    for n in manual_nodes.clone() { nodes.push(n.clone()) }
+
+    let auto_nodes: u64 = 0
+    let auto_fixtures: u64 = 0
+    let auto_shutoffs: u64 = 0
+    let wet_rooms: Vec<WetRoom> = []
+
+    // Wet rooms on every level, with independent cold and hot shutoffs just inside each.
+    for k in 0..c.levels.len() {
+        let lv = c.levels[k].n.clone()
+        for j in 0..lv.rooms.len() {
+            let e = lv.rooms[j].clone()
+            if !(is_wet_use(e.use.clone()) || is_kitchen_room(lv.clone(), e.clone())) { continue }
+            let p = water_room_anchor(c, k, e.clone())
+            let cold_shut = "".clone()
+            let cold_x = p.0
+            let cold_y = p.1
+            if water_manual_shutoff(now.clone(), c, "cold_water".clone(), lv.id.clone(), e.clone()) is .Some(n) {
+                cold_shut = n.id.clone()
+                cold_x = n.at[0]
+                if n.at.len() > 1 { cold_y = n.at[1] }
+            } else {
+                let id = clear(mut taken, "wcw_s")
+                let x = p.0
+                let y = p.1
+                nodes.push(SystemNode {
+                    id: id.clone(), system: cold_gid.clone(), kind: "shutoff".clone(), level: lv.id.clone(),
+                    room: e.id.clone(), at: [cm(x), cm(y)].to_vec(), auto: true,
+                })
+                cold_shut = id.clone()
+                cold_x = x
+                cold_y = y
+                auto_nodes += 1
+                auto_shutoffs += 1
+            }
+            let hot_shut = "".clone()
+            if water_manual_shutoff(now.clone(), c, "hot_water".clone(), lv.id.clone(), e.clone()) is .Some(n) {
+                hot_shut = n.id.clone()
+            } else {
+                let q = water_shift_room(e.clone(), cold_x, cold_y, ROOM_SHUTOFF_GAP, 0.0)
+                let id = clear(mut taken, "whw_s")
+                nodes.push(SystemNode {
+                    id: id.clone(), system: hot_gid.clone(), kind: "shutoff".clone(), level: lv.id.clone(),
+                    room: e.id.clone(), at: [cm(q.0), cm(q.1)].to_vec(), auto: true,
+                })
+                hot_shut = id.clone()
+                auto_nodes += 1
+                auto_shutoffs += 1
+            }
+            wet_rooms.push(WetRoom { level: lv.id.clone(), room: e.id.clone(), x: cm(cold_x), y: cm(cold_y), cold_shut, hot_shut })
+        }
+    }
+
+    // Entry cold shutoff inside the entrance level.
+    let entry = water_entry(c)
+    let entry_shut = "".clone()
+    let entry_x = entry.x
+    let entry_y = entry.y
+    if !entry.level.is_empty() {
+        let id = clear(mut taken, "wcw_entry")
+        nodes.push(SystemNode {
+            id: id.clone(), system: cold_gid.clone(), kind: "shutoff".clone(), level: entry.level.clone(),
+            room: entry.room.clone(), at: [cm(entry_x), cm(entry_y)].to_vec(), auto: true,
+        })
+        entry_shut = id
+        auto_nodes += 1
+        auto_shutoffs += 1
+        changes.push("Added the entry cold-water shutoff inside the entrance level.".clone())
+    } else {
+        notes.push("The house has no level to place the entry cold-water shutoff.".clone())
+    }
+
+    // Demands from furniture and existing sink nodes.
+    let demands: Vec<WaterDemand> = []
+    for k in 0..c.levels.len() {
+        let lv = c.levels[k].n.clone()
+        for m in lv.furniture {
+            let cold = false
+            let hot = false
+            match m.t {
+                "wc" => cold = true,
+                "washbasin" | "shower" | "bathtub" => { cold = true; hot = true }
+                "sauna" => cold = true,
+                "washer" => { cold = true; hot = opts.hot_washer }
+                _ => continue,
+            }
+            let p = water_face_point(m.clone(), 0.0, 0.0)
+            let c0 = m.r().cx()
+            let c1 = m.r().cy()
+            let rid = water_room_at(lv.clone(), p.0, p.1)
+            if rid.is_empty() { rid = water_room_at(lv.clone(), c0, c1) }
+            let h = water_catalog_height(m.t.clone())
+            let tangent_x = m.f == "N" || m.f == "S"
+            let dc = "".clone()
+            let dh = "".clone()
+            if cold { dc = water_manual_fixture(now.clone(), "cold_water".clone(), m.id.clone()) }
+            if hot { dh = water_manual_fixture(now.clone(), "hot_water".clone(), m.id.clone()) }
+            demands.push(WaterDemand {
+                level: lv.id.clone(), room: rid, fixture: m.id.clone(), kind: m.t.clone(),
+                x: cm(p.0), y: cm(p.1), z: h, tangent_x, cold, hot, cold_id: dc, hot_id: dh,
+            })
+        }
+    }
+    // Existing sink nodes are fixtures that need cold and hot water.
+    for n in now.nodes {
+        if n.kind != "sink" { continue }
+        let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+        let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+        let z = if n.at.len() > 2 { n.at[2] } else { 1.0 }
+        let .Some(k) = c.level(n.level.clone()) else { continue }
+        let lv = c.levels[k].n.clone()
+        let rid = water_node_room(lv.clone(), n.clone())
+        let dc = "".clone()
+        let dh = "".clone()
+        if !n.auto {
+            let gk = water_group_kind(now.clone(), n.system.clone())
+            if gk == "cold_water" { dc = n.id.clone() }
+            if gk == "hot_water" { dh = n.id.clone() }
+        }
+        demands.push(WaterDemand {
+            level: n.level.clone(), room: rid, fixture: n.fixture.clone(), kind: "sink".clone(),
+            x: cm(x), y: cm(y), z, tangent_x: true, cold: true, hot: true, cold_id: dc, hot_id: dh,
+        })
+    }
+
+    // Fixture connection nodes on the room-side face at catalogue height.
+    for i in 0..demands.len() {
+        let d = demands[i].clone()
+        let dx = if d.tangent_x { FACE_SPLIT } else { 0.0 }
+        let dy = if d.tangent_x { 0.0 } else { FACE_SPLIT }
+        if d.cold && d.cold_id.is_empty() {
+            let id = clear(mut taken, "wcw_f")
+            nodes.push(SystemNode {
+                id: id.clone(), system: cold_gid.clone(), kind: "fixture_in".clone(), level: d.level.clone(),
+                room: d.room.clone(), at: [cm(d.x - dx), cm(d.y - dy), d.z].to_vec(),
+                fixture: d.fixture.clone(), auto: true,
+            })
+            demands[i].cold_id = id
+            auto_nodes += 1
+            auto_fixtures += 1
+        }
+        if d.hot && d.hot_id.is_empty() {
+            let id = clear(mut taken, "whw_f")
+            nodes.push(SystemNode {
+                id: id.clone(), system: hot_gid.clone(), kind: "fixture_in".clone(), level: d.level.clone(),
+                room: d.room.clone(), at: [cm(d.x + dx), cm(d.y + dy), d.z].to_vec(),
+                fixture: d.fixture.clone(), auto: true,
+            })
+            demands[i].hot_id = id
+            auto_nodes += 1
+            auto_fixtures += 1
+        }
+    }
+
+    // Heater next to a heat pump, or in the entry-level wet room nearest the entrance.
+    let heater_id = "".clone()
+    let heater_level = "".clone()
+    let heater_room = "".clone()
+    let heater_x = 0.0
+    let heater_y = 0.0
+    if water_manual_heater(now.clone()) is .Some(n) {
+        heater_id = n.id.clone()
+        heater_level = n.level.clone()
+        let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+        let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+        heater_x = x
+        heater_y = y
+        if c.level(n.level.clone()) is .Some(k) {
+            heater_room = water_node_room(c.levels[k].n.clone(), n.clone())
+        }
+    } else {
+        let any_hot = wet_rooms.len() > 0
+        for d in demands.clone() { if d.hot { any_hot = true } }
+        for k in 0..c.levels.len() {
+            for m in c.levels[k].n.furniture { if m.t == "heat_pump" { any_hot = true } }
+        }
+        if any_hot {
+            let placed = false
+            // Beside a heat pump, if there is one.
+            for k in 0..c.levels.len() {
+                if placed { break }
+                let lv = c.levels[k].n.clone()
+                for m in lv.furniture {
+                    if placed || m.t != "heat_pump" { continue }
+                    let p = water_face_point(m.clone(), 0.0, 0.15)
+                    let rid = water_room_at(lv.clone(), p.0, p.1)
+                    if rid.is_empty() { rid = water_room_at(lv.clone(), m.r().cx(), m.r().cy()) }
+                    let id = clear(mut taken, "whw_heater")
+                    nodes.push(SystemNode {
+                        id: id.clone(), system: hot_gid.clone(), kind: "heater".clone(), level: lv.id.clone(),
+                        room: rid.clone(), at: [cm(p.0), cm(p.1)].to_vec(), fixture: m.id.clone(), auto: true,
+                    })
+                    heater_id = id
+                    heater_level = lv.id.clone()
+                    heater_room = rid
+                    heater_x = p.0
+                    heater_y = p.1
+                    auto_nodes += 1
+                    changes.push("Added a heater beside the heat pump.".clone())
+                    placed = true
+                }
+            }
+            if !placed && wet_rooms.len() > 0 {
+                let pick = 0u64
+                let best = 1.0e30
+                let best = best
+                let found = false
+                for i in 0..wet_rooms.len() {
+                    if wet_rooms[i].level != entry.level { continue }
+                    let d = (wet_rooms[i].x - entry.x).abs() + (wet_rooms[i].y - entry.y).abs()
+                    if !found || d < best - EPS { found = true; best = d; pick = i }
+                }
+                if !found {
+                    for i in 0..wet_rooms.len() {
+                        let d = (wet_rooms[i].x - entry.x).abs() + (wet_rooms[i].y - entry.y).abs()
+                        if !found || d < best - EPS { found = true; best = d; pick = i }
+                    }
+                }
+                let wr = wet_rooms[pick].clone()
+                let .Some(k) = c.level(wr.level.clone()) else { return WaterPlan { systems: Systems {}, groups: 0, nodes: 0, runs: 0, fixtures: 0, shutoffs: 0, notes, changes } }
+                let lv = c.levels[k].n.clone()
+                let .Some(e) = water_room_by_id(lv.clone(), wr.room.clone()) else { return WaterPlan { systems: Systems {}, groups: 0, nodes: 0, runs: 0, fixtures: 0, shutoffs: 0, notes, changes } }
+                let p = water_shift_room(e.clone(), wr.x, wr.y, 0.35, 0.25)
+                let id = clear(mut taken, "whw_heater")
+                nodes.push(SystemNode {
+                    id: id.clone(), system: hot_gid.clone(), kind: "heater".clone(), level: wr.level.clone(),
+                    room: wr.room.clone(), at: [cm(p.0), cm(p.1)].to_vec(), auto: true,
+                })
+                heater_id = id
+                heater_level = wr.level.clone()
+                heater_room = wr.room.clone()
+                heater_x = p.0
+                heater_y = p.1
+                auto_nodes += 1
+                changes.push("Added the heater in the wet room nearest the entrance.".clone())
+            }
+        }
+    }
+
+    // Manifolds beside the entry valve and beside the heater, skipped with a single wet room.
+    let cold_man = "".clone()
+    let hot_man = "".clone()
+    if water_manual_manifold(now.clone(), "cold_water".clone()) is .Some(n) {
+        cold_man = n.id.clone()
+    } else if wet_rooms.len() > 1 && !entry.level.is_empty() {
+        let p = match c.level(entry.level.clone()) {
+            .Some(k) => {
+                let lv = c.levels[k].n.clone()
+                match water_room_by_id(lv.clone(), entry.room.clone()) {
+                    .Some(e) => water_shift_room(e, entry_x, entry_y, MANIFOLD_GAP, 0.0),
+                    .None => (entry_x + MANIFOLD_GAP, entry_y),
+                }
+            },
+            .None => (entry_x + MANIFOLD_GAP, entry_y),
+        }
+        let id = clear(mut taken, "wcw_man")
+        nodes.push(SystemNode {
+            id: id.clone(), system: cold_gid.clone(), kind: "manifold".clone(), level: entry.level.clone(),
+            room: entry.room.clone(), at: [cm(p.0), cm(p.1)].to_vec(), auto: true,
+        })
+        cold_man = id
+        auto_nodes += 1
+        changes.push("Added a cold-water manifold beside the entry shutoff.".clone())
+    }
+    if water_manual_manifold(now.clone(), "hot_water".clone()) is .Some(n) {
+        hot_man = n.id.clone()
+    } else if wet_rooms.len() > 1 && !heater_id.is_empty() {
+        let p = match c.level(heater_level.clone()) {
+            .Some(k) => {
+                let lv = c.levels[k].n.clone()
+                match water_room_by_id(lv.clone(), heater_room.clone()) {
+                    .Some(e) => water_shift_room(e, heater_x, heater_y, MANIFOLD_GAP, 0.0),
+                    .None => (heater_x + MANIFOLD_GAP, heater_y),
+                }
+            },
+            .None => (heater_x + MANIFOLD_GAP, heater_y),
+        }
+        let id = clear(mut taken, "whw_man")
+        nodes.push(SystemNode {
+            id: id.clone(), system: hot_gid.clone(), kind: "manifold".clone(), level: heater_level.clone(),
+            room: heater_room.clone(), at: [cm(p.0), cm(p.1)].to_vec(), auto: true,
+        })
+        hot_man = id
+        auto_nodes += 1
+        changes.push("Added a hot-water manifold beside the heater.".clone())
+    }
+
+    // Pending runs, from the sources to the fixtures.
+    let cold_pending: Vec<PendingRun> = []
+    let hot_pending: Vec<PendingRun> = []
+    if !cold_man.is_empty() && !entry_shut.is_empty() && cold_man != entry_shut && !water_has_link(manual_runs_now.clone(), entry_shut.clone(), cold_man.clone()) {
+        cold_pending.push(PendingRun { side: "cold".clone(), system: cold_gid.clone(), from: entry_shut.clone(), to: cold_man.clone(), main: true })
+    }
+    if !hot_man.is_empty() && !heater_id.is_empty() && hot_man != heater_id && !water_has_link(manual_runs_now.clone(), heater_id.clone(), hot_man.clone()) {
+        hot_pending.push(PendingRun { side: "hot".clone(), system: hot_gid.clone(), from: heater_id.clone(), to: hot_man.clone(), main: true })
+    }
+    let cold_source = if !cold_man.is_empty() { cold_man.clone() } else { entry_shut.clone() }
+    let hot_source = if !hot_man.is_empty() { hot_man.clone() } else { heater_id.clone() }
+
+    for wr in wet_rooms.clone() {
+        if !cold_source.is_empty() && cold_source != wr.cold_shut && !water_has_link(manual_runs_now.clone(), cold_source.clone(), wr.cold_shut.clone()) {
+            cold_pending.push(PendingRun { side: "cold".clone(), system: cold_gid.clone(), from: cold_source.clone(), to: wr.cold_shut.clone(), main: false })
+        }
+        if !hot_source.is_empty() && hot_source != wr.hot_shut && !water_has_link(manual_runs_now.clone(), hot_source.clone(), wr.hot_shut.clone()) {
+            hot_pending.push(PendingRun { side: "hot".clone(), system: hot_gid.clone(), from: hot_source.clone(), to: wr.hot_shut.clone(), main: false })
+        }
+    }
+    for d in demands.clone() {
+        let w_idx: Option<u64> = .None
+        for i in 0..wet_rooms.len() {
+            if wet_rooms[i].level == d.level && wet_rooms[i].room == d.room { w_idx = .Some(i) }
+        }
+        let c_from = if w_idx is .Some(i) { wet_rooms[i].cold_shut.clone() } else { cold_source.clone() }
+        let h_from = if w_idx is .Some(i) { wet_rooms[i].hot_shut.clone() } else { hot_source.clone() }
+        if d.cold && !d.cold_id.is_empty() && !c_from.is_empty() && c_from != d.cold_id && !water_has_link(manual_runs_now.clone(), c_from.clone(), d.cold_id.clone()) {
+            cold_pending.push(PendingRun { side: "cold".clone(), system: cold_gid.clone(), from: c_from, to: d.cold_id.clone(), main: false })
+        }
+        if d.hot && !d.hot_id.is_empty() && !h_from.is_empty() && h_from != d.hot_id && !water_has_link(manual_runs_now.clone(), h_from.clone(), d.hot_id.clone()) {
+            hot_pending.push(PendingRun { side: "hot".clone(), system: hot_gid.clone(), from: h_from, to: d.hot_id.clone(), main: false })
+        }
+    }
+
+    // Route cold runs first, then hot runs beside them with 0.05 m separation.
+    let runs: Vec<SystemRun> = []
+    let auto_run_count: u64 = 0
+    let cold_paths: Vec<Vec<Vec<f64>>> = []
+    // Keep manual water runs whose ends are still present.
+    for r in manual_runs_now.clone() {
+        let ok_from = water_node_at(nodes.view_of(), r.from.clone()) is .Some(_)
+        let ok_to = water_node_at(nodes.view_of(), r.to.clone()) is .Some(_)
+        if ok_from && ok_to { runs.push(r.clone()) }
+    }
+    for p in cold_pending {
+        let id = clear(mut taken, "wcw_r")
+        if water_route_one(c, nodes.view_of(), id.clone(), p.clone(), cold_paths.view_of()) is .Some(hit) {
+            if !hit.1.is_empty() { notes.push(hit.1.clone()) }
+            let run = hit.0
+            if run.path.len() >= 2 { cold_paths.push(run.path.clone()) }
+            runs.push(run)
+            auto_run_count += 1
+        }
+    }
+    for p in hot_pending {
+        let id = clear(mut taken, "whw_r")
+        if water_route_one(c, nodes.view_of(), id.clone(), p.clone(), cold_paths.view_of()) is .Some(hit) {
+            if !hit.1.is_empty() { notes.push(hit.1.clone()) }
+            runs.push(hit.0)
+            auto_run_count += 1
+        }
+    }
+
+    // Groups: keep existing cold/hot water groups and add missing ones.
+    let groups: Vec<SystemGroup> = []
+    let have_cold = false
+    let have_hot = false
+    for g in now.groups {
+        if g.kind == "cold_water" || g.kind == "hot_water" {
+            groups.push(g.clone())
+            if g.kind == "cold_water" { have_cold = true }
+            if g.kind == "hot_water" { have_hot = true }
+        }
+    }
+    if !have_cold { groups.push(SystemGroup { id: cold_gid.clone(), kind: "cold_water".clone() }) }
+    if !have_hot { groups.push(SystemGroup { id: hot_gid.clone(), kind: "hot_water".clone() }) }
+
+    // Missing sink note for a kitchen with a counter or island.
+    for k in 0..c.levels.len() {
+        let lv = c.levels[k].n.clone()
+        for e in lv.rooms {
+            if !is_kitchen_room(lv.clone(), e.clone()) { continue }
+            let has_counter = false
+            for m in lv.furniture {
+                if m.t == "counter" || m.t == "island" {
+                    let r = m.r()
+                    if in_any(e.r.rs, r.cx(), r.cy()) { has_counter = true }
+                }
+            }
+            if !has_counter { continue }
+            let has_sink = false
+            for n in now.nodes {
+                if n.level != lv.id { continue }
+                if n.kind == "sink" || node_fixture_type(c, n.clone()) == "sink" {
+                    let rid = water_node_room(lv.clone(), n.clone())
+                    if rid == e.id { has_sink = true }
+                }
+            }
+            if !has_sink {
+                notes.push("Kitchen \"${e.id}\" has a counter or island but no sink node: add a sink, so cold and hot water can be brought to it.".clone())
+            }
+        }
+    }
+
+    // Hot-water return loop when the longest path from the heater or manifold reaches 15 m.
+    let probe = Systems { groups: groups.clone(), nodes: nodes.clone(), runs: runs.clone() }
+    let far = water_longest_hot(c, probe, hot_gid.clone())
+    if far >= WATER_RETURN_LIMIT - EPS {
+        for g in mut groups {
+            if g.id == hot_gid { g.has_return_loop = true }
+        }
+        notes.push("Hot water reaches ${dec(far)} m from the heater or manifold: added a return loop.".clone())
+    }
+
+    // Manual edited points and runs are always kept, even when no new run reaches them.
+    let _ = auto_nodes
+    let _ = auto_fixtures
+    let _ = auto_shutoffs
+    changes.push("Laid out ${auto_fixtures} fixture connections, ${auto_shutoffs} shutoffs and ${auto_run_count} water runs.".clone())
+    let systems = Systems { groups: groups.clone(), nodes: nodes.clone(), runs: runs.clone() }
+    WaterPlan {
+        systems,
+        groups: groups.len(),
+        nodes: auto_nodes,
+        runs: auto_run_count,
+        fixtures: auto_fixtures,
+        shutoffs: auto_shutoffs,
+        notes,
+        changes,
+    }
+}
