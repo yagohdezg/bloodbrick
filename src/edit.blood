@@ -9,9 +9,12 @@ pub struct Change {
     pub op: str
     /// house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle, plant,
     /// boundary, outdoor, ground_patch, path, railing, street, neighbor, material, assembly, price, structure,
-    /// beam, column, bearing_wall, system_group, system_node or system_run.
+    /// beam, column, bearing_wall, system_group, system_node, system_run or systems.
     pub type: str
     pub level: str = ""
+    /// For `copy systems`: destination level of the copy.
+    @std.Json(omit_empty)
+    pub to_level: str = ""
     pub id: str = ""
     @std.Json(raw: true)
     pub data: str = ""
@@ -204,6 +207,7 @@ priv fn change_system_node(mut v: Vec<SystemNode>, c: Change) fails { Invalid } 
                 if n.at.len() < 2 { fail Invalid { message: "system node \"${c.id}\" needs `at` with at least [x, y] to move" } }
                 n.at[0] = n.at[0] + c.dx
                 n.at[1] = n.at[1] + c.dy
+                n.auto = false
                 found = true
             }
         }
@@ -211,6 +215,173 @@ priv fn change_system_node(mut v: Vec<SystemNode>, c: Change) fails { Invalid } 
         return
     }
     change_in(mut v, c, { e => e.id.clone() })?
+}
+
+/// True when `data` explicitly sets the `auto` field to true.
+priv fn sets_auto_true(data: str) -> bool {
+    if data.is_empty() { return false }
+    let v = std.json.Value.parse(data) catch { _ => return false }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == "auto" {
+                let a = values.get(i).clone()
+                if a is .Bool { value: b } { return b }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn clear_node_auto(mut s: Systems, id: str) {
+    for n in mut s.nodes { if n.id == id { n.auto = false } }
+}
+
+priv fn clear_run_auto(mut s: Systems, id: str) {
+    for r in mut s.runs { if r.id == id { r.auto = false } }
+}
+
+priv fn remove_runs_for_nodes(mut s: Systems, ids: Vec<str>) {
+    let kept: Vec<SystemRun> = []
+    for r in s.runs {
+        if !includes(ids, r.from) && !includes(ids, r.to) { kept.push(r.clone()) }
+    }
+    s.runs = kept
+}
+
+/// Removing furniture drops its fixture nodes and the runs that touched them.
+priv fn remove_fixture_nodes(mut house: House, level_id: str, fixture_id: str) {
+    if house.systems is .Some(s) {
+        let q = s.clone()
+        let removed: Vec<str> = []
+        let kept: Vec<SystemNode> = []
+        for n in q.nodes {
+            if n.level == level_id && n.fixture == fixture_id {
+                removed.push(n.id.clone())
+            } else { kept.push(n.clone()) }
+        }
+        q.nodes = kept
+        remove_runs_for_nodes(mut q, removed)
+        house.systems = .Some(q)
+    }
+}
+
+/// Removing a room leaves its nodes in place without a room name.
+priv fn clear_room_nodes(mut house: House, level_id: str, room_id: str) {
+    if house.systems is .Some(s) {
+        let q = s.clone()
+        for n in mut q.nodes {
+            if n.level == level_id && n.room == room_id { n.room = "".clone() }
+        }
+        house.systems = .Some(q)
+    }
+}
+
+/// Removing a level drops its nodes and the runs that touched them.
+priv fn remove_level_systems(mut house: House, level_id: str) {
+    if house.systems is .Some(s) {
+        let q = s.clone()
+        let removed: Vec<str> = []
+        let kept: Vec<SystemNode> = []
+        for n in q.nodes {
+            if n.level == level_id {
+                removed.push(n.id.clone())
+            } else { kept.push(n.clone()) }
+        }
+        q.nodes = kept
+        remove_runs_for_nodes(mut q, removed)
+        house.systems = .Some(q)
+    }
+}
+
+/// Moves nodes tied to moved furniture or a room, keeping their height.
+priv fn shift_system_nodes(mut house: House, kind: str, id: str, level_id: str, dx: f64, dy: f64) {
+    if house.systems is .Some(s) {
+        let q = s.clone()
+        for n in mut q.nodes {
+            if n.level != level_id { continue }
+            let tied = if kind == "furniture" { n.fixture == id } else { n.room == id }
+            if !tied || n.at.len() < 2 { continue }
+            n.at[0] = n.at[0] + dx
+            n.at[1] = n.at[1] + dy
+        }
+        house.systems = .Some(q)
+    }
+}
+
+priv fn id_index(xs: [str], x: str) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == x { return .Some(i) } }
+    .None
+}
+
+/// Copies the nodes and internal runs of one level to another with fresh ids.
+priv fn copy_systems(mut house: House, c: Change) fails { Invalid } {
+    if c.to_level.is_empty() { fail Invalid { message: "copy systems needs `to_level`" } }
+    let have_from = false
+    let have_to = false
+    for l in house.levels {
+        if l.id == c.level { have_from = true }
+        if l.id == c.to_level { have_to = true }
+    }
+    if !have_from { fail Invalid { message: "there is no level \"${c.level}\"" } }
+    if !have_to { fail Invalid { message: "there is no level \"${c.to_level}\"" } }
+    if house.systems is .None { return }
+    let s = match house.systems { .Some(x) => x.clone(), .None => Systems {} }
+    let used: Vec<str> = []
+    for g in s.groups { used.push(g.id.clone()) }
+    for n in s.nodes { used.push(n.id.clone()) }
+    for r in s.runs { used.push(r.id.clone()) }
+    let source_nodes: Vec<SystemNode> = []
+    for n in s.nodes { if n.level == c.level { source_nodes.push(n.clone()) } }
+    let old_ids: Vec<str> = []
+    let new_ids: Vec<str> = []
+    for n in source_nodes {
+        old_ids.push(n.id.clone())
+        new_ids.push(clear(mut used, "n"))
+    }
+    for i in 0..source_nodes.len() {
+        let n = source_nodes[i].clone()
+        let at = n.at.clone()
+        if at.len() >= 2 {
+            at[0] = at[0] + c.dx
+            at[1] = at[1] + c.dy
+        }
+        s.nodes.push(SystemNode {
+            id: new_ids[i].clone(),
+            system: n.system.clone(),
+            kind: n.kind.clone(),
+            level: c.to_level.clone(),
+            room: "".clone(),
+            at,
+            fixture: "".clone(),
+            circuit: n.circuit.clone(),
+            dn_mm: n.dn_mm,
+            controls: n.controls.clone(),
+            ud: n.ud,
+            capacity_l: n.capacity_l,
+            auto: n.auto,
+        })
+    }
+    let made_runs: Vec<SystemRun> = []
+    for r in s.runs {
+        let .Some(fi) = id_index(old_ids, r.from.clone()) else { continue }
+        let .Some(ti) = id_index(old_ids, r.to.clone()) else { continue }
+        made_runs.push(SystemRun {
+            id: clear(mut used, "r"),
+            system: r.system.clone(),
+            from: new_ids[fi].clone(),
+            to: new_ids[ti].clone(),
+            path: r.path.clone(),
+            dn_mm: r.dn_mm,
+            section_mm2: r.section_mm2,
+            slope: r.slope,
+            buried: r.buried,
+            material: r.material.clone(),
+            auto: r.auto,
+        })
+    }
+    for r in made_runs { s.runs.push(r.clone()) }
+    house.systems = .Some(s)
 }
 
 priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
@@ -243,7 +414,12 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
             if c.op != "set" { fail Invalid { message: "the house only accepts `set`" } }
             house = merged<House>(.Some(std.json.encode(house)), "", c.data)?
         }
-        "level" => change_in(mut house.levels, c, { e => e.id.clone() })?,
+        "level" => {
+            let op = c.op.clone()
+            let id = c.id.clone()
+            change_in(mut house.levels, c, { e => e.id.clone() })?
+            if op == "remove" { remove_level_systems(mut house, id) }
+        },
         "stair" => change_in(mut house.stairs, c, { e => e.id.clone() })?,
         "platform" => change_in(mut house.platforms, c, { e => e.id.clone() })?,
         "terrace" => change_in(mut house.terraces, c, { e => e.id.clone() })?,
@@ -290,12 +466,32 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
         },
         "system_group" | "system_node" | "system_run" => {
             let s = match house.systems { .Some(x) => x.clone(), .None => Systems {} }
+            let op = c.op.clone()
+            let id = c.id.clone()
+            let auto_true = sets_auto_true(c.data.clone())
             match c.type {
                 "system_group" => change_in(mut s.groups, c, { e => e.id.clone() })?,
-                "system_run" => change_in(mut s.runs, c, { e => e.id.clone() })?,
-                _ => change_system_node(mut s.nodes, c)?,
+                "system_run" => {
+                    change_in(mut s.runs, c, { e => e.id.clone() })?
+                    if op == "set" && !auto_true { clear_run_auto(mut s, id) }
+                }
+                _ => {
+                    if op == "remove" {
+                        change_in(mut s.nodes, c, { e => e.id.clone() })?
+                        let removed: Vec<str> = []
+                        removed.push(id.clone())
+                        remove_runs_for_nodes(mut s, removed)
+                    } else {
+                        change_system_node(mut s.nodes, c)?
+                        if op == "set" && !auto_true { clear_node_auto(mut s, id) }
+                    }
+                }
             }
             house.systems = .Some(s)
+        }
+        "systems" => {
+            if c.op != "copy" { fail Invalid { message: "systems only accepts `copy` with `to_level`" } }
+            copy_systems(mut house, c)?
         }
         "room" | "opening" | "furniture" | "roof_plane" | "wall_face" => {
             let k: Option<u64> = .None
@@ -307,9 +503,22 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
                 if c.type != "room" { fail Invalid { message: "only a room can be stretched" } }
                 return stretch(mut house.levels[i], mut house.terraces, c.id, c.side, c.by)?
             }
+            let op = c.op.clone()
+            let typ = c.type.clone()
+            let id = c.id.clone()
+            let lid = house.levels[i].id.clone()
+            let dx = c.dx
+            let dy = c.dy
             in_level(mut house.levels[i], c)?
+            if op == "move" && (typ == "room" || typ == "furniture") {
+                shift_system_nodes(mut house, typ, id, lid, dx, dy)
+            }
+            if op == "remove" {
+                if typ == "furniture" { remove_fixture_nodes(mut house, lid, id) }
+                if typ == "room" { clear_room_nodes(mut house, lid, id) }
+            }
         }
-        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle, plant, boundary, outdoor, ground_patch, path, railing, street, neighbor, material, assembly, price, structure, beam, column, bearing_wall, system_group, system_node or system_run" },
+        _ => fail Invalid { message: "unknown type \"${c.type}\": use house, level, room, opening, furniture, roof_plane, wall_face, stair, platform, terrace, obstacle, plant, boundary, outdoor, ground_patch, path, railing, street, neighbor, material, assembly, price, structure, beam, column, bearing_wall, system_group, system_node, system_run or systems" },
     }
 }
 
