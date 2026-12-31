@@ -338,10 +338,10 @@ test "HS 5 11: maximum horizontal drainage distances" {
 
 test "HS 5 12: drainage slopes, minimum diameters and monotonic downstream diameters" {
     let t = mep_open(MEP_CLEAN)?
-    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_sh","data":{"slope":0.01}}]"#)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_ba","data":{"slope":0.01}}]"#)?
     assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
     let _ = t.undo()?
-    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_wc","data":{"slope":0.06}}]"#)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_ba","data":{"from":"basin_d","to":"stack","slope":0.06}}]"#)?
     assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
     let _ = t.undo()?
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_sp","data":{"slope":0.015,"buried":true}}]"#)?
@@ -359,13 +359,72 @@ test "HS 5 12: drainage slopes, minimum diameters and monotonic downstream diame
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_sp","data":{"dn_mm":30}}]"#)?
     assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
     let _ = t.undo()?
-    // A 90 mm stack is enough with a WC below 20 UDs, but 110 mm is needed above that.
+    // A stack with a WC cannot be 90 mm (its widest branch is 100 mm); 110 mm passes.
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"stack","data":{"dn_mm":90}}]"#)?
+    assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
+    let _ = t.undo()?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"stack","data":{"dn_mm":110}}]"#)?
+    assert !mep_has(r.introduced, "drain_slope_diameter") && r.errors == 0
+}
+
+test "HS 5 4.1: discharge units of each fixture" {
+    let t = mep_open(MEP_CLEAN)?
+    let n = SystemNode { id: "f", system: "dr", kind: "washbasin", level: "house", at: [0.0, 0.0] }
+    assert node_ud(t.c, n) == 1.0
+    n.kind = "bidet"
+    assert node_ud(t.c, n) == 2.0
+    n.kind = "wc"
+    assert node_ud(t.c, n) == 4.0
+    n.kind = "shower"
+    assert node_ud(t.c, n) == 2.0
+    n.kind = "bathtub"
+    assert node_ud(t.c, n) == 3.0
+    n.kind = "sink"
+    assert node_ud(t.c, n) == 3.0
+    n.kind = "washer"
+    assert node_ud(t.c, n) == 3.0
+    n.kind = "dishwasher"
+    assert node_ud(t.c, n) == 3.0
+}
+
+test "HS 5 Table 4.4: stack with a WC needs 110 mm" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"stack","data":{"dn_mm":90}}]"#)?
+    assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
+    let _ = t.undo()?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"stack","data":{"dn_mm":110}}]"#)?
+    assert !mep_has(r.introduced, "drain_slope_diameter") && r.errors == 0
+}
+
+test "HS 5 Table 4.4: stack without a WC passes 135 UDs at 90 mm and fails 136" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"s2","data":{"system":"dr","kind":"stack","level":"house","room":"living","at":[5.5,7.4],"dn_mm":90}},
+        {"op":"set","type":"system_node","id":"f2","data":{"system":"dr","kind":"fixture_in","level":"house","room":"living","at":[5.5,7.7],"ud":135}},
+        {"op":"set","type":"system_run","id":"r_f2","data":{"system":"dr","from":"f2","to":"s2","dn_mm":40,"slope":0.02}}]"#)?
+    assert !mep_has(r.introduced, "drain_slope_diameter") && r.errors == 0
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"f2","data":{"ud":136}}]"#)?
+    assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
+}
+
+test "HS 5 Table 4.4: each stack counts only the fixtures that drain into it" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"s2","data":{"system":"dr","kind":"stack","level":"house","room":"living","at":[5.0,7.4],"dn_mm":90}},
+        {"op":"set","type":"system_node","id":"f2","data":{"system":"dr","kind":"fixture_in","level":"house","room":"living","at":[5.0,7.7],"ud":100}},
+        {"op":"set","type":"system_run","id":"r_f2","data":{"system":"dr","from":"f2","to":"s2","dn_mm":40,"slope":0.02}},
+        {"op":"set","type":"system_node","id":"s3","data":{"system":"dr","kind":"stack","level":"house","room":"living","at":[4.0,7.4],"dn_mm":90}},
+        {"op":"set","type":"system_node","id":"f3","data":{"system":"dr","kind":"fixture_in","level":"house","room":"living","at":[4.0,7.7],"ud":100}},
+        {"op":"set","type":"system_run","id":"r_f3","data":{"system":"dr","from":"f3","to":"s3","dn_mm":40,"slope":0.02}}]"#)?
+    // 100 + 100 would exceed the 135 UD limit for 90 mm if every stack counted the whole system.
+    assert !mep_has(r.introduced, "drain_slope_diameter") && r.errors == 0
+}
+
+test "HS 5 3.3.1.2: toilet and shower slopes" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_wc","data":{"slope":0.02}}]"#)?
     assert !mep_has(r.introduced, "drain_slope_diameter") && r.errors == 0
     let _ = t.undo()?
-    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"u1","data":{"system":"dr","kind":"fixture_in","level":"house","room":"bath","at":[6.5,5.5],"ud":10}},
-        {"op":"set","type":"system_node","id":"u2","data":{"system":"dr","kind":"fixture_in","level":"house","room":"bath","at":[6.7,5.5],"ud":10}},
-        {"op":"set","type":"system_node","id":"u3","data":{"system":"dr","kind":"fixture_in","level":"house","room":"bath","at":[6.9,5.5],"ud":10}},
-        {"op":"set","type":"system_node","id":"stack","data":{"dn_mm":90}}]"#)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_sh","data":{"from":"shower_d","to":"stack","slope":0.08}}]"#)?
+    assert !mep_has(r.introduced, "drain_slope_diameter") && r.errors == 0
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_sh","data":{"slope":0.11}}]"#)?
     assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
 }
