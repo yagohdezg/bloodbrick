@@ -27,12 +27,12 @@ pub struct MepUi {
 
 /// Whether the MEP plan is in an editable discipline and mode.
 pub fn mep_editable(s: State) -> bool {
-    s.mode == .Plan && (s.discipline == .Plumbing || s.discipline == .Electricity)
+    s.mode == .Plan && mep_discipline_editable(s.discipline)
 }
 
 /// Whether a discipline has an editable plan in this version.
 pub fn mep_discipline_editable(d: bloodbrick.Discipline) -> bool {
-    d == .Plumbing || d == .Electricity
+    d == .Plumbing || d == .Electricity || d == .Heating
 }
 
 /// The system groups shown in a discipline, in their order in the house.
@@ -66,6 +66,11 @@ pub fn mep_kind_words(kind: str) -> str { kind.replace("_", " ") }
 
 /// Point kinds offered for a system group kind.
 pub fn mep_kinds_for_group(group_kind: str) -> Vec<str> {
+    if group_kind == "heating" {
+        let out: Vec<str> = []
+        for x in ["ufh_manifold", "thermostat", "heater", "buffer_tank", "pump", "shutoff", "radiator"] { out.push(x.clone()) }
+        return out
+    }
     bloodbrick.valid_node_kinds(group_kind)
 }
 
@@ -438,6 +443,43 @@ pub fn mep_set_diameter(mut s: State, value: str) {
     else { put_draft(mut s, id, "dn_mm".clone(), value) }
 }
 
+/// Applies the typed pitch of the selected heating loop. Empty clears the override, invalid text stays as a draft.
+pub fn mep_set_pitch(mut s: State, value: str) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Run { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(r) = bloodbrick.find_run(sys, p.id.clone()) else { return }
+    let .Some(g) = bloodbrick.find_group(sys, r.system.clone()) else { return }
+    if g.kind != "heating" { return }
+    let id = r.id.clone()
+    let text = value.trim().clone()
+    if text.is_empty() {
+        let before = s.rev
+        s.apply([bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_run".clone(),
+            id: id.clone(),
+            data: "{\"pitch_mm\":null}".clone(),
+        }], "Cleared the pitch of $id")
+        if s.rev > before { drop_draft(mut s, id, "pitch_mm".clone()) }
+        return
+    }
+    let .Some(x) = parse_positive(text) else {
+        put_draft(mut s, id, "pitch_mm".clone(), value)
+        return
+    }
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_run".clone(),
+        id: id.clone(),
+        data: "{\"pitch_mm\":${x}}",
+    }], "Changed the pitch of $id")
+    if s.rev > before { drop_draft(mut s, id, "pitch_mm".clone()) }
+    else { put_draft(mut s, id, "pitch_mm".clone(), value) }
+}
+
 /// Step of the diameter of the selected run through the common sizes.
 pub fn mep_dn_step(mut s: State, dir: i64) {
     if dir == 0 { return }
@@ -577,6 +619,34 @@ pub fn mep_start_plumbing(mut s: State) {
     }
     s.apply(changes, "Started plumbing")
     s.mep.system = "cw".clone()
+    s.mep.placing = "".clone()
+    s.mep.joining = false
+    s.mep.join_from = "".clone()
+    s.mep.handle = .None
+}
+
+/// Whether the house already has a heating group.
+pub fn mep_has_heating(s: State) -> bool {
+    if s.ws.house.systems is .Some(sys) {
+        for g in sys.groups { if g.kind == "heating" { return true } }
+    }
+    false
+}
+
+/// Creates the heating group when there is none, in one undo step.
+pub fn mep_start_heating(mut s: State) {
+    if mep_has_heating(s) {
+        s.say("This house already has heating.", false)
+        return
+    }
+    let data = "{\"kind\":\"heating\",\"heat_source\":\"heat_pump\",\"supply_temp_c\":35.0,\"delta_t_k\":5.0}"
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_group".clone(),
+        id: "ht".clone(),
+        data,
+    }], "Started heating")
+    s.mep.system = "ht".clone()
     s.mep.placing = "".clone()
     s.mep.joining = false
     s.mep.join_from = "".clone()
@@ -743,23 +813,51 @@ pub fn mep_selected_card(mut v: ui.View<Msg>, s: State, k: Look) {
                     }
                 }
             }
+            if gopt is .Some(g) && g.kind == "heating" {
+                let pdraft = s.draft_of(r.id.clone(), "pitch_mm".clone())
+                let pbad = pdraft is .Some(_)
+                let pshown = match pdraft.clone() {
+                    .Some(t) => t,
+                    .None => match r.pitch_mm { .Some(x) => num_text(x, 2), .None => "".clone() },
+                }
+                mep_small_field(mut v, "pitch", "Pitch (mm)", pshown, pbad, k, |move t| .MepPitch(move t))
+            }
             wide_button(mut v, "remove", "Remove", .Danger, false, .Delete)
         }
     }
 }
 
-/// Card shown when the house has no systems yet, offering to start plumbing.
+/// Card shown when the house has no systems yet, offering to start plumbing or heating.
 pub fn mep_start_card(mut v: ui.View<Msg>, s: State, k: Look) {
     let st = card(mut v)
     v.col("none_card", ui.Box { style: st, gap: SP_8 }) { mut v =>
-        v.text("none_h", "No MEP systems yet", k.strong)
-        v.text_box("none", "Start plumbing to place cold and hot water points, drainage and pipes on the plan.", .Fill, .Hug, k.soft)
-        if s.discipline != .Coordination {
-            wide_button(mut v, "start_plumbing", "Start plumbing", .Primary, false, .MepStart)
+        if s.discipline == .Heating {
+            v.text("none_h", "No heating yet", k.strong)
+            v.text_box("none", "Start heating to place a heat pump, underfloor manifold, loops, thermostats and radiators on the plan.", .Fill, .Hug, k.soft)
+            if !mep_has_heating(s) {
+                wide_button(mut v, "start_heating", "Start heating", .Primary, false, .MepStartHeat)
+            }
+        } else {
+            v.text("none_h", "No MEP systems yet", k.strong)
+            v.text_box("none", "Start plumbing to place cold and hot water points, drainage and pipes on the plan.", .Fill, .Hug, k.soft)
+            if s.discipline != .Coordination {
+                wide_button(mut v, "start_plumbing", "Start plumbing", .Primary, false, .MepStart)
+            }
+            if s.discipline == .Plumbing {
+                wide_button(mut v, "propose_water", "Propose water", .Secondary, false, .ProposeWater)
+                wide_button(mut v, "propose_heating", "Propose heating", .Secondary, false, .ProposeHeating)
+            }
         }
-        if s.discipline == .Plumbing {
-            wide_button(mut v, "propose_water", "Propose water", .Secondary, false, .ProposeWater)
-            wide_button(mut v, "propose_heating", "Propose heating", .Secondary, false, .ProposeHeating)
-        }
+    }
+}
+
+/// Card shown in Heating when the house has systems but no heating group yet.
+pub fn mep_start_heating_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    if mep_has_heating(s) { return }
+    let st = card(mut v)
+    v.col("heating_none_card", ui.Box { style: st, gap: SP_8 }) { mut v =>
+        v.text("heating_none_h", "No heating yet", k.strong)
+        v.text_box("heating_none", "Start heating to place a heat pump, underfloor manifold, loops, thermostats and radiators on the plan.", .Fill, .Hug, k.soft)
+        wide_button(mut v, "start_heating", "Start heating", .Primary, false, .MepStartHeat)
     }
 }

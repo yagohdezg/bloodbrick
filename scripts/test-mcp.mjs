@@ -204,7 +204,7 @@ try {
   r = JSON.parse((await use('read')).content[0].text); assert.equal(r.systems.nodes[0].at[0], 3.5); assert.equal(r.budget.price_table.length, 1)
   r = await use('edit', { changes: [{ op: 'remove', type: 'system_node', id: 'light' }] }); assert.ok(!r.isError, r.content[0].text); assert.ok(r.structuredContent.removed.includes('system_node light'))
   await use('undo')
-  for (const discipline of ['house', 'plumbing', 'electricity', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
+  for (const discipline of ['house', 'plumbing', 'electricity', 'heating', 'coordination']) for (const view of ['plan', 'cutaway']) assert.equal((await use('view', { view, discipline, width: 600 })).content[0].mimeType, 'image/png')
   // A system filter changes the plan, the sheet writes PNG, and a filtered export carries MEP triangles.
   const planAll = await use('view', { view: 'plan', discipline: 'plumbing', width: 600 })
   const planCold = await use('view', { view: 'plan', discipline: 'plumbing', system: 'cold_water', width: 600 })
@@ -219,7 +219,7 @@ try {
   const dg = readFileSync(join(dir, 'drain.glb')), dl = dg.readUInt32LE(12), dj = JSON.parse(dg.subarray(20, 20 + dl))
   assert.ok(dj.materials.some(m => Math.abs(m.pbrMetallicRoughness.roughnessFactor - 0.55) < 1e-6 && m.pbrMetallicRoughness.baseColorFactor[0] > m.pbrMetallicRoughness.baseColorFactor[1] && m.pbrMetallicRoughness.baseColorFactor[1] > m.pbrMetallicRoughness.baseColorFactor[2]))
   assert.ok((await use('view', { discipline: 'gas' })).isError)
-  const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.view.enum.includes('riser') && inputSchema.properties.discipline.enum.length === 4)
+  const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.view.enum.includes('riser') && inputSchema.properties.discipline.enum.length === 5 && inputSchema.properties.discipline.enum.includes('heating'))
   assert.ok(tools.find(t => t.name === 'edit').inputSchema.properties.message)
   assert.ok(tools.find(t => t.name === 'open').inputSchema.properties.app)
   const systemsSchema = tools.find(t => t.name === 'systems').inputSchema; assert.ok(systemsSchema.properties.action.enum.includes('propose') && systemsSchema.properties.what.enum.includes('cables') && systemsSchema.properties.what.enum.includes('drains') && systemsSchema.properties.what.enum.includes('heating') && systemsSchema.properties.apply && systemsSchema.properties.hot_washer && systemsSchema.properties.pump)
