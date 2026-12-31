@@ -1,0 +1,262 @@
+/// Simplified steady-state room heating loads from the house envelope
+/// (UNE-EN 12831 / CTE DB-HE 1). The result is an estimate to size heating,
+/// not a detailed thermal bridge or dynamic simulation.
+namespace bloodbrick
+
+/// Indoor design temperature for habitable rooms other than bathrooms, °C.
+pub const HEAT_INDOOR_C: f64 = 20.0
+/// Indoor design temperature for bathrooms, °C.
+pub const HEAT_BATHROOM_C: f64 = 22.0
+/// Madrid winter design temperature, °C, when none is given.
+pub const HEAT_OUTDOOR_DEFAULT_C: f64 = -2.0
+/// Air change rate, h⁻¹, when none is given.
+pub const HEAT_ACH_DEFAULT: f64 = 0.50
+/// Exterior wall U-value, W/(m²·K), when no thermal conductivity is declared.
+pub const HEAT_U_WALL: f64 = 0.40
+/// Window, patio door and glazed sliding door U-value, W/(m²·K).
+pub const HEAT_U_WINDOW: f64 = 1.80
+/// Entrance and other exterior door U-value, W/(m²·K).
+pub const HEAT_U_DOOR: f64 = 2.20
+/// Roof or ceiling exposed to outside U-value, W/(m²·K).
+pub const HEAT_U_ROOF: f64 = 0.30
+/// Ground slab or floor over unheated space U-value, W/(m²·K).
+pub const HEAT_U_FLOOR: f64 = 0.45
+/// Ground temperature correction factor for floors.
+pub const HEAT_GROUND_FACTOR: f64 = 0.50
+/// Volumetric heat capacity factor, Wh/(m³·K), for Q = 0.34 · ACH · V · ΔT.
+pub const HEAT_AIR_FACTOR: f64 = 0.34
+
+/// Heat loss of one room. Unheated rooms are kept in the report with
+/// `heated: false` and zero watts, so they can be inspected and excluded.
+@derive(std.Json)
+pub struct RoomHeatLoad {
+    pub id: str,
+    pub level: str,
+    pub room: str,
+    pub use: str,
+    pub heated: bool,
+    pub area_m2: f64,
+    pub volume_m3: f64,
+    pub indoor_temp_c: f64,
+    pub transmission_w: f64,
+    pub ventilation_w: f64,
+    pub watts: f64,
+    pub w_per_m2: f64,
+}
+
+/// Steady-state heating load of the house at the chosen design conditions.
+@derive(std.Json)
+pub struct HeatLoadReport {
+    pub outdoor_temp_c: f64,
+    pub ach: f64,
+    pub total_kw: f64,
+    pub rooms: Vec<RoomHeatLoad>,
+    pub assumed: Vec<str>,
+}
+
+/// Uses that are heated in the simplified load estimate.
+/// Garages, porches, utility rooms, unfinished rooms and storage are unheated.
+pub fn is_heated_use(use: str) -> bool {
+    match use {
+        "garage" | "porch" | "utility" | "unfinished" | "storage" => false,
+        _ => true,
+    }
+}
+
+/// Indoor design temperature of a heated room, °C.
+pub fn indoor_design_temp(use: str) -> f64 {
+    if use == "bathroom" { HEAT_BATHROOM_C } else { HEAT_INDOOR_C }
+}
+
+priv fn heat_room_index(k: BuiltLevel, id: str) -> Option<u64> {
+    for i in 0..k.n.rooms.len() {
+        if k.n.rooms[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn heat_cell_kind(k: BuiltLevel, i: i64, j: i64) -> CellKind {
+    if i < 0 || j < 0 || i >= k.nx().to_i64() || j >= k.ny().to_i64() { return .Outside }
+    k.cells[j.to_u64() * k.nx() + i.to_u64()].kind
+}
+
+priv fn heat_inside(kind: CellKind) -> Option<u64> {
+    match kind { .Inside(r) => .Some(r), _ => .None }
+}
+
+priv fn heat_uncovered(rs: [Rect], cover: [Rect]) -> f64 {
+    let a = 0.0
+    for r in subtract(rs, cover) { a += r.area() }
+    a
+}
+
+/// Net exterior wall area of each room on one level, with openings removed.
+/// The same wall-cell faces and solid intervals used by `measure`.
+priv fn heat_wall_areas(k: BuiltLevel) -> Vec<f64> {
+    let n = k.n.rooms.len()
+    let areas: Vec<f64> = []
+    for _ in 0..n { areas.push(0.0) }
+    let nx = k.nx()
+    let ny = k.ny()
+    for jj in 0..ny {
+        for ii in 0..nx {
+            let idx = jj * nx + ii
+            if k.cells[idx].kind is .Wall {
+                let cell = k.cells[idx].r
+                let floor = k.n.z
+                let top = ceiling(k.n, cell.cx(), cell.cy(), cell.cx(), cell.cy())
+                let net_h = 0.0
+                for s in k.cells[idx].solids {
+                    let hi = s.b.min(top)
+                    let lo = s.a.max(floor)
+                    if hi > lo { net_h += hi - lo }
+                }
+                let gi = ii.to_i64()
+                let gj = jj.to_i64()
+                let north = heat_inside(heat_cell_kind(k, gi, gj + 1))
+                let south = heat_inside(heat_cell_kind(k, gi, gj - 1))
+                let east = heat_inside(heat_cell_kind(k, gi + 1, gj))
+                let west = heat_inside(heat_cell_kind(k, gi - 1, gj))
+                if north is .Some(r) && south is .None {
+                    areas[r] += cell.width() * net_h
+                }
+                if south is .Some(r) && north is .None {
+                    areas[r] += cell.width() * net_h
+                }
+                if east is .Some(r) && west is .None {
+                    areas[r] += cell.depth() * net_h
+                }
+                if west is .Some(r) && east is .None {
+                    areas[r] += cell.depth() * net_h
+                }
+            }
+        }
+    }
+    areas
+}
+
+/// Uncovered top area of a room: ceiling exposed to outside when no higher
+/// level covers it.
+priv fn heat_roof_area(c: Compiled, li: u64, room: Room) -> f64 {
+    let k = c.levels[li]
+    let cover: Vec<Rect> = []
+    for oj in 0..c.levels.len() {
+        let o = c.levels[oj]
+        if o.n.z > k.n.z + 0.5 {
+            for f in o.footings { cover.push(f) }
+        }
+    }
+    heat_uncovered(room.r.rs.clone(), cover)
+}
+
+/// Floor area over ground or unheated space: the room footprint not resting
+/// on heated rooms of the nearest level below.
+priv fn heat_floor_area(c: Compiled, li: u64, room: Room) -> f64 {
+    let k = c.levels[li]
+    let below: Option<u64> = .None
+    let below_z = -1000000000.0
+    for oj in 0..c.levels.len() {
+        let z = c.levels[oj].n.z
+        if z < k.n.z - 0.5 && z > below_z {
+            below_z = z
+            below = .Some(oj)
+        }
+    }
+    let cover: Vec<Rect> = []
+    if below is .Some(oj) {
+        let b = c.levels[oj]
+        for qi in 0..b.n.rooms.len() {
+            let br = b.n.rooms[qi]
+            if br.void || !is_heated_use(br.use.clone()) { continue }
+            for r in br.r.rs { cover.push(r) }
+        }
+    }
+    heat_uncovered(room.r.rs.clone(), cover)
+}
+
+/// Simplified steady-state room heat-loss estimate for the whole house.
+/// Outdoor design temperature defaults to Madrid -2 °C and air change rate to 0.50 h⁻¹.
+pub fn heat_loads(c: Compiled, outdoor_temp_c: Option<f64>, ach: Option<f64>) -> HeatLoadReport {
+    let outdoor = match outdoor_temp_c { .Some(t) => t, .None => HEAT_OUTDOOR_DEFAULT_C }
+    let ach_v = match ach { .Some(a) => a, .None => HEAT_ACH_DEFAULT }
+    let assumed: Vec<str> = []
+    if outdoor_temp_c is .None {
+        assumed.push("Outdoor winter design temperature is assumed at -2.0 °C (Madrid, CTE DB-HE 1); pass outdoor_temp_c to change it.".clone())
+    }
+    assumed.push("Exterior wall U-value is assumed at 0.40 W/(m²·K) because no thermal conductivity is declared (CTE DB-HE 1 reference).".clone())
+    assumed.push("Window and patio door U-value is assumed at 1.80 W/(m²·K) (CTE DB-HE 1 reference).".clone())
+    assumed.push("Entrance door U-value is assumed at 2.20 W/(m²·K) (CTE DB-HE 1 reference).".clone())
+    assumed.push("Roof or ceiling exposed to outside U-value is assumed at 0.30 W/(m²·K) (CTE DB-HE 1 reference).".clone())
+    assumed.push("Ground slab or floor over unheated space U-value is assumed at 0.45 W/(m²·K) with a ground temperature factor of 0.50 (CTE DB-HE 1 reference).".clone())
+    if ach is .None {
+        assumed.push("Air change rate is assumed at 0.50 h⁻¹; pass ach to change it.".clone())
+    }
+
+    let rooms: Vec<RoomHeatLoad> = []
+    let total_w = 0.0
+    for li in 0..c.levels.len() {
+        let k = c.levels[li]
+        let wall_net = heat_wall_areas(k)
+        let n_rooms = k.n.rooms.len()
+        let win_area: Vec<f64> = []
+        let door_area: Vec<f64> = []
+        for _ in 0..n_rooms {
+            win_area.push(0.0)
+            door_area.push(0.0)
+        }
+        for h in k.openings {
+            if !opens_outside(k.n, h.clone()) { continue }
+            let r: Option<u64> = .None
+            if !open_air(k.n, h.side0.clone()) {
+                r = heat_room_index(k, h.side0.clone())
+            }
+            if r is .None && !open_air(k.n, h.side1.clone()) {
+                r = heat_room_index(k, h.side1.clone())
+            }
+            let .Some(ri) = r else { continue }
+            let area = h.width * h.height
+            if h.type == "window" || h.type == "patio_door" || h.type == "sliding" {
+                win_area[ri] += area
+            } else if h.type == "entrance" || h.type == "door" || h.type == "garage" {
+                door_area[ri] += area
+            }
+        }
+        for qi in 0..k.n.rooms.len() {
+            let e = k.n.rooms[qi]
+            if e.void { continue }
+            let area = k.m2[qi]
+            let heated = is_heated_use(e.use.clone())
+            if !heated {
+                rooms.push(RoomHeatLoad {
+                    id: e.id.clone(), level: k.n.id.clone(), room: e.id.clone(), use: e.use.clone(),
+                    heated: false, area_m2: area, volume_m3: area * k.n.height, indoor_temp_c: 0.0,
+                    transmission_w: 0.0, ventilation_w: 0.0, watts: 0.0, w_per_m2: 0.0,
+                })
+                continue
+            }
+            let indoor = indoor_design_temp(e.use.clone())
+            let dt = (indoor - outdoor).max(0.0)
+            let volume = area * k.n.height
+            let roof_area = heat_roof_area(c, li, e.clone())
+            let floor_area = heat_floor_area(c, li, e.clone())
+            let q_wall = HEAT_U_WALL * wall_net[qi] * dt
+            let q_win = HEAT_U_WINDOW * win_area[qi] * dt
+            let q_door = HEAT_U_DOOR * door_area[qi] * dt
+            let q_roof = HEAT_U_ROOF * roof_area * dt
+            let q_floor = HEAT_U_FLOOR * floor_area * HEAT_GROUND_FACTOR * dt
+            let transmission = q_wall + q_win + q_door + q_roof + q_floor
+            let ventilation = HEAT_AIR_FACTOR * ach_v * volume * dt
+            let watts = transmission + ventilation
+            let w_per_m2 = if area > 0.0 { watts / area } else { 0.0 }
+            total_w += watts
+            rooms.push(RoomHeatLoad {
+                id: e.id.clone(), level: k.n.id.clone(), room: e.id.clone(), use: e.use.clone(),
+                heated: true, area_m2: area, volume_m3: volume, indoor_temp_c: indoor,
+                transmission_w: transmission, ventilation_w: ventilation, watts, w_per_m2,
+            })
+        }
+    }
+    HeatLoadReport {
+        outdoor_temp_c: outdoor, ach: ach_v, total_kw: total_w / 1000.0, rooms, assumed,
+    }
+}
