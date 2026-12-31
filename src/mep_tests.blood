@@ -2878,3 +2878,79 @@ test "Lightning 164: risk only with location, high Ng gives protection level" {
     let .Some(l2) = m2.lightning else { assert false; return }
     assert l2.ng_assumed && (l2.ng - 4.0).abs() < 0.001 && l2.note.contains("assumed")
 }
+
+test "Electrical load sizing: MEP_CLEAN circuits have power, current, Iz and conduit" {
+    let t = mep_open(MEP_CLEAN)?
+    assert t.report.errors() == 0 && mep_clean_codes(t) == 0
+    let .Some(c2) = mep_circuit(t, "c2") else { assert false; return }
+    assert c2.points == 18 && (c2.power_w - 3105.0).abs() < 0.01
+    assert (c2.current_a - 13.5).abs() < 0.01 && (c2.iz_a - 21.0).abs() < 0.01
+    assert (c2.conduit_min_mm - 20.0).abs() < 0.01
+    let .Some(c1) = mep_circuit(t, "c1") else { assert false; return }
+    assert c1.points == 10 && (c1.power_w - 750.0).abs() < 0.01
+    assert (c1.current_a - 3.26).abs() < 0.01 && (c1.iz_a - 15.0).abs() < 0.01
+    assert (c1.conduit_min_mm - 16.0).abs() < 0.01
+    let .Some(c5) = mep_circuit(t, "c5") else { assert false; return }
+    assert c5.points == 4 && (c5.power_w - 2760.0).abs() < 0.01
+    assert (c5.current_a - 12.0).abs() < 0.01 && (c5.iz_a - 21.0).abs() < 0.01
+    let .Some(c4) = mep_circuit(t, "c4") else { assert false; return }
+    assert c4.points == 3 && (c4.power_w - 5123.25).abs() < 0.01
+    assert (c4.current_a - 22.28).abs() < 0.01 && (c4.iz_a - 27.0).abs() < 0.01
+    assert !mep_has(t.report.findings, "elec_circuit_load")
+    assert !mep_has(t.report.findings, "elec_circuit_ampacity")
+    assert !mep_has(t.report.findings, "elec_conduit_fill")
+
+    // C4 with one point is clean too: 1707.75 W, 7.43 A.
+    let r = mep_edit(mut t, r#"[{"op":"remove","type":"furniture","id":"counter"},
+        {"op":"remove","type":"system_node","id":"s_k4_1"},
+        {"op":"remove","type":"system_node","id":"s_k4_2"}]"#)?
+    assert r.errors == 0 && !mep_has(r.introduced, "elec_circuit_load")
+    let .Some(c4) = mep_circuit(t, "c4") else { assert false; return }
+    assert c4.points == 1 && (c4.power_w - 1707.75).abs() < 0.01
+    assert (c4.current_a - 7.43).abs() < 0.01
+}
+
+test "Electrical load sizing: grade, IGA and contracted power" {
+    let t = mep_open(MEP_CLEAN)?
+    let .Some(m) = t.report.mep else { assert false; return }
+    let .Some(main) = m.electrical_main else { assert false; return }
+    assert main.grade == "elevated" && main.demand_w >= 9200.0
+    assert main.phases == 1 && main.voltage == 230.0
+    assert main.recommended_iga_a >= 40.0
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"iga_a":25}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_grade_power", "error")
+    let _ = t.undo()?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"iga_a":40}}]"#)?
+    assert !mep_has(r.introduced, "elec_grade_power")
+    let .Some(m2) = t.report.mep else { assert false; return }
+    let .Some(main2) = m2.electrical_main else { assert false; return }
+    assert main2.demand_w >= 9200.0 && main2.iga_a == .Some(40.0)
+
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"contracted_kw":5.75}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_contracted_power", "warning")
+    assert !mep_has_sev(r.introduced, "elec_contracted_power", "error")
+}
+
+test "Electrical load sizing: three-phase C3 uses sqrt(3), Iz 32 A and 25 mm conduit" {
+    let t = mep_open(MEP_CLEAN)?
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"phases":3}}]"#)?
+    let .Some(c3) = mep_circuit(t, "c3") else { assert false; return }
+    let .Some(spec) = circuit_spec("C3") else { assert false; return }
+    let expected_power = 1.0 * spec.p_take_w * spec.fs * spec.fu
+    assert (c3.power_w - expected_power).abs() < 0.01
+    assert (c3.current_a - round2_power(expected_power / ((3.0f64).sqrt() * 400.0))).abs() < 0.01
+    assert (c3.iz_a - 32.0).abs() < 0.01 && (c3.conduit_min_mm - 25.0).abs() < 0.01
+}
+
+priv fn round2_power(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+test "Electrical load sizing: breaker above Iz and tight conduit error" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c2","data":{"breaker_a":25}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_circuit_ampacity", "error")
+    let _ = t.undo()?
+    // Three-phase C4 (4 mm²) needs 25 mm conduit by ITC-BT-21 Table 5, although Table 1 says 20 mm.
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"phases":3}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_conduit_fill", "error", "c4")
+    assert !mep_has_id_sev(r.introduced, "elec_circuit_limits", "error", "c4")
+}

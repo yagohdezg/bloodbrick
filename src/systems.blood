@@ -382,6 +382,32 @@ pub struct CircuitSummary {
     pub dedicated_rcd: bool = false
     /// Sum of `power_w` on this circuit, in watts.
     pub load_w: f64 = 0.0
+    /// Estimated circuit demand from ITC-BT-25, in watts.
+    pub power_w: f64 = 0.0
+    /// Design current at the board voltage, in amperes.
+    pub current_a: f64 = 0.0
+    /// Cable ampacity Iz, in amperes (ITC-BT-19 Table 1, method B1 PVC).
+    pub iz_a: f64 = 0.0
+    /// Minimum conduit diameter, in millimetres (ITC-BT-25 Table 1 and ITC-BT-21 Table 5).
+    pub conduit_min_mm: f64 = 0.0
+}
+
+/// Main electrical supply summary: grade, demand, recommended IGA and contracted power.
+@derive(std.Json)
+pub struct MainSummary {
+    /// Electrification grade: "basic" or "elevated" (ITC-BT-10).
+    pub grade: str
+    /// Design demand in watts: max(sum of circuit powers, grade minimum).
+    pub demand_w: f64
+    /// IGA declared on the main board, when set.
+    @std.Json(omit_empty)
+    pub iga_a: Option<f64> = .None
+    /// Recommended IGA in amperes: 25 A basic, 40 A elevated, or the next standard step for the demand.
+    pub recommended_iga_a: f64
+    /// Recommended contracted power in watts.
+    pub recommended_contracted_w: f64
+    pub phases: u64
+    pub voltage: f64
 }
 
 /// Voltage drop along the worst path from the panel to a point of a circuit.
@@ -491,6 +517,9 @@ pub struct MepSummary {
     /// Room heating loads, estimated when a `heating` group exists.
     @std.Json(omit_empty)
     pub heat_load: Option<HeatLoadReport> = .None
+    /// Main supply grade, demand and recommended IGA, when an electrical board exists.
+    @std.Json(omit_empty)
+    pub electrical_main: Option<MainSummary> = .None
     /// Orderable electrical quantities, present when electrical circuits exist.
     @std.Json(omit_empty)
     pub electrical: Option<ElectricalTakeoff> = .None
@@ -877,6 +906,24 @@ pub fn circuit_points(sys: Systems, g: SystemGroup) -> u64 {
     k
 }
 
+/// A node kind that is a load point for circuit demand: sockets, lights and appliances.
+/// Switches, bell pushes, sensors, data, junction boxes, panels, bonding and solar panels are not loads.
+pub fn is_circuit_load_kind(kind: str) -> bool {
+    kind == "light" || kind == "socket_16a" || kind == "socket_25a" || kind == "socket_20a"
+        || kind == "cooktop" || kind == "ev_charger" || kind == "heater" || kind == "ac" || kind == "tv"
+        || kind == "pump"
+}
+
+/// Number of load points on a circuit: sockets, lights and appliances (no switches or fittings).
+pub fn circuit_load_points(sys: Systems, g: SystemGroup) -> u64 {
+    let k: u64 = 0
+    for n in sys.nodes {
+        if !is_circuit_load_kind(n.kind.clone()) { continue }
+        if node_in_circuit(sys, n, g) { k += 1 }
+    }
+    k
+}
+
 /// Sum of `power_w` over the nodes of a circuit, in watts.
 pub fn circuit_load_w(sys: Systems, g: SystemGroup) -> f64 {
     let s: f64 = 0.0
@@ -899,20 +946,221 @@ pub fn voltage_drop_limit_pct(circuit_type: str) -> f64 {
     if circuit_type == "C13" { VOLTAGE_DROP_LIMIT_C13_PCT } else { VOLTAGE_DROP_LIMIT_PCT }
 }
 
-/// Breaker, minimum section, minimum conduit and maximum points of a circuit, ITC-BT-25 Table 1.
-pub fn circuit_limits(ct: str) -> Option<(f64, f64, f64, f64)> {
+/// Parameters of a circuit from REBT ITC-BT-25 Table 1 and its load calculation.
+pub struct CircuitSpec {
+    /// Load per point, in watts.
+    pub p_take_w: f64
+    /// Simultaneity factor Fs.
+    pub fs: f64
+    /// Utilization factor Fu.
+    pub fu: f64
+    /// Nominal breaker current, in amperes (0 when left to another rule, as C13).
+    pub nominal_a: f64
+    /// Maximum points of utilization (0 means no fixed limit).
+    pub max_points: u64
+    /// Minimum copper section, in mm².
+    pub min_section: f64
+    /// Minimum conduit diameter, in millimetres (ITC-BT-25 Table 1).
+    pub min_conduit: f64
+}
+
+/// Circuit parameters from ITC-BT-25 Table 1: P = n * p_take_w * Fs * Fu.
+/// C13 (EV charger) keeps section and conduit from ITC-BT-52; breaker and power are left to #166.
+pub fn circuit_spec(ct: str) -> Option<CircuitSpec> {
     match ct {
-        "C1" | "C6" => .Some((10.0, 1.5, 16.0, 30.0)),
-        "C2" | "C7" => .Some((16.0, 2.5, 20.0, 20.0)),
-        "C3" => .Some((25.0, 6.0, 25.0, 2.0)),
-        "C4" => .Some((20.0, 4.0, 20.0, 3.0)),
-        "C5" | "C12" => .Some((16.0, 2.5, 20.0, 6.0)),
-        "C8" | "C9" => .Some((25.0, 6.0, 25.0, 0.0)),
-        "C10" => .Some((16.0, 2.5, 20.0, 1.0)),
-        "C11" => .Some((10.0, 1.5, 16.0, 0.0)),
-        "C13" => .Some((0.0, 2.5, 20.0, 3.0)),
+        "C1" | "C6" => .Some(CircuitSpec { p_take_w: 200.0, fs: 0.75, fu: 0.50, nominal_a: 10.0, max_points: 30, min_section: 1.5, min_conduit: 16.0 }),
+        "C2" | "C7" => .Some(CircuitSpec { p_take_w: 3450.0, fs: 0.20, fu: 0.25, nominal_a: 16.0, max_points: 20, min_section: 2.5, min_conduit: 20.0 }),
+        "C3" => .Some(CircuitSpec { p_take_w: 5400.0, fs: 0.50, fu: 0.75, nominal_a: 25.0, max_points: 2, min_section: 6.0, min_conduit: 25.0 }),
+        "C4" => .Some(CircuitSpec { p_take_w: 3450.0, fs: 0.66, fu: 0.75, nominal_a: 20.0, max_points: 3, min_section: 4.0, min_conduit: 20.0 }),
+        "C5" | "C12" => .Some(CircuitSpec { p_take_w: 3450.0, fs: 0.40, fu: 0.50, nominal_a: 16.0, max_points: 6, min_section: 2.5, min_conduit: 20.0 }),
+        "C8" | "C9" => .Some(CircuitSpec { p_take_w: 5750.0, fs: 1.0, fu: 1.0, nominal_a: 25.0, max_points: 0, min_section: 6.0, min_conduit: 25.0 }),
+        "C10" => .Some(CircuitSpec { p_take_w: 3450.0, fs: 1.0, fu: 0.75, nominal_a: 16.0, max_points: 1, min_section: 2.5, min_conduit: 20.0 }),
+        "C11" => .Some(CircuitSpec { p_take_w: 2300.0, fs: 1.0, fu: 1.0, nominal_a: 10.0, max_points: 0, min_section: 1.5, min_conduit: 16.0 }),
+        "C13" => .Some(CircuitSpec { p_take_w: 0.0, fs: 0.0, fu: 0.0, nominal_a: 0.0, max_points: 3, min_section: 2.5, min_conduit: 20.0 }),
         _ => .None,
     }
+}
+
+/// Breaker, minimum section, minimum conduit and maximum points of a circuit, ITC-BT-25 Table 1.
+pub fn circuit_limits(ct: str) -> Option<(f64, f64, f64, f64)> {
+    match circuit_spec(ct) {
+        .Some(s) => .Some((s.nominal_a, s.min_section, s.min_conduit, s.max_points.to_f64())),
+        .None => .None,
+    }
+}
+
+/// Effective copper section of a circuit: its declared section or the ITC-BT-25 minimum.
+pub fn circuit_effective_section(g: SystemGroup) -> f64 {
+    if g.section_mm2 is .Some(s) { return s }
+    match circuit_spec(g.circuit_type) {
+        .Some(spec) => spec.min_section,
+        .None => 0.0,
+    }
+}
+
+/// Design power of a circuit in watts. Standard circuits use P = n * p_take_w * Fs * Fu.
+/// C8, C9 and C11 are fixed-load circuits: their declared `power_w` sum is used when present,
+/// otherwise their nominal maximum (5750 W for C8/C9, 2300 W for C11), never doubled by points.
+pub fn circuit_power_w(sys: Systems, g: SystemGroup) -> f64 {
+    let .Some(spec) = circuit_spec(g.circuit_type) else { return 0.0 }
+    let ct = g.circuit_type.clone()
+    if ct == "C8" || ct == "C9" || ct == "C11" {
+        let explicit = circuit_load_w(sys, g.clone())
+        if explicit > 0.0 { return explicit }
+        let n = circuit_load_points(sys, g).to_f64()
+        let nominal = n * spec.p_take_w * spec.fs * spec.fu
+        return nominal.min(spec.p_take_w)
+    }
+    if spec.p_take_w <= 0.0 { return 0.0 }
+    let n = circuit_load_points(sys, g).to_f64()
+    n * spec.p_take_w * spec.fs * spec.fu
+}
+
+/// Circuit design current in amperes: P / V single-phase, P / (sqrt(3) V) three-phase.
+pub fn circuit_current_a(sys: Systems, g: SystemGroup) -> f64 {
+    let p = circuit_power_w(sys, g.clone())
+    let phases = board_phases(sys, g.clone())
+    let voltage = board_voltage(sys, g)
+    if voltage <= 0.0 { return 0.0 }
+    if phases == 3 { p / ((3.0f64).sqrt() * voltage) } else { p / voltage }
+}
+
+/// Cable ampacity Iz in amperes, ITC-BT-19 Table 1 (method B1, PVC insulation).
+/// Two loaded conductors single-phase, three loaded conductors three-phase.
+pub fn cable_ampacity_iz(section_mm2: f64, phases: u64) -> f64 {
+    let sections: [f64; 7] = [1.5, 2.5, 4.0, 6.0, 10.0, 16.0, 25.0]
+    let single: [f64; 7] = [15.0, 21.0, 27.0, 36.0, 50.0, 66.0, 89.0]
+    let three: [f64; 7] = [13.5, 18.5, 24.0, 32.0, 44.0, 59.0, 77.0]
+    let table = if phases == 3 { three } else { single }
+    if section_mm2 <= sections[0] + EPS { return table[0] }
+    let idx = 0
+    for i in 0..sections.len() {
+        if section_mm2 + EPS >= sections[i] { idx = i }
+    }
+    if section_mm2 > sections[sections.len() - 1] + EPS {
+        // Above 25 mm² stay conservative at the last tabulated value.
+        return table[sections.len() - 1]
+    }
+    table[idx]
+}
+
+/// Minimum conduit diameter in millimetres from ITC-BT-21 Table 5:
+/// 3 wires (L, N, PE) single-phase and 5 wires (3L, N, PE) three-phase.
+pub fn conduit_min_mm(section_mm2: f64, phases: u64) -> f64 {
+    let sections: [f64; 6] = [1.5, 2.5, 4.0, 6.0, 10.0, 16.0]
+    let single: [f64; 6] = [16.0, 20.0, 20.0, 25.0, 32.0, 40.0]
+    let three: [f64; 6] = [20.0, 20.0, 25.0, 25.0, 32.0, 40.0]
+    let table = if phases == 3 { three } else { single }
+    if section_mm2 <= sections[0] + EPS { return table[0] }
+    for i in 0..sections.len() {
+        if section_mm2 <= sections[i] + EPS { return table[i] }
+    }
+    50.0
+}
+
+/// Minimum conduit of a circuit: ITC-BT-25 Table 1 and ITC-BT-21 Table 5, whichever is larger.
+pub fn circuit_conduit_min_mm(sys: Systems, g: SystemGroup) -> f64 {
+    let spec_min = match circuit_spec(g.circuit_type) { .Some(sp) => sp.min_conduit, .None => 0.0 }
+    let section = circuit_effective_section(g.clone())
+    let phases = board_phases(sys, g)
+    spec_min.max(conduit_min_mm(section, phases))
+}
+
+/// Ampacity Iz of a circuit cable from its effective section and board phases.
+pub fn circuit_iz_a(sys: Systems, g: SystemGroup) -> f64 {
+    let section = circuit_effective_section(g.clone())
+    let phases = board_phases(sys, g)
+    cable_ampacity_iz(section, phases)
+}
+
+priv fn sys_has_circuit(sys: Systems, ct: str) -> bool {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type == ct { return true }
+    }
+    false
+}
+
+priv fn node_in_electrical_sys(sys: Systems, n: SystemNode) -> bool {
+    for g in sys.groups { if g.id == n.system && g.kind == "electricity" { return true } }
+    !node_circuit_type(sys, n).is_empty()
+}
+
+priv fn grade_node_room_id(c: Compiled, n: SystemNode) -> str {
+    if !n.room.is_empty() { return n.room.clone() }
+    let .Some(k) = c.level(n.level) else { return "".clone() }
+    let p = node_pos(c, n)
+    for r in c.levels[k].n.rooms {
+        if in_any(r.r.rs, p[0], p[1]) { return r.id.clone() }
+    }
+    "".clone()
+}
+
+priv fn grade_node_in_wet_room(c: Compiled, n: SystemNode) -> bool {
+    let rid = grade_node_room_id(c, n.clone())
+    if rid.is_empty() { return false }
+    let .Some(k) = c.level(n.level) else { return false }
+    for r in c.levels[k].n.rooms {
+        if r.id == rid && is_wet_use(r.use) { return true }
+    }
+    false
+}
+
+/// Electrification grade from ITC-BT-10: basic or elevated.
+/// Elevated with usable area over 160 m², electric heating (heater or C8), AC (ac or C9),
+/// EV charger (ev_charger or C13), dryer (C10), automation (C11), more than 30 lighting points,
+/// more than 20 general sockets, or more than 6 wet sockets.
+pub fn electrical_grade(c: Compiled, m: Measures, sys: Systems) -> str {
+    let elevated = m.usable > 160.0 + EPS
+        || sys_has_circuit(sys, "C8") || sys_has_circuit(sys, "C9") || sys_has_circuit(sys, "C10")
+        || sys_has_circuit(sys, "C11") || sys_has_circuit(sys, "C13")
+    let lights: u64 = 0
+    let general_sockets: u64 = 0
+    let wet_sockets: u64 = 0
+    for n in sys.nodes {
+        if n.kind == "heater" || n.kind == "ac" || n.kind == "ev_charger" { elevated = true }
+        if !node_in_electrical_sys(sys, n.clone()) { continue }
+        if n.kind == "light" { lights += 1 }
+        if n.kind == "socket_16a" || n.kind == "socket_25a" || n.kind == "socket_20a" {
+            let ct = node_circuit_type(sys, n.clone())
+            if ct == "C2" || ct == "C7" { general_sockets += 1 }
+            if ct == "C5" || ct == "C12" || grade_node_in_wet_room(c, n.clone()) { wet_sockets += 1 }
+        }
+    }
+    if lights > 30 || general_sockets > 20 || wet_sockets > 6 { elevated = true }
+    if elevated { "elevated".clone() } else { "basic".clone() }
+}
+
+priv fn next_standard_iga(a: f64) -> f64 {
+    let steps: [f64; 10] = [25.0, 32.0, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0]
+    for s in steps { if s >= a - 0.0001 { return s } }
+    let up = (a / 25.0).ceil() * 25.0
+    if up < 200.0 { 200.0 } else { up }
+}
+
+/// Design demand, grade and recommended IGA from ITC-BT-10 (5750 W basic / 9200 W elevated).
+pub fn electrical_main_summary(c: Compiled, m: Measures, sys: Systems) -> Option<MainSummary> {
+    let .Some(main) = main_electrical_group(sys.clone()) else { return .None }
+    if !main.circuit_type.is_empty() { return .None }
+    let grade = electrical_grade(c, m, sys.clone())
+    let elevated = grade == "elevated"
+    let total: f64 = 0.0
+    for g in sys.groups {
+        if g.kind == "electricity" && !g.circuit_type.is_empty() {
+            total += circuit_power_w(sys.clone(), g.clone())
+        }
+    }
+    let grade_min: f64 = if elevated { 9200.0 } else { 5750.0 }
+    let demand = total.max(grade_min)
+    let phases = board_phases(sys.clone(), main.clone())
+    let voltage = board_voltage(sys.clone(), main.clone())
+    let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0f64 }
+    let current = if voltage > 0.0 { demand / (factor * voltage) } else { 0.0 }
+    let base_iga: f64 = if elevated { 40.0 } else { 25.0 }
+    let recommended_iga = next_standard_iga(current.max(base_iga))
+    .Some(MainSummary {
+        grade, demand_w: round2(demand), iga_a: main.iga_a, recommended_iga_a: recommended_iga,
+        recommended_contracted_w: round2(demand), phases, voltage,
+    })
 }
 
 pub fn voltage_drop_segment_pct(length: f64, breaker_a: f64, section_mm2: f64) -> f64 {
@@ -1308,6 +1556,10 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
             points, max_length: round2(max_len), path_length: round2(path.length), worst_node: path.worst_node.clone(),
             voltage_drop_pct: round2(path.drop_pct), rcd_id: g.rcd_id.clone(), dedicated_rcd: g.dedicated_rcd,
             load_w: round2(circuit_load_w(sys, g.clone())),
+            power_w: round2(circuit_power_w(sys, g.clone())),
+            current_a: round2(circuit_current_a(sys, g.clone())),
+            iz_a: round2(circuit_iz_a(sys, g.clone())),
+            conduit_min_mm: round2(circuit_conduit_min_mm(sys, g.clone())),
         })
     }
     let plumbing: Vec<PipeSummary> = []
@@ -1376,6 +1628,7 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
             break
         }
     }
+    let electrical_main = electrical_main_summary(c, m, sys.clone())
     let electrical = electrical_takeoff(c)
     let earth = earthing_summary(c, sys)
     let lightning = lightning_risk(c)
@@ -1383,7 +1636,7 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
         groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage,
         rain, rainwater_tank_m3,
         water_runs, worst_fixture: wr.worst_fixture.clone(), worst_pressure_kpa: wr.worst_pressure_kpa,
-        min_kpa: wr.min_kpa, dhw, heat_load, electrical, earth, lightning, assumed,
+        min_kpa: wr.min_kpa, dhw, heat_load, electrical_main, electrical, earth, lightning, assumed,
     })
 }
 
