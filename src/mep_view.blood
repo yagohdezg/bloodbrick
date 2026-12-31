@@ -1628,6 +1628,195 @@ pub fn wall_face(c: Compiled, level: str, x: f64, y: f64) -> Option<WallFace> {
     best
 }
 
+/// A wall point snapped to the 5 cm grid along a room-facing wall face.
+pub struct WallPoint {
+    pub x: f64
+    pub y: f64
+    pub nx: f64
+    pub ny: f64
+    pub horizontal: bool
+    pub lo: f64
+    pub hi: f64
+    pub room: str
+}
+
+/// A floor point inside a room, with the room it belongs to.
+pub struct RoomPoint {
+    pub x: f64
+    pub y: f64
+    pub room: str
+}
+
+fn mv_snap5(v: f64) -> f64 { (v * 20.0).round() / 20.0 }
+fn mv_ceil5(v: f64) -> f64 { ((v * 20.0 - 0.000001).ceil()) / 20.0 }
+fn mv_floor5(v: f64) -> f64 { ((v * 20.0 + 0.000001).floor()) / 20.0 }
+
+priv fn mv_level(c: Compiled, level: str) -> Option<BuiltLevel> {
+    for lv in c.levels { if lv.n.id == level { return .Some(lv.clone()) } }
+    .None
+}
+
+priv fn wall_segment_of(lv: BuiltLevel, f: WallFace) -> Option<(f64, f64, bool, str)> {
+    let horizontal = f.nx.abs() < 0.5
+    let rx = f.fx + f.nx * 0.05
+    let ry = f.fy + f.ny * 0.05
+    let .Some(ri) = room_at(lv.n, rx, ry) else { return .None }
+    let room = lv.n.rooms[ri]
+    for r in room.r.rs {
+        if horizontal {
+            let near_edge = if f.ny > 0.0 { (r.y0 - f.fy).abs() < 0.06 } else { (r.y1 - f.fy).abs() < 0.06 }
+            if near_edge && f.fx >= r.x0 - 0.06 && f.fx <= r.x1 + 0.06 {
+                return .Some((r.x0, r.x1, true, room.id.clone()))
+            }
+        } else {
+            let near_edge = if f.nx > 0.0 { (r.x0 - f.fx).abs() < 0.06 } else { (r.x1 - f.fx).abs() < 0.06 }
+            if near_edge && f.fy >= r.y0 - 0.06 && f.fy <= r.y1 + 0.06 {
+                return .Some((r.y0, r.y1, false, room.id.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn opening_blocks(lv: BuiltLevel, horizontal: bool, x: f64, y: f64, z_above: f64) -> bool {
+    let z = lv.n.z + z_above
+    for h in lv.openings {
+        if h.horizontal != horizontal { continue }
+        if z < h.z0 - 0.0001 || z > h.z1 + 0.0001 { continue }
+        if horizontal {
+            if x > h.r.x0 - 0.0001 && x < h.r.x1 + 0.0001 && y >= h.r.y0 - 0.02 && y <= h.r.y1 + 0.02 { return true }
+        } else {
+            if y > h.r.y0 - 0.0001 && y < h.r.y1 + 0.0001 && x >= h.r.x0 - 0.02 && x <= h.r.x1 + 0.02 { return true }
+        }
+    }
+    false
+}
+
+priv fn wall_point_on(lv: BuiltLevel, f: WallFace, raw: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some((lo, hi, horizontal, room)) = wall_segment_of(lv, f) else { return .None }
+    let qmin = mv_ceil5(lo + 0.15)
+    let qmax = mv_floor5(hi - 0.15)
+    if qmin > qmax + 0.0001 { return .None }
+    let q = mv_snap5(raw)
+    if q < qmin { q = qmin }
+    if q > qmax { q = qmax }
+    let x = if horizontal { q } else { f.fx }
+    let y = if horizontal { f.fy } else { q }
+    if opening_blocks(lv, horizontal, x, y, z_above) { return .None }
+    .Some(WallPoint { x, y, nx: f.nx, ny: f.ny, horizontal, lo, hi, room })
+}
+
+/// Nearest room-facing wall face within 0.35 m, snapped to the 5 cm grid at least 0.15 m from
+/// corners and never inside an opening at `z_above` above the floor.
+pub fn wall_snap(c: Compiled, level: str, px: f64, py: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some(f) = wall_face(c, level, px, py) else { return .None }
+    let dx = px - f.fx
+    let dy = py - f.fy
+    if dx * dx + dy * dy > 0.35 * 0.35 { return .None }
+    let raw = if f.nx.abs() < 0.5 { f.fx } else { f.fy }
+    wall_point_on(lv, f, raw, z_above)
+}
+
+/// Slides a wall point along its original wall face, clamped before the corners and clear of openings.
+pub fn wall_slide(c: Compiled, level: str, ox: f64, oy: f64, px: f64, py: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some(f) = wall_face(c, level, ox, oy) else { return wall_snap(c, level, px, py, z_above) }
+    let horizontal = f.nx.abs() < 0.5
+    let raw = if horizontal { px } else { py }
+    wall_point_on(lv, f, raw, z_above)
+}
+
+/// The next 0.30 m along the same wall face on the 5 cm grid, clamped before the corner and clear of openings.
+pub fn wall_duplicate(c: Compiled, level: str, ox: f64, oy: f64, z_above: f64) -> Option<WallPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some(f) = wall_face(c, level, ox, oy) else { return .None }
+    let .Some((lo, hi, horizontal, room)) = wall_segment_of(lv, f) else { return .None }
+    let qmin = mv_ceil5(lo + 0.15)
+    let qmax = mv_floor5(hi - 0.15)
+    if qmin > qmax + 0.0001 { return .None }
+    let old_t = if horizontal { ox } else { oy }
+    let q = mv_snap5(old_t + 0.30)
+    if q > qmax { q = qmax }
+    if q < qmin { q = qmin }
+    let x = if horizontal { q } else { f.fx }
+    let y = if horizontal { f.fy } else { q }
+    // Step back clear of an opening rather than placing inside it.
+    let tries: u64 = 0
+    while tries < 12u64 && opening_blocks(lv, horizontal, x, y, z_above) && q > qmin + 0.0001 {
+        q = mv_snap5(q - 0.05)
+        x = if horizontal { q } else { f.fx }
+        y = if horizontal { f.fy } else { q }
+        tries += 1
+    }
+    if opening_blocks(lv, horizontal, x, y, z_above) { return .None }
+    .Some(WallPoint { x, y, nx: f.nx, ny: f.ny, horizontal, lo, hi, room })
+}
+
+priv fn room_rect_at(lv: BuiltLevel, x: f64, y: f64) -> Option<(Room, Rect)> {
+    for room in lv.n.rooms {
+        for r in room.r.rs {
+            if r.inside(x, y, 0.0) { return .Some((room.clone(), r)) }
+        }
+    }
+    .None
+}
+
+/// A light point: snaps to the room centre near it, otherwise to the 5 cm grid inside the room.
+pub fn light_snap(c: Compiled, level: str, px: f64, py: f64) -> Option<RoomPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let .Some((room, r)) = room_rect_at(lv, px, py) else { return .None }
+    let cx = (r.x0 + r.x1) / 2.0
+    let cy = (r.y0 + r.y1) / 2.0
+    let dx = px - cx
+    let dy = py - cy
+    if dx * dx + dy * dy <= 0.75 * 0.75 {
+        return .Some(RoomPoint { x: cx, y: cy, room: room.id.clone() })
+    }
+    let xmin = mv_ceil5(r.x0 + 0.05)
+    let xmax = mv_floor5(r.x1 - 0.05)
+    let ymin = mv_ceil5(r.y0 + 0.05)
+    let ymax = mv_floor5(r.y1 - 0.05)
+    if xmin > xmax || ymin > ymax { return .Some(RoomPoint { x: cx, y: cy, room: room.id.clone() }) }
+    let x = mv_snap5(px).max(xmin).min(xmax)
+    let y = mv_snap5(py).max(ymin).min(ymax)
+    .Some(RoomPoint { x, y, room: room.id.clone() })
+}
+
+/// Moves a light freely inside its room on the 5 cm grid; clamps at the room edge.
+pub fn light_move(c: Compiled, level: str, room_id: str, ox: f64, oy: f64, px: f64, py: f64) -> Option<RoomPoint> {
+    let .Some(lv) = mv_level(c, level) else { return .None }
+    let anchor: Option<Rect> = .None
+    for room in lv.n.rooms {
+        if room.id != room_id { continue }
+        for r in room.r.rs {
+            if r.inside(ox, oy, 0.0) { anchor = .Some(r) }
+            if r.inside(px, py, 0.0) {
+                let xmin = mv_ceil5(r.x0 + 0.05)
+                let xmax = mv_floor5(r.x1 - 0.05)
+                let ymin = mv_ceil5(r.y0 + 0.05)
+                let ymax = mv_floor5(r.y1 - 0.05)
+                if xmin <= xmax && ymin <= ymax {
+                    return .Some(RoomPoint { x: mv_snap5(px).max(xmin).min(xmax), y: mv_snap5(py).max(ymin).min(ymax), room: room_id.clone() })
+                }
+            }
+        }
+    }
+    let .Some(r) = anchor else { return .None }
+    let xmin = mv_ceil5(r.x0 + 0.05)
+    let xmax = mv_floor5(r.x1 - 0.05)
+    let ymin = mv_ceil5(r.y0 + 0.05)
+    let ymax = mv_floor5(r.y1 - 0.05)
+    if xmin > xmax || ymin > ymax { return .None }
+    .Some(RoomPoint { x: mv_snap5(px).max(xmin).min(xmax), y: mv_snap5(py).max(ymin).min(ymax), room: room_id.clone() })
+}
+
+/// The plan position of a node in house axes, shared by the app canvas.
+pub fn node_plan_xy(c: Compiled, n: SystemNode) -> (f64, f64) {
+    let p = node_pos(c, n)
+    (p[0], p[1])
+}
+
 priv fn palette_color(mut p: Palette, key: str, color: V3, opacity: f64, roughness: f64) -> u16 {
     for i in 0..p.ids.len() {
         if p.ids[i] == key { return (22 + i).to_u16() }

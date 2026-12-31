@@ -1081,7 +1081,9 @@ test "the agent can read the annotated walk screenshot through the MCP view" {
 priv fn with_mep() -> State fails { bloodbrick.Invalid } {
     let s = open()?
     let changes = std.json.decode<Vec<bloodbrick.Change>>(r#"[
-      {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","circuit_type":"C1","breaker_a":10.0,"section_mm2":1.5,"conduit_mm":16.0}},
+      {"op":"set","type":"system_group","id":"elec","data":{"kind":"electricity"}},
+      {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","parent":"elec","circuit_type":"C1","breaker_a":10.0,"section_mm2":1.5,"conduit_mm":16.0}},
+      {"op":"set","type":"system_group","id":"c2","data":{"kind":"electricity","parent":"elec","circuit_type":"C2","breaker_a":16.0,"section_mm2":2.5,"conduit_mm":20.0}},
       {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water"}},
       {"op":"set","type":"system_group","id":"dr","data":{"kind":"drainage"}},
       {"op":"set","type":"system_node","id":"stack_bad","data":{"system":"dr","kind":"stack","level":"house","at":[7.7,6.4],"dn_mm":50}},
@@ -3458,5 +3460,348 @@ test "mep plan: Propose drains opens preview, Cancel changes nothing, Apply is o
         assert has_drainage && has_auto
         send(mut s, .Undo)
         assert s.ws.house.systems is .None && !s.ws.can_undo()
+    }
+}
+
+test "electrical plan: placing a socket snaps to a wall with room, system and circuit" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("socket_16a".clone()))
+        assert s.mep.placing == "socket_16a"
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        let count0 = sys0.nodes.len()
+        let rev0 = s.rev
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        assert s.rev == rev0 + 1
+        let .Some(p) = s.pick.clone() else { assert false; return }
+        assert p.kind == .Point
+        let .Some(sys1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n) = bloodbrick.find_node(sys1.clone(), p.id.clone()) else { assert false; return }
+        assert n.kind == "socket_16a" && n.room == "living" && n.level == "house"
+        assert n.at.len() == 2 && close(n.at[0], 0.8) && close(n.at[1], 0.3)
+        assert n.system == "elec" && n.circuit == "c2" && n.id == "s1"
+        let .Some(main) = bloodbrick.main_electrical_group(sys1.clone()) else { assert false; return }
+        assert main.id == "elec"
+        let lv = s.ws.house.levels[0].clone()
+        assert close(bloodbrick.node_height(n.clone(), lv.height), 0.30)
+        assert sys1.nodes.len() == count0 + 1
+        // Empty floor: no point and the wall hint.
+        let rev1 = s.rev
+        drag(mut s, 3.0, 4.0, 3.0, 4.0)
+        assert s.rev == rev1 && s.mep.placing == "socket_16a"
+        assert mep_placing_hint(s) == .Some("Point at a wall of a room.")
+        let .Some(sys2) = s.ws.house.systems.clone() else { assert false; return }
+        assert sys2.nodes.len() == count0 + 1
+        // An opening on the wall is never used.
+        drag(mut s, 5.3, 0.5, 5.3, 0.5)
+        assert s.rev == rev1
+        let .Some(sys3) = s.ws.house.systems.clone() else { assert false; return }
+        assert sys3.nodes.len() == count0 + 1
+        // Clicking the active tile ends placing; Escape also ends it.
+        send(mut s, .MepPlace("socket_16a".clone()))
+        assert s.mep.placing == ""
+        send(mut s, .MepPlace("switch".clone()))
+        assert s.mep.placing == "switch"
+        send(mut s, .Clear)
+        assert s.mep.placing == ""
+    }
+}
+
+test "electrical plan: socket rating, height steps and usual height" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("socket_16a".clone()))
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(p) = s.pick.clone() else { assert false; return }
+        let id = p.id.clone()
+        send(mut s, .MepRating("socket_20a".clone()))
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n0) = bloodbrick.find_node(sys0, id.clone()) else { assert false; return }
+        assert n0.kind == "socket_20a"
+        send(mut s, .MepRating("socket_25a".clone()))
+        let .Some(sys1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n1) = bloodbrick.find_node(sys1, id.clone()) else { assert false; return }
+        assert n1.kind == "socket_25a"
+        send(mut s, .MepRating("socket_16a".clone()))
+        // Height steps write three coordinates, Usual height returns to two.
+        send(mut s, .MepHeightStep(1))
+        let .Some(sys2) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n2) = bloodbrick.find_node(sys2, id.clone()) else { assert false; return }
+        assert n2.at.len() == 3 && close(n2.at[2], 0.40)
+        send(mut s, .MepHeightStep(-1))
+        let .Some(sys3) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n3) = bloodbrick.find_node(sys3, id.clone()) else { assert false; return }
+        assert n3.at.len() == 3 && close(n3.at[2], 0.30)
+        send(mut s, .MepHeightStep(1))
+        send(mut s, .MepHeightReset)
+        let .Some(sys4) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n4) = bloodbrick.find_node(sys4, id.clone()) else { assert false; return }
+        assert n4.at.len() == 2
+    }
+}
+
+test "electrical plan: duplicate repeats 0.30 m along the wall and one undo removes it" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("socket_16a".clone()))
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(p) = s.pick.clone() else { assert false; return }
+        let id = p.id.clone()
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n0) = bloodbrick.find_node(sys0.clone(), id.clone()) else { assert false; return }
+        let rev0 = s.rev
+        send(mut s, .MepDuplicate)
+        assert s.rev == rev0 + 1
+        let .Some(cp) = s.pick.clone() else { assert false; return }
+        assert cp.kind == .Point && cp.id != id
+        let .Some(sys1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(c) = bloodbrick.find_node(sys1.clone(), cp.id.clone()) else { assert false; return }
+        assert close(c.at[0], n0.at[0] + 0.30) && close(c.at[1], n0.at[1])
+        assert c.at.len() == n0.at.len() && c.room == n0.room && c.circuit == n0.circuit && c.kind == n0.kind
+        assert sys1.nodes.len() == sys0.nodes.len() + 1
+        send(mut s, .Undo)
+        let .Some(sys2) = s.ws.house.systems.clone() else { assert false; return }
+        assert bloodbrick.find_node(sys2, cp.id.clone()) is .None
+        assert bloodbrick.find_node(sys2, id.clone()) is .Some(_)
+    }
+}
+
+test "electrical plan: assign a circuit to one point and to its whole room in one batch" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("socket_16a".clone()))
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(p1) = s.pick.clone() else { assert false; return }
+        drag(mut s, 0.6, 0.5, 0.6, 0.5)
+        let .Some(p2) = s.pick.clone() else { assert false; return }
+        assert p1.id != p2.id
+        send(mut s, .MepPlace("socket_16a".clone()))
+        assert s.mep.placing == ""
+        // Select the first point and change only its circuit.
+        drag(mut s, 0.8, 0.3, 0.8, 0.3)
+        assert s.pick == .Some(Pick { kind: .Point, id: p1.id.clone() })
+        let rev0 = s.rev
+        send(mut s, .MepSetCircuit("c1".clone()))
+        assert s.rev == rev0 + 1
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n1) = bloodbrick.find_node(sys0.clone(), p1.id.clone()) else { assert false; return }
+        let .Some(n2) = bloodbrick.find_node(sys0.clone(), p2.id.clone()) else { assert false; return }
+        assert n1.circuit == "c1" && n2.circuit == "c2"
+        // Assign all in the room to the selected point's circuit in one undo step.
+        let rev1 = s.rev
+        send(mut s, .MepAssignRoomPoints)
+        assert s.rev == rev1 + 1
+        let .Some(sys1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(m1) = bloodbrick.find_node(sys1.clone(), p1.id.clone()) else { assert false; return }
+        let .Some(m2) = bloodbrick.find_node(sys1, p2.id.clone()) else { assert false; return }
+        assert m1.circuit == "c1" && m2.circuit == "c1"
+    }
+}
+
+test "electrical plan: linking a switch to a light and deleting the light drops controls and runs" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("switch".clone()))
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(sp) = s.pick.clone() else { assert false; return }
+        send(mut s, .MepPlace("light".clone()))
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        let .Some(lp) = s.pick.clone() else { assert false; return }
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(l0) = bloodbrick.find_node(sys0.clone(), lp.id.clone()) else { assert false; return }
+        assert l0.kind == "light" && close(l0.at[0], 3.15) && close(l0.at[1], 4.25)
+        send(mut s, .MepPlace("light".clone()))
+        assert s.mep.placing == ""
+        // Select the switch, arm Link a light and click the light.
+        drag(mut s, 0.8, 0.3, 0.8, 0.3)
+        assert s.pick == .Some(Pick { kind: .Point, id: sp.id.clone() })
+        send(mut s, .MepLink)
+        assert s.mep.link_light && s.mep.link_from == sp.id
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        assert !s.mep.link_light
+        let .Some(sys1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(sw) = bloodbrick.find_node(sys1.clone(), sp.id.clone()) else { assert false; return }
+        assert sw.controls.len() == 1 && sw.controls[0] == lp.id
+        assert s.pick == .Some(Pick { kind: .Point, id: sp.id.clone() })
+        // Unlinking on the light clears the switch controls.
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        assert s.pick == .Some(Pick { kind: .Point, id: lp.id.clone() })
+        send(mut s, .MepUnlinkLight)
+        let .Some(sys2) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(sw2) = bloodbrick.find_node(sys2.clone(), sp.id.clone()) else { assert false; return }
+        assert sw2.controls.len() == 0
+        // Link again, add a run to the light and delete the light.
+        drag(mut s, 0.8, 0.3, 0.8, 0.3)
+        send(mut s, .MepLink)
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        s.apply([bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_run".clone(),
+            id: "r_sw_light".clone(),
+            data: "{\"system\":\"elec\",\"from\":\"${sp.id}\",\"to\":\"${lp.id}\"}",
+        }], "Lamp cable")
+        let .Some(sys3) = s.ws.house.systems.clone() else { assert false; return }
+        assert bloodbrick.find_run(sys3, "r_sw_light".clone()) is .Some(_)
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        assert s.pick == .Some(Pick { kind: .Point, id: lp.id.clone() })
+        let rev0 = s.rev
+        send(mut s, .Delete)
+        assert s.rev == rev0 + 1
+        let .Some(sys4) = s.ws.house.systems.clone() else { assert false; return }
+        assert bloodbrick.find_node(sys4.clone(), lp.id.clone()) is .None
+        assert bloodbrick.find_run(sys4.clone(), "r_sw_light".clone()) is .None
+        let .Some(sw3) = bloodbrick.find_node(sys4, sp.id.clone()) else { assert false; return }
+        assert sw3.controls.len() == 0
+    }
+}
+
+test "electrical plan: choosing a circuit highlights it, escape clears it and a room assigns in one batch" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("socket_16a".clone()))
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(sp) = s.pick.clone() else { assert false; return }
+        send(mut s, .MepPlace("light".clone()))
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        let .Some(lp) = s.pick.clone() else { assert false; return }
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(sock) = bloodbrick.find_node(sys0.clone(), sp.id.clone()) else { assert false; return }
+        let .Some(light) = bloodbrick.find_node(sys0.clone(), lp.id.clone()) else { assert false; return }
+        assert sock.circuit == "c2" && light.circuit == "c1"
+        // Choosing a circuit highlights it and offers Assign a room.
+        send(mut s, .MepCircuit("c2".clone()))
+        assert s.mep.elec_circuit == "c2" && s.mep.placing == ""
+        // The base plan cache is not invalidated by the highlight.
+        s.area = Spot { x: 360.0, y: 260.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        send(mut s, .MepCircuit("c1".clone()))
+        assert s.mep.elec_circuit == "c1"
+        assert !p.update(mut s, mut sh, 1.0)
+        // Escape clears the highlighted circuit.
+        send(mut s, .Clear)
+        assert s.mep.elec_circuit == ""
+        // Highlight c2 and assign the room by clicking on its floor.
+        send(mut s, .MepCircuit("c2".clone()))
+        send(mut s, .MepAssignRoom)
+        assert s.mep.assign_room
+        let rev0 = s.rev
+        drag(mut s, 2.0, 3.0, 2.0, 3.0)
+        assert s.rev == rev0 + 1 && !s.mep.assign_room && s.mep.elec_circuit == "c2"
+        let .Some(sys1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(l2) = bloodbrick.find_node(sys1.clone(), lp.id.clone()) else { assert false; return }
+        let .Some(s2) = bloodbrick.find_node(sys1, sp.id.clone()) else { assert false; return }
+        assert l2.circuit == "c2" && s2.circuit == "c2"
+    }
+}
+
+test "electrical plan: palette, selected card and circuit row work in the headless window" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        s.resize(1280.0, 1600.0)
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 1600.0)
+        let sh = ui.Window.headless(.Light)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let tile = side.child("page").child("mep_palette").child("mep_kinds").index(0).child("b")
+        assert w.rect_of(tile) is .Some(_)
+        click_app(mut s, mut w, mut sh, tile)
+        assert s.mep.placing == "socket_16a"
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(p) = s.pick.clone() else { assert false; return }
+        assert p.kind == .Point
+        // The selected card has duplicate, and clicking it adds a copy.
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let dup = side.child("page").child("mep_point_card").child("do_box").child("do_acts").child("duplicate")
+        assert w.rect_of(dup) is .Some(_)
+        click_app(mut s, mut w, mut sh, dup)
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        assert bloodbrick.find_node(sys0, "s2".clone()) is .Some(_)
+        // Clicking a circuit row highlights it; clicking it again clears it.
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let row = side.child("page").child("circuit_1")
+        assert w.rect_of(row) is .Some(_)
+        click_app(mut s, mut w, mut sh, row)
+        assert s.mep.elec_circuit == "c2"
+        let assign = side.child("page").child("circuit_assign_card").child("assign_room")
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(assign) is .Some(_)
+        click_app(mut s, mut w, mut sh, assign)
+        assert s.mep.assign_room
+        click_app(mut s, mut w, mut sh, row)
+        assert s.mep.elec_circuit == ""
+    }
+}
+
+test "electrical plan: old houses without systems or controls open cleanly" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        send(mut s, .Discipline(.Electricity))
+        assert s.ws.house.systems is .None
+        assert s.ws.report.errors() == 0
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(2048u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let tile = side.child("page").child("mep_palette").child("mep_kinds").index(0).child("b")
+        assert w.rect_of(tile) is .Some(_)
+        click_app(mut s, mut w, mut sh, tile)
+        assert s.mep.placing == "socket_16a"
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(sys) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(main) = bloodbrick.main_electrical_group(sys.clone()) else { assert false; return }
+        assert main.id == "elec" && main.kind == "electricity"
+        let .Some(n) = bloodbrick.find_node(sys.clone(), "s1".clone()) else { assert false; return }
+        assert n.system == main.id && n.circuit == "" && n.room == "living"
+        assert n.controls.len() == 0
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+    }
+}
+
+test "electrical plan: wall points slide on their wall and lights drag inside their room" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("socket_16a".clone()))
+        drag(mut s, 0.8, 0.5, 0.8, 0.5)
+        let .Some(sp) = s.pick.clone() else { assert false; return }
+        send(mut s, .MepPlace("socket_16a".clone()))
+        assert s.mep.placing == ""
+        drag(mut s, 0.8, 0.3, 1.0, 0.8)
+        let .Some(sys0) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(sn) = bloodbrick.find_node(sys0, sp.id.clone()) else { assert false; return }
+        assert close(sn.at[0], 1.0) && close(sn.at[1], 0.3)
+        // Dragging away from the wall leaves it on the wall.
+        drag(mut s, 1.0, 0.3, 1.0, 1.2)
+        let .Some(sys1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(sn2) = bloodbrick.find_node(sys1, sp.id.clone()) else { assert false; return }
+        assert close(sn2.at[0], 1.0) && close(sn2.at[1], 0.3)
+        // A light drags freely inside its room and clamps at the room edge.
+        send(mut s, .MepPlace("light".clone()))
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        let .Some(lp) = s.pick.clone() else { assert false; return }
+        send(mut s, .MepPlace("light".clone()))
+        drag(mut s, 3.15, 4.25, 3.35, 4.45)
+        let .Some(sys2) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(ln) = bloodbrick.find_node(sys2, lp.id.clone()) else { assert false; return }
+        assert close(ln.at[0], 3.35) && close(ln.at[1], 4.45)
+        drag(mut s, 3.35, 4.45, 10.0, 4.45)
+        let .Some(sys3) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(ln2) = bloodbrick.find_node(sys3, lp.id.clone()) else { assert false; return }
+        assert ln2.at[0] > 5.9 && ln2.at[0] <= 6.0 && close(ln2.at[1], 4.45)
     }
 }

@@ -660,6 +660,8 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .ToggleLeft)
     v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleLeft)
+    v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, .MepDuplicate)
+    v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { ctrl: true }, .MepDuplicate)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
     if s.is_flat_drawing() {
         for key in [ui.KeyIn.Char { ch: '+' }, ui.KeyIn.Char { ch: '=' }] {
@@ -1185,6 +1187,12 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
         small_button(mut v, "save_plan", "Save plan", .Secondary, false, .PlanSave)
     }
     let .Some(sys) = s.ws.house.systems else {
+        if s.discipline == .Electricity {
+            v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
+                mep_electric_palette_card(mut v, s, k)
+            }
+            return
+        }
         v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
             mep_start_card(mut v, s, k)
             drains_propose_card(mut v, s, k)
@@ -1193,9 +1201,9 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     }
     v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
         if s.discipline == .Heating { mep_start_heating_card(mut v, s, k) }
-        mep_palette_card(mut v, s, k)
+        if s.discipline == .Electricity { mep_electric_palette_card(mut v, s, k) } else { mep_palette_card(mut v, s, k) }
         drains_propose_card(mut v, s, k)
-        mep_selected_card(mut v, s, k)
+        if s.discipline == .Electricity { mep_electric_selected_card(mut v, s, k) } else { mep_selected_card(mut v, s, k) }
         if s.discipline == .Plumbing {
             let pw_st = card(mut v)
             v.col("propose_water_card", ui.Box { style: pw_st, gap: SP_8 }) { mut v =>
@@ -1232,10 +1240,26 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
                 let q = mep.circuits[i]
                 let ct = if q.circuit_type.is_empty() { q.id.clone() } else { q.circuit_type.clone() }
                 let amp = match q.breaker_a { .Some(a) => "${bloodbrick.dec(a)} A", .None => "no breaker" }
-                let cst = soft(mut v)
+                let active = s.mep.elec_circuit == q.id
+                let cst = if active { toned_card(mut v, ACCENT_SOFT, ACCENT_EDGE) } else { soft(mut v) }
+                let tst = if active { k.accent } else { k.strong }
+                let cid = q.id.clone()
                 v.col("circuit_$i", ui.Box { gap: SP_2, style: cst }) { mut v =>
-                    v.text_box("a", "$ct · $amp · ${q.points} points", .Fill, .Hug, k.strong)
+                    v.on_click(.MepCircuit(cid.clone()))
+                    v.describe_click_label("Highlight circuit $ct")
+                    v.text_box("a", "$ct · $amp · ${q.points} points", .Fill, .Hug, tst)
                     v.text_box("b", "path ${bloodbrick.dec(q.path_length)} m · drop ${bloodbrick.dec(q.voltage_drop_pct)}%", .Fill, .Hug, k.small)
+                }
+            }
+            if !s.mep.elec_circuit.is_empty() {
+                let active_ct = s.mep.elec_circuit.clone()
+                for g in sys.groups {
+                    if g.id == s.mep.elec_circuit { active_ct = if g.circuit_type.is_empty() { g.id.clone() } else { g.circuit_type.clone() } }
+                }
+                let ast = soft(mut v)
+                v.col("circuit_assign_card", ui.Box { gap: SP_8, style: ast }) { mut v =>
+                    v.text_box("hint", "Highlighted circuit: $active_ct. Click a room to assign its electrical points.", .Fill, .Hug, k.small)
+                    wide_button(mut v, "assign_room", if s.mep.assign_room { "Click a room…" } else { "Assign a room" }, if s.mep.assign_room { .Primary } else { .Secondary }, false, .MepAssignRoom)
                 }
             }
         }
@@ -1507,6 +1531,7 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
                     if live3d && s.notes.drawing && s.notes.drawing_down { .Send(.Note(.StrokeMove { x: e.x, y: e.y })) }
                     else if live3d && s.notes.press3d { .Send(.Note(.Move3D { x: e.x, y: e.y })) }
                     else if held { .Send(.Drag { x: e.x, y: e.y }) }
+                    else if s.mode == .Plan && s.discipline == .Electricity && !s.mep.placing.is_empty() { .Send(.Hover { x: e.x, y: e.y }) }
                     else { .Pass }
                 },
                 .Up { button } => {
@@ -1694,6 +1719,119 @@ priv fn mark_handle(mut c: ui.canvas.Ctx, x: f32, y: f32, st: ui.canvas.StrokeSt
     for i in 0..4 { c.line(ps[i], ps[(i + 1) % 4], st) }
 }
 
+priv fn dashed_line(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, ink: ui.Color, width: f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let len = (dx * dx + dy * dy).sqrt()
+    if len < 1.0 { return }
+    let dash: f32 = SP_4
+    let gap: f32 = SP_4
+    let step = dash + gap
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let t: f32 = 0.0
+    while t < len {
+        let t1 = (t + dash).min(len)
+        let a = ui.canvas.Pt.new(ax + dx * t / len, ay + dy * t / len)
+        let b = ui.canvas.Pt.new(ax + dx * t1 / len, ay + dy * t1 / len)
+        c.line(a, b, st)
+        t += step
+    }
+}
+
+priv fn veil_disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    let center = ui.canvas.Pt.new(x, y)
+    let seg: u64 = 8u64
+    for i in 0..seg {
+        let a0 = i.to_f32() / seg.to_f32() * 6.2831853
+        let a1 = (i + 1u64).to_f32() / seg.to_f32() * 6.2831853
+        let p0 = ui.canvas.Pt.new(x + r * a0.cos(), y + r * a0.sin())
+        let p1 = ui.canvas.Pt.new(x + r * a1.cos(), y + r * a1.sin())
+        c.tri_solid(center, p0, p1, ink, 0u32)
+    }
+}
+
+/// Electrical circuit highlight, veils and switch-to-light links over the plan.
+priv fn elec_marks(mut c: ui.canvas.Ctx, s: State, f: Fit) {
+    if s.mode != .Plan { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    if s.level >= s.ws.house.levels.len() { return }
+    let lev_id = s.ws.house.levels[s.level].id.clone()
+    let sel_id = match s.pick.clone() {
+        .Some(p) => if p.kind == .Point { p.id.clone() } else { "".clone() },
+        .None => "".clone(),
+    }
+    // Dashed switch-to-light link lines.
+    for n in sys.nodes {
+        if n.level != lev_id { continue }
+        if !mep_controls_kind(n.kind.clone()) { continue }
+        if n.controls.len() == 0 { continue }
+        if !bloodbrick.node_shown(s.discipline, sys.clone(), n.clone(), s.mep_mask) { continue }
+        let pa = bloodbrick.node_plan_xy(s.ws.c, n.clone())
+        let (ax, ay) = f.point(pa.0, pa.1)
+        for tid in n.controls {
+            let .Some(t) = bloodbrick.find_node(sys.clone(), tid.clone()) else { continue }
+            if t.level != lev_id { continue }
+            let selected = n.id == sel_id || t.id == sel_id
+            if !selected && s.discipline != .Electricity { continue }
+            let pb = bloodbrick.node_plan_xy(s.ws.c, t.clone())
+            let (bx, by) = f.point(pb.0, pb.1)
+            let ink = if selected { ui.Color.from_rgb(SELECTED, 1.0) } else { ui.Color.from_rgb(SOFT, 0.55) }
+            dashed_line(mut c, ax.to_f32(), ay.to_f32(), bx.to_f32(), by.to_f32(), ink, 1.5)
+        }
+    }
+    // Circuit highlight and subtle veil over the other circuits.
+    let active_id = s.mep.elec_circuit.clone()
+    if !active_id.is_empty() && (s.discipline == .Electricity || s.discipline == .Coordination) {
+        let .Some(g) = bloodbrick.find_group(sys.clone(), active_id.clone()) else { return }
+        let veil = ui.Color.from_rgb(PLAN_PAPER, 0.58)
+        let veil_line = ui.canvas.StrokeStyle { width: 5.0, ink: veil, caps: ui.CAP_ROUND }
+        let sel_st = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(SELECTED, 1.0), caps: ui.CAP_ROUND }
+        let ring_st = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(SELECTED, 1.0), caps: ui.CAP_ROUND }
+        for r in sys.runs {
+            let .Some(rg) = bloodbrick.find_group(sys.clone(), r.system.clone()) else { continue }
+            if rg.kind != "electricity" { continue }
+            if !bloodbrick.group_shown(s.discipline, rg.clone(), s.mep_mask) { continue }
+            let .Some(rf) = bloodbrick.find_node(sys.clone(), r.from.clone()) else { continue }
+            let .Some(rt) = bloodbrick.find_node(sys.clone(), r.to.clone()) else { continue }
+            if rf.level != lev_id && rt.level != lev_id { continue }
+            let pts = bloodbrick.run_plan_points(s.ws.c, sys.clone(), r.clone())
+            if pts.len() < 2 { continue }
+            let belongs = match bloodbrick.circuit_for_run(sys.clone(), r.clone()) {
+                .Some(cg) => cg.id == active_id,
+                .None => false,
+            }
+            for j in 1..pts.len() {
+                let (ax, ay) = f.point(pts[j - 1].0, pts[j - 1].1)
+                let (bx, by) = f.point(pts[j].0, pts[j].1)
+                let a = ui.canvas.Pt.new(ax.to_f32(), ay.to_f32())
+                let b = ui.canvas.Pt.new(bx.to_f32(), by.to_f32())
+                if belongs { c.line(a, b, sel_st) } else { c.line(a, b, veil_line) }
+            }
+        }
+        for n in sys.nodes {
+            if n.level != lev_id { continue }
+            if !mep_node_is_electric(sys.clone(), n.clone()) { continue }
+            if !bloodbrick.node_shown(s.discipline, sys.clone(), n.clone(), s.mep_mask) { continue }
+            let np = bloodbrick.node_plan_xy(s.ws.c, n.clone())
+            let (sx, sy) = f.point(np.0, np.1)
+            if bloodbrick.node_in_circuit(sys.clone(), n.clone(), g.clone()) {
+                let pt = ui.canvas.Pt.new(sx.to_f32(), sy.to_f32())
+                ui.canvas.Ctx.arc(mut c, pt, SP_8 + SP_2, 0.0, 6.2831853, ring_st)
+            } else {
+                veil_disc(mut c, sx.to_f32(), sy.to_f32(), SP_12, veil)
+            }
+        }
+    }
+    // Ghost outline of where an armed electrical point would land.
+    if !s.mep.placing.is_empty() && s.discipline == .Electricity {
+        if mep_place_ghost(s) is .Some(g) {
+            let (sx, sy) = f.point(g.0, g.1)
+            let gst = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(GHOST, 1.0), caps: ui.CAP_ROUND }
+            mark_ring(mut c, sx.to_f32(), sy.to_f32(), SP_8 + SP_2, gst)
+        }
+    }
+}
+
 priv fn marks(s: State, f: Fit, mut c: ui.canvas.Ctx) {
     let ink = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(SELECTED, 1.0) }
     let ghost = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(GHOST, 1.0) }
@@ -1715,13 +1853,20 @@ priv fn marks(s: State, f: Fit, mut c: ui.canvas.Ctx) {
     }
     if s.pick is .Some(p) {
         if p.kind == .Point && s.ws.house.systems is .Some(sys) {
-            if bloodbrick.find_node(sys, p.id.clone()) is .Some(n) {
-                let np = bloodbrick.node_pos(s.ws.c, n)
-                let (sx, sy) = f.point(np[0], np[1])
+            if bloodbrick.find_node(sys.clone(), p.id.clone()) is .Some(n) {
+                let np = bloodbrick.node_plan_xy(s.ws.c, n.clone())
+                let (sx, sy) = f.point(np.0, np.1)
                 mark_ring(mut c, sx.to_f32(), sy.to_f32(), SP_8, ink)
                 if d.0 != 0.0 || d.1 != 0.0 {
-                    let (gx, gy) = f.point(np[0] + d.0, np[1] + d.1)
-                    mark_ring(mut c, gx.to_f32(), gy.to_f32(), SP_8, ghost)
+                    let target: Option<(f64, f64)> = if mep_node_is_electric(sys.clone(), n.clone()) {
+                        mep_drag_target(s, n.clone(), d.0, d.1)
+                    } else { .Some((np.0 + d.0, np.1 + d.1)) }
+                    if target is .Some(g) {
+                        if (g.0 - np.0).abs() > 0.0001 || (g.1 - np.1).abs() > 0.0001 {
+                            let (gx, gy) = f.point(g.0, g.1)
+                            mark_ring(mut c, gx.to_f32(), gy.to_f32(), SP_8, ghost)
+                        }
+                    }
                 }
             }
         } else if p.kind == .Run && s.ws.house.systems is .Some(sys) {
@@ -1748,6 +1893,7 @@ priv fn marks(s: State, f: Fit, mut c: ui.canvas.Ctx) {
             }
         }
     }
+    elec_marks(mut c, s, f)
     if s.proposal is .Some(p) && s.level < s.ws.house.levels.len() {
         let cur = s.ws.house.levels[s.level].id.clone()
         let sys = p.systems.clone()
