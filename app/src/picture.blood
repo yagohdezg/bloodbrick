@@ -67,6 +67,8 @@ pub struct PlanShot {
     pub color_load: bool = false
     pub sim_seq: u64 = 0u64
     pub sim_step: i64 = -1i64
+    /// One-line diagram of the electrical panel instead of the plan.
+    pub panel: bool = false
 }
 
 /// Where the cached plan image is drawn inside the stage, in points.
@@ -401,6 +403,13 @@ priv fn plan_render_dims(f: Fit, scale: f64) -> (u64, u64) {
 /// Maps every house point to the same screen pixel as `State.fit` while the texture is steady.
 pub fn plan_affine(s: State, f: Fit, r: PlanShot) -> PlanAffine {
     if r.mode == .Riser { return PlanAffine { x: f.x, y: f.y, w: f.w, h: f.h } }
+    if r.panel {
+        if r.w == 0u64 || r.h == 0u64 { return PlanAffine { x: f.x, y: f.y, w: f.w, h: f.h } }
+        let k = (f.w / r.w.to_f64()).min(f.h / r.h.to_f64())
+        let w = r.w.to_f64() * k
+        let h = r.h.to_f64() * k
+        return PlanAffine { x: f.x + (f.w - w) / 2.0, y: f.y + (f.h - h) / 2.0, w, h }
+    }
     let sh = if r.sheet_h == 0u64 { r.h } else { r.sheet_h }
     let e = match r.mode {
         .Plot => bloodbrick.site_view_pixel_scale(s.ws.c, r.w, sh, r.zoom, r.pan_x, r.pan_y),
@@ -441,7 +450,7 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
     let sim_seq = s.sim_seq()
     let sim_step = s.sim_code()
     let same_geom = match p.plan_rendered {
-        .Some(r) => r.mode == mode && r.chart == chart && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.mask == s.mep_mask && r.w == w
+        .Some(r) => r.mode == mode && r.panel == s.panel_open && r.chart == chart && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.mask == s.mep_mask && r.w == w
             && (if r.sheet_h == 0u64 { r.h } else { r.sheet_h }) == h
             && (if mode == .Frame { r.tests == s.tests && r.sel == sel && r.color_load == s.load_colors && r.sim_seq == sim_seq && r.sim_step == sim_step } else { true }),
         .None => false,
@@ -463,16 +472,20 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
         p.plan_settling = true
         return false
     }
-    let i = match mode {
-        .Plan => bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y, s.mep_mask),
-        .Riser => bloodbrick.riser_sheet(s.ws.c, s.ws.report.findings, s.mep_mask, w, h),
-        .Plot => bloodbrick.site_plan_view(s.ws.c, w, h, v.zoom, v.pan_x, v.pan_y),
-        .Ground => ground_view_image(s, w, h, v),
-        .Frame if s.flat => {
-            if s.sim_shown() is .Some(state) { bloodbrick.frame_plan_state_view(s.ws.c, s.level, s.ws.report.findings, state, w, h, v.zoom, v.pan_x, v.pan_y) }
-            else { let load = s.selected_load(); bloodbrick.frame_plan_marked_view(s.ws.c, s.level, s.ws.report.findings, s.members(), s.breakdown, s.load_colors, load, w, h, v.zoom, v.pan_x, v.pan_y) }
-        },
-        _ => bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y, s.mep_mask),
+    let i = if s.panel_open {
+        bloodbrick.panel_diagram(s.ws.c, w)
+    } else {
+        match mode {
+            .Plan => bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y, s.mep_mask),
+            .Riser => bloodbrick.riser_sheet(s.ws.c, s.ws.report.findings, s.mep_mask, w, h),
+            .Plot => bloodbrick.site_plan_view(s.ws.c, w, h, v.zoom, v.pan_x, v.pan_y),
+            .Ground => ground_view_image(s, w, h, v),
+            .Frame if s.flat => {
+                if s.sim_shown() is .Some(state) { bloodbrick.frame_plan_state_view(s.ws.c, s.level, s.ws.report.findings, state, w, h, v.zoom, v.pan_x, v.pan_y) }
+                else { let load = s.selected_load(); bloodbrick.frame_plan_marked_view(s.ws.c, s.level, s.ws.report.findings, s.members(), s.breakdown, s.load_colors, load, w, h, v.zoom, v.pan_x, v.pan_y) }
+            },
+            _ => bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y, s.mep_mask),
+        }
     }
     let aw = i.w.to_u64()
     let ah = i.h.to_u64()
@@ -480,7 +493,7 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
         mode, chart, rev: s.rev, level: s.level, discipline: s.discipline, mask: s.mep_mask,
         zoom: v.zoom, pan_x: v.pan_x, pan_y: v.pan_y,
         w: aw, h: ah, sheet_h: h,
-        tests: s.tests, sel, color_load: s.load_colors, sim_seq, sim_step,
+        tests: s.tests, sel, color_load: s.load_colors, sim_seq, sim_step, panel: s.panel_open,
     })
     p.plan_renders += 1u64
     p.plan_settling = false

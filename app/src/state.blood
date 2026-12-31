@@ -240,6 +240,8 @@ pub enum Msg {
     /// Pointer moved over the plan while an electrical tile is armed.
     Hover { x: f32, y: f32 }
     PlanSave
+    PanelOpen
+    PanelSavePng
 
     ProposeWater
     ProposeHeating
@@ -355,6 +357,8 @@ pub struct State {
     pub dirty: bool = false
     pub mode: Mode = .Exterior
     pub discipline: bloodbrick.Discipline = .House
+    /// One-line diagram of the electrical panel shown over the stage.
+    pub panel_open: bool = false
     /// View-only layer switches of the four plumbing systems. Never saved in the house.
     pub mep_mask: bloodbrick.MepMask = bloodbrick.MepMask {}
     /// Point of a clash marked in the 3D view, in house coordinates.
@@ -490,7 +494,7 @@ pub struct State {
 pub struct Fit { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub s: bloodbrick.Scale }
 
 /// The image is a plan, not a 3D view.
-pub fn State.is_flat(s: State) -> bool { s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Prices || s.mode == .Riser || (s.mode == .Frame && s.flat) }
+pub fn State.is_flat(s: State) -> bool { s.panel_open || s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Prices || s.mode == .Riser || (s.mode == .Frame && s.flat) }
 
 /// Width taken by the list of houses.
 pub fn State.left_width(s: State) -> f32 { if s.left_open { LEFT_SIDE } else { 0.0 } }
@@ -1084,7 +1088,7 @@ pub fn State.lay(mut s: State, file: str, text: str) {
 
 /// True in the modes drawn as a flat zoomable sheet.
 pub fn State.is_flat_drawing(s: State) -> bool {
-    s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Riser || (s.mode == .Frame && s.flat)
+    s.panel_open || s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || s.mode == .Riser || (s.mode == .Frame && s.flat)
 }
 
 /// The Ground drawing actually shown: Pads falls back to the section when there is no structure yet.
@@ -1178,7 +1182,7 @@ priv fn flat_fit(area: Spot, bounds: bloodbrick.Rect, max_ratio: f64, v: View2D)
 }
 
 pub fn State.fit(s: State) -> Fit {
-    if s.mode == .Riser { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
+    if s.panel_open || s.mode == .Riser { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
     if s.mode == .Ground { return flat_fit(s.area, s.ground_bounds(), 1.4, s.active_view()) }
     if s.mode == .Plot { return flat_fit(s.area, bloodbrick.site_bounds(s.ws.house), 1.4, s.plot_view) }
     let bounds = bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings)
@@ -1191,7 +1195,7 @@ pub fn State.fit(s: State) -> Fit {
 
 /// Zooms the current flat view around a point of the area, keeping the drawn point under it fixed.
 pub fn State.plan_zoom_at(mut s: State, x: f64, y: f64, dy: f64) {
-    if !s.is_flat_drawing() || s.mode == .Riser || dy == 0.0 { return }
+    if !s.is_flat_drawing() || s.panel_open || s.mode == .Riser || dy == 0.0 { return }
     let v = s.active_view()
     let old = v.zoom
     let f = (1.0 + dy * 0.0025).clamp(0.5, 2.0)
@@ -1716,6 +1720,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.sync_section()
     s.mep = MepUi {}
     s.mep_mask = bloodbrick.MepMask {}
+    s.panel_open = false
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.mark = .None
@@ -2252,6 +2257,16 @@ pub fn house_stem(s: State) -> str {
     slug(if s.ws.house.name.is_empty() { "house" } else { s.ws.house.name.clone() })
 }
 
+priv fn save_panel_png(mut s: State) needs { std.sys.Fs } {
+    let img = bloodbrick.panel_diagram(s.ws.c, 1600u64)
+    let bytes: Vec<u8> = try { bloodbrick.png(img)? } catch { _ => { s.say("Cannot encode the electrical panel diagram.", true); return } }
+    let name = "${house_stem(s)}-panel.png"
+    let path = std.path.join(s.folder, name)
+    let _ = try std.sys.Fs.make_dir_all(s.folder)
+    std.sys.Fs.write_atomic(path, bytes) catch { _ => { s.say("Cannot write $name", true); return } }
+    s.say("Saved $name", false)
+}
+
 priv fn export_csv(mut s: State) needs { std.sys.Fs } {
     let text = bloodbrick.export_prices_csv(s.ws.house.budget.price_table)
     let name = "${house_stem(s)}-prices.csv"
@@ -2716,6 +2731,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Show(m) => {
             s.photo.active = false
             s.photo.running = false
+            s.panel_open = false
             s.note_view_changed()
             if m == .Walk && s.has_house() {
             if s.mode == .Walk { s.clear_walk() }
@@ -2946,6 +2962,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.zoom = (s.zoom * (1.0 + k.to_f64() * 0.002)).max(0.25).min(3.0)
         }
         .Finding(i) => if i < s.ws.report.findings.len() {
+            s.panel_open = false
             let h = s.ws.report.findings[i].clone()
             let elec = h.code.starts_with("elec_")
             let plumb = h.code.starts_with("plumb_") || h.code.starts_with("drain_")
@@ -3008,6 +3025,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if !s.note_escape() {
                 if s.proposal is .Some(_) {
                     s.proposal = .None
+                } else if s.panel_open {
+                    s.panel_open = false
                 } else if !s.mep.placing.is_empty() || s.mep.joining || s.mep.handle is .Some(_)
                     || s.mep.link_light || !s.mep.link_from.is_empty() || s.mep.assign_room {
                     mep_clear_placement(mut s)
@@ -3167,6 +3186,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if s.discipline != d {
                 mep_clear_arms(mut s)
                 s.discipline = d
+                s.panel_open = false
                 if s.mode == .Riser && d == .House { s.mode = .Plan }
                 s.note = "".clone()
                 s.bad = false
@@ -3199,6 +3219,14 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         } else {
             s.say("Open a discipline plan to save it.", false)
         }
+        .PanelOpen => if s.has_house() {
+            s.panel_open = !s.panel_open
+            s.note = "".clone()
+            s.bad = false
+        } else {
+            s.say("There is no house yet.", true)
+        }
+        .PanelSavePng => if s.has_house() { save_panel_png(mut s) } else { s.say("There is no house yet.", true) }
 
         .ProposeWater => s.propose_water_layout()
         .ProposeHeating => s.propose_heating_layout()

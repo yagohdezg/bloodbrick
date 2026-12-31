@@ -1174,6 +1174,64 @@ priv fn drains_propose_card(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
+priv fn panel_node_of(s: State, plan: bloodbrick.PanelPlan) -> Option<bloodbrick.SystemNode> {
+    let .Some(sys) = s.ws.house.systems else { return .None }
+    for n in sys.nodes {
+        if n.kind == "panel" && n.system == plan.board_id { return .Some(n.clone()) }
+    }
+    if plan.is_main {
+        for n in sys.nodes { if n.kind == "panel" { return .Some(n.clone()) } }
+    }
+    .None
+}
+
+priv fn panel_place_text(s: State, plan: bloodbrick.PanelPlan) -> str {
+    let .Some(n) = panel_node_of(s, plan.clone()) else { return plan.board_id.clone() }
+    let room = mep_node_room_label(s, n.clone())
+    let where = if room.is_empty() {
+        if n.level.is_empty() { plan.board_id.clone() } else { "${n.level} · ${plan.board_id}" }
+    } else { room }
+    let h = if n.at.len() >= 3 { n.at[2] } else { 1.60 }
+    "${where} · ${bloodbrick.dec(h)} m"
+}
+
+priv fn mep_panel_section(mut v: ui.View<Msg>, s: State, k: Look) {
+    if s.discipline != .Electricity { return }
+    section(mut v, "panel_s", "PANEL", k)
+    let pst = card(mut v)
+    v.col("panel_card", ui.Box { style: pst, gap: SP_8 }) { mut v =>
+        match s.ws.report.mep {
+            .Some(m) => if m.panels.len() == 0 {
+                v.text_box("panel_none", "No electrical panel defined.", .Fill, .Hug, k.small)
+            } else {
+                for i in 0..m.panels.len() {
+                    let p = m.panels[i].clone()
+                    let kind = if p.is_main { "Main board" } else { "Sub-panel" }
+                    let head = "${kind} · ${panel_place_text(s, p.clone())}"
+                    let box_line = "${p.box_modules} modules · ${p.used_modules} used · ${p.spare_modules} spare"
+                    let iga_txt = match p.iga_a {
+                        .Some(a) => "${bloodbrick.plumbing_dn_text(a)} A",
+                        .None => match p.feed_breaker_a {
+                            .Some(a) => "P1 ${bloodbrick.plumbing_dn_text(a)} A",
+                            .None => "missing".clone(),
+                        },
+                    }
+                    let surge = if p.spd { "SPD fitted" } else if p.spd_required { "SPD required" } else { "no SPD" }
+                    let prot = "IGA $iga_txt · ${p.rcds.len()} × 30 mA · $surge"
+                    v.col("panel_$i", ui.Box { gap: SP_2, w: .Fill, h: .Hug }) { mut v =>
+                        v.text_box("head", head, .Fill, .Hug, k.strong)
+                        v.text_box("box", box_line, .Fill, .Hug, k.num)
+                        v.text_box("prot", prot, .Fill, .Hug, k.small)
+                    }
+                }
+            },
+            .None => v.text_box("panel_none", "No electrical panel defined.", .Fill, .Hug, k.small),
+        }
+        wide_button(mut v, "panel_open", if s.panel_open { "Close one-line diagram" } else { "Open one-line diagram" }, .Primary, false, .PanelOpen)
+        wide_button(mut v, "panel_save", "Save PNG", .Secondary, false, .PanelSavePng)
+    }
+}
+
 priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     let title = bloodbrick.discipline_label(s.discipline)
     v.row("mep_title", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
@@ -1191,6 +1249,7 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     let .Some(sys) = s.ws.house.systems else {
         if s.discipline == .Electricity {
             v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
+                mep_panel_section(mut v, s, k)
                 mep_electric_palette_card(mut v, s, k)
             }
             return
@@ -1202,6 +1261,7 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
         return
     }
     v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
+        if s.discipline == .Electricity { mep_panel_section(mut v, s, k) }
         if s.discipline == .Heating { mep_start_heating_card(mut v, s, k) }
         if s.discipline == .Electricity { mep_electric_palette_card(mut v, s, k) } else { mep_palette_card(mut v, s, k) }
         drains_propose_card(mut v, s, k)
@@ -1463,13 +1523,13 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
     let walking = s.mode == .Walk
     let f = s.fit()
     let (w, h) = (s.area.x.to_f32(), s.area.y.to_f32())
-    let back = if s.native { v.style(ui.Style { clip_children: true }) } else { v.style(ui.Style { bg: .Some(if ((s.mode == .Plan && s.discipline == .House) || s.mode == .Riser) || s.mode == .Frame && flat { c(PLAN_PAPER) } else if s.mode == .Plot { c(PLOT_PAPER) } else if flat { c(BG_CARD) } else { c(STAGE_BG) }), clip_children: true }) }
+    let back = if s.native { v.style(ui.Style { clip_children: true }) } else { v.style(ui.Style { bg: .Some(if s.panel_open || ((s.mode == .Plan && s.discipline == .House) || s.mode == .Riser) || s.mode == .Frame && flat { c(PLAN_PAPER) } else if s.mode == .Plot { c(PLOT_PAPER) } else if flat { c(BG_CARD) } else { c(STAGE_BG) }), clip_children: true }) }
     // It fills its place instead of having the size of `s.area`, so that while the window is resized the quiet line stays at the bottom.
     v.stack("stage", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
         let preview: Option<PlanAffine> = .None
         let shown_chart: Chart = if s.mode == .Ground { s.ground_drawing() } else { .Natural }
         if s.is_flat_drawing() && !s.native && !p.is_none() {
-            if plan is .Some(r) && r.mode == s.mode && r.chart == shown_chart && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.mask == s.mep_mask { preview = .Some(plan_affine(s, f, r)) }
+            if plan is .Some(r) && r.panel == s.panel_open && r.mode == s.mode && r.chart == shown_chart && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.mask == s.mep_mask { preview = .Some(plan_affine(s, f, r)) }
         }
         if preview is .Some(pa) {
             if pa.w > 0.5 && pa.h > 0.5 && pa.x + pa.w > 0.0 && pa.y + pa.h > 0.0 {
@@ -1486,13 +1546,13 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
                 if !s.native && !p.is_none() { v.image("house", if flat { ui.Size { w: f.w.to_f32(), h: f.h.to_f32() } } else { ui.Size { w, h } }, p) }
             }
         }
-        if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
-        if s.mode == .Plan && s.proposal is .Some(_) { proposal_overlay(mut v, s, k) }
+        if s.mode == .Plan && !s.panel_open { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
+        if s.mode == .Plan && !s.panel_open && s.proposal is .Some(_) { proposal_overlay(mut v, s, k) }
         if s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk {
             if !s.photo.active { v.canvas_static("note_marks", ui.Size { w, h }) { mut c => note_marks(mut c, s, w, h) } }
         }
         let flat_view = s.active_view()
-        if s.is_flat_drawing() && (flat_view.zoom > 1.01 || flat_view.pan_x.abs() > 0.001 || flat_view.pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
+        if !s.panel_open && s.is_flat_drawing() && (flat_view.zoom > 1.01 || flat_view.pan_x.abs() > 0.001 || flat_view.pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
         if s.mode == .Frame && s.sim_label() != "" {
             let st = toolpill_st(mut v, BG_CARD, BORDER_STRONG, true)
             let text = s.sim_label()
@@ -1966,6 +2026,7 @@ priv fn box(mut c: ui.canvas.Ctx, f: Fit, r: bloodbrick.Rect, st: ui.canvas.Stro
 
 /// What can be done in this view, while there is nothing else to say.
 priv fn idle_hint(s: State) -> str {
+    if s.panel_open { return "One-line diagram  ·  Design drawing for discussion with the electrician".clone() }
     match s.mode {
         .Exterior | .Cutaway => "Drag to turn  ·  Wheel to zoom  ·  Right-click to pin a note".clone(),
         .Frame => if s.flat { "Choose a piece in the list to see it here  ·  Wheel to zoom  ·  Drag to move".clone() } else { "Drag to turn  ·  Wheel to zoom".clone() },
