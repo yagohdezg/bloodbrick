@@ -654,7 +654,7 @@ priv fn keys(mut v: ui.View<Msg>, s: State) {
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .ToggleLeft)
     v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleLeft)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
-    if s.mode == .Plan || s.mode == .Plot {
+    if s.is_flat_drawing() {
         for key in [ui.KeyIn.Char { ch: '+' }, ui.KeyIn.Char { ch: '=' }] {
             v.key(key, ui.Mods { cmd: true }, .Zoom(160.0))
             v.key(key, ui.Mods { cmd: true, shift: true }, .Zoom(160.0))
@@ -997,8 +997,9 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
     // It fills its place instead of having the size of `s.area`, so that while the window is resized the quiet line stays at the bottom.
     v.stack("stage", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
         let preview: Option<PlanAffine> = .None
-        if (s.mode == .Plan || s.mode == .Plot) && !s.native && !p.is_none() {
-            if plan is .Some(r) && r.mode == s.mode { preview = .Some(plan_affine(s, f, r)) }
+        let shown_chart: Chart = if s.mode == .Ground { s.ground_drawing() } else { .Natural }
+        if s.is_flat_drawing() && !s.native && !p.is_none() {
+            if plan is .Some(r) && r.mode == s.mode && r.chart == shown_chart && r.rev == s.rev && r.level == s.level { preview = .Some(plan_affine(s, f, r)) }
         }
         if preview is .Some(pa) {
             if pa.w > 0.5 && pa.h > 0.5 && pa.x + pa.w > 0.0 && pa.y + pa.h > 0.0 {
@@ -1019,8 +1020,8 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
         if s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk {
             if !s.photo.active { v.canvas_static("note_marks", ui.Size { w, h }) { mut c => note_marks(mut c, s, w, h) } }
         }
-        let flat_view = if s.mode == .Plot { s.plot_view } else { s.plan_view }
-        if (s.mode == .Plan || s.mode == .Plot) && (flat_view.zoom > 1.01 || flat_view.pan_x.abs() > 0.001 || flat_view.pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
+        let flat_view = s.active_view()
+        if s.is_flat_drawing() && (flat_view.zoom > 1.01 || flat_view.pan_x.abs() > 0.001 || flat_view.pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
         if s.mode == .Frame && s.sim_label() != "" {
             let st = toolpill_st(mut v, BG_CARD, BORDER_STRONG, true)
             let text = s.sim_label()
@@ -1090,7 +1091,7 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
                     if live3d && s.notes.drawing && button == .Left { .Send(.Note(.StrokeDown { x: e.x, y: e.y })) }
                     else if live3d && button == .Right { .Send(.Note(.Press3D { x: e.x, y: e.y })) }
                     else if button == .Left { .Send(.Press { x: e.x, y: e.y }) }
-                    else if s.mode == .Plan || s.mode == .Plot { .Send(.PlanPan { x: e.x, y: e.y }) }
+                    else if s.is_flat_drawing() { .Send(.PlanPan { x: e.x, y: e.y }) }
                     else { .Pass }
                 },
                 .Move => {
@@ -1106,8 +1107,8 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
                 },
                 .Cancel => if live3d && s.notes.drawing { .Send(.Note(.StrokeUp)) } else { .Send(.Cancel) },
                 // pkg/ui delivers both plain wheel and Ctrl+wheel (mods.cmd on Windows/Linux, or trackpad pinch)
-                // here; in Plan and Plot both zoom the drawing around the pointer.
-                .Wheel { dy, .. } => if live3d && s.notes.drawing { .Take } else if s.mode == .Plan || s.mode == .Plot { .Send(.PlanWheel { x: e.x, y: e.y, dy }) } else { .Send(.Zoom(dy)) },
+                // here; in flat drawings both zoom the drawing around the pointer.
+                .Wheel { dy, .. } => if live3d && s.notes.drawing { .Take } else if s.is_flat_drawing() { .Send(.PlanWheel { x: e.x, y: e.y, dy }) } else { .Send(.Zoom(dy)) },
                 .Key { key, .. } => if live3d && s.notes.drawing { note_draw_key(key, e.mods) } else { .Pass },
                 .Text { text } => if live3d && s.notes.drawing { .Send(.Note(.Say(text.clone()))) } else { .Pass },
                 _ => .Pass,
@@ -1117,9 +1118,9 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
     }
 }
 
-/// How close the plan or plot is seen, and the way back to the whole sheet. Only there while it is not the whole sheet.
+/// How close the flat drawing is seen, and the way back to the whole sheet. Only there while it is not the whole sheet.
 priv fn zoom_pill(mut v: ui.View<Msg>, s: State, k: Look) {
-    let zoom = if s.mode == .Plot { s.plot_view.zoom } else { s.plan_view.zoom }
+    let zoom = s.active_view().zoom
     let st = toolpill_st(mut v, BG_CARD, BORDER_STRONG, true)
     v.col("zoom_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(PAD_PANEL), justify: .End, align: .End }) { mut v =>
         v.row("zoom_pill", ui.Box { w: .Hug, h: .Hug, gap: SP_8, align: .Center, style: st }) { mut v =>
@@ -1351,12 +1352,12 @@ priv fn box(mut c: ui.canvas.Ctx, f: Fit, r: bloodbrick.Rect, st: ui.canvas.Stro
 priv fn idle_hint(s: State) -> str {
     match s.mode {
         .Exterior | .Cutaway => "Drag to turn  ·  Wheel to zoom  ·  Right-click to pin a note".clone(),
-        .Frame => if s.flat { "Choose a piece in the list to see it here".clone() } else { "Drag to turn  ·  Wheel to zoom".clone() },
+        .Frame => if s.flat { "Choose a piece in the list to see it here  ·  Wheel to zoom  ·  Drag to move".clone() } else { "Drag to turn  ·  Wheel to zoom".clone() },
         .Plan => if s.discipline != .House { "Click a point or pipe · Drag a point to move it · Bend a pipe on its handles · Wheel to zoom · Right-drag to pan".clone() } else { "Click to select  ·  Drag to move  ·  Wheel to zoom  ·  Right-drag to pan".clone() },
         .Walk => "Drag or move the mouse to look  ·  WASD to move  ·  E opens a door  ·  P pins  ·  N writes on the last pin".clone(),
         .Prices => "Prices of your own replace the reference ones in the budget".clone(),
         .Plot => "Wheel to zoom · Drag to move".clone(),
-        .Ground => "Choose the drawing at the top of the panel".clone(),
+        .Ground => "Choose the drawing at the top of the panel  ·  Wheel to zoom  ·  Drag to move".clone(),
     }
 }
 

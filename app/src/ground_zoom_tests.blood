@@ -1,0 +1,368 @@
+namespace bloodbrick_app
+
+priv fn gz_close(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
+
+priv fn gz_send(mut s: State, move msg: Msg) needs { std.sys.Fs } {
+    let _ = on(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn gz_see(s: State, mut v: ui.View<Msg>) { draw(s, ui.ImageId.none(), mut v) }
+
+priv fn gz_ground(chart: Chart, pads: bool) -> State needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Ground, area: Spot { x: 900.0, y: 640.0 } }
+    if pads { gz_send(mut s, .Propose(2)) }
+    gz_send(mut s, .Show(.Ground))
+    gz_send(mut s, .Chart(chart))
+    s
+}
+
+priv fn gz_structure() -> State needs { std.sys.Fs } fails { bloodbrick.Invalid } {
+    let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, mode: .Frame, area: Spot { x: 900.0, y: 640.0 } }
+    gz_send(mut s, .Show(.Frame))
+    gz_send(mut s, .Propose(2))
+    gz_send(mut s, .Show(.Frame))
+    gz_send(mut s, .Flat(true))
+    s
+}
+
+priv fn gz_check_wheel(mut s: State) needs { std.sys.Fs } {
+    s.zoom = 1.37
+    let f0 = s.fit()
+    assert f0.s.k > 0.0
+    let x = f0.x + f0.w * 0.73
+    let y = f0.y + f0.h * 0.34
+    let before = f0.house(x, y)
+    gz_send(mut s, .PlanWheel { x: x.to_f32(), y: y.to_f32(), dy: 120.0 })
+    assert s.active_view().zoom > 1.0 && s.active_view().zoom < 8.0 && gz_close(s.zoom, 1.37)
+    let f1 = s.fit()
+    let after = f1.house(x, y)
+    assert gz_close(before.0, after.0) && gz_close(before.1, after.1)
+    for i in 0..20 {
+        gz_send(mut s, .PlanWheel { x: x.to_f32(), y: y.to_f32(), dy: 500.0 })
+    }
+    assert gz_close(s.active_view().zoom, 8.0)
+    let f8 = s.fit()
+    let maxed = f8.house(x, y)
+    assert gz_close(before.0, maxed.0) && gz_close(before.1, maxed.1)
+    for i in 0..40 {
+        gz_send(mut s, .PlanWheel { x: x.to_f32(), y: y.to_f32(), dy: -500.0 })
+    }
+    assert gz_close(s.active_view().zoom, 1.0) && gz_close(s.zoom, 1.37)
+}
+
+test "ground and structure: wheel zoom follows the pointer, clamps to 1 and 8, and never changes the 3D zoom" {
+    provide { std.sys.MemFs } {
+        let charts: [Chart; 5] = [.Natural, .Finished, .Dig, .Footings, .Section]
+        for chart in charts {
+            let pads = chart == .Footings
+            let s = gz_ground(chart, pads)?
+            gz_check_wheel(mut s)
+        }
+        let st = gz_structure()?
+        gz_check_wheel(mut st)
+    }
+}
+
+priv fn gz_key(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, ch: u32, mods: u32) needs { ui.WindowHost, std.sys.Fs } {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: ch.to_i32(), b: 0, t_ns: 0u64 }
+    let _ = sh.route_event_with(ev, mut w, mut s, gz_see, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gz_see)
+}
+
+priv fn gz_click(mut s: State, mut w: ui.Scene<Msg>, mut sh: ui.Window, id: ui.Id) needs { ui.WindowHost, std.sys.Fs } {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gz_see)
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let e = ui.engine.HostEvent { kind, mods: 0u32, a: ((r.x + r.w / 2.0) * 16.0).round().to_i32(), b: ((r.y + r.h / 2.0) * 16.0).round().to_i32(), t_ns: 0u64 }
+        let _ = sh.route_event_with(e, mut w, mut s, gz_see, on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, gz_see)
+    }
+}
+
+priv fn gz_check_ui(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    s.resize(1280.0, 800.0)
+    s.zoom = 1.37
+    let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Light)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gz_see)
+    let pill = ui.key("page_stack").child("root").child("body").child("left").child("stage").child("zoom_layer").child("zoom_pill")
+    assert w.rect_of(pill) is .None
+    let ctrl = ui.engine.mac_mod_bits(ui.Mods { cmd: true })
+    let eq: u32 = '='
+    let minus: u32 = '-'
+    let zero: u32 = '0'
+    gz_key(mut s, mut w, mut sh, eq, ctrl)
+    assert s.active_view().zoom > 1.0 && gz_close(s.zoom, 1.37)
+    let z1 = s.active_view().zoom
+    gz_key(mut s, mut w, mut sh, eq, ctrl)
+    assert s.active_view().zoom > z1
+    let z2 = s.active_view().zoom
+    gz_key(mut s, mut w, mut sh, minus, ctrl)
+    assert s.active_view().zoom < z2 && s.active_view().zoom >= 1.0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gz_see)
+    assert w.rect_of(pill) is .Some(_)
+    gz_click(mut s, mut w, mut sh, pill.child("reset_zoom"))
+    assert gz_close(s.active_view().zoom, 1.0) && gz_close(s.active_view().pan_x, 0.0) && gz_close(s.active_view().pan_y, 0.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gz_see)
+    assert w.rect_of(pill) is .None
+    gz_key(mut s, mut w, mut sh, eq, ctrl)
+    assert s.active_view().zoom > 1.0
+    gz_key(mut s, mut w, mut sh, zero, ctrl)
+    assert gz_close(s.active_view().zoom, 1.0) && gz_close(s.zoom, 1.37)
+    // Left drag moves the drawing and picks nothing.
+    let f = s.fit()
+    let k = f.s.k
+    gz_send(mut s, .Press { x: 320.0, y: 240.0 })
+    assert s.grab == .Pan && s.active_view().panning && s.pick is .None
+    gz_send(mut s, .Drag { x: 384.0, y: 276.0 })
+    gz_send(mut s, .Release)
+    assert !s.active_view().panning && s.grab == .None && s.pick is .None
+    assert gz_close(s.active_view().pan_x, -64.0 / k) && gz_close(s.active_view().pan_y, 36.0 / k)
+    // Right drag also moves it.
+    gz_send(mut s, .ResetPlanView)
+    let f2 = s.fit()
+    let k2 = f2.s.k
+    gz_send(mut s, .PlanPan { x: 300.0, y: 220.0 })
+    assert s.grab == .Pan && s.active_view().panning
+    gz_send(mut s, .Drag { x: 240.0, y: 184.0 })
+    gz_send(mut s, .Release)
+    assert !s.active_view().panning && s.grab == .None
+    assert gz_close(s.active_view().pan_x, 60.0 / k2) && gz_close(s.active_view().pan_y, -36.0 / k2)
+    assert gz_close(s.zoom, 1.37)
+}
+
+test "ground and structure: keys, pill and reset work, and left and right drags move every drawing" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let charts: [Chart; 3] = [.Natural, .Footings, .Section]
+        for chart in charts {
+            let pads = chart == .Footings
+            let s = gz_ground(chart, pads)?
+            gz_check_ui(mut s)
+        }
+        let st = gz_structure()?
+        gz_check_ui(mut st)
+    }
+}
+
+test "ground and structure: each drawing keeps its own view, and opening a house resets all" {
+    provide { std.sys.MemFs } {
+        let s = gz_ground(.Natural, true)?
+        let f = s.fit()
+        gz_send(mut s, .PlanWheel { x: (f.x + f.w * 0.65).to_f32(), y: (f.y + f.h * 0.4).to_f32(), dy: 200.0 })
+        let mv = s.map_view
+        assert mv.zoom > 1.0
+        gz_send(mut s, .Chart(.Finished))
+        assert gz_close(s.map_view.zoom, mv.zoom)
+        gz_send(mut s, .Chart(.Dig))
+        assert gz_close(s.map_view.zoom, mv.zoom)
+        gz_send(mut s, .Chart(.Footings))
+        assert gz_close(s.pads_view.zoom, 1.0) && gz_close(s.pads_view.pan_x, 0.0)
+        let fp = s.fit()
+        gz_send(mut s, .PlanWheel { x: (fp.x + fp.w * 0.35).to_f32(), y: (fp.y + fp.h * 0.7).to_f32(), dy: 240.0 })
+        let pv = s.pads_view
+        assert pv.zoom > 1.0
+        gz_send(mut s, .Chart(.Section))
+        assert gz_close(s.section_view.zoom, 1.0)
+        let fs = s.fit()
+        gz_send(mut s, .PlanWheel { x: (fs.x + fs.w * 0.5).to_f32(), y: (fs.y + fs.h * 0.5).to_f32(), dy: 180.0 })
+        let sv = s.section_view
+        assert sv.zoom > 1.0
+        // Going back keeps each drawing's own view.
+        gz_send(mut s, .Chart(.Dig))
+        assert gz_close(s.map_view.zoom, mv.zoom)
+        gz_send(mut s, .Chart(.Footings))
+        assert gz_close(s.pads_view.zoom, pv.zoom)
+        gz_send(mut s, .Chart(.Section))
+        assert gz_close(s.section_view.zoom, sv.zoom)
+        // Structure over the plan has its own view.
+        gz_send(mut s, .Show(.Frame))
+        gz_send(mut s, .Flat(true))
+        assert gz_close(s.structure_view.zoom, 1.0)
+        let ff = s.fit()
+        gz_send(mut s, .PlanWheel { x: (ff.x + ff.w * 0.4).to_f32(), y: (ff.y + ff.h * 0.5).to_f32(), dy: 220.0 })
+        let stv = s.structure_view
+        assert stv.zoom > 1.0
+        gz_send(mut s, .Show(.Ground))
+        assert gz_close(s.section_view.zoom, sv.zoom)
+        gz_send(mut s, .Show(.Frame))
+        assert gz_close(s.structure_view.zoom, stv.zoom)
+        // Opening a house resets all of them.
+        s.enter(parse_house(bloodbrick.EXAMPLE)?, "")
+        assert gz_close(s.map_view.zoom, 1.0) && gz_close(s.map_view.pan_x, 0.0) && gz_close(s.map_view.pan_y, 0.0) && !s.map_view.panning
+        assert gz_close(s.pads_view.zoom, 1.0) && !s.pads_view.panning
+        assert gz_close(s.section_view.zoom, 1.0) && !s.section_view.panning
+        assert gz_close(s.structure_view.zoom, 1.0) && !s.structure_view.panning
+    }
+}
+
+test "section: both axes zoom alike, and moving the cut resets the view" {
+    provide { std.sys.MemFs } {
+        let s = gz_ground(.Section, true)?
+        let f0 = s.fit()
+        let o = f0.point(0.0, 0.0)
+        let ax = f0.point(3.0, 0.0)
+        let ay = f0.point(0.0, 3.0)
+        assert gz_close((ax.0 - o.0).abs() / 3.0, (o.1 - ay.1).abs() / 3.0)
+        let x = f0.x + f0.w * 0.62
+        let y = f0.y + f0.h * 0.31
+        let before = f0.house(x, y)
+        gz_send(mut s, .PlanWheel { x: x.to_f32(), y: y.to_f32(), dy: 200.0 })
+        let z = s.section_view.zoom
+        assert z > 1.0
+        let f1 = s.fit()
+        assert gz_close(f1.s.k / f0.s.k, z)
+        let after = f1.house(x, y)
+        assert gz_close(before.0, after.0) && gz_close(before.1, after.1)
+        let (a0, b0) = bloodbrick.best_cut(s.ws.c)
+        s.apply([bloodbrick.Change { op: "set", type: "house", data: "{\"plot\":{\"terrain\":{\"dx\":1}}}" }], "Sloped the ground")
+        let (a1, b1) = bloodbrick.best_cut(s.ws.c)
+        let moved = a0[0] != a1[0] || a0[1] != a1[1] || b0[0] != b1[0] || b0[1] != b1[1]
+        assert moved
+        assert gz_close(s.section_view.zoom, 1.0) && gz_close(s.section_view.pan_x, 0.0) && gz_close(s.section_view.pan_y, 0.0) && !s.section_view.panning
+    }
+}
+
+priv fn gz_render(s: State, w: u64, h: u64, v: View2D) -> image.Image {
+    let t: Option<bloodbrick.FootingPlan> = if s.ws.report.frame is .Some(f) { .Some(f.report.footings.clone()) } else { .None }
+    match s.ground_drawing() {
+        .Natural => bloodbrick.contour_view(s.ws.c, w, h, false, v.zoom, v.pan_x, v.pan_y),
+        .Finished => bloodbrick.contour_view(s.ws.c, w, h, true, v.zoom, v.pan_x, v.pan_y),
+        .Dig => bloodbrick.dig_view(s.ws.c, s.ws.earth(), w, h, v.zoom, v.pan_x, v.pan_y),
+        .Footings => if t is .Some(f) { bloodbrick.footing_view(s.ws.c, f, w, h, v.zoom, v.pan_x, v.pan_y) } else {
+            let (a, b) = bloodbrick.best_cut(s.ws.c)
+            bloodbrick.section_view(s.ws.c, t, a, b, w, h, v.zoom, v.pan_x, v.pan_y)
+        },
+        .Section => {
+            let (a, b) = bloodbrick.best_cut(s.ws.c)
+            bloodbrick.section_view(s.ws.c, t, a, b, w, h, v.zoom, v.pan_x, v.pan_y)
+        },
+    }
+}
+
+test "ground: fit agrees with the drawn pixels at several zooms" {
+    provide { std.sys.MemFs } {
+        let charts: [Chart; 5] = [.Natural, .Finished, .Dig, .Footings, .Section]
+        let zooms: [f64; 3] = [1.0, 2.5, 4.0]
+        for chart in charts {
+            let pads = chart == .Footings
+            let s = gz_ground(chart, pads)?
+            for z in zooms {
+                let v = View2D { zoom: z, pan_x: 0.7, pan_y: -0.3, panning: false }
+                s.set_active_view(v)
+                let f = s.fit()
+                assert f.s.k > 0.0 && f.w > 0.0 && f.h > 0.0
+                assert f.x >= 0.0 && f.y >= 0.0 && f.x + f.w <= s.area.x + 1.0 && f.y + f.h <= s.area.y + 1.0
+                let img = gz_render(s, f.w.to_u64(), f.h.to_u64(), v)
+                assert (img.w.to_f64() - f.w).abs() <= 1.0 && (img.h.to_f64() - f.h).abs() <= 1.0
+                let b = s.ground_bounds()
+                let e = bloodbrick.ground_pixel_scale(b, img.w.to_u64(), f.h.to_u64(), z, 0.7, -0.3)
+                let cx = (b.x0 + b.x1) / 2.0
+                let cy = (b.y0 + b.y1) / 2.0
+                let q = f.point(cx, cy)
+                let qx = q.0 - f.x
+                let qy = q.1 - f.y
+                let ex = (cx - e.x) * e.k
+                let ey = (e.y - cy) * e.k
+                assert (qx - ex).abs() <= 2.0 && (qy - ey).abs() <= 2.0
+            }
+        }
+    }
+}
+
+test "ground: a drag and a wheel burst redraw once, after they settle, and changing the drawing redraws" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let s = gz_ground(.Natural, false)?
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 1u64
+        let r0 = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        assert r0.mode == .Ground && r0.chart == .Natural
+        gz_send(mut s, .Press { x: 320.0, y: 240.0 })
+        assert s.grab == .Pan && s.map_view.panning
+        for i in 0..12 {
+            let k = i.to_f64() + 1.0
+            gz_send(mut s, .Drag { x: (320.0 + k * 7.0).to_f32(), y: (240.0 + k * 4.0).to_f32() })
+            assert !p.update_par(mut s, mut sh, 1.0)
+            assert p.plan_renders == 1u64 && p.plan_settling
+        }
+        match p.plan_rendered {
+            .Some(r) => assert r == r0,
+            .None => assert false,
+        }
+        gz_send(mut s, .Release)
+        assert !s.map_view.panning && s.grab == .None
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 2u64 && !p.plan_settling
+        let r1 = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        assert r1.mode == .Ground && r1.chart == .Natural && r1.pan_x != r0.pan_x && r1.pan_y != r0.pan_y
+        // Switching to Pads and Section must not show the map's picture.
+        gz_send(mut s, .Chart(.Section))
+        assert p.update_par(mut s, mut sh, 1.0)
+        let r2 = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        assert r2.mode == .Ground && r2.chart == .Section && p.plan_renders == 3u64
+        let f = s.fit()
+        gz_send(mut s, .PlanWheel { x: (f.x + f.w * 0.4).to_f32(), y: (f.y + f.h * 0.6).to_f32(), dy: 120.0 })
+        assert !p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 3u64 && p.plan_settling
+        p.plan_moved_ns = std.perf.now_ns() - PLAN_SETTLE_NS - 1u64
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 4u64 && !p.plan_settling
+        let r3 = match p.plan_rendered {
+            .Some(x) => x,
+            .None => { assert false; return }
+        }
+        assert r3.chart == .Section && p.update_par(mut s, mut sh, 1.0) == false
+        assert p.plan_renders == 4u64
+    }
+}
+
+test "structure plan: fit agrees with the drawn pixels and preview settles once" {
+    provide { std.sys.MemFs, ui.WindowHost, std.tasks.PoolTasks } {
+        let s = gz_structure()?
+        let v = View2D { zoom: 2.5, pan_x: 0.4, pan_y: -0.2, panning: false }
+        s.set_active_view(v)
+        let f = s.fit()
+        let img = bloodbrick.frame_plan_marked_view(s.ws.c, s.level, s.ws.report.findings, s.members(), s.breakdown, s.load_colors, s.selected_load(), f.w.to_u64(), f.h.to_u64(), v.zoom, v.pan_x, v.pan_y)
+        assert (img.w.to_f64() - f.w).abs() <= 1.0 && (img.h.to_f64() - f.h).abs() <= 1.0
+        let e = bloodbrick.plan_view_pixel_scale(s.ws.c, s.level, s.ws.report.findings, img.w.to_u64(), f.h.to_u64(), v.zoom, v.pan_x, v.pan_y)
+        let b = bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings)
+        let cx = (b.x0 + b.x1) / 2.0
+        let cy = (b.y0 + b.y1) / 2.0
+        let q = f.point(cx, cy)
+        let qx = q.0 - f.x
+        let qy = q.1 - f.y
+        let ex = (cx - e.x) * e.k
+        let ey = (e.y - cy) * e.k
+        assert (qx - ex).abs() <= 2.0 && (qy - ey).abs() <= 2.0
+        s.set_active_view(View2D {})
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 1u64
+        match p.plan_rendered {
+            .Some(r) => assert r.mode == .Frame,
+            .None => assert false,
+        }
+        gz_send(mut s, .PlanPan { x: 300.0, y: 220.0 })
+        assert s.grab == .Pan && s.structure_view.panning
+        gz_send(mut s, .Drag { x: 364.0, y: 256.0 })
+        assert !p.update_par(mut s, mut sh, 1.0) && p.plan_renders == 1u64 && p.plan_settling
+        gz_send(mut s, .Release)
+        assert p.update_par(mut s, mut sh, 1.0)
+        assert p.plan_renders == 2u64 && !p.plan_settling
+        match p.plan_rendered {
+            .Some(r) => assert r.mode == .Frame && r.pan_x == s.structure_view.pan_x && r.pan_y == s.structure_view.pan_y,
+            .None => assert false,
+        }
+    }
+}

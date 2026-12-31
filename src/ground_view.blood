@@ -9,14 +9,43 @@ priv fn mixed(a: V3, b: V3, t: f64) -> V3 { a.times(1.0 - t).plus(b.times(t)) }
 
 priv struct Sheet { l: Canvas, e: Scale, u: f64, g: Rect }
 
-/// Blank map of the plot, twice as big as it will be, with a strip on top for the title.
-priv fn sheet(g0: Rect, width: u64) -> Sheet {
-    let w = (width * 2).to_f64()
+/// A drawing's bounds with a strip on top for its title.
+priv fn with_head(g0: Rect) -> Rect {
     let head = g0.width() * 0.075
-    let g = rect(g0.x0, g0.y0, g0.x1, g0.y1 + head)
-    let k = (w / g.width()).min(w * 1.4 / g.depth())
-    let h = (g.depth() * k).ceil().to_u64()
-    Sheet { l: Canvas.new(width * 2, h + h % 2, v3(255.0, 255.0, 255.0)), e: Scale { x: g.x0 - (w / k - g.width()) / 2.0, y: g.y1, k }, u: w / 1200.0, g }
+    rect(g0.x0, g0.y0, g0.x1, g0.y1 + head)
+}
+
+/// Bounds of the natural and finished ground maps, in plot axes.
+pub fn contour_bounds(c: Compiled) -> Rect { with_head(plot_bounds(c.house.plot).grow(1.6)) }
+
+/// Bounds of the dig map, in plot axes.
+pub fn dig_bounds(c: Compiled) -> Rect { with_head(plot_bounds(c.house.plot).grow(1.6)) }
+
+/// Bounds of the footing pads plan, in house axes.
+pub fn footing_bounds(c: Compiled, t: FootingPlan) -> Rect {
+    let g = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    for n in c.levels { if !n.n.elevated { for r in n.footings { g = rect(g.x0.min(r.x0), g.y0.min(r.y0), g.x1.max(r.x1), g.y1.max(r.y1)) } } }
+    for f in t.items {
+        let r = f.rect()
+        g = rect(g.x0.min(r.x0), g.y0.min(r.y0), g.x1.max(r.x1), g.y1.max(r.y1))
+    }
+    with_head(g.grow(1.2))
+}
+
+/// Shared pixel mapping of a ground drawing of bounds `g`.
+pub fn ground_pixel_scale(g: Rect, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
+    rect_view_pixel_scale(g, width, height, 2u64, 1.4, zoom, pan_x, pan_y)
+}
+
+/// Blank drawing of bounds `bounds`, twice as big as it will be, zoomed and panned.
+priv fn sheet_view(bounds: Rect, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Sheet {
+    let w = (width * 2).to_f64()
+    let gs = sheet_bounds(bounds, width.to_f64(), height.to_f64())
+    let (e0, hbase) = rect_scale(gs, width * 2, 1.4)
+    let h = hbase + hbase % 2
+    let z = zoom.clamp(1.0, 8.0)
+    let e = if z == 1.0 && pan_x == 0.0 && pan_y == 0.0 { e0 } else { view_scale(e0, width * 2, hbase, z, pan_x, pan_y) }
+    Sheet { l: Canvas.new(width * 2, h, v3(255.0, 255.0, 255.0)), e, u: w / 1200.0, g: bounds }
 }
 
 priv fn title(mut s: Sheet, big: str, small: str) {
@@ -80,7 +109,12 @@ pub fn steepness(c: Compiled) -> (f64, f64) {
 
 /// Topographic map. `finished`: the ground after the works, instead of the natural one.
 pub fn contour_map(c: Compiled, width: u64, finished: bool) -> image.Image {
-    let s = sheet(plot_bounds(c.house.plot).grow(1.6), width)
+    contour_view(c, width, 0u64, finished, 1.0, 0.0, 0.0)
+}
+
+/// Topographic map zoomed and panned in plot axes.
+pub fn contour_view(c: Compiled, width: u64, height: u64, finished: bool, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
+    let s = sheet_view(contour_bounds(c), width, height, zoom, pan_x, pan_y)
     let step: f64 = (s.g.width().max(s.g.depth()) / 160.0).max(0.1)
     let nx = (s.g.width() / step).ceil().to_u64() + 2
     let ny = (s.g.depth() / step).ceil().to_u64() + 2
@@ -171,9 +205,14 @@ pub fn contour_map(c: Compiled, width: u64, finished: bool) -> image.Image {
 
 /// Map of the dig: how deep it is cut and how much it is filled.
 pub fn dig_map(c: Compiled, e: EarthPlan, width: u64) -> image.Image {
+    dig_view(c, e, width, 0u64, 1.0, 0.0, 0.0)
+}
+
+/// Map of the dig zoomed and panned in plot axes.
+pub fn dig_view(c: Compiled, e: EarthPlan, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
     let g = subsoil(c.house)
     let d = dig_of(c, g)
-    let s = sheet(plot_bounds(c.house.plot).grow(1.6), width)
+    let s = sheet_view(dig_bounds(c), width, height, zoom, pan_x, pan_y)
     let step: f64 = (s.g.width().max(s.g.depth()) / 300.0).max(0.05)
     let deep: f64 = 0.5
     let cells: Vec<(f64, f64, f64)> = []
@@ -224,15 +263,14 @@ pub fn dig_map(c: Compiled, e: EarthPlan, width: u64) -> image.Image {
 
 /// Plan of the foundations, in house axes: size of each footing and height of its underside.
 pub fn footing_map(c: Compiled, t: FootingPlan, width: u64) -> image.Image {
-    let g = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    footing_view(c, t, width, 0u64, 1.0, 0.0, 0.0)
+}
+
+/// Plan of the foundations zoomed and panned in house axes.
+pub fn footing_view(c: Compiled, t: FootingPlan, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
     let base: Vec<Rect> = []
     for n in c.levels { if !n.n.elevated { for r in n.footings { base.push(r) } } }
-    for r in base { g = rect(g.x0.min(r.x0), g.y0.min(r.y0), g.x1.max(r.x1), g.y1.max(r.y1)) }
-    for f in t.items {
-        let r = f.rect()
-        g = rect(g.x0.min(r.x0), g.y0.min(r.y0), g.x1.max(r.x1), g.y1.max(r.y1))
-    }
-    let s = sheet(g.grow(1.2), width)
+    let s = sheet_view(footing_bounds(c, t), width, height, zoom, pan_x, pan_y)
     let u = s.u
     let h = s.l.h.to_f64()
     let w = s.l.w.to_f64()
@@ -291,8 +329,18 @@ priv fn soil_color(k: u64) -> V3 {
     }
 }
 
-/// A vertical cut from `a` to `b`, in house axes: layers, natural and finished ground, the open dig, footings and floors.
-pub fn ground_section(c: Compiled, t: Option<FootingPlan>, a: [f64], b: [f64], width: u64) -> image.Image {
+priv struct SectionCut {
+    len: f64,
+    ux: f64,
+    uy: f64,
+    cols: Vec<Column3>,
+    layers: Vec<Vec<Stratum>>,
+    wet: Vec<f64>,
+    box: Rect,
+    hi: f64,
+}
+
+priv fn section_cut(c: Compiled, t: Option<FootingPlan>, a: [f64], b: [f64]) -> SectionCut {
     let g = subsoil(c.house)
     let d = dig_of(c, g)
     let len = ((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])).sqrt().max(0.1)
@@ -321,8 +369,30 @@ pub fn ground_section(c: Compiled, t: Option<FootingPlan>, a: [f64], b: [f64], w
             if in_any(m.footings, a[0] + ux * q, a[1] + uy * q) { hi = hi.max(m.n.z + m.n.height) }
         }
     }
-    let box = rect(-0.8, lo - 1.5, len + 0.8, hi + 1.0)
-    let s = sheet(box, width)
+    SectionCut { len, ux, uy, cols, layers, wet, box: rect(-0.8, lo - 1.5, len + 0.8, hi + 1.0), hi }
+}
+
+/// Bounds of a vertical cut: across is the distance along the cut, and up is the height.
+pub fn section_bounds(c: Compiled, t: Option<FootingPlan>, a: [f64], b: [f64]) -> Rect {
+    with_head(section_cut(c, t, a, b).box)
+}
+
+/// A vertical cut from `a` to `b`, in house axes: layers, natural and finished ground, the open dig, footings and floors.
+pub fn ground_section(c: Compiled, t: Option<FootingPlan>, a: [f64], b: [f64], width: u64) -> image.Image {
+    section_view(c, t, a, b, width, 0u64, 1.0, 0.0, 0.0)
+}
+
+/// A vertical cut zoomed and panned in its own axes: across distance and up height, scaled alike.
+pub fn section_view(c: Compiled, t: Option<FootingPlan>, a: [f64], b: [f64], width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
+    let cut = section_cut(c, t, a, b)
+    let len = cut.len
+    let ux = cut.ux
+    let uy = cut.uy
+    let cols = cut.cols
+    let layers = cut.layers
+    let wet = cut.wet
+    let n: u64 = 600
+    let s = sheet_view(with_head(cut.box), width, height, zoom, pan_x, pan_y)
     let e = s.e
     let u = s.u
     let w = s.l.w.to_f64()
@@ -380,7 +450,7 @@ pub fn ground_section(c: Compiled, t: Option<FootingPlan>, a: [f64], b: [f64], w
     }
     for q in depth { if (q.1 - q.2) * e.k > u * 11.0 { label(mut s.l, e.px(0.0) + text_width(plain(q.0), u * 1.3) / 2.0 + u * 12.0, e.py((q.1 + q.2) / 2.0), u * 1.3, q.0, INK) } }
     let m = s.g.y0.ceil()
-    while m < hi + 1.0 {
+    while m < cut.hi + 1.0 {
         s.l.line(0.0, e.py(m), w, e.py(m), u * 0.5, SOFT)
         s.l.text(u * 6.0, e.py(m) - u * 13.0, u * 1.4, "${m.to_i64()}", INK)
         m += 1.0
