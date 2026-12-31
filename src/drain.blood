@@ -22,6 +22,16 @@ pub const DRAIN_BOX_STACK_MAX: f64 = 2.00
 pub const DRAIN_FIXTURE_MAX: f64 = 4.00
 /// Maximum distance between buried manholes or records, CTE DB-HS 5 3.3.1.4.2.
 pub const DRAIN_RECORD_SPACING: f64 = 15.0
+/// CTE DB-HS 5 4.6.1: sump tank volume is 0.3 times the design flow (litres per l/s).
+pub const DRAIN_PUMP_TANK_FACTOR: f64 = 0.3
+/// CTE DB-HS 5 4.6.2: pump flow is at least 125 % of the incoming flow.
+pub const DRAIN_PUMP_FLOW_FACTOR: f64 = 1.25
+/// CTE DB-HS 5 4.6.1: minimum sump vent diameter.
+pub const DRAIN_PUMP_VENT_MM: f64 = 80.0
+/// CTE DB-HS 5 definition: one discharge unit is 0.47 dm3/s.
+pub const DRAIN_UD_FLOW_LS: f64 = 0.47
+/// Depth of the sump pump below the slab.
+pub const DRAIN_PUMP_SUMP_DEPTH: f64 = 0.30
 
 pub const DRAIN_FIXTURE_TYPES: [str; 8] = [
     "wc", "washbasin", "bidet", "shower", "bathtub", "sink", "washer", "dishwasher",
@@ -68,6 +78,28 @@ pub struct DrainClearance {
     pub height_m: f64 = 0.0
 }
 
+/// Sizing of one basement sump pump under CTE DB-HS 5 4.6.
+@derive(std.Json)
+pub struct DrainPump {
+    pub level: str = ""
+    pub room: str = ""
+    pub fixtures: u64 = 0,
+    pub ud: f64 = 0.0,
+    pub flow_ls: f64 = 0.0,
+    pub flow: f64 = 0.0,
+    pub pump_flow_ls: f64 = 0.0,
+    pub pump_flow: f64 = 0.0,
+    pub tank_l: f64 = 0.0,
+    pub vent_mm: f64 = 80.0,
+    pub head_m: f64 = 0.0,
+    pub pumped_length_m: f64 = 0.0,
+    pub length_m: f64 = 0.0,
+    pub pump_id: str = "",
+    pub check_valve_id: str = "",
+    pub vent_id: str = "",
+    pub discharge_to: str = "",
+}
+
 /// What a drainage proposal did, what it needs under the slabs, and why anything was left out.
 @derive(std.Json)
 pub struct DrainReport {
@@ -85,6 +117,20 @@ pub struct DrainReport {
     pub stacks: u64 = 0,
     pub manholes: u64 = 0,
     pub suspended_collectors: u64 = 0,
+    pub pump_count: u64 = 0,
+    pub pumps: Vec<DrainPump> = [],
+    pub pump_ud: f64 = 0.0,
+    pub flow_ls: f64 = 0.0,
+    pub flow: f64 = 0.0,
+    pub pump_flow_ls: f64 = 0.0,
+    pub pump_flow: f64 = 0.0,
+    pub tank_l: f64 = 0.0,
+    pub pump_vent_mm: f64 = 0.0,
+    pub vent_mm: f64 = 0.0,
+    pub pump_head_m: f64 = 0.0,
+    pub head_m: f64 = 0.0,
+    pub pumped_length_m: f64 = 0.0,
+    pub length_m: f64 = 0.0,
 }
 
 priv struct DrainFixture {
@@ -128,6 +174,7 @@ priv struct RoomPlan {
     pub stacks: u64 = 0,
     pub manholes: u64 = 0,
     pub collectors: u64 = 0,
+    pub pumps: Vec<DrainPump> = [],
 }
 
 priv fn drain_is_fixture_type(t: str) -> bool {
@@ -918,9 +965,432 @@ priv fn drain_outlet(c: Compiled, existing: Option<SystemNode>, mut used: Vec<st
     info
 }
 
+priv fn drain_level_underground(c: Compiled, id: str) -> bool {
+    for k in c.levels { if k.n.id == id { return k.n.underground } }
+    false
+}
+
+priv fn drain_path_len(path: Vec<Vec<f64>>) -> f64 {
+    let s = 0.0
+    for i in 1..path.len() {
+        let a = path[i - 1].clone()
+        let b = path[i].clone()
+        let dx = if a.len() > 0 && b.len() > 0 { b[0] - a[0] } else { 0.0 }
+        let dy = if a.len() > 1 && b.len() > 1 { b[1] - a[1] } else { 0.0 }
+        let dz = if a.len() > 2 && b.len() > 2 { b[2] - a[2] } else { 0.0 }
+        s += (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+    s
+}
+
+/// Lowest non-underground level at or above the sewer invert that covers the point.
+priv fn drain_ground_level(c: Compiled, outlet_z: f64, x: f64, y: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let bz = UNBOUNDED
+    for i in 0..c.levels.len() {
+        let lev = c.levels[i]
+        if lev.n.underground || lev.n.z < outlet_z - 0.0001 { continue }
+        if !in_any(lev.footings, x, y) { continue }
+        if best is .None || lev.n.z < bz { best = .Some(i); bz = lev.n.z }
+    }
+    if best is .Some(_) { return best }
+    for i in 0..c.levels.len() {
+        let lev = c.levels[i]
+        if lev.n.z < outlet_z - 0.0001 { continue }
+        if best is .None || lev.n.z < bz { best = .Some(i); bz = lev.n.z }
+    }
+    best
+}
+
+/// Plans one underground wet room drained by gravity to a sump pump, then lifted to a manhole above the sewer.
+priv fn drain_plan_pumped_room(
+    c: Compiled,
+    room_wet: WetRoom,
+    used0: Vec<str>,
+    group_id: str,
+    outlet: OutletInfo,
+    existing_nodes: [SystemNode],
+) -> RoomPlan {
+    let out = RoomPlan { used: used0.clone() }
+    let k = room_wet.level_k
+    let lev = c.levels[k]
+    let level_id = lev.n.id.clone()
+    let room = lev.n.rooms[room_wet.room_i].clone()
+    let room_id = room.id.clone()
+    let is_kitchen = is_kitchen_room(lev.n.clone(), room.clone())
+    let level_z = lev.n.z
+
+    if !outlet.exists {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} needs a pump, but there is no street or sewer outlet.".clone()
+        return out
+    }
+
+    let fixtures = room_wet.fixtures.clone()
+    let .Some(pump_pos) = drain_choose_stack(c, k, room.clone(), fixtures.clone(), .None) else {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has no clear place for a sump pump within the CTE DB-HS 5 distances.".clone()
+        return out
+    }
+    let sx = pump_pos.0
+    let sy = pump_pos.1
+
+    let has_wc = false
+    let ud: f64 = 0.0
+    for f in fixtures.clone() {
+        if f.t == "wc" { has_wc = true }
+        ud += f.ud
+    }
+    let discharge_dn = if has_wc { 110.0 } else if ud > 360.0 { 125.0 } else if ud > 135.0 { 110.0 } else { 90.0 }
+    let flow_ls = ud * DRAIN_UD_FLOW_LS
+    let pump_flow_ls = flow_ls * DRAIN_PUMP_FLOW_FACTOR
+    let tank_l = flow_ls * DRAIN_PUMP_TANK_FACTOR
+    let vent_mm = DRAIN_PUMP_VENT_MM
+    let pump_z_rel = -SLAB - DRAIN_PUMP_SUMP_DEPTH
+    let pump_abs = level_z + pump_z_rel
+
+    let use_box = has_wc && !is_kitchen
+    let box_pos: Option<(f64, f64)> = if use_box { drain_choose_box(c, k, room.clone(), fixtures.clone(), sx, sy) } else { .None }
+    let has_nonwc = false
+    for f in fixtures.clone() { if f.t != "wc" { has_nonwc = true } }
+    if use_box && has_nonwc && box_pos is .None {
+        out.ok = false
+        out.error = "${room_id} on ${level_id} has no place for a siphon box within 2.50 m of its fixtures and 2.00 m of the sump.".clone()
+        return out
+    }
+
+    let mut_used = used0.clone()
+    let mut_fixtures = fixtures.clone()
+    let mut_nodes: Vec<SystemNode> = []
+    let mut_runs: Vec<SystemRun> = []
+    let mut_infos: Vec<DrainRunInfo> = []
+    let mut_shafts: Vec<DrainShaft> = []
+
+    // Fixture nodes, reusing manual fixture points when they already exist.
+    for i in 0..mut_fixtures.len() {
+        let t = mut_fixtures[i].t.clone()
+        if mut_fixtures[i].node.is_empty() {
+            let id = clear(mut mut_used, "dr_f")
+            mut_fixtures[i].node = id.clone()
+            let z_rel = -SLAB - mut_fixtures[i].dn / 1000.0
+            mut_nodes.push(SystemNode {
+                id: id.clone(), system: group_id.clone(), kind: drain_fixture_kind(t.clone()),
+                level: level_id.clone(), room: room_id.clone(),
+                at: [mut_fixtures[i].x, mut_fixtures[i].y, z_rel].to_vec(),
+                fixture: mut_fixtures[i].furniture.clone(), dn_mm: .Some(mut_fixtures[i].dn),
+                ud: .Some(mut_fixtures[i].ud), auto: true
+            })
+        }
+    }
+
+    // The siphon box of a room with a WC (never a kitchen).
+    let box_id = "".clone()
+    let bx = 0.0
+    let by = 0.0
+    if box_pos is .Some(p) {
+        bx = p.0
+        by = p.1
+        box_id = clear(mut mut_used, "dr_b")
+        let z_rel = -SLAB - 50.0 / 1000.0
+        mut_nodes.push(SystemNode {
+            id: box_id.clone(), system: group_id.clone(), kind: "siphon_box".clone(),
+            level: level_id.clone(), room: room_id.clone(),
+            at: [bx, by, z_rel].to_vec(), dn_mm: .Some(50.0), auto: true
+        })
+    }
+
+    // Sump pump in the basement.
+    let pump_id = clear(mut mut_used, "dr_p")
+    mut_nodes.push(SystemNode {
+        id: pump_id.clone(), system: group_id.clone(), kind: "pump".clone(),
+        level: level_id.clone(), room: room_id.clone(),
+        at: [sx, sy, pump_z_rel].to_vec(), dn_mm: .Some(discharge_dn),
+        capacity_l: .Some(tank_l), auto: true
+    })
+
+    // Fixture branches draining by gravity to the pump or its siphon box.
+    for f in mut_fixtures.clone() {
+        let to_box = box_pos is .Some(_) && f.t != "wc" && !is_kitchen
+        let to_id = if to_box { box_id.clone() } else { pump_id.clone() }
+        let tx = if to_box { bx } else { sx }
+        let ty = if to_box { by } else { sy }
+        let dist = drain_xy_dist(f.x, f.y, tx, ty)
+        let slope = DRAIN_BRANCH_SLOPE
+        let limit = if to_box { DRAIN_BOX_FIXTURE_MAX } else if f.t == "wc" { DRAIN_WC_MAX } else { DRAIN_FIXTURE_MAX }
+        if dist > limit + 0.0001 {
+            out.ok = false
+            out.error = "Fixture ${f.t} in ${room_id} on ${level_id} is ${dec(dist)} m from its ${if to_box { "siphon box" } else { "sump pump" }}; the limit is ${dec(limit)} m.".clone()
+            return out
+        }
+        let z0 = level_z - SLAB - f.dn / 1000.0
+        let z1 = z0 - slope * dist
+        let rid = clear(mut mut_used, "dr_r")
+        mut_runs.push(SystemRun {
+            id: rid.clone(), system: group_id.clone(), from: f.node.clone(), to: to_id.clone(),
+            path: [[f.x, f.y, z0].to_vec(), [tx, ty, z1].to_vec()],
+            dn_mm: .Some(f.dn), slope: .Some(slope), buried: false, auto: true
+        })
+        let clearance = dist * slope + f.dn / 1000.0
+        mut_infos.push(DrainRunInfo {
+            id: rid, kind: "branch".clone(), from: f.node.clone(), to: to_id.clone(),
+            level: level_id.clone(), dn_mm: f.dn, slope: slope,
+            length_m: cm((dist * dist + (slope * dist) * (slope * dist)).sqrt()),
+            drop_m: cm(slope * dist), depth_m: 0.0, clearance_m: clearance, buried: false,
+        })
+    }
+
+    if box_pos is .Some(_) {
+        let dist = drain_xy_dist(bx, by, sx, sy)
+        if dist > DRAIN_BOX_STACK_MAX + 0.0001 {
+            out.ok = false
+            out.error = "Siphon box in ${room_id} on ${level_id} is ${dec(dist)} m from its sump; the limit is ${dec(DRAIN_BOX_STACK_MAX)} m.".clone()
+            return out
+        }
+        let slope = DRAIN_BOX_SLOPE
+        let z0 = level_z - SLAB - 50.0 / 1000.0
+        let z1 = z0 - slope * dist
+        let rid = clear(mut mut_used, "dr_r")
+        mut_runs.push(SystemRun {
+            id: rid.clone(), system: group_id.clone(), from: box_id.clone(), to: pump_id.clone(),
+            path: [[bx, by, z0].to_vec(), [sx, sy, z1].to_vec()],
+            dn_mm: .Some(50.0), slope: .Some(slope), buried: false, auto: true
+        })
+        let clearance = dist * slope + 50.0 / 1000.0
+        mut_infos.push(DrainRunInfo {
+            id: rid, kind: "box_to_stack".clone(), from: box_id.clone(), to: pump_id.clone(),
+            level: level_id.clone(), dn_mm: 50.0, slope,
+            length_m: cm((dist * dist + (slope * dist) * (slope * dist)).sqrt()),
+            drop_m: cm(slope * dist), depth_m: 0.0, clearance_m: clearance, buried: false,
+        })
+    }
+
+    // Sump vent, at least 80 mm (HS 5 4.6.1 / 5.5.1).
+    let vx = sx - 0.18
+    let vy = sy
+    let vent_z_rel = lev.n.height
+    let vent_id = clear(mut mut_used, "dr_v")
+    mut_nodes.push(SystemNode {
+        id: vent_id.clone(), system: group_id.clone(), kind: "vent_terminal".clone(),
+        level: level_id.clone(), room: room_id.clone(),
+        at: [vx, vy, vent_z_rel].to_vec(), dn_mm: .Some(vent_mm), auto: true
+    })
+    let vent_path: Vec<Vec<f64>> = [[vx, vy, level_z + vent_z_rel].to_vec(), [vx, vy, pump_abs].to_vec(), [sx, sy, pump_abs].to_vec()].to_vec()
+    let vent_len = drain_path_len(vent_path.clone())
+    let vent_rid = clear(mut mut_used, "dr_r")
+    mut_runs.push(SystemRun {
+        id: vent_rid.clone(), system: group_id.clone(), from: vent_id.clone(), to: pump_id.clone(),
+        path: vent_path, dn_mm: .Some(vent_mm), slope: .None, buried: false, auto: true
+    })
+    mut_infos.push(DrainRunInfo {
+        id: vent_rid, kind: "vent".clone(), from: vent_id.clone(), to: pump_id.clone(),
+        level: level_id.clone(), dn_mm: vent_mm, slope: 0.0,
+        length_m: cm(vent_len), drop_m: cm(vent_len), depth_m: 0.0, clearance_m: 0.0, buried: false,
+    })
+
+    // Non-return valve on the rising discharge.
+    let cvx = sx + 0.18
+    let cvy = sy
+    let cv_z_rel = -SLAB + 0.18
+    let cv_abs = level_z + cv_z_rel
+    let cv_id = clear(mut mut_used, "dr_cv")
+    mut_nodes.push(SystemNode {
+        id: cv_id.clone(), system: group_id.clone(), kind: "check_valve".clone(),
+        level: level_id.clone(), room: room_id.clone(),
+        at: [cvx, cvy, cv_z_rel].to_vec(), dn_mm: .Some(discharge_dn), auto: true
+    })
+
+    // Discharge target: a gravity manhole above the sewer invert, or a new ground-floor manhole.
+    let target_node: Option<SystemNode> = .None
+    let best_d = UNBOUNDED
+    for n in existing_nodes {
+        if n.kind != "manhole" { continue }
+        if drain_level_underground(c, n.level.clone()) { continue }
+        let (mz, _) = node_invert(c, n.clone())
+        if mz < outlet.z - 0.0001 { continue }
+        let mp = node_pos(c, n.clone())
+        let d = drain_xy_dist(mp[0], mp[1], sx, sy)
+        if d < best_d {
+            best_d = d
+            target_node = .Some(n.clone())
+        }
+    }
+    let target_id = "".clone()
+    let target_level = level_id.clone()
+    let target_x = sx
+    let target_y = sy
+    let target_z = pump_abs
+    let created_manholes = 0u64
+    if target_node is .Some(tn) {
+        target_id = tn.id.clone()
+        target_level = tn.level.clone()
+        let tp = node_pos(c, tn.clone())
+        target_x = tp[0]
+        target_y = tp[1]
+        target_z = node_invert(c, tn).0
+    } else {
+        let .Some(gk) = drain_ground_level(c, outlet.z, sx, sy) else {
+            out.ok = false
+            out.error = "${room_id} on ${level_id} has no ground level above the sewer for the pump discharge.".clone()
+            return out
+        }
+        let gz = c.levels[gk].n.z
+        let gid = c.levels[gk].n.id.clone()
+        let buried_len = (sx - outlet.hx).abs() + (sy - outlet.hy).abs()
+        let start_invert = outlet.z + DRAIN_BURIED_SLOPE * buried_len
+        let manhole_id = clear(mut mut_used, "dr_m")
+        mut_nodes.push(SystemNode {
+            id: manhole_id.clone(), system: group_id.clone(), kind: "manhole".clone(),
+            level: gid.clone(), room: "".clone(),
+            at: [sx, sy, start_invert - gz].to_vec(), dn_mm: .Some(discharge_dn), auto: true
+        })
+        target_id = manhole_id.clone()
+        target_level = gid.clone()
+        target_x = sx
+        target_y = sy
+        target_z = start_invert
+        created_manholes = 1
+
+        // Buried collector from the new ground manhole to the sewer outlet, records every 15 m.
+        let collector_dn = if discharge_dn >= 110.0 { discharge_dn } else { 90.0 }
+        let ox = outlet.hx
+        let oy = outlet.hy
+        let seg_pts: Vec<(f64, f64)> = []
+        seg_pts.push((sx, sy))
+        if (ox - sx).abs() > 0.0001 && (oy - sy).abs() > 0.0001 {
+            seg_pts.push((ox, sy))
+        }
+        seg_pts.push((ox, oy))
+        let total_len = (ox - sx).abs() + (oy - sy).abs()
+        let total_drop = start_invert - outlet.z
+        let actual_slope = if total_len > 0.0001 { total_drop / total_len } else { DRAIN_BURIED_SLOPE }
+        let chain_ids: Vec<str> = []
+        let chain_x: Vec<f64> = []
+        let chain_y: Vec<f64> = []
+        let chain_z: Vec<f64> = []
+        chain_ids.push(manhole_id.clone())
+        chain_x.push(sx)
+        chain_y.push(sy)
+        chain_z.push(start_invert)
+        let mut_cum = 0.0
+        for si in 0..seg_pts.len() - 1 {
+            let ax = seg_pts[si].0
+            let ay = seg_pts[si].1
+            let bx2 = seg_pts[si + 1].0
+            let by2 = seg_pts[si + 1].1
+            let slen = ((bx2 - ax) * (bx2 - ax) + (by2 - ay) * (by2 - ay)).sqrt()
+            if slen <= 0.0001 { continue }
+            let n = (slen / DRAIN_RECORD_SPACING).ceil().max(1.0).to_u64()
+            let last_seg = si == seg_pts.len() - 2
+            for step in 1..=n {
+                let t = step.to_f64() / n.to_f64()
+                let px = ax + (bx2 - ax) * t
+                let py = ay + (by2 - ay) * t
+                let pcum = mut_cum + slen * t
+                let pz = start_invert - actual_slope * pcum
+                if last_seg && step == n {
+                    chain_ids.push(outlet.id.clone())
+                    chain_x.push(ox)
+                    chain_y.push(oy)
+                    chain_z.push(outlet.z)
+                } else {
+                    let mid = clear(mut mut_used, "dr_m")
+                    let zrel = pz - gz
+                    mut_nodes.push(SystemNode {
+                        id: mid.clone(), system: group_id.clone(), kind: "manhole".clone(),
+                        level: target_level.clone(), room: "".clone(),
+                        at: [px, py, zrel].to_vec(), dn_mm: .Some(collector_dn), auto: true
+                    })
+                    chain_ids.push(mid)
+                    chain_x.push(px)
+                    chain_y.push(py)
+                    chain_z.push(pz)
+                    created_manholes += 1
+                }
+            }
+            mut_cum += slen
+        }
+        for ci in 0..chain_ids.len() - 1 {
+            let rid = clear(mut mut_used, "dr_r")
+            let ax = chain_x[ci]
+            let ay = chain_y[ci]
+            let az = chain_z[ci]
+            let bx2 = chain_x[ci + 1]
+            let by2 = chain_y[ci + 1]
+            let bz = chain_z[ci + 1]
+            let h = ((bx2 - ax) * (bx2 - ax) + (by2 - ay) * (by2 - ay)).sqrt()
+            mut_runs.push(SystemRun {
+                id: rid.clone(), system: group_id.clone(), from: chain_ids[ci].clone(), to: chain_ids[ci + 1].clone(),
+                path: [[ax, ay, az].to_vec(), [bx2, by2, bz].to_vec()],
+                dn_mm: .Some(collector_dn), slope: .Some(DRAIN_BURIED_SLOPE), buried: true, auto: true
+            })
+            mut_infos.push(DrainRunInfo {
+                id: rid, kind: "buried".clone(), from: chain_ids[ci].clone(), to: chain_ids[ci + 1].clone(),
+                level: target_level.clone(), dn_mm: collector_dn, slope: DRAIN_BURIED_SLOPE,
+                length_m: cm((h * h + (az - bz) * (az - bz)).sqrt()), drop_m: cm(az - bz),
+                depth_m: cm(c.ground_at_house(ax, ay) - az), clearance_m: 0.0, buried: true,
+            })
+        }
+    }
+
+    // Pump -> check valve -> manhole/stack, a pumped rising run (no gravity slope).
+    let p1: Vec<Vec<f64>> = [[sx, sy, pump_abs].to_vec(), [sx, sy, cv_abs].to_vec(), [cvx, cvy, cv_abs].to_vec()].to_vec()
+    let p1_len = drain_path_len(p1.clone())
+    let r1_id = clear(mut mut_used, "dr_r")
+    mut_runs.push(SystemRun {
+        id: r1_id.clone(), system: group_id.clone(), from: pump_id.clone(), to: cv_id.clone(),
+        path: p1, dn_mm: .Some(discharge_dn), slope: .None, buried: false, auto: true
+    })
+    mut_infos.push(DrainRunInfo {
+        id: r1_id, kind: "pump_discharge".clone(), from: pump_id.clone(), to: cv_id.clone(),
+        level: level_id.clone(), dn_mm: discharge_dn, slope: 0.0,
+        length_m: cm(p1_len), drop_m: cm((pump_abs - cv_abs).abs()), depth_m: 0.0, clearance_m: 0.0, buried: false,
+    })
+
+    let p2: Vec<Vec<f64>> = [[cvx, cvy, cv_abs].to_vec(), [cvx, cvy, target_z].to_vec(), [target_x, target_y, target_z].to_vec()].to_vec()
+    let p2_len = drain_path_len(p2.clone())
+    let r2_id = clear(mut mut_used, "dr_r")
+    mut_runs.push(SystemRun {
+        id: r2_id.clone(), system: group_id.clone(), from: cv_id.clone(), to: target_id.clone(),
+        path: p2, dn_mm: .Some(discharge_dn), slope: .None, buried: false, auto: true
+    })
+    mut_infos.push(DrainRunInfo {
+        id: r2_id, kind: "pump_discharge".clone(), from: cv_id.clone(), to: target_id.clone(),
+        level: target_level.clone(), dn_mm: discharge_dn, slope: 0.0,
+        length_m: cm(p2_len), drop_m: cm((cv_abs - target_z).abs()), depth_m: 0.0, clearance_m: 0.0, buried: false,
+    })
+
+    let head_m = cm((target_z - pump_abs).max(0.0))
+    let pumped_length_m = cm(p1_len + p2_len)
+    let pump_info = DrainPump {
+        level: level_id.clone(), room: room_id.clone(), fixtures: mut_fixtures.len(),
+        ud, flow_ls, flow: flow_ls, pump_flow_ls, pump_flow: pump_flow_ls,
+        tank_l, vent_mm, head_m, pumped_length_m, length_m: pumped_length_m,
+        pump_id: pump_id.clone(), check_valve_id: cv_id.clone(), vent_id: vent_id.clone(),
+        discharge_to: target_id.clone(),
+    }
+
+    let clr: f64 = 0.0
+    for info in mut_infos.clone() { clr = clr.max(info.clearance_m) }
+
+    out.ok = true
+    out.nodes = mut_nodes
+    out.runs = mut_runs
+    out.infos = mut_infos
+    out.shafts = mut_shafts
+    out.used = mut_used
+    out.fixtures = mut_fixtures.len()
+    out.stacks = 0u64
+    out.manholes = created_manholes
+    out.collectors = 0u64
+    out.pumps = [pump_info].to_vec()
+    out.clearance_by_level = [DrainClearance { level: level_id, height_m: clr }].to_vec()
+    out
+}
+
 /// Lays out drainage. Pure and deterministic: replaces only `auto` drainage nodes and runs,
 /// keeps water, electricity and manual drainage, and reports what it needed and what it skipped.
-pub fn propose_drainage(c: Compiled, now: Systems) -> (Systems, DrainReport) {
+/// With `pump: true`, underground rooms that cannot fall to the sewer are drained to a sump pump.
+pub fn propose_drainage(c: Compiled, now: Systems, pump: bool) -> (Systems, DrainReport) {
     let report = DrainReport {}
 
     // Existing ids by system group kind.
@@ -987,6 +1457,8 @@ pub fn propose_drainage(c: Compiled, now: Systems) -> (Systems, DrainReport) {
     let report_skipped: Vec<DrainSkipped> = []
     let report_notes: Vec<str> = []
     let report_clearance: Vec<DrainClearance> = []
+    let report_pumps: Vec<DrainPump> = []
+    let pending_pumped: Vec<WetRoom> = []
     let planned_fixtures = 0u64
     let planned_stacks = 0u64
     let planned_manholes = 0u64
@@ -1011,6 +1483,10 @@ pub fn propose_drainage(c: Compiled, now: Systems) -> (Systems, DrainReport) {
         let level_id = c.levels[wr.level_k].n.id.clone()
         let plan = drain_plan_room(c, wr.clone(), used_now.clone(), group_id.clone(), outlet.clone())
         if !plan.ok {
+            if pump && c.levels[wr.level_k].n.underground {
+                pending_pumped.push(wr.clone())
+                continue
+            }
             report_skipped.push(DrainSkipped { level: level_id.clone(), room: room.id.clone(), reason: plan.error.clone() })
             report_notes.push("${room.id} was left out: ${plan.error}".clone())
             continue
@@ -1021,6 +1497,48 @@ pub fn propose_drainage(c: Compiled, now: Systems) -> (Systems, DrainReport) {
         for r in plan.runs.clone() { generated_runs.push(r.clone()) }
         for info in plan.infos.clone() { report_runs.push(info.clone()) }
         for sh in plan.shafts.clone() { report_shafts.push(sh.clone()) }
+        for cl in plan.clearance_by_level.clone() {
+            let found_idx: Option<u64> = .None
+            for idx in 0..report_clearance.len() {
+                if report_clearance[idx].level == cl.level {
+                    found_idx = .Some(idx)
+                    break
+                }
+            }
+            if found_idx is .Some(idx) {
+                if cl.height_m > report_clearance[idx].height_m { report_clearance[idx].height_m = cl.height_m }
+            } else {
+                report_clearance.push(cl.clone())
+            }
+        }
+        planned_fixtures += plan.fixtures
+        planned_stacks += plan.stacks
+        planned_manholes += plan.manholes
+        planned_collectors += plan.collectors
+    }
+
+    // Underground rooms that could not fall to the sewer: pump them only when asked.
+    for wr in pending_pumped {
+        let room = c.levels[wr.level_k].n.rooms[wr.room_i].clone()
+        let level_id = c.levels[wr.level_k].n.id.clone()
+        let existing_now = base_nodes.clone()
+        for gn in generated_nodes.clone() { existing_now.push(gn.clone()) }
+        let plan = drain_plan_pumped_room(c, wr.clone(), used_now.clone(), group_id.clone(), outlet.clone(), existing_now)
+        if !plan.ok {
+            report_skipped.push(DrainSkipped { level: level_id.clone(), room: room.id.clone(), reason: plan.error.clone() })
+            report_notes.push("${room.id} was left out: ${plan.error}".clone())
+            continue
+        }
+        any_planned = true
+        used_now = plan.used.clone()
+        for n in plan.nodes.clone() { generated_nodes.push(n.clone()) }
+        for r in plan.runs.clone() { generated_runs.push(r.clone()) }
+        for info in plan.infos.clone() { report_runs.push(info.clone()) }
+        for sh in plan.shafts.clone() { report_shafts.push(sh.clone()) }
+        for p in plan.pumps.clone() {
+            report_pumps.push(p.clone())
+            report_notes.push("${room.id} on ${level_id} is drained to a sump pump: pumped drainage is not by gravity (CTE DB-HS 5 3.3.1.2 j). Sump ${dec(p.tank_l)} l, pump ${dec(p.pump_flow_ls)} l/s, vent ${dec(p.vent_mm)} mm, static head ${dec(p.head_m)} m, pumped length ${dec(p.pumped_length_m)} m.".clone())
+        }
         for cl in plan.clearance_by_level.clone() {
             let found_idx: Option<u64> = .None
             for idx in 0..report_clearance.len() {
@@ -1062,6 +1580,34 @@ pub fn propose_drainage(c: Compiled, now: Systems) -> (Systems, DrainReport) {
     report.stacks = planned_stacks
     report.manholes = planned_manholes
     report.suspended_collectors = planned_collectors
+    let total_ud = 0.0
+    let total_flow = 0.0
+    let total_pump_flow = 0.0
+    let total_tank = 0.0
+    let max_head = 0.0
+    let total_pumped_len = 0.0
+    for p in report_pumps.clone() {
+        total_ud += p.ud
+        total_flow += p.flow_ls
+        total_pump_flow += p.pump_flow_ls
+        total_tank += p.tank_l
+        if p.head_m > max_head { max_head = p.head_m }
+        total_pumped_len += p.pumped_length_m
+    }
+    report.pump_count = report_pumps.len()
+    report.pumps = report_pumps
+    report.pump_ud = total_ud
+    report.flow_ls = total_flow
+    report.flow = total_flow
+    report.pump_flow_ls = total_pump_flow
+    report.pump_flow = total_pump_flow
+    report.tank_l = total_tank
+    report.pump_vent_mm = if report.pump_count > 0 { DRAIN_PUMP_VENT_MM } else { 0.0 }
+    report.vent_mm = report.pump_vent_mm
+    report.pump_head_m = max_head
+    report.head_m = max_head
+    report.pumped_length_m = total_pumped_len
+    report.length_m = total_pumped_len
 
     let groups = base_groups
     if any_planned && new_group {

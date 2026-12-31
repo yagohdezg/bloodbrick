@@ -57,10 +57,34 @@ priv fn drain_first_run_from(sys: Systems, from: str) -> Option<SystemRun> {
     .None
 }
 
+priv fn drain_has_code(fs: Vec<Finding>, code: str, severity: str) -> bool {
+    for f in fs { if f.code == code && f.severity == severity { return true } }
+    false
+}
+
+priv fn drain_error_count(fs: Vec<Finding>) -> u64 {
+    let n = 0u64
+    for f in fs { if f.severity == "error" { n += 1 } }
+    n
+}
+
+priv fn drain_drop_node(sys: Systems, id: str) -> Systems {
+    let out = sys.clone()
+    let nodes: Vec<SystemNode> = []
+    for n in out.nodes.clone() { if n.id != id { nodes.push(n.clone()) } }
+    let runs: Vec<SystemRun> = []
+    for r in out.runs.clone() {
+        if r.from != id && r.to != id { runs.push(r.clone()) }
+    }
+    out.nodes = nodes
+    out.runs = runs
+    out
+}
+
 test "drains: one wet room proposes a 110 stack, box, manhole and buried collector, and passes MEP checks" {
     let t = drain_house()?
     let base = drain_base(t.clone())
-    let (sys, rep) = propose_drainage(t.c, base.clone())
+    let (sys, rep) = propose_drainage(t.c, base.clone(), false)
     assert rep.fixtures >= 3 && rep.clearance_m > 0.0 && rep.clearance_by_level.len() >= 1
     assert rep.stacks >= 1 && rep.manholes >= 1 && rep.skipped.len() == 0
     let .Some(dr) = find_group(sys.clone(), "dr".clone()) else { assert false; return }
@@ -113,17 +137,17 @@ test "drains: one wet room proposes a 110 stack, box, manhole and buried collect
     let t2 = Workspace.open(house)?
     assert mep_findings(t2.c, t2.measures).len() == 0
     // The same house always gives the same answer, including after re-running on its own output.
-    let (sys2, rep2) = propose_drainage(t.c, base)
+    let (sys2, rep2) = propose_drainage(t.c, base, false)
     assert std.json.encode(sys2.clone()) == std.json.encode(sys.clone())
     assert rep2.clearance_m == rep.clearance_m
-    let (sys3, _) = propose_drainage(t2.c, sys.clone())
+    let (sys3, _) = propose_drainage(t2.c, sys.clone(), false)
     assert std.json.encode(sys3) == std.json.encode(sys)
 }
 
 test "drains: manual drainage points and runs stay while auto drainage is replaced" {
     let t = drain_house()?
     let base = drain_base(t.clone())
-    let (first, _) = propose_drainage(t.c, base.clone())
+    let (first, _) = propose_drainage(t.c, base.clone(), false)
     let with_manual = first.clone()
     with_manual.nodes.push(SystemNode {
         id: "man1".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "house".clone(),
@@ -143,7 +167,7 @@ test "drains: manual drainage points and runs stay while auto drainage is replac
     with_manual.runs.push(SystemRun {
         id: "auto_r".clone(), system: "dr".clone(), from: "auto_old".clone(), to: "man1".clone(), auto: true
     })
-    let (next, _) = propose_drainage(t.c, with_manual)
+    let (next, _) = propose_drainage(t.c, with_manual, false)
     assert find_node(next.clone(), "man1".clone()) is .Some(_)
     assert find_node(next.clone(), "man2".clone()) is .Some(_)
     assert find_run(next.clone(), "mr1".clone()) is .Some(_)
@@ -182,7 +206,7 @@ priv const DRAIN_BASEMENT: str = r#"{
 
 test "drains: a basement below the sewer outlet is skipped while upper floors are proposed" {
     let t = Workspace.open(std.json.decode<House>(DRAIN_BASEMENT)?)?
-    let (sys, rep) = propose_drainage(t.c, Systems {})
+    let (sys, rep) = propose_drainage(t.c, Systems {}, false)
     assert rep.skipped.len() == 1
     let sk = rep.skipped[0].clone()
     assert sk.level == "cellar" && sk.room == "bcellar"
@@ -203,7 +227,7 @@ test "drains: a plot without a street or sewer outlet says so plainly" {
     let h = t.house.clone()
     h.context = .None
     let t2 = Workspace.open(h)?
-    let (sys, rep) = propose_drainage(t2.c, drain_base(t2.clone()))
+    let (sys, rep) = propose_drainage(t2.c, drain_base(t2.clone()), false)
     assert rep.outlet.is_empty()
     let said = false
     for n in rep.notes.clone() {
@@ -225,7 +249,7 @@ test "drains: no wet fixtures gives a clean empty proposal with a note" {
     for l in mut h.levels { l.furniture = [] }
     h.systems = .None
     let t = Workspace.open(h)?
-    let (sys, rep) = propose_drainage(t.c, Systems {})
+    let (sys, rep) = propose_drainage(t.c, Systems {}, false)
     assert sys.nodes.len() == 0 && sys.runs.len() == 0 && sys.groups.len() == 0
     let said = false
     for n in rep.notes.clone() { if n.contains("No wet-room") || n.contains("no drains") { said = true } }
@@ -250,7 +274,7 @@ test "drains: a kitchen sink goes direct to a 90 mm stack with no siphon box" {
     }"#
     let t = Workspace.open(std.json.decode<House>(text)?)?
     let base = drain_base(t.clone())
-    let (sys, rep) = propose_drainage(t.c, base)
+    let (sys, rep) = propose_drainage(t.c, base, false)
     assert rep.fixtures == 1
     let boxes = 0u64
     let stacks = 0u64
@@ -280,7 +304,7 @@ test "drains: an existing manual sewer_out is kept and used as the outlet" {
         id: "out_manual".clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: "plot".clone(),
         at: [5.0f64, 0.2, -1.5].to_vec(), auto: false
     })
-    let (sys, rep) = propose_drainage(t.c, base)
+    let (sys, rep) = propose_drainage(t.c, base, false)
     assert rep.outlet == "out_manual"
     let .Some(out) = find_node(sys.clone(), "out_manual".clone()) else { assert false; return }
     assert !out.auto && out.kind == "sewer_out"
@@ -321,7 +345,7 @@ test "drains: an upper wet room drops one stack at the same x,y through both sla
     }"#
     let t = Workspace.open(std.json.decode<House>(text)?)?
     let base = drain_base(t.clone())
-    let (sys, rep) = propose_drainage(t.c, base)
+    let (sys, rep) = propose_drainage(t.c, base, false)
     let stacks: Vec<SystemNode> = []
     for n in sys.nodes.clone() { if n.kind == "stack" { stacks.push(n.clone()) } }
     assert stacks.len() == 2
@@ -340,4 +364,123 @@ test "drains: an upper wet room drops one stack at the same x,y through both sla
     assert validate(house).len() == 0
     let t2 = Workspace.open(house)?
     assert mep_findings(t2.c, t2.measures).len() == 0
+}
+
+test "drains: a basement below the sewer is pumped when asked and upper floors stay gravity-drained" {
+    let t = Workspace.open(std.json.decode<House>(DRAIN_BASEMENT)?)?
+    let (sys, rep) = propose_drainage(t.c, Systems {}, true)
+    assert rep.skipped.len() == 0
+    assert rep.pump_count == 1 && rep.pumps.len() == 1
+    let .Some(pump) = drain_node_of_kind(sys.clone(), "pump".clone()) else { assert false; return }
+    assert pump.level == "cellar" && pump.kind == "pump"
+    assert pump.capacity_l is .Some(cap) && cap > 0.0
+    let .Some(vent) = drain_node_of_kind(sys.clone(), "vent_terminal".clone()) else { assert false; return }
+    assert vent.dn_mm is .Some(vd) && vd >= 80.0
+    let .Some(cv) = drain_node_of_kind(sys.clone(), "check_valve".clone()) else { assert false; return }
+    let .Some(pump_run) = drain_first_run_from(sys.clone(), pump.id.clone()) else { assert false; return }
+    assert pump_run.to == cv.id
+    let .Some(discharge) = drain_first_run_from(sys.clone(), cv.id.clone()) else { assert false; return }
+    let .Some(target) = find_node(sys.clone(), discharge.to.clone()) else { assert false; return }
+    assert target.kind == "manhole" || target.kind == "stack"
+    if target.kind == "manhole" { assert target.level == "house" }
+    // HS 5 4.6 sizing in the report.
+    let p = rep.pumps[0].clone()
+    assert p.flow_ls > 0.0 && p.ud > 0.0
+    assert (p.pump_flow_ls - p.flow_ls * 1.25).abs() < 0.00001
+    assert (p.tank_l - p.flow_ls * 0.3).abs() < 0.00001
+    assert p.vent_mm >= 80.0
+    assert p.head_m > 0.0 && p.pumped_length_m > 0.0
+    assert (rep.pump_flow_ls - p.pump_flow_ls).abs() < 0.00001
+    assert (rep.tank_l - p.tank_l).abs() < 0.00001
+    assert rep.pump_vent_mm >= 80.0
+    // Upper floor stays on gravity drains through a stack.
+    let house_stacks = drain_nodes_of(sys.clone(), "stack".clone())
+    assert house_stacks.len() >= 1
+    let .Some(stack) = drain_node_of_kind(sys.clone(), "stack".clone()) else { assert false; return }
+    assert stack.level == "house"
+    let mut_notes = rep.notes.clone()
+    let warned = false
+    for n in mut_notes { if n.contains("pumped") && n.contains("gravity") { warned = true } }
+    assert warned
+    // The system validates and the check reports no error, only the not-by-gravity warning.
+    let house = t.house.clone()
+    house.systems = .Some(sys.clone())
+    assert validate(house).len() == 0
+    let t2 = Workspace.open(house)?
+    let fs = mep_findings(t2.c, t2.measures)
+    assert drain_error_count(fs.clone()) == 0
+    assert !drain_has_code(fs.clone(), "drain_pump_required".clone(), "error".clone())
+    assert drain_has_code(fs, "drain_pump_gravity".clone(), "warning".clone())
+}
+
+test "drains: a basement pump alone creates a ground manhole and buried collector" {
+    let h = std.json.decode<House>(DRAIN_BASEMENT)?
+    for l in mut h.levels {
+        if l.id == "house" { l.furniture = [] }
+    }
+    let t = Workspace.open(h)?
+    let (sys, rep) = propose_drainage(t.c, Systems {}, true)
+    assert rep.skipped.len() == 0 && rep.pump_count == 1
+    let ground_manholes = 0u64
+    for n in sys.nodes.clone() {
+        if n.kind == "manhole" && n.level == "house" { ground_manholes += 1 }
+    }
+    assert ground_manholes >= 1
+    let house = t.house.clone()
+    house.systems = .Some(sys)
+    assert validate(house).len() == 0
+    let t2 = Workspace.open(house)?
+    assert drain_error_count(mep_findings(t2.c, t2.measures)) == 0
+}
+
+test "drains: a basement draining uphill without a pump gives drain_pump_required" {
+    let t = Workspace.open(std.json.decode<House>(DRAIN_BASEMENT)?)?
+    let (sys, _) = propose_drainage(t.c, Systems {}, true)
+    let .Some(pump) = drain_node_of_kind(sys.clone(), "pump".clone()) else { assert false; return }
+    let house = t.house.clone()
+    house.systems = .Some(drain_drop_node(sys, pump.id.clone()))
+    let t2 = Workspace.open(house)?
+    let fs = mep_findings(t2.c, t2.measures)
+    assert drain_has_code(fs, "drain_pump_required".clone(), "error".clone())
+}
+
+test "drains: pump checks catch a missing vent, a small vent and a missing check valve" {
+    let t = Workspace.open(std.json.decode<House>(DRAIN_BASEMENT)?)?
+    let (sys, _) = propose_drainage(t.c, Systems {}, true)
+    let house = t.house.clone()
+
+    // Vent smaller than 80 mm.
+    let small = sys.clone()
+    for n in mut small.nodes {
+        if n.kind == "vent_terminal" { n.dn_mm = .Some(50.0) }
+    }
+    let h1 = house.clone()
+    h1.systems = .Some(small)
+    let t1 = Workspace.open(h1)?
+    assert drain_has_code(mep_findings(t1.c, t1.measures), "drain_pump_vent".clone(), "error".clone())
+
+    // No vent at all.
+    let .Some(vent) = drain_node_of_kind(sys.clone(), "vent_terminal".clone()) else { assert false; return }
+    let h2 = house.clone()
+    h2.systems = .Some(drain_drop_node(sys.clone(), vent.id.clone()))
+    let t2 = Workspace.open(h2)?
+    let f2 = mep_findings(t2.c, t2.measures)
+    assert drain_has_code(f2.clone(), "drain_pump_vent".clone(), "error".clone())
+    assert !drain_has_code(f2, "drain_pump_valve".clone(), "error".clone())
+
+    // No non-return valve on the discharge path.
+    let .Some(cv) = drain_node_of_kind(sys.clone(), "check_valve".clone()) else { assert false; return }
+    let .Some(pump) = drain_node_of_kind(sys.clone(), "pump".clone()) else { assert false; return }
+    let .Some(out_run) = drain_first_run_from(sys.clone(), cv.id.clone()) else { assert false; return }
+    let target_id = out_run.to.clone()
+    let without = drain_drop_node(sys.clone(), cv.id.clone())
+    without.runs.push(SystemRun {
+        id: "dr_bypass".clone(), system: "dr".clone(), from: pump.id.clone(), to: target_id,
+        dn_mm: .Some(110.0), slope: .None, buried: false, auto: true
+    })
+    let h3 = house.clone()
+    h3.systems = .Some(without)
+    let t3 = Workspace.open(h3)?
+    let f3 = mep_findings(t3.c, t3.measures)
+    assert drain_has_code(f3, "drain_pump_valve".clone(), "error".clone())
 }
