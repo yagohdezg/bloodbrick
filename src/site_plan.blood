@@ -14,6 +14,47 @@ priv fn site_in_poly(poly: [Vec<f64>], x: f64, y: f64) -> bool {
 }
 
 /// Paints the pixels whose center is in a convex polygon of the plot.
+priv fn site_seg_dist(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let l2 = dx * dx + dy * dy
+    let t = if l2 > 0.000000001 { (((x - ax) * dx + (y - ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+    let ex = x - ax - t * dx
+    let ey = y - ay - t * dy
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// Horizontal distance from a point to the centerline of a street, in plot axes.
+pub fn site_street_center_distance(s: Street, x: f64, y: f64) -> f64 {
+    if s.path.len() == 0 { return UNBOUNDED }
+    if s.path.len() == 1 {
+        let a = s.path[0]
+        if a.len() < 2 { return UNBOUNDED }
+        return site_seg_dist(a[0], a[1], a[0], a[1], x, y)
+    }
+    let best = UNBOUNDED
+    for i in 0..s.path.len() - 1 {
+        let a = s.path[i]
+        let b = s.path[i + 1]
+        if a.len() < 2 || b.len() < 2 { continue }
+        let d = site_seg_dist(a[0], a[1], b[0], b[1], x, y)
+        if d < best { best = d }
+    }
+    best
+}
+
+/// Distance to the outer sidewalk edge of a street: zero on that edge, positive on either side.
+pub fn site_street_edge_distance(s: Street, x: f64, y: f64) -> f64 {
+    let outer = s.width / 2.0 + s.sidewalk
+    (site_street_center_distance(s.clone(), x, y) - outer).abs()
+}
+
+/// Distance to the street surface, roadway plus sidewalks: zero inside it.
+pub fn site_street_distance(s: Street, x: f64, y: f64) -> f64 {
+    let outer = s.width / 2.0 + s.sidewalk
+    (site_street_center_distance(s.clone(), x, y) - outer).max(0.0)
+}
+
 priv fn site_fill(mut l: Canvas, e: Scale, poly: [PlanPt], color: V3) {
     let (x0, y0, x1, y1) = box_of(poly)
     let c0 = e.px(x0).floor().max(0.0).to_u64()
@@ -239,6 +280,7 @@ pub fn site_plan_view(c: Compiled, width: u64, height: u64, zoom: f64, pan_x: f6
         let p = c.frame.to_plot(house[0].cx(), house[0].cy())
         label(mut l, e.px(p.x), e.py(p.y), u * 2.0, "HOUSE, FLOOR AT ${dec(c.levels[0].n.z)}", INK)
     }
+    mep_plot_overlay(mut l, e, c, u, false)
     let i = c.house.start
     l.disc(e.px(i[0]), e.py(i[1]), u * 12.0, RED)
     label(mut l, e.px(i[0]), e.py(i[1]) - u * 22.0, u * 1.5, "START", RED)

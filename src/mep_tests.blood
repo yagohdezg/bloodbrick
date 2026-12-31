@@ -1006,3 +1006,232 @@ test "MEP edit returns removed ids from the request and from cascades" {
     assert includes(r.removed, "system_run r2".clone())
     assert !includes(r.removed, "system_node n3".clone())
 }
+
+test "MEP plot nodes save, read and use plot axes with ground or absolute z" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = mep_systems(base)
+    sys.nodes.push(SystemNode { id: "p_ground".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [15.0, 10.0] })
+    sys.nodes.push(SystemNode { id: "p_z".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [16.0, 11.0, 0.8] })
+    sys.runs.push(SystemRun { id: "rp_ground".clone(), system: "cw".clone(), from: "p_ground".clone(), to: "man_cold".clone(), dn_mm: .Some(25.0) })
+    sys.runs.push(SystemRun { id: "rp_z".clone(), system: "cw".clone(), from: "p_z".clone(), to: "man_cold".clone(), dn_mm: .Some(25.0) })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    let enc = std.json.encode(t.house)
+    assert std.json.encode(std.json.decode<House>(enc)?) == enc
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(pg) = find_node(s, "p_ground") else { assert false; return }
+    let .Some(pz) = find_node(s, "p_z") else { assert false; return }
+    assert node_on_plot(t.c, pg) && node_on_plot(t.c, pz)
+    let a = node_pos(t.c, pg)
+    assert (a[0] - 10.0).abs() < 0.0001 && (a[1] - 5.0).abs() < 0.0001 && a[2].abs() < 0.0001
+    let b = node_pos(t.c, pz)
+    assert (b[0] - 11.0).abs() < 0.0001 && (b[1] - 6.0).abs() < 0.0001 && (b[2] - 0.8).abs() < 0.0001
+}
+
+test "MEP plot nodes outside the plot fail validation and a real plot level keeps its meaning" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    for at in [[30.0f64, 10.0], [15.0, 19.0], [-1.0, 5.0]] {
+        let sys = mep_systems(base)
+        sys.nodes.push(SystemNode { id: "out".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [at[0], at[1]].to_vec() })
+        let h = base.clone()
+        h.systems = .Some(sys)
+        assert validate(h).len() > 0
+    }
+    let h = std.json.decode<House>(MEP_TWO)?
+    for l in mut h.levels { if l.id == "first" { l.id = "plot".clone() } }
+    let sys = mep_systems(h)
+    for n in mut sys.nodes { if n.level == "first" { n.level = "plot".clone() } }
+    for n in mut sys.nodes { if n.id == "f0" { n.at = [100.0, 100.0] } }
+    h.systems = .Some(sys)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(f0) = find_node(s, "f0") else { assert false; return }
+    assert !node_on_plot(t.c, f0)
+    let pos = node_pos(t.c, f0)
+    assert (pos[0] - 100.0).abs() < 0.0001 && (pos[1] - 100.0).abs() < 0.0001
+}
+
+test "MEP moving and turning the house keeps plot nodes and updates lengths and plot path bends" {
+    let h = std.json.decode<House>(MEP_TWO)?
+    let ol: Vec<Vec<f64>> = [[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]]
+    h.plot.outline = ol
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "pn".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [12.0, 10.0] })
+    sys.runs.push(SystemRun { id: "rp".clone(), system: "cw".clone(), from: "pn".clone(), to: "n1".clone(), path: [[8.0, 6.0, 0.5], [5.0, 6.0, 0.5], [1.0, 6.0, 0.5], [1.0, 1.0, 0.5]] })
+    sys.runs.push(SystemRun { id: "rs".clone(), system: "cw".clone(), from: "pn".clone(), to: "n1".clone(), dn_mm: .Some(25.0) })
+    h.systems = .Some(sys)
+    let t = Workspace.open(h)?
+    let before_len = match find_run(mep_systems(t.house), "rp") { .Some(r) => run_length(t.c, mep_systems(t.house), r), .None => 0.0 }
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"site":{"x":6,"y":7}}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(pn) = find_node(s, "pn") else { assert false; return }
+    assert (pn.at[0] - 12.0).abs() < 0.0001 && (pn.at[1] - 10.0).abs() < 0.0001
+    let pos = node_pos(t.c, pn)
+    assert (pos[0] - 6.0).abs() < 0.0001 && (pos[1] - 3.0).abs() < 0.0001 && pos[2].abs() < 0.0001
+    let .Some(rp) = find_run(s, "rp") else { assert false; return }
+    assert (rp.path[0][0] - 6.0).abs() < 0.0001 && (rp.path[0][1] - 3.0).abs() < 0.0001
+    assert (rp.path[1][0] - 3.0).abs() < 0.0001 && (rp.path[1][1] - 3.0).abs() < 0.0001
+    assert (rp.path[2][0] - 1.0).abs() < 0.0001 && (rp.path[2][1] - 6.0).abs() < 0.0001
+    assert (rp.path[3][0] - 1.0).abs() < 0.0001 && (rp.path[3][1] - 1.0).abs() < 0.0001
+    let after_move_len = run_length(t.c, s, rp)
+    assert (after_move_len - before_len).abs() > 0.01
+    let .Some(rs) = find_run(s, "rs") else { assert false; return }
+    assert (run_length(t.c, s, rs) - 7.5).abs() < 0.0001
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"site":{"rotation":90}}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(pn) = find_node(s, "pn") else { assert false; return }
+    assert (pn.at[0] - 12.0).abs() < 0.0001 && (pn.at[1] - 10.0).abs() < 0.0001
+    let pos2 = node_pos(t.c, pn)
+    assert (pos2[0] - 3.0).abs() < 0.0001 && (pos2[1] + 6.0).abs() < 0.0001
+    let .Some(rp) = find_run(s, "rp") else { assert false; return }
+    assert (rp.path[0][0] - 3.0).abs() < 0.0001 && (rp.path[0][1] + 6.0).abs() < 0.0001
+    assert (rp.path[1][0] - 3.0).abs() < 0.0001 && (rp.path[1][1] + 3.0).abs() < 0.0001
+    let after_turn_len = run_length(t.c, s, rp)
+    assert (after_turn_len - after_move_len).abs() > 0.01
+    let .Some(rs) = find_run(s, "rs") else { assert false; return }
+    assert (run_length(t.c, s, rs) - 9.5).abs() < 0.0001
+}
+
+priv fn street_ctx() -> SiteContext fails { std.json.Bad } {
+    std.json.decode<SiteContext>(r#"{"streets":[{"id":"st1","name":"Main","path":[[0,-2],[22,-2]],"width":4,"sidewalk":1,"curb":0.12}]}"#)?
+}
+
+test "water_no_meter warns with a street and stays silent without one; meter near edge passes and far warns" {
+    let clean = mep_open(MEP_CLEAN)?
+    assert !mep_has(mep_findings(clean.c, clean.measures), "water_no_meter")
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    h.context = .Some(street_ctx()?)
+    let t = Workspace.open(h)?
+    let v = mep_findings(t.c, t.measures)
+    assert mep_has_sev(v, "water_no_meter", "warning")
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    h.context = .Some(street_ctx()?)
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "wm".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [10.0, 1.0] })
+    let h2 = std.json.decode<House>(MEP_CLEAN)?
+    h2.context = .Some(street_ctx()?)
+    h2.systems = .Some(sys)
+    let t2 = Workspace.open(h2)?
+    assert !mep_has(mep_findings(t2.c, t2.measures), "water_no_meter")
+    let h3 = std.json.decode<House>(MEP_CLEAN)?
+    h3.context = .Some(street_ctx()?)
+    let sys3 = mep_systems(h3)
+    sys3.nodes.push(SystemNode { id: "wm".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "plot".clone(), at: [10.0, 6.0] })
+    h3.systems = .Some(sys3)
+    let t3 = Workspace.open(h3)?
+    assert mep_has_sev(mep_findings(t3.c, t3.measures), "water_no_meter", "warning")
+}
+
+test "sewer_out kind is valid in drainage and can sit on the plot" {
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "out".clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: "plot".clone(), at: [12.8, 1.0, -1.2] })
+    h.systems = .Some(sys)
+    assert validate(h).len() == 0
+    assert node_kind_allowed("drainage", "sewer_out")
+    assert !node_kind_allowed("cold_water", "sewer_out")
+}
+
+test "sewer_falls passes at 2% and fails flat or uphill" {
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    h.context = .Some(street_ctx()?)
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "mh".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "plot".clone(), at: [12.8, 4.0, -0.5] })
+    sys.nodes.push(SystemNode { id: "out".clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: "plot".clone(), at: [12.8, 1.0, -0.56] })
+    sys.runs.push(SystemRun { id: "r_sm".clone(), system: "dr".clone(), from: "stack".clone(), to: "mh".clone(), dn_mm: .Some(110.0), buried: true })
+    sys.runs.push(SystemRun { id: "r_ms".clone(), system: "dr".clone(), from: "mh".clone(), to: "out".clone(), dn_mm: .Some(110.0), buried: true })
+    h.systems = .Some(sys.clone())
+    let t = Workspace.open(h)?
+    let v = mep_findings(t.c, t.measures)
+    assert !mep_has(v, "sewer_falls") && !mep_has(v, "sewer_no_outlet")
+    // Flatter than 2%: 1.9% over 3 m fails.
+    let h2 = std.json.decode<House>(MEP_CLEAN)?
+    h2.context = .Some(street_ctx()?)
+    let sys2 = sys.clone()
+    for n in mut sys2.nodes { if n.id == "out" { n.at[2] = -0.557 } }
+    h2.systems = .Some(sys2)
+    let t2 = Workspace.open(h2)?
+    assert mep_has_sev(mep_findings(t2.c, t2.measures), "sewer_falls", "error")
+    // Uphill fails too.
+    let h3 = std.json.decode<House>(MEP_CLEAN)?
+    h3.context = .Some(street_ctx()?)
+    let sys3 = sys.clone()
+    for n in mut sys3.nodes { if n.id == "out" { n.at[2] = -0.3 } }
+    h3.systems = .Some(sys3)
+    let t3 = Workspace.open(h3)?
+    assert mep_has_sev(mep_findings(t3.c, t3.measures), "sewer_falls", "error")
+}
+
+test "sewer_out without z assumes 1.20 m below ground and warns rather than errors" {
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    h.context = .Some(street_ctx()?)
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "mh".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "plot".clone(), at: [12.8, 4.0, -0.5] })
+    sys.nodes.push(SystemNode { id: "out".clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: "plot".clone(), at: [12.8, 1.0] })
+    sys.runs.push(SystemRun { id: "r_sm".clone(), system: "dr".clone(), from: "stack".clone(), to: "mh".clone(), dn_mm: .Some(110.0), buried: true })
+    sys.runs.push(SystemRun { id: "r_ms".clone(), system: "dr".clone(), from: "mh".clone(), to: "out".clone(), dn_mm: .Some(110.0), buried: true })
+    h.systems = .Some(sys)
+    let t = Workspace.open(h)?
+    let v = mep_findings(t.c, t.measures)
+    assert mep_has_sev(v, "sewer_falls", "warning")
+    assert !mep_has_sev(v, "sewer_falls", "error")
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(o) = find_node(s, "out") else { assert false; return }
+    let (z, assumed) = node_invert(t.c, o)
+    assert assumed && (z + 1.2).abs() < 0.0001
+}
+
+test "sewer_no_outlet errors with a street when missing or more than 2 m away" {
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    h.context = .Some(street_ctx()?)
+    let t = Workspace.open(h)?
+    assert mep_has_sev(mep_findings(t.c, t.measures), "sewer_no_outlet", "error")
+    let h2 = std.json.decode<House>(MEP_CLEAN)?
+    h2.context = .Some(street_ctx()?)
+    let sys = mep_systems(h2)
+    sys.nodes.push(SystemNode { id: "out".clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: "plot".clone(), at: [12.8, 6.0, -1.2] })
+    sys.runs.push(SystemRun { id: "r_so".clone(), system: "dr".clone(), from: "stack".clone(), to: "out".clone(), dn_mm: .Some(110.0), buried: true })
+    h2.systems = .Some(sys)
+    let t2 = Workspace.open(h2)?
+    assert mep_has_sev(mep_findings(t2.c, t2.measures), "sewer_no_outlet", "error")
+}
+
+test "drain_records_spacing errors when buried collector between records exceeds 15 m" {
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    h.context = .Some(street_ctx()?)
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "m1".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "plot".clone(), at: [2.5, 10.0, -0.5] })
+    sys.nodes.push(SystemNode { id: "m2".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "plot".clone(), at: [19.5, 10.0, -1.0] })
+    sys.nodes.push(SystemNode { id: "out".clone(), system: "dr".clone(), kind: "sewer_out".clone(), level: "plot".clone(), at: [19.5, 1.0, -1.2] })
+    sys.runs.push(SystemRun { id: "r_1".clone(), system: "dr".clone(), from: "stack".clone(), to: "m1".clone(), dn_mm: .Some(110.0), buried: true })
+    sys.runs.push(SystemRun { id: "r_2".clone(), system: "dr".clone(), from: "m1".clone(), to: "m2".clone(), dn_mm: .Some(110.0), buried: true })
+    sys.runs.push(SystemRun { id: "r_3".clone(), system: "dr".clone(), from: "m2".clone(), to: "out".clone(), dn_mm: .Some(110.0), buried: true })
+    h.systems = .Some(sys)
+    let t = Workspace.open(h)?
+    assert mep_has_sev(mep_findings(t.c, t.measures), "drain_records_spacing", "error")
+}
+
+priv fn below_water_house(water_z: f64) -> Workspace fails { Invalid, std.json.Bad } {
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    let sys = mep_systems(h)
+    sys.nodes.push(SystemNode { id: "w0".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "plot".clone(), at: [5.0, 5.0, water_z] })
+    sys.nodes.push(SystemNode { id: "w1".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "plot".clone(), at: [15.0, 5.0, water_z] })
+    sys.runs.push(SystemRun { id: "r_w".clone(), system: "cw".clone(), from: "w0".clone(), to: "w1".clone(), dn_mm: .Some(25.0), buried: true })
+    sys.nodes.push(SystemNode { id: "d0".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "plot".clone(), at: [10.0, 2.0, -0.1] })
+    sys.nodes.push(SystemNode { id: "d1".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "plot".clone(), at: [10.0, 8.0, -0.5] })
+    sys.runs.push(SystemRun { id: "r_d".clone(), system: "dr".clone(), from: "d0".clone(), to: "d1".clone(), dn_mm: .Some(110.0), buried: true })
+    h.systems = .Some(sys)
+    Workspace.open(h)?
+}
+
+test "sewer_below_water catches buried water crossing above the sewer and passes when sewer is below" {
+    // Sewer crosses at -0.3 m; water at -0.5 m is below it, so the sewer is not below the water pipe.
+    let t = below_water_house(-0.5)?
+    assert mep_has_sev(mep_findings(t.c, t.measures), "sewer_below_water", "error")
+    // Water at -0.1 m is above the sewer at -0.3 m: passes.
+    let t2 = below_water_house(-0.1)?
+    assert !mep_has(mep_findings(t2.c, t2.measures), "sewer_below_water")
+}

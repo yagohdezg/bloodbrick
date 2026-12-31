@@ -16,10 +16,13 @@ pub struct SoilOut { pub soil: str, pub volume: f64, pub loose: f64, pub tonnes:
 pub struct EarthPlan {
     pub steps: Vec<DigStep>
     pub topsoil: f64
-    /// General dig, of which `room` is only to work and to slope the sides; and trenches and holes for the footings.
+    /// General dig, including buried service trenches, of which `room` is only to work and to slope the sides;
+    /// and trenches and holes for the footings.
     pub dig: f64
     pub room: f64
     pub trenches: f64
+    /// Buried service trenches, part of `dig`.
+    pub service_trenches: f64 = 0.0
     pub soils: Vec<SoilOut>
     /// Compacted volumes: around the house and over the footings, and to raise the ground.
     pub backfill: f64
@@ -53,12 +56,18 @@ pub struct Column3 { pub natural: f64, pub final: f64, pub strip: f64, pub back:
 @derive(Copy)
 priv struct Brink { x0: f64, y0: f64, x1: f64, y1: f64, nx: f64, ny: f64, z: f64, level: u64, height: f64, angle: f64, gap: f64, how: u64, reach: f64, tall: bool }
 
+/// A buried service trench along a pipe run, in plot axes with the pipe invert height.
+@derive(Copy)
+pub struct TrenchSeg { pub ax: f64, pub ay: f64, pub bx: f64, pub by: f64, pub az: f64, pub bz: f64, pub half: f64 }
+
 /// The dig ready to be asked at any point.
-pub struct Dig { floors: Vec<(Rect, f64, u64)>, brinks: Vec<Brink>, near: Rect }
+pub struct Dig { floors: Vec<(Rect, f64, u64)>, brinks: Vec<Brink>, near: Rect, trenches: Vec<TrenchSeg> = [] }
 
 priv const UNDER_FLOOR: f64 = 0.45
 /// Room to work beside a wall.
 priv const ROOM: f64 = 0.6
+/// Sand bedding under a buried pipe, in meters.
+priv const TRENCH_BEDDING: f64 = 0.1
 /// Vertical sides without help, in meters: ordinary ground and firm ground. NTP 278.
 pub const LOW_CUT: f64 = 0.8
 pub const FIRM_CUT: f64 = 1.3
@@ -85,6 +94,77 @@ pub fn weakest(v: [Stratum], from: f64, to: f64) -> (Hold, f64, f64) {
     (hold, ((to - from) / run.max(0.001)).atan() * 180.0 / std.f64.PI, tall)
 }
 
+priv fn run_trench_points(c: Compiled, sys: Systems, r: SystemRun, fz: f64, tz: f64) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    if r.path.len() >= 2 {
+        let n = r.path.len()
+        for i in 0..n {
+            let p = r.path[i]
+            let hx = if p.len() > 0 { p[0] } else { 0.0 }
+            let hy = if p.len() > 1 { p[1] } else { 0.0 }
+            let q = c.frame.to_plot(hx, hy)
+            let f = i.to_f64() / (n - 1).to_f64()
+            let z = if p.len() >= 3 { p[2] } else { fz + (tz - fz) * f }
+            out.push([q.x, q.y, z])
+        }
+        return out
+    }
+    let .Some(a) = find_node(sys, r.from.clone()) else { return out }
+    let .Some(b) = find_node(sys, r.to.clone()) else { return out }
+    let pa = node_pos(c, a)
+    let pb = node_pos(c, b)
+    let qa = c.frame.to_plot(pa[0], pa[1])
+    let qb = c.frame.to_plot(pb[0], pb[1])
+    out.push([qa.x, qa.y, fz])
+    out.push([qb.x, qb.y, tz])
+    out
+}
+
+/// Buried service runs as trench segments: width `dn/1000 + 0.4`, fallback DN 110 for drainage and 25 for water.
+pub fn service_trench_segments(c: Compiled) -> Vec<TrenchSeg> {
+    let out: Vec<TrenchSeg> = []
+    let .Some(sys) = c.house.systems else { return out }
+    for r in sys.runs {
+        if !r.buried { continue }
+        let .Some(g) = find_group(sys, r.system.clone()) else { continue }
+        let fallback = if g.kind == "drainage" { 110.0 } else { 25.0 }
+        let gd = match g.default_dn_mm { .Some(x) => x, .None => fallback }
+        let dn = match r.dn_mm { .Some(x) => x, .None => gd }
+        let half = (dn / 1000.0 + 0.4) / 2.0
+        let .Some(fn_) = find_node(sys, r.from.clone()) else { continue }
+        let .Some(tn) = find_node(sys, r.to.clone()) else { continue }
+        let (fz, _af) = node_invert(c, fn_)
+        let (tz, _at) = node_invert(c, tn)
+        let pts = run_trench_points(c, sys, r.clone(), fz, tz)
+        for i in 1..pts.len() {
+            let a = pts[i - 1]
+            let b = pts[i]
+            let dx = b[0] - a[0]
+            let dy = b[1] - a[1]
+            if (dx * dx + dy * dy).sqrt() < 0.001 { continue }
+            out.push(TrenchSeg { ax: a[0], ay: a[1], bx: b[0], by: b[1], az: a[2], bz: b[2], half })
+        }
+    }
+    out
+}
+
+priv fn trench_bottom(d: Dig, x: f64, y: f64) -> f64 {
+    let z = UNBOUNDED
+    for t in d.trenches {
+        let dx = t.bx - t.ax
+        let dy = t.by - t.ay
+        let l2 = dx * dx + dy * dy
+        let f = if l2 > 0.000000001 { (((x - t.ax) * dx + (y - t.ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+        let ex = x - (t.ax + dx * f)
+        let ey = y - (t.ay + dy * f)
+        if ex * ex + ey * ey <= t.half * t.half {
+            let b = t.az + (t.bz - t.az) * f - TRENCH_BEDDING
+            if b < z { z = b }
+        }
+    }
+    z
+}
+
 pub fn dig_of(c: Compiled, g: Subsoil) -> Dig {
     let floors: Vec<(Rect, f64, u64)> = []
     let near = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
@@ -96,7 +176,8 @@ pub fn dig_of(c: Compiled, g: Subsoil) -> Dig {
             near = rect(near.x0.min(r.x0), near.y0.min(r.y0), near.x1.max(r.x1), near.y1.max(r.y1))
         }
     }
-    let d = Dig { floors, brinks: [], near }
+    let trenches = service_trench_segments(c)
+    let d = Dig { floors, brinks: [], near, trenches }
     let far: f64 = 1.0
     for k in 0..c.levels.len() {
         let n = c.levels[k]
@@ -174,12 +255,15 @@ pub fn Dig.column(d: Dig, c: Compiled, g: Subsoil, px: f64, py: f64) -> Column3 
     let close = d.near.touches(q.x, q.y)
     let under: Option<(f64, u64)> = if close { d.floor(q.x, q.y) } else { .None }
     let side = if close { d.side(q.x, q.y) } else { (UNBOUNDED, none) }
-    let touched = under is .Some(_) || side.0 < natural || (final - natural).abs() > 0.02
+    let tz = trench_bottom(d, px, py)
+    let has_trench = tz < UNBOUNDED && tz < natural - 0.01
+    let touched = under is .Some(_) || side.0 < natural || (final - natural).abs() > 0.02 || has_trench
     if !touched { return r }
     r.strip = topsoil(g.layers(px, py)).max(0.0)
     let top = natural - r.strip
     if under is .Some(f) {
-        r.bottom = top.min(f.0).min(side.0)
+        let base = top.min(f.0).min(side.0)
+        r.bottom = base.min(tz)
         r.cut = top - r.bottom
         r.fill = top.min(f.0) - r.bottom
         r.level = if side.0 < f.0 { side.1 } else { f.1 }
@@ -189,7 +273,8 @@ pub fn Dig.column(d: Dig, c: Compiled, g: Subsoil, px: f64, py: f64) -> Column3 
     // The topsoil goes back on top.
     r.back = r.strip
     let wanted = final - r.back
-    r.bottom = top.min(side.0).min(wanted)
+    let base = top.min(side.0).min(wanted)
+    r.bottom = base.min(tz)
     r.cut = top - r.bottom
     r.fill = top.min(wanted) - r.bottom
     r.raise = (wanted - top).max(0.0)
@@ -228,6 +313,7 @@ pub fn EarthPlan.rounded(e: EarthPlan) -> EarthPlan {
     for s in mut r.soils { s.volume = r1(s.volume); s.loose = r1(s.loose); s.tonnes = r1(s.tonnes) }
     for s in mut r.sides { s.length = r2(s.length); s.height = r2(s.height); s.angle = s.angle.round(); s.run = r2(s.run) }
     r.topsoil = r1(r.topsoil); r.dig = r1(r.dig); r.room = r1(r.room); r.trenches = r1(r.trenches)
+    r.service_trenches = r1(r.service_trenches)
     r.backfill = r1(r.backfill); r.raise = r1(r.raise); r.reused = r1(r.reused); r.bought = r1(r.bought)
     r.leaves = r1(r.leaves); r.leaves_loose = r1(r.leaves_loose); r.concrete = r1(r.concrete); r.blinding = r1(r.blinding)
     r.deepest = r2(r.deepest); r.deepest_hole = r2(r.deepest_hole); r.sections = r1(r.sections); r.difference = r2(r.difference * 100.0) / 100.0
@@ -237,6 +323,8 @@ pub fn EarthPlan.rounded(e: EarthPlan) -> EarthPlan {
 
 pub fn plan_dig(c: Compiled, g: Subsoil, f: Option<FootingPlan>) -> EarthPlan {
     let d = dig_of(c, g)
+    // Volumes are counted on the ground without the service trenches, which are added by their exact swept section.
+    let base = Dig { floors: d.floors.clone(), brinks: d.brinks.clone(), near: d.near.clone(), trenches: [] }
     let box = plot_bounds(c.house.plot)
     let p: f64 = if box.area() > 10000.0 { 0.5 } else if box.area() > 2500.0 { 0.2 } else { 0.1 }
     let levels = c.levels.len()
@@ -255,7 +343,7 @@ pub fn plan_dig(c: Compiled, g: Subsoil, f: Option<FootingPlan>) -> EarthPlan {
         let x = (box.x0 / p).floor() * p + p / 2.0
         while x < box.x1 {
             if in_plot(c.house.plot, x, y) {
-                let q = d.column(c, g, x, y)
+                let q = base.column(c, g, x, y)
                 strip += q.strip * a
                 back += q.back * a
                 fill += q.fill * a
@@ -286,7 +374,7 @@ pub fn plan_dig(c: Compiled, g: Subsoil, f: Option<FootingPlan>) -> EarthPlan {
         while x <= box.x1 + p * 2.0 {
             let here: f64 = 0.0
             if in_plot(c.house.plot, x, y) {
-                let q = d.column(c, g, x, y)
+                let q = base.column(c, g, x, y)
                 here = q.strip + q.cut + q.fill + q.raise
             }
             now += (last + here) / 2.0 * p
@@ -299,6 +387,40 @@ pub fn plan_dig(c: Compiled, g: Subsoil, f: Option<FootingPlan>) -> EarthPlan {
     }
     let direct = strip + dig + fill + raise
     let difference = (sections - direct).abs() / direct.max(1.0)
+
+    // Buried service trenches: exact swept volume along each segment, split into topsoil and the layers below.
+    let service_trenches: f64 = 0.0
+    for t in d.trenches {
+        let dx = t.bx - t.ax
+        let dy = t.by - t.ay
+        let len = (dx * dx + dy * dy).sqrt()
+        if len < 0.001 { continue }
+        let mx = (t.ax + t.bx) / 2.0
+        let my = (t.ay + t.by) / 2.0
+        let g0 = c.ground_at(t.ax, t.ay)
+        let gm = c.ground_at(mx, my)
+        let g1 = c.ground_at(t.bx, t.by)
+        let top = (g0 + 2.0 * gm + g1) / 4.0
+        let bottom = (t.az + t.bz) / 2.0 - TRENCH_BEDDING
+        let depth = (top - bottom).max(0.0)
+        if depth <= 0.0 { continue }
+        let area = t.half * 2.0 * len
+        let vol = area * depth
+        service_trenches += vol
+        let v = g.layers(mx, my)
+        let strip_m = topsoil(v.clone()).max(0.0).min(depth)
+        let top_vol = area * strip_m
+        let sub_h = (depth - strip_m).max(0.0)
+        let sub_vol = area * sub_h
+        strip += top_vol
+        back += top_vol
+        dig += sub_vol
+        fill += sub_vol
+        if sub_h > 0.0 { by_soil(mut soils, v, strip_m, sub_h, area) }
+        let nat = natural_ground(c.house.plot.terrain, mx, my)
+        deepest = deepest.max(nat - bottom)
+        water = water.min(g.water_at(mx, my) - (nat - bottom))
+    }
 
     // Holes for the footings, from the bottom of the dig. Where two cross, the soil comes out once.
     let trenches: f64 = 0.0
@@ -376,7 +498,7 @@ pub fn plan_dig(c: Compiled, g: Subsoil, f: Option<FootingPlan>) -> EarthPlan {
     if !g.known { assumed.push("Nobody has described the ground: 30 cm of topsoil over ordinary loose ground, without water. Fill in `ground`.") } else if g.study.is_empty() { assumed.push("The layers in `ground` are a guess: `study` is empty.") }
     if f is .None { assumed.push("The house has no structure, so the footings are missing from the dig.") }
     let r = EarthPlan {
-        steps: [], topsoil: strip, dig, room, trenches, soils: out, backfill, raise, reused, bought: (need - reused).max(0.0), leaves, leaves_loose,
+        steps: [], topsoil: strip, dig, room, trenches, service_trenches, soils: out, backfill, raise, reused, bought: (need - reused).max(0.0), leaves, leaves_loose,
         trucks: (leaves_loose / g.truck).ceil().to_u64(), concrete, blinding, deepest, water: wet, sides, shored_holes: shored, deepest_hole: hole,
         sections, difference, ok: difference < 0.03 || (sections - direct).abs() < 2.0, assumed,
     }
@@ -417,6 +539,9 @@ priv fn steps_of(c: Compiled, r: EarthPlan, per_level: [f64], over: f64, back: f
         v.push(DigStep { title: "Dig for ${if c.levels[k].n.name.is_empty() { id } else { c.levels[k].n.name.clone() }}", detail: t, volume: per_level[k], rule: "NTP 278", care })
     }
     if per_level[c.levels.len()] > 0.5 { v.push(DigStep { title: "Lower the garden", detail: "Cut the platforms to their height, with their banks.", volume: per_level[c.levels.len()] }) }
+    if r.service_trenches > 0.0 {
+        v.push(DigStep { title: "Open trenches for services", detail: "Along the buried pipes, from the finished ground down to the pipe invert. Bed the pipes on 10 cm of sand and compact the backfill in layers.", volume: r.service_trenches, rule: "CTE DB-HS 5", care: "Check for other services before digging" })
+    }
     if r.trenches > 0.0 {
         let t = "Start with the deepest ones. Leave the last 10 to 15 cm until the concrete is about to arrive, so that the bottom does not get soft; then clean it and tamp it lightly."
         if r.shored_holes > 0 { t.push(" ${r.shored_holes} holes are deeper than their sides can hold, up to ${dec(r.deepest_hole)} m: shore them before anyone goes in.") }

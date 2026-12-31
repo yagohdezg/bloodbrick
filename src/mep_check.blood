@@ -6,14 +6,15 @@ namespace bloodbrick
 pub fn mep_findings(c: Compiled, m: Measures) -> Vec<Finding> {
     let v: Vec<Finding> = []
     let .Some(sys) = c.house.systems else { return v }
-    check_node_groups(sys, mut v)
+    check_node_groups(c, sys, mut v)
     if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
     if has_plumbing(sys) { check_plumbing(c, sys, mut v) }
+    if has_plumbing(sys) { check_street_connections(c, sys, mut v) }
     v
 }
 
 /// A node whose kind is not valid for the kind of its group is a finding, never a load error.
-priv fn check_node_groups(sys: Systems, mut v: Vec<Finding>) {
+priv fn check_node_groups(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
         let gk = group_kind(sys, n.system)
         if gk.is_empty() || node_kind_allowed(gk, n.kind) { continue }
@@ -23,7 +24,7 @@ priv fn check_node_groups(sys: Systems, mut v: Vec<Finding>) {
         } else {
             "Use a kind valid for ${gk}: ${std.text.join(valid, ", ")}, or move the node to the right group.".clone()
         }
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         let h = mep_finding("mep_kind_group", "error", n.level.clone(), [n.id.clone(), n.system.clone()], "Node ${n.id} has kind ${n.kind}, which is not valid in a ${gk} group (${n.system}).", fix)
         v.push(set_at(h, x, y))
     }
@@ -67,10 +68,9 @@ priv fn has_plumbing(sys: Systems) -> bool {
     false
 }
 
-priv fn node_xy(n: SystemNode) -> (f64, f64) {
-    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
-    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
-    (x, y)
+priv fn node_xy(c: Compiled, n: SystemNode) -> (f64, f64) {
+    let p = node_pos(c, n)
+    (p[0], p[1])
 }
 
 priv fn node_local_z(c: Compiled, n: SystemNode) -> f64 {
@@ -82,7 +82,7 @@ priv fn node_local_z(c: Compiled, n: SystemNode) -> f64 {
 priv fn node_room_id(c: Compiled, sys: Systems, n: SystemNode) -> str {
     if !n.room.is_empty() { return n.room.clone() }
     let .Some(k) = c.level(n.level) else { return "".clone() }
-    let (x, y) = node_xy(n)
+    let (x, y) = node_xy(c, n)
     for r in c.levels[k].n.rooms {
         if in_any(r.r.rs, x, y) { return r.id.clone() }
     }
@@ -144,7 +144,7 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         let forbidden = use == "double" || use == "single" || use == "bathroom" || use == "toilet"
         if forbidden || z < 1.40 - EPS || z > 2.00 + EPS {
             let why = if forbidden { "is in ${use}, a forbidden room" } else { "is at ${dec(z)} m above the floor, outside 1.40-2.00 m" }
-            let (x, y) = node_xy(n)
+            let (x, y) = node_xy(c, n)
             let h = mep_finding("elec_panel_location", "error", n.level.clone(), [n.id.clone()], "Electrical panel ${n.id} $why.", "Put the panel in a hallway, kitchen, living room or garage, at 1.40-2.00 m above the floor.")
             v.push(set_at(set_ml(move h, z, 1.60), x, y))
         }
@@ -264,7 +264,7 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             let at_y = 0.0
             if find_node(sys, path.worst_node.clone()) is .Some(n) {
                 level = n.level.clone()
-                let (x, y) = node_xy(n)
+                let (x, y) = node_xy(c, n)
                 at_x = x
                 at_y = y
             }
@@ -422,7 +422,7 @@ priv fn check_room_minimums(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
                     if !in_room(c, sys, n, k.n.id, e.id) { continue }
                     let z = node_local_z(c, n)
                     if z < 0.90 - EPS {
-                        let (nx, ny) = node_xy(n)
+                        let (nx, ny) = node_xy(c, n)
                         let h = mep_finding("elec_room_minimums", "error", k.n.id.clone(), [n.id.clone(), "C5_height".clone()], "Kitchen C5 socket ${n.id} is at ${dec(z)} m above the floor; kitchen C5 sockets must be above the 0.90 m worktop.", "Place kitchen C5 sockets above the worktop, at 0.90 m or higher.")
                         v.push(set_at(set_ml(move h, z, 0.90), nx, ny))
                     }
@@ -453,7 +453,7 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         let .Some(k) = c.level(n.level) else { continue }
         let ceiling = c.levels[k].n.height
         let z = node_height(n, ceiling)
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         if z > 2.25 + EPS {
             let upper = ceiling.min(3.0)
             let rid = node_room_id(c, sys, n)
@@ -480,7 +480,7 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         if !is_socket_kind(n.kind) { continue }
         if node_circuit_type(sys, n) != "C5" { continue }
         let .Some(k) = c.level(n.level) else { continue }
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         let hit = false
         let best = 0.0
         let target = "".clone()
@@ -489,7 +489,7 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             let q_cook = q.kind == "cooktop" || node_fixture_type(c, q) == "cooktop"
             if !q_sink && !q_cook { continue }
             if q.level != n.level { continue }
-            let (qx, qy) = node_xy(q)
+            let (qx, qy) = node_xy(c, q)
             let dx = qx - x
             let dy = qy - y
             let d = (dx * dx + dy * dy).sqrt()
@@ -564,7 +564,7 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             let level = "".clone()
             let at_x = 0.0
             let at_y = 0.0
-            for n in sys.nodes { if n.id == r.from { level = n.level.clone(); let (px, py) = node_xy(n); at_x = px; at_y = py } }
+            for n in sys.nodes { if n.id == r.from { level = n.level.clone(); let (px, py) = node_xy(c, n); at_x = px; at_y = py } }
             let h = mep_finding("plumb_pipe_diameter", "error", level, [r.id.clone(), "dn".clone()], "Run ${r.id} has dn ${dec(x)} mm; the minimum for this branch, feeder or main distributor is ${dec(d)} mm.", "Increase `dn_mm` to at least ${dec(d)} mm.")
             v.push(set_at(set_ml(move h, x, d), at_x, at_y))
         }
@@ -572,7 +572,7 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
         let d = fixture_min_dn(c, n)
         if d > 0.0 && n.dn_mm is .Some(x) && x < d - EPS {
-            let (px, py) = node_xy(n)
+            let (px, py) = node_xy(c, n)
             let h = mep_finding("plumb_pipe_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Fixture ${n.id} has dn ${dec(x)} mm; the minimum is ${dec(d)} mm.", "Increase `dn_mm` to at least ${dec(d)} mm.")
             v.push(set_at(set_ml(move h, x, d), px, py))
         }
@@ -760,7 +760,7 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         if node_fixture_type(c, n) != "wc" { continue }
         if drain_dist(ids, edges, n.id.clone(), stacks.clone()) is .Some(hit) {
             if hit.1 > 1.00 + EPS {
-                let (x, y) = node_xy(n)
+                let (x, y) = node_xy(c, n)
                 let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "WC ${n.id} is ${dec(hit.1)} m from stack ${hit.0}; CTE DB-HS 5 3.3.1.2 allows at most 1.00 m.", "Move the WC closer to the stack; connect it directly or with a connector of up to 1.00 m.")
                 v.push(set_at(set_ml(move h, hit.1, 1.00), x, y))
             }
@@ -771,7 +771,7 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         if n.kind != "siphon_box" { continue }
         if drain_dist(ids, edges, n.id.clone(), stacks.clone()) is .Some(hit) {
             if hit.1 > 2.00 + EPS {
-                let (x, y) = node_xy(n)
+                let (x, y) = node_xy(c, n)
                 let h = mep_finding("drain_distance", "error", n.level.clone(), [n.id.clone(), hit.0.clone()], "Siphon box ${n.id} is ${dec(hit.1)} m from stack ${hit.0}; CTE DB-HS 5 3.3.1.2 allows at most 2.00 m.", "Move the siphon box closer to the stack.")
                 v.push(set_at(set_ml(move h, hit.1, 2.00), x, y))
             }
@@ -781,7 +781,7 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
         if !is_fixture_node(c, n) { continue }
         let is_wc = node_fixture_type(c, n) == "wc"
-        let (x, y) = node_xy(n)
+        let (x, y) = node_xy(c, n)
         if has_siphon_neighbor(sys, n.id.clone()) {
             if drain_dist(ids, edges, n.id.clone(), siphons.clone()) is .Some(hit) {
                 if hit.1 > 2.50 + EPS {
@@ -879,7 +879,7 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
         let level = "".clone()
         let at_x = 0.0
         let at_y = 0.0
-        if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(n); at_x = px; at_y = py }
+        if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(c, n); at_x = px; at_y = py }
         // Slope bounds, CTE DB-HS 5 3.3.1.2, 3.3.1.4.1 and 3.3.1.4.2.
         if r.slope is .Some(sl) {
             let into_siphon = (from_kind == "siphon_box" || to_kind == "siphon_box") && (from_fix || to_fix)
@@ -933,7 +933,7 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
     for n in sys.nodes {
         let need = drain_min_fixture_dn(c, n)
         if need > 0.0 && n.dn_mm is .Some(x) && x < need - EPS {
-            let (px, py) = node_xy(n)
+            let (px, py) = node_xy(c, n)
             let h = mep_finding("drain_slope_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Fixture ${n.id} has dn ${dec(x)} mm; the minimum is ${dec(need)} mm (CTE DB-HS 5 Table 4.1).", "Increase `dn_mm` to at least ${dec(need)} mm.")
             v.push(set_at(set_ml(move h, x, need), px, py))
         }
@@ -944,7 +944,7 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
         let .Some(dn) = n.dn_mm else { continue }
         let (ud, need, _has_wc, _widest) = stack_need(c, sys, n)
         if dn < need - EPS {
-            let (px, py) = node_xy(n)
+            let (px, py) = node_xy(c, n)
             let h = mep_finding("drain_slope_diameter", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Stack ${n.id} has dn ${dec(dn)} mm for ${dec(ud)} UDs on ${c.levels.len()} floor(s); CTE DB-HS 5 Table 4.4 and 3.3.1.3 require at least ${dec(need)} mm.", "Increase the stack `dn_mm` to ${dec(need)} mm.")
             v.push(set_at(set_ml(move h, dn, need), px, py))
         }
@@ -966,6 +966,291 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
                 for n in sys.nodes { if n.id == b.from { level = n.level.clone() } }
                 let h = mep_finding("drain_slope_diameter", "error", level, [a.id.clone(), b.id.clone(), "dn".clone()], "Drainage diameter decreases downstream from ${dec(d1)} mm (${a.id}) to ${dec(d2)} mm (${b.id}); CTE DB-HS 5 3.3.1.3 forbids this.", "Keep the same or a larger diameter downstream.")
                 v.push(set_ml(move h, d2, d1))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Street connections: water supply and gravity sewer (CTE DB-HS 5)
+
+priv fn has_group_kind(sys: Systems, kind: str) -> bool {
+    for g in sys.groups { if g.kind == kind { return true } }
+    false
+}
+
+priv fn node_plot_xy(c: Compiled, n: SystemNode) -> (f64, f64) {
+    let p = node_pos(c, n)
+    let q = c.frame.to_plot(p[0], p[1])
+    (q.x, q.y)
+}
+
+priv fn nearest_street_edge(c: Compiled, x: f64, y: f64) -> Option<f64> {
+    let .Some(ctx) = c.house.context else { return .None }
+    if ctx.streets.len() == 0 { return .None }
+    let best = UNBOUNDED
+    for s in ctx.streets {
+        let d = site_street_edge_distance(s.clone(), x, y)
+        if d < best { best = d }
+    }
+    .Some(best)
+}
+
+priv fn nearest_street_surface(c: Compiled, x: f64, y: f64) -> Option<f64> {
+    let .Some(ctx) = c.house.context else { return .None }
+    if ctx.streets.len() == 0 { return .None }
+    let best = UNBOUNDED
+    for s in ctx.streets {
+        let d = site_street_distance(s.clone(), x, y)
+        if d < best { best = d }
+    }
+    .Some(best)
+}
+
+priv fn check_street_connections(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    check_water_supply(c, sys, mut v)
+    check_sewer_outlet(c, sys, mut v)
+    check_sewer_falls(c, sys, mut v)
+    check_drain_records_spacing(c, sys, mut v)
+    check_sewer_below_water(c, sys, mut v)
+}
+
+priv fn check_water_supply(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    if !has_group_kind(sys, "cold_water") { return }
+    let .Some(ctx) = c.house.context else { return }
+    if ctx.streets.len() == 0 { return }
+    let meters: Vec<SystemNode> = []
+    for n in sys.nodes { if n.kind == "water_meter" { meters.push(n.clone()) } }
+    if meters.len() == 0 {
+        let h = mep_finding("water_no_meter", "warning", "", [], "There is cold water and a street, but no water_meter.", "Add a water_meter on the cold-water group with level \"plot\" at the street edge or sidewalk, within 1 m of the outer sidewalk edge.")
+        v.push(move h)
+        return
+    }
+    for n in meters {
+        let (px, py) = node_plot_xy(c, n)
+        let .Some(d) = nearest_street_edge(c, px, py) else { continue }
+        if d > 1.0 + EPS {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("water_no_meter", "warning", n.level.clone(), [n.id.clone()], "Water meter ${n.id} is ${dec(d)} m from the nearest street edge; the limit is 1.00 m.", "Move the water_meter to the street edge or sidewalk, within 1 m of the outer sidewalk edge.")
+            v.push(set_at(set_ml(move h, d, 1.0), x, y))
+        }
+    }
+}
+
+priv fn drainage_outputs(sys: Systems) -> Vec<SystemNode> {
+    let outs: Vec<SystemNode> = []
+    for n in sys.nodes {
+        if n.kind == "sewer_out" && group_kind(sys, n.system) == "drainage" { outs.push(n.clone()) }
+    }
+    outs
+}
+
+priv fn drainage_out_connected(sys: Systems, id: str) -> bool {
+    for r in sys.runs {
+        if group_kind(sys, r.system) == "drainage" && r.to == id { return true }
+    }
+    false
+}
+
+priv fn check_sewer_outlet(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    if !has_group_kind(sys, "drainage") { return }
+    let .Some(ctx) = c.house.context else { return }
+    if ctx.streets.len() == 0 { return }
+    let outs = drainage_outputs(sys)
+    let connected: Vec<SystemNode> = []
+    for n in outs { if drainage_out_connected(sys, n.id.clone()) { connected.push(n.clone()) } }
+    if connected.len() == 0 {
+        let msg = if outs.len() == 0 {
+            "Drainage exists and there is a street, but there is no sewer_out to connect it to the street."
+        } else {
+            "Drainage exists and there is a street, but no sewer_out is connected to the drainage runs."
+        }
+        let h = mep_finding("sewer_no_outlet", "error", "", [], msg, "Connect the buried drainage to a sewer_out at the street edge, within 2 m of the street, or add a pump or raised manhole if it cannot fall by gravity.")
+        v.push(move h)
+        return
+    }
+    for n in connected {
+        let (px, py) = node_plot_xy(c, n)
+        let .Some(d) = nearest_street_surface(c, px, py) else { continue }
+        if d > 2.0 + EPS {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("sewer_no_outlet", "error", n.level.clone(), [n.id.clone()], "Sewer outlet ${n.id} is ${dec(d)} m from the nearest street edge; the limit is 2.00 m.", "Move sewer_out to the street edge or near half of the roadway, within 2 m of the street edge.")
+            v.push(set_at(set_ml(move h, d, 2.0), x, y))
+        }
+    }
+}
+
+priv fn check_sewer_falls(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    if !has_group_kind(sys, "drainage") { return }
+    let outs = drainage_outputs(sys)
+    if outs.len() == 0 { return }
+    for o in outs {
+        if o.at.len() < 3 && drainage_out_connected(sys, o.id.clone()) {
+            let (x, y) = node_xy(c, o)
+            let h = mep_finding("sewer_falls", "warning", o.level.clone(), [o.id.clone()], "Sewer outlet ${o.id} has no `z`; its invert is assumed ${dec(SEWER_OUT_ASSUMED_DEPTH)} m below the finished ground.", "Ask for the sewer invert depth and give sewer_out an explicit `z`.")
+            v.push(set_at(h, x, y))
+        }
+    }
+    let seen_nodes: Vec<str> = []
+    for o in outs { if !includes(seen_nodes, o.id) { seen_nodes.push(o.id.clone()) } }
+    let chain: Vec<SystemRun> = []
+    let grew = true
+    while grew {
+        grew = false
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "drainage" || !r.buried { continue }
+            if !includes(seen_nodes, r.to.clone()) { continue }
+            let already = false
+            for q in chain { if q.id == r.id { already = true } }
+            if !already {
+                chain.push(r.clone())
+                if !includes(seen_nodes, r.from.clone()) {
+                    seen_nodes.push(r.from.clone())
+                    grew = true
+                }
+            }
+        }
+    }
+    for r in chain {
+        let .Some(f) = find_node(sys, r.from.clone()) else { continue }
+        let .Some(t) = find_node(sys, r.to.clone()) else { continue }
+        let (zf, _af) = node_invert(c, f.clone())
+        let (zt, at_out) = node_invert(c, t.clone())
+        let horiz = run_horizontal(c, sys, r.clone())
+        if horiz <= 0.001 { continue }
+        let drop = zf - zt
+        let required = 0.02 * horiz
+        if drop + EPS < required {
+            let sev = if at_out { "warning".clone() } else { "error".clone() }
+            let note = if at_out { " (sewer_out depth assumed ${dec(SEWER_OUT_ASSUMED_DEPTH)} m below the ground)" } else { "" }
+            let pct = drop / horiz * 100.0
+            let (x, y) = node_xy(c, f.clone())
+            let h = mep_finding("sewer_falls", sev, f.level.clone(), [r.id.clone(), "slope".clone()], "Buried run ${r.id} falls ${dec(pct)}% over ${dec(horiz)} m; a buried collector needs at least 2.00%$note.", "Lower the downstream manhole or raise the upstream one so every buried run falls at least 2%, or add a pump or a raised manhole if no gravity route fits.")
+            v.push(set_at(set_ml(move h, pct, 2.0), x, y))
+        }
+    }
+}
+
+priv fn is_drain_record(n: SystemNode) -> bool {
+    n.kind == "manhole" || n.kind == "siphon_box" || n.kind == "sewer_out"
+}
+
+priv fn check_drain_records_spacing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    if !has_group_kind(sys, "drainage") { return }
+    let records: Vec<SystemNode> = []
+    for n in sys.nodes {
+        if is_drain_record(n.clone()) && group_kind(sys, n.system) == "drainage" { records.push(n.clone()) }
+    }
+    for start in records {
+        let qn: Vec<str> = [start.id.clone()]
+        let qd: Vec<f64> = [0.0]
+        let seen: Vec<str> = []
+        let head: u64 = 0
+        while head < qn.len() {
+            let cur = qn[head].clone()
+            let dist = qd[head]
+            head += 1
+            if includes(seen, cur.clone()) { continue }
+            seen.push(cur.clone())
+            for r in sys.runs {
+                if group_kind(sys, r.system) != "drainage" || !r.buried { continue }
+                if r.from != cur { continue }
+                let nxt = r.to.clone()
+                let .Some(nn) = find_node(sys, nxt.clone()) else { continue }
+                let nd = dist + run_horizontal(c, sys, r.clone())
+                if is_drain_record(nn.clone()) && nn.id != start.id {
+                    if nd > 15.0 + EPS {
+                        let (x, y) = node_xy(c, start.clone())
+                        let h = mep_finding("drain_records_spacing", "error", start.level.clone(), [start.id.clone(), nxt.clone()], "Buried collector between ${start.id} and ${nxt} is ${dec(nd)} m; the maximum between manholes or siphon boxes is 15.00 m.", "Add another manhole or siphon box between them, or move them closer.")
+                        v.push(set_at(set_ml(move h, nd, 15.0), x, y))
+                    }
+                    continue
+                }
+                qn.push(nxt.clone())
+                qd.push(nd)
+            }
+        }
+    }
+}
+
+priv fn pipe_node_xyz(c: Compiled, n: SystemNode) -> [f64; 3] {
+    let p = node_pos(c, n)
+    let (z, _assumed) = node_invert(c, n)
+    [p[0], p[1], z]
+}
+
+priv fn run_pipe_points(c: Compiled, sys: Systems, r: SystemRun) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    let fz = match find_node(sys, r.from.clone()) { .Some(n) => node_invert(c, n).0, .None => 0.0 }
+    let tz = match find_node(sys, r.to.clone()) { .Some(n) => node_invert(c, n).0, .None => 0.0 }
+    if r.path.len() >= 2 {
+        let n = r.path.len()
+        for i in 0..n {
+            let p = r.path[i]
+            let x = if p.len() > 0 { p[0] } else { 0.0 }
+            let y = if p.len() > 1 { p[1] } else { 0.0 }
+            let f = i.to_f64() / (n - 1).to_f64()
+            let z = if p.len() >= 3 { p[2] } else { fz + (tz - fz) * f }
+            out.push([x, y, z])
+        }
+        return out
+    }
+    let .Some(f) = find_node(sys, r.from.clone()) else { return out }
+    let .Some(t) = find_node(sys, r.to.clone()) else { return out }
+    out.push(pipe_node_xyz(c, f))
+    out.push(pipe_node_xyz(c, t))
+    out
+}
+
+priv fn seg_cross_2d(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Option<(f64, f64)> {
+    let rx = b[0] - a[0]
+    let ry = b[1] - a[1]
+    let sx = d[0] - c[0]
+    let sy = d[1] - c[1]
+    let den = rx * sy - ry * sx
+    if den.abs() < 0.000000001 { return .None }
+    let qx = c[0] - a[0]
+    let qy = c[1] - a[1]
+    let t = (qx * sy - qy * sx) / den
+    let u = (qx * ry - qy * rx) / den
+    if t < -0.000001 || t > 1.000001 || u < -0.000001 || u > 1.000001 { return .None }
+    .Some((t, u))
+}
+
+priv fn check_sewer_below_water(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    if !has_group_kind(sys, "drainage") || !has_group_kind(sys, "cold_water") { return }
+    let water: Vec<SystemRun> = []
+    let sewer: Vec<SystemRun> = []
+    for r in sys.runs {
+        if !r.buried { continue }
+        let gk = group_kind(sys, r.system)
+        if gk == "cold_water" { water.push(r.clone()) }
+        if gk == "drainage" { sewer.push(r.clone()) }
+    }
+    for dr in sewer {
+        let dp = run_pipe_points(c, sys, dr.clone())
+        if dp.len() < 2 { continue }
+        for wr in water {
+            let wp = run_pipe_points(c, sys, wr.clone())
+            if wp.len() < 2 { continue }
+            let hit = false
+            for i in 1..dp.len() {
+                if hit { break }
+                for j in 1..wp.len() {
+                    if hit { break }
+                    let .Some((t, u)) = seg_cross_2d(dp[i - 1], dp[i], wp[j - 1], wp[j]) else { continue }
+                    let ty = t.clamp(0.0, 1.0)
+                    let uy = u.clamp(0.0, 1.0)
+                    let sewer_z = dp[i - 1][2] + (dp[i][2] - dp[i - 1][2]) * ty
+                    let water_z = wp[j - 1][2] + (wp[j][2] - wp[j - 1][2]) * uy
+                    if sewer_z >= water_z - 0.001 {
+                        hit = true
+                        let x = dp[i - 1][0] + (dp[i][0] - dp[i - 1][0]) * ty
+                        let y = dp[i - 1][1] + (dp[i][1] - dp[i - 1][1]) * ty
+                        let h = mep_finding("sewer_below_water", "error", "", [dr.id.clone(), wr.id.clone()], "Buried drainage run ${dr.id} crosses cold-water run ${wr.id} at ${dec(sewer_z)} m, which is not below the water pipe at ${dec(water_z)} m.", "Lower the sewer or raise the water pipe so the sewer invert is below the water pipe (CTE DB-HS 5 3.3.1.4.2(1)).")
+                        v.push(set_at(set_ml(move h, sewer_z, water_z), x, y))
+                    }
+                }
             }
         }
     }

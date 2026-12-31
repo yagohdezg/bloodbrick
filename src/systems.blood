@@ -8,10 +8,10 @@ pub const SYSTEM_GROUP_KINDS: [str; 8] = [
 ]
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 29] = [
+pub const SYSTEM_NODE_KINDS: [str; 30] = [
     "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
-    "ev_charger", "heater", "ac", "valve", "water_meter", "pump", "recirculation_pump", "water_tank",
+    "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap",
 ]
 
@@ -298,7 +298,7 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
             "trap", "fixture_in", "fixture_out", "sink", "cooktop", "heater", "washer_tap",
         ]),
         "drainage" => kind_list([
-            "stack", "siphon_box", "manhole", "trap", "cleanout", "vent_terminal", "pump",
+            "stack", "siphon_box", "manhole", "sewer_out", "trap", "cleanout", "vent_terminal", "pump",
             "fixture_in", "fixture_out", "sink",
         ]),
         "vent" => kind_list(["vent_terminal", "stack", "trap", "cleanout"]),
@@ -330,8 +330,30 @@ pub fn level_of(c: Compiled, id: str) -> Option<BuiltLevel> {
     .Some(c.levels[i].clone())
 }
 
+/// True when a node's `level` refers to the plot because the house has no level named `plot`.
+pub fn node_on_plot(c: Compiled, n: SystemNode) -> bool {
+    if n.level != "plot" { return false }
+    for k in c.levels { if k.n.id == "plot" { return false } }
+    true
+}
+
+/// The same plot-level test for the unbuilt house, used by validation and edits.
+pub fn node_uses_plot(house: House, n: SystemNode) -> bool {
+    if n.level != "plot" { return false }
+    for l in house.levels { if l.id == "plot" { return false } }
+    true
+}
+
 /// A node's position in house axes; the z is absolute (level floor plus height above it).
+/// A plot node has `at` in plot axes: `[x, y]` sits on the finished ground and `[x, y, z]` uses absolute `z`.
 pub fn node_pos(c: Compiled, n: SystemNode) -> [f64; 3] {
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    if node_on_plot(c, n) {
+        let q = c.frame.to_house(x, y)
+        let z = if n.at.len() >= 3 { n.at[2] } else { c.ground_at(x, y) }
+        return [q.x, q.y, z]
+    }
     let lz: f64 = 0.0
     let lh: f64 = 2.6
     for k in c.levels {
@@ -340,9 +362,18 @@ pub fn node_pos(c: Compiled, n: SystemNode) -> [f64; 3] {
             lh = k.n.height
         }
     }
-    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
-    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
     [x, y, lz + node_height(n, lh)]
+}
+
+/// Depth assumed for a `sewer_out` without an explicit `z`: below the finished ground.
+pub const SEWER_OUT_ASSUMED_DEPTH: f64 = 1.20
+
+/// Absolute invert height of a node, and whether its depth had to be assumed.
+/// A `sewer_out` without `[x, y, z]` is assumed 1.20 m below its node position.
+pub fn node_invert(c: Compiled, n: SystemNode) -> (f64, bool) {
+    let p = node_pos(c, n)
+    if n.kind == "sewer_out" && n.at.len() < 3 { return (p[2] - SEWER_OUT_ASSUMED_DEPTH, true) }
+    (p[2], false)
 }
 
 fn seg3(a: [f64], b: [f64]) -> f64 {

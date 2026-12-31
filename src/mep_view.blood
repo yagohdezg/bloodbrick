@@ -73,14 +73,14 @@ pub fn color_u32(c: V3) -> u32 {
 }
 
 pub fn finding_is_mep(code: str) -> bool {
-    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_")
+    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_")
 }
 
 /// Findings shown on a discipline plan. Coordination shows every finding as an overlay.
 pub fn finding_visible(d: Discipline, code: str) -> bool {
     match d {
         .House => true,
-        .Plumbing => code.starts_with("plumb_") || code.starts_with("drain_"),
+        .Plumbing => code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_"),
         .Electricity => code.starts_with("elec_"),
         .Coordination => true,
     }
@@ -206,10 +206,9 @@ fn mep_plain(mut l: Canvas, x: f64, y: f64, p: f64, s: str, c: V3) {
     l.text(x - text_width(s, p) / 2.0, y - p * 3.5, p, s, c)
 }
 
-fn draw_mep_node(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: SystemNode, col: V3, u: f64, ids: bool) {
-    let p = node_pos(c, n)
-    let x = e.px(p[0])
-    let y = e.py(p[1])
+fn draw_mep_node_at(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: SystemNode, col: V3, u: f64, ids: bool, wx: f64, wy: f64) {
+    let x = e.px(wx)
+    let y = e.py(wy)
     let r = u * 8.5
     let dark = v3(30.0, 41.0, 59.0)
     match n.kind {
@@ -269,6 +268,22 @@ fn draw_mep_node(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: SystemNo
             let t = if n.kind == "siphon_box" { "BS" } else { "MH" }
             label(mut l, x + u * 13.0, y - u * 11.0, u * 0.8, t, col)
         },
+        "water_meter" => {
+            let q = r * 0.95
+            l.fill_rect(x - q, y - q, x + q, y + q, v3(255.0, 255.0, 255.0), 0.82)
+            mep_circle(mut l, x, y, q * 0.86, u * 1.8, col)
+            l.line(x - q * 0.42, y, x + q * 0.42, y, u * 1.5, col)
+            l.line(x, y - q * 0.42, x, y + q * 0.42, u * 1.5, col)
+            label(mut l, x, y + u * 15.0, u * 0.8, if ids { "${n.id} WM" } else { "WM" }, col)
+        },
+        "sewer_out" => {
+            let q = r * 0.95
+            l.fill_rect(x - q, y - q, x + q, y + q, v3(255.0, 255.0, 255.0), 0.82)
+            l.frame(x - q, y - q, x + q, y + q, u * 1.8, col)
+            mep_circle(mut l, x, y, q * 0.58, u * 1.6, col)
+            l.line(x - q * 0.45, y, x + q * 0.45, y, u * 1.5, col)
+            label(mut l, x, y + u * 15.0, u * 0.8, if ids { "${n.id} SO" } else { "SO" }, col)
+        },
         _ => {
             let q = if n.kind == "manifold" { r * 0.9 } else if n.kind == "junction_box" { r * 0.7 } else { r * 0.6 }
             l.disc(x, y, q, col)
@@ -315,6 +330,9 @@ pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: 
         for r in sys.runs {
             let .Some(g) = find_group(sys, r.system) else { continue }
             if !group_visible(d, g) { continue }
+            let fp = match find_node(sys, r.from.clone()) { .Some(n) => node_on_plot(c, n), .None => false }
+            let tp = match find_node(sys, r.to.clone()) { .Some(n) => node_on_plot(c, n), .None => false }
+            if fp || tp { continue }
             let col = run_color(sys, r, g)
             let pts = run_plan_points(c, sys, r.clone())
             if pts.len() < 2 { continue }
@@ -349,9 +367,11 @@ pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: 
             }
         }
         for n in sys.nodes {
+            if node_on_plot(c, n) { continue }
             if n.level != lev { continue }
             if !node_visible(d, sys, n) { continue }
-            draw_mep_node(mut l, e, c, sys, n, node_color(sys, n), u, ids)
+            let p = node_pos(c, n)
+            draw_mep_node_at(mut l, e, c, sys, n, node_color(sys, n), u, ids, p[0], p[1])
         }
     }
     for i in 0..findings.len() {
@@ -364,6 +384,48 @@ pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: 
         l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
         l.disc(x, y, u * 13.0, v3(206.0, 44.0, 38.0))
         l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
+    }
+}
+
+/// Draws plot nodes and the runs connected to them in the Plot view, in plot axes.
+pub fn mep_plot_overlay(mut l: Canvas, e: Scale, c: Compiled, u: f64, ids: bool) {
+    let .Some(sys) = c.house.systems else { return }
+    for r in sys.runs {
+        let .Some(g) = find_group(sys, r.system) else { continue }
+        let fp = match find_node(sys, r.from.clone()) { .Some(n) => node_on_plot(c, n), .None => false }
+        let tp = match find_node(sys, r.to.clone()) { .Some(n) => node_on_plot(c, n), .None => false }
+        if !fp && !tp { continue }
+        let col = run_color(sys, r.clone(), g.clone())
+        let pts = run_plan_points(c, sys, r.clone())
+        if pts.len() < 2 { continue }
+        let dashed = r.buried || g.kind == "vent" || r.path.len() < 2
+        let thick = if g.kind == "drainage" { u * 3.4 } else if g.kind == "cold_water" || g.kind == "hot_water" { u * 2.8 } else { u * 2.4 }
+        for i in 1..pts.len() {
+            let a = c.frame.to_plot(pts[i - 1].0, pts[i - 1].1)
+            let b = c.frame.to_plot(pts[i].0, pts[i].1)
+            let x0 = e.px(a.x)
+            let y0 = e.py(a.y)
+            let x1 = e.px(b.x)
+            let y1 = e.py(b.y)
+            if dashed {
+                mep_dashed(mut l, x0, y0, x1, y1, thick, col, u)
+            } else {
+                l.line(x0, y0, x1, y1, thick, col)
+            }
+        }
+        let text = run_label(sys, r, g)
+        if !text.is_empty() && pts.len() >= 2 {
+            let mid = pts.len() / 2
+            let p0 = c.frame.to_plot(pts[mid - 1].0, pts[mid - 1].1)
+            let p1 = c.frame.to_plot(pts[mid].0, pts[mid].1)
+            label(mut l, e.px((p0.x + p1.x) / 2.0), e.py((p0.y + p1.y) / 2.0), u * 0.9, text, col)
+        }
+    }
+    for n in sys.nodes {
+        if !node_on_plot(c, n) { continue }
+        let p = node_pos(c, n)
+        let q = c.frame.to_plot(p[0], p[1])
+        draw_mep_node_at(mut l, e, c, sys, n, node_color(sys, n), u, ids, q.x, q.y)
     }
 }
 
@@ -472,6 +534,7 @@ fn level_h(c: Compiled, id: str) -> f64 {
 }
 
 fn node_in_cap(c: Compiled, n: SystemNode, cap: f64) -> bool {
+    if node_on_plot(c, n) { return node_pos(c, n)[2] <= cap + 0.001 }
     level_z(c, n.level) <= cap + 0.001
 }
 
