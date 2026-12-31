@@ -54,6 +54,16 @@ priv fn b_plumbing_detail(est: Estimate) -> f64 {
     s
 }
 
+priv fn b_electrical_detail(est: Estimate) -> f64 {
+    let s: f64 = 0.0
+    for r in est.rows {
+        if r.material.is_empty() { continue }
+        if r.material == "services_plumbing" || r.material == "services_electricity" || r.material == "services_ventilation" || r.material == "services" { continue }
+        if electrical_definition(r.material.clone()) is .Some(_) { s += r.amount }
+    }
+    s
+}
+
 priv fn b_vat_line(lines: [VatLine], rate: f64) -> Option<VatLine> {
     for l in lines { if (l.rate - rate).abs() < 0.000001 { return .Some(l.clone()) } }
     .None
@@ -364,9 +374,10 @@ test "budget services: with systems the services row splits into assumed allowan
     let ve = b_row(q, "services_ventilation")?
     assert pl.source == "assumed" && el.source == "assumed" && ve.source == "assumed"
     let detail = b_plumbing_detail(q)
-    assert detail > 0.0
+    let edetail = b_electrical_detail(q)
+    assert detail > 0.0 && edetail > 0.0
     assert (pl.amount - ((base * 0.5).round() - detail)).abs() < 0.0001
-    assert (el.amount - (base * 0.4).round()).abs() < 0.0001
+    assert (el.amount - ((base * 0.4).round() - edetail)).abs() < 0.0001
     assert (ve.amount - (base * 0.1).round()).abs() < 0.0001
     assert pl.text.contains("not designed yet")
     // Detailed plumbing rows appear with assumed defaults, kept even under €50.
@@ -377,6 +388,21 @@ test "budget services: with systems the services row splits into assumed allowan
     let noted = false
     for n in q.notes { if n.contains("assumed") && n.contains("plumbing") { noted = true } }
     assert noted
+    // Detailed electrical rows appear with assumed defaults, also kept under €50.
+    let wire = b_row(q, "wire_1_5_phase")?
+    assert wire.source == "assumed" && wire.unit == "m"
+    assert wire.quantity is .Some(x) && (x - 20.0).abs() < 0.001
+    let conduit = b_row(q, "conduit_16")?
+    assert conduit.source == "assumed" && conduit.quantity is .Some(x) && (x - 20.0).abs() < 0.001
+    assert b_row(q, "box_100x100")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "light_basic")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "breaker_10")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "panel_12")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "earth_electrode_kit")?.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert b_row(q, "earth_cable_16")?.quantity is .Some(x) && (x - 10.0).abs() < 0.001
+    let enoted = false
+    for n in q.notes { if n.contains("assumed") && n.contains("electrical") { enoted = true } }
+    assert enoted
     // Without systems the single row is unchanged.
     let plain = b_open(B_TILE)?
     let legacy = plain.report.estimate
@@ -398,24 +424,27 @@ test "budget services: custom split, complete disciplines and priced pipe/cable 
     assert !b_has_row(q, "services_plumbing")
     let el = b_row(q, "services_electricity")?
     let ve = b_row(q, "services_ventilation")?
-    assert (el.amount - (base * 0.3).round()).abs() < 0.0001
+    let edetail = b_electrical_detail(q)
+    assert (el.amount - ((base * 0.3).round() - edetail)).abs() < 0.0001
     assert (ve.amount - (base * 0.1).round()).abs() < 0.0001
 
     let u = b_with_systems()?
-    let changes = r##"[{"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":10.0,"covers":"material","vat_rate":0.21,"source":"ours"}},{"op":"set","type":"price","data":{"material":"cu_2_5","unit":"m","price":2.0,"covers":"material","vat_rate":0.21,"source":"ours"}}]"##
+    let changes = r##"[{"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":10.0,"covers":"material","vat_rate":0.21,"source":"ours"}},{"op":"set","type":"price","data":{"material":"wire_1_5_phase","unit":"m","price":2.0,"covers":"material","vat_rate":0.21,"source":"ours"}}]"##
     let _ = b_batch(mut u, changes)?
     let e = u.report.estimate
     let pipe = b_row(e, "pex_20")?
-    let cable = b_row(e, "cu_2_5")?
+    let cable = b_row(e, "wire_1_5_phase")?
     assert pipe.quantity is .Some(x) && (x - 10.0).abs() < 0.001 && pipe.packs is .Some(1) && pipe.amount == 550.0
-    assert cable.quantity is .Some(x) && (x - 20.0).abs() < 0.001 && cable.packs is .Some(1) && cable.amount == 270.0
+    assert cable.quantity is .Some(x) && (x - 20.0).abs() < 0.001 && cable.packs is .Some(1)
+    assert cable.labor_amount is .Some(l) && (l - 5.6).abs() < 0.001 && cable.amount == 206.0 && cable.source == "mixed"
     let pl = b_row(e, "services_plumbing")?
     let el2 = b_row(e, "services_electricity")?
     let ve2 = b_row(e, "services_ventilation")?
     let detail = b_plumbing_detail(e)
+    let edetail2 = b_electrical_detail(e)
     assert detail >= pipe.amount
     assert (pl.amount - ((base * 0.5).round() - detail)).abs() < 0.0001
-    assert (el2.amount - ((base * 0.4).round() - cable.amount)).abs() < 0.0001
+    assert (el2.amount - ((base * 0.4).round() - edetail2)).abs() < 0.0001
     assert (ve2.amount - (base * 0.1).round()).abs() < 0.0001
     assert pl.amount > 0.0 && el2.amount > 0.0
 
@@ -437,9 +466,10 @@ test "budget services: installed services price wins over the split and detailed
     assert (s.amount - (qty * 90.0).round()).abs() < 0.0001 && s.covers == "installed"
     assert !b_has_row(q, "services_plumbing") && !b_has_row(q, "services_electricity") && !b_has_row(q, "services_ventilation")
     assert !b_has_row(q, "pex_20")
+    assert !b_has_row(q, "wire_1_5_phase") && !b_has_row(q, "panel_12") && !b_has_row(q, "earth_electrode_kit") && !b_has_row(q, "light_basic")
 }
 
-test "budget services: plumbing-only design leaves electricity and ventilation allowances" {
+test "budget services: plumbing design credits only plumbing and leaves ventilation allowance" {
     let t = b_with_systems()?
     let q = t.report.estimate
     let qty: f64 = 19.32
@@ -448,9 +478,10 @@ test "budget services: plumbing-only design leaves electricity and ventilation a
     let el = b_row(q, "services_electricity")?
     let ve = b_row(q, "services_ventilation")?
     let detail = b_plumbing_detail(q)
+    let edetail = b_electrical_detail(q)
     assert detail > 0.0 && detail < (base * 0.5).round()
     assert (pl.amount - ((base * 0.5).round() - detail)).abs() < 0.0001
-    assert (el.amount - (base * 0.4).round()).abs() < 0.0001
+    assert (el.amount - ((base * 0.4).round() - edetail)).abs() < 0.0001
     assert (ve.amount - (base * 0.1).round()).abs() < 0.0001
 }
 
@@ -577,6 +608,90 @@ test "budget prices: plumbing key CSV round trip and unit/labor lookup" {
     assert b.material == "pipe_pvc_50" && b.unit == "m" && (b.price - 9.5).abs() < 0.000001 && b.source == "ours"
     let applied = apply_prices_csv(house, exported, true)
     assert validate(applied).len() == 0
+}
+
+test "budget electrical: mechanism tier changes only mechanism rows" {
+    let t = b_with_systems()?
+    let q = t.report.estimate
+    assert b_has_row(q, "light_basic") && !b_has_row(q, "light_better")
+    let wire0 = b_row(q, "wire_1_5_phase")?.amount
+    let cond0 = b_row(q, "conduit_16")?.amount
+    let box0 = b_row(q, "box_100x100")?.amount
+    let brk0 = b_row(q, "breaker_10")?.amount
+    let pnl0 = b_row(q, "panel_12")?.amount
+    let earth0 = b_row(q, "earth_cable_16")?.amount
+    let detail0 = b_electrical_detail(q)
+
+    let _ = b_batch(mut t, r##"[{"op":"set","type":"house","data":{"budget":{"mechanisms":"better"}}}]"##)?
+    let q2 = t.report.estimate
+    assert !b_has_row(q2, "light_basic") && b_has_row(q2, "light_better")
+    assert b_row(q2, "wire_1_5_phase")?.amount == wire0
+    assert b_row(q2, "conduit_16")?.amount == cond0
+    assert b_row(q2, "box_100x100")?.amount == box0
+    assert b_row(q2, "breaker_10")?.amount == brk0
+    assert b_row(q2, "panel_12")?.amount == pnl0
+    assert b_row(q2, "earth_cable_16")?.amount == earth0
+    assert b_electrical_detail(q2) != detail0
+    let bad: Option<Summary> = try { .Some(b_batch(mut t, r##"[{"op":"set","type":"house","data":{"budget":{"mechanisms":"luxury"}}}]"##)?) } catch { _ => .None }
+    assert bad is .None
+}
+
+test "budget electrical: installed price replaces one row and credited allowance follows it" {
+    let t = b_with_systems()?
+    let _ = b_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"wire_1_5_phase","unit":"m","price":3.5,"covers":"installed","vat_rate":0.21,"source":"ours"}}]"##)?
+    let q = t.report.estimate
+    let wire = b_row(q, "wire_1_5_phase")?
+    assert wire.covers == "installed" && wire.source == "ours" && wire.amount == 70.0
+    assert wire.quantity is .Some(x) && (x - 20.0).abs() < 0.001
+    let base: f64 = 19.32 * 122.0
+    let el = b_row(q, "services_electricity")?
+    let edetail = b_electrical_detail(q)
+    assert (el.amount - ((base * 0.4).round() - edetail)).abs() < 0.0001
+}
+
+test "budget electrical: definitions, units, reference labor and CSV round trip" {
+    let house = std.json.decode<House>(EXAMPLE)?
+    for key in ["wire_1_5_phase".clone(), "wire_2_5_neutral".clone(), "wire_4_earth".clone(), "wire_6_phase".clone(), "wire_10_neutral".clone(), "wire_16_earth".clone(), "conduit_16".clone(), "conduit_20".clone(), "conduit_25".clone(), "box_100x100".clone(), "socket_16a_basic".clone(), "socket_16a_better".clone(), "switch_basic".clone(), "bell_push_basic".clone(), "light_better".clone(), "breaker_16".clone(), "iga_40".clone(), "rcd_30ma".clone(), "panel_24".clone(), "meter_box".clone(), "earth_electrode_kit".clone(), "earth_cable_16".clone()] {
+        let .Some(d) = electrical_definition(key.clone()) else { assert false; return }
+        assert d.source == "assumed" && d.price_source == "assumed, 2026" && d.default_price is .Some(_)
+        let .Some(u) = expected_price_unit(house, key.clone()) else { assert false; return }
+        assert u == d.unit
+        let labor = price_reference_labor(house, key.clone())
+        assert labor is .Some(x) && x > 0.0
+    }
+    let .Some(cu) = find_material(house, "cu_2_5") else { assert false; return }
+    assert cu.price_source == "assumed, 2026"
+    let csv = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\nwire_2_5_phase,Wire 2.5 brown,m,1.2,material,0.21,false,Cable Co,2026-01-01,ours,,\n"
+    let parsed = parse_prices_csv(csv)
+    assert parsed.errors.len() == 0 && parsed.entries.len() == 1
+    let e = parsed.entries[0]
+    assert e.material == "wire_2_5_phase" && expected_price_unit(house, "wire_2_5_phase") is .Some("m")
+    let exported = export_prices_csv(parsed.entries)
+    let back = parse_prices_csv(exported)
+    assert back.errors.len() == 0 && back.entries.len() == 1 && back.entries[0].material == "wire_2_5_phase"
+    let applied = apply_prices_csv(house, exported, true)
+    assert validate(applied).len() == 0
+}
+
+test "budget electrical: run without path is marked estimated and credited" {
+    let t = b_open(B_TILE)?
+    let _ = b_batch(mut t, r##"[
+      {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","circuit_type":"C1","section_mm2":1.5,"conduit_mm":16}},
+      {"op":"set","type":"system_node","id":"p1","data":{"system":"c1","kind":"panel","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"l1","data":{"system":"c1","kind":"light","level":"g","at":[3,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"c1","from":"p1","to":"l1"}}
+    ]"##)?
+    let q = t.report.estimate
+    let w = b_row(q, "wire_1_5_phase")?
+    assert w.text.contains("estimated") && w.quantity is .Some(x) && (x - 3.9).abs() < 0.001
+    let cond = b_row(q, "conduit_16")?
+    assert cond.text.contains("estimated") && cond.quantity is .Some(x) && (x - 3.9).abs() < 0.001
+    let noted = false
+    for n in q.notes { if n.contains("estimated") { noted = true } }
+    assert noted
+    let base: f64 = 19.32 * 122.0
+    let el = b_row(q, "services_electricity")?
+    assert (el.amount - ((base * 0.4).round() - b_electrical_detail(q))).abs() < 0.0001
 }
 
 priv const HEAT_SYSTEM: str = r##"[
