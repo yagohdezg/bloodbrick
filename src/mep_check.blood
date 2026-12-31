@@ -14,6 +14,7 @@ pub fn mep_findings_with(c: Compiled, m: Measures, frame: Option<Skeleton>) -> V
     check_node_groups(c, sys, mut v)
     check_system_data(c, sys, mut v)
     check_solar_panels(c, sys, mut v)
+    check_solar_wiring(c, sys, mut v)
     if has_electrical(sys) {
         check_electrical(c, m, sys, mut v)
         check_bath_bonding(c, sys, mut v)
@@ -72,6 +73,173 @@ priv fn check_solar_panels(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     }
 }
 
+/// ITC-BT-19 Table 1 (B1, PVC insulated copper) ampacity in amperes for a section in mm².
+pub fn solar_cable_ampacity(section_mm2: f64) -> f64 {
+    let sizes: [f64; 11] = [1.5, 2.5, 4.0, 6.0, 10.0, 16.0, 25.0, 35.0, 50.0, 70.0, 95.0]
+    let amps: [f64; 11] = [15.0, 21.0, 27.0, 36.0, 50.0, 66.0, 84.0, 104.0, 125.0, 160.0, 194.0]
+    let out: f64 = 0.0
+    for i in 0..sizes.len() {
+        if section_mm2 + 0.0001 >= sizes[i] { out = amps[i] }
+    }
+    out
+}
+
+priv fn solar_inverter_w(sys: Systems) -> f64 {
+    let declared = false
+    let total: f64 = 0.0
+    for n in sys.nodes {
+        if n.kind != "solar_inverter" { continue }
+        declared = true
+        if n.power_w is .Some(p) { total += p }
+    }
+    if declared && total > 0.0 { return total }
+    let panels: f64 = 0.0
+    for n in sys.nodes {
+        if n.kind != "solar_panel" { continue }
+        let count = match n.count { .Some(x) => x.to_f64(), .None => 1.0 }
+        let wp = n.panel_wp ?? PANEL_WP_DEFAULT
+        panels += count * wp
+    }
+    panels
+}
+
+priv fn solar_ac_section(sys: Systems, g: SystemGroup) -> f64 {
+    if g.section_mm2 is .Some(x) { return x }
+    let found = false
+    let best: f64 = 0.0
+    for r in sys.runs {
+        if r.system != g.id { continue }
+        if r.section_mm2 is .Some(x) {
+            if !found || x < best { found = true; best = x }
+        }
+    }
+    if found { best } else { 0.0 }
+}
+
+priv fn node_group_id(sys: Systems, id: str) -> str {
+    match find_node(sys, id.clone()) { .Some(n) => n.system.clone(), .None => "".clone() }
+}
+
+priv fn node_on_main_board(sys: Systems, id: str, main_id: str) -> bool {
+    if main_id.is_empty() { return false }
+    let .Some(n) = find_node(sys, id) else { return false }
+    if n.system == main_id { return true }
+    let .Some(g) = find_group(sys, n.system.clone()) else { return false }
+    if g.kind != "electricity" { return false }
+    match board_for_group(sys, g.clone()) {
+        .Some(b) => b.id == main_id,
+        .None => g.id == main_id,
+    }
+}
+
+priv fn solar_ac_connected(sys: Systems, g: SystemGroup, main_id: str) -> bool {
+    if main_id.is_empty() { return false }
+    if !g.parent.is_empty() {
+        let cur = g.parent.clone()
+        for _ in 0..sys.groups.len() + 2 {
+            if cur == main_id { return true }
+            let .Some(p) = find_group(sys, cur.clone()) else { break }
+            if p.kind != "electricity" || !p.circuit_type.is_empty() { break }
+            if p.parent.is_empty() { break }
+            cur = p.parent.clone()
+        }
+    }
+    for r in sys.runs {
+        let solar_from = node_group_id(sys, r.from.clone()) == g.id
+        let solar_to = node_group_id(sys, r.to.clone()) == g.id
+        if r.system == g.id {
+            if node_on_main_board(sys, r.from.clone(), main_id) || node_on_main_board(sys, r.to.clone(), main_id) { return true }
+        }
+        if solar_from && node_on_main_board(sys, r.to.clone(), main_id) { return true }
+        if solar_to && node_on_main_board(sys, r.from.clone(), main_id) { return true }
+    }
+    false
+}
+
+priv fn solar_node_kind(sys: Systems, id: str) -> str {
+    match find_node(sys, id) { .Some(n) => n.kind.clone(), .None => "".clone() }
+}
+
+/// ITC-BT-40 wiring, RCD type, cable ampacity and voltage drop for solar PV.
+priv fn check_solar_wiring(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for r in sys.runs {
+        let .Some(g) = find_group(sys, r.system.clone()) else { continue }
+        if g.kind != "solar_dc" { continue }
+        let fk = solar_node_kind(sys, r.from.clone())
+        let tk = solar_node_kind(sys, r.to.clone())
+        let to_inv = (fk == "solar_panel" || fk == "battery") && tk == "solar_inverter"
+        let from_inv = fk == "solar_inverter" && (tk == "solar_panel" || tk == "battery")
+        if !(to_inv || from_inv) {
+            let h = mep_finding("solar_dc_run", "error", "", [r.id.clone(), g.id.clone()], "Solar DC run ${r.id} joins $fk to $tk; it must join a solar_panel or battery to a solar_inverter.", "Connect the DC run between a `solar_panel` (or `battery`) and a `solar_inverter`.")
+            v.push(h)
+        }
+    }
+    let has_inv = false
+    let inv_id = "".clone()
+    let inv_level = "".clone()
+    for n in sys.nodes {
+        if n.kind != "solar_inverter" { continue }
+        has_inv = true
+        if inv_id.is_empty() { inv_id = n.id.clone(); inv_level = n.level.clone() }
+    }
+    let ac_groups: Vec<SystemGroup> = []
+    for g in sys.groups { if g.kind == "solar_ac" { ac_groups.push(g.clone()) } }
+    if !has_inv && ac_groups.len() == 0 { return }
+    let main_id = match main_electrical_board(sys) { .Some(b) => b.id.clone(), .None => "".clone() }
+    if has_inv && ac_groups.len() == 0 {
+        let h = mep_finding("solar_ac_circuit", "error", inv_level, [inv_id.clone(), "solar_ac".clone()], "Solar inverter ${inv_id} needs a dedicated `solar_ac` group connected to the main electrical board.", "Add a `solar_ac` group with `parent` set to the main electricity board, or a run to the board panel, plus its 30 mA type A RCD and cable.")
+        v.push(h)
+    }
+    let inv_w = solar_inverter_w(sys)
+    for g in ac_groups {
+        if !solar_ac_connected(sys, g.clone(), main_id) {
+            let h = mep_finding("solar_ac_circuit", "error", "", [g.id.clone(), "solar_ac".clone()], "Solar AC group ${g.id} is not connected to the main electrical board.", "Set `parent` on ${g.id} to the main electricity board, or add a run from it to the board panel.")
+            v.push(h)
+        }
+        let board = board_for_group(sys, g.clone())
+        let rcd_type = g.rcd_type.clone()
+        let declared = !g.rcd_type.is_empty() || g.dedicated_rcd || !g.rcd_id.is_empty()
+        if board is .Some(b) {
+            if rcd_type.is_empty() { rcd_type = b.rcd_type.clone() }
+            if (b.rcds ?? 0) > 0 || b.rcd_ids.len() > 0 { declared = true }
+        }
+        let rcd_ok = declared && (rcd_type == "A" || rcd_type == "B")
+        if !rcd_ok {
+            let why = if rcd_type.is_empty() { "has no declared RCD type".clone() } else if rcd_type == "A" || rcd_type == "B" { "has no declared RCD".clone() } else { "declares type ${rcd_type}".clone() }
+            let h = mep_finding("solar_ac_rcd", "error", "", [g.id.clone(), "rcd".clone()], "Solar AC group ${g.id} $why; ITC-BT-40 4.3 requires a 30 mA type A or B RCD.", "Set `rcd_type` to A or B on ${g.id} or its board, and declare the RCD in `rcds`, `rcd_ids` or `rcd_id`.")
+            v.push(h)
+        }
+        let phases = match board { .Some(b) => board_phases(sys, b), .None => 1 }
+        let voltage = match board { .Some(b) => board_voltage(sys, b), .None => 230.0 }
+        let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0 }
+        let i_inv = if inv_w > 0.0 && voltage > 0.0 { inv_w / (voltage * factor) } else { 0.0 }
+        if i_inv > 0.0 {
+            let section = solar_ac_section(sys, g.clone())
+            let ampacity = solar_cable_ampacity(section)
+            let required = 1.25 * i_inv
+            if ampacity + 0.0001 < required {
+                let h = mep_finding("solar_ac_cable", "error", "", [g.id.clone(), "section".clone()], "Solar AC group ${g.id} has a ${dec(section)} mm² cable (${dec(ampacity)} A); the inverter current ${dec(i_inv)} A needs ${dec(required)} A (125%, ITC-BT-19 B1 PVC).", "Increase `section_mm2` on ${g.id} or reduce the inverter `power_w`.")
+                v.push(set_ml(move h, required, ampacity))
+            }
+            let drop: f64 = 0.0
+            let routed = true
+            let run_count: u64 = 0
+            for r in sys.runs {
+                if r.system != g.id { continue }
+                run_count += 1
+                let sec = r.section_mm2 ?? g.section_mm2 ?? 0.0
+                drop += voltage_drop_pct(c, sys, r.clone(), i_inv, sec)
+                if r.path.len() < 2 { routed = false }
+            }
+            if run_count > 0 && drop > 1.5 + 0.0001 {
+                let severity = if routed { "error".clone() } else { "warning".clone() }
+                let h = mep_finding("solar_ac_drop", severity, "", [g.id.clone(), "drop".clone()], "Solar AC group ${g.id} has ${dec(drop)}% voltage drop over its runs; ITC-BT-40 limits it to 1.5%.", "Use a larger `section_mm2` or shorten the AC route.")
+                v.push(set_ml(move h, drop, 1.5))
+            }
+        }
+    }
+}
+
 /// A node whose kind is not valid for the kind of its group is a finding, never a load error.
 priv fn check_node_groups(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
@@ -95,10 +263,14 @@ priv fn check_system_data(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     for n in sys.nodes {
         let (x, y) = node_xy(c, n)
         if !n.circuit.is_empty() && node_circuit_group(sys, n.clone()) is .None {
-            let h = mep_finding("mep_node_circuit", "error", n.level.clone(), [n.id.clone(), n.circuit.clone()], "Node ${n.id} names circuit \"${n.circuit}\", which is not a circuit on its board.", "Use a circuit group id or a unique circuit_type on the same board, or remove `circuit` to take the kind default.")
-            v.push(set_at(h, x, y))
+            let any_circuit = false
+            for g in sys.groups { if g.kind == "electricity" && !g.circuit_type.is_empty() { any_circuit = true } }
+            if any_circuit || !includes(CIRCUIT_TYPES, n.circuit) {
+                let h = mep_finding("mep_node_circuit", "error", n.level.clone(), [n.id.clone(), n.circuit.clone()], "Node ${n.id} names circuit \"${n.circuit}\", which is not a circuit on its board.", "Use a circuit group id or a unique circuit_type on the same board, or remove `circuit` to take the kind default.")
+                v.push(set_at(h, x, y))
+            }
         }
-        if n.power_w is .Some(_) && n.circuit.is_empty() {
+        if n.power_w is .Some(_) && n.circuit.is_empty() && n.kind != "solar_inverter" && n.kind != "battery" {
             let h = mep_finding("mep_node_power", "error", n.level.clone(), [n.id.clone(), "power_w".clone()], "Node ${n.id} has `power_w` without a `circuit`.", "Set `circuit` to the circuit that feeds this load.")
             v.push(set_at(h, x, y))
         }
@@ -291,13 +463,16 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
     }
     let ev_present = false
     let ac_present = false
+    let electric_heating = has_circuit(sys, "C8")
     for n in sys.nodes {
         if n.kind == "ev_charger" { ev_present = true }
         if n.kind == "ac" { ac_present = true }
+        if n.kind == "heater" { electric_heating = true }
     }
-    let heat_pump = any_heat_pump(c) || any_heat_pump_node(c, sys)
+    if has_circuit(sys, "C9") { ac_present = true }
+    if has_circuit(sys, "C13") { ev_present = true }
     let usable = m.usable > 160.0 + EPS
-    let elevated = usable || ev_present || ac_present || heat_pump || has_circuit(sys, "C8") || has_circuit(sys, "C9") || has_circuit(sys, "C10") || has_circuit(sys, "C11") || has_circuit(sys, "C13") || lights > 30 || general_sockets > 20 || wet_sockets > 6
+    let elevated = electrical_grade(c, m, sys.clone()) == "elevated"
     if elevated {
         if lights > 30 && !has_circuit(sys, "C6") {
             let h = mep_finding("elec_grade_circuits", "error", "", ["C6".clone()], "More than 30 lighting points need the additional circuit C6.", "Add a second lighting circuit C6.")
@@ -315,7 +490,7 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             let h = mep_finding("elec_grade_circuits", "error", "", ["C7".clone()], "More than 160 m² of usable floor area needs the additional circuit C7.", "Add the additional general socket circuit C7 for houses over 160 m².")
             v.push(set_ml(move h, m.usable, 160.0))
         }
-        if (heat_pump || ac_present) && !has_extra_circuit(sys) {
+        if (electric_heating || ac_present) && !has_extra_circuit(sys) {
             let h = mep_finding("elec_grade_circuits", "error", "", ["extra".clone()], "Elevated electrification needs an additional circuit (C6-C13).", "Add the applicable additional circuit: C6/C7/C12 for extra points, or C8-C11/C13 for heating, AC, hot water, dryer or EV charging.")
             v.push(move h)
         }
@@ -346,45 +521,86 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         }
     }
 
-    // 4. Circuit breaker, section, conduit and point limits, ITC-BT-25 Table 1.
+    // 4. Circuit breaker, section, conduit, point limits and load, ITC-BT-25 Table 1.
     for g in sys.groups {
         if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
-        let .Some(lim) = circuit_limits(g.circuit_type) else { continue }
-        let nominal_a = lim.0
-        let min_section = lim.1
-        let min_conduit = lim.2
-        let max_points = lim.3
+        let .Some(spec) = circuit_spec(g.circuit_type) else { continue }
+        let nominal_a = spec.nominal_a
+        let min_section = spec.min_section
+        let min_conduit = spec.min_conduit
+        let max_points = spec.max_points.to_f64()
         if nominal_a > 0.0 && g.breaker_a is .Some(b) && (b - nominal_a).abs() > 0.01 {
             let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "breaker".clone()], "Circuit ${g.id} (${g.circuit_type}) has a ${dec(b)} A breaker; the table gives ${dec(nominal_a)} A.", "Set `breaker_a` to the nominal value for ${g.circuit_type}.")
             v.push(set_ml(move h, b, nominal_a))
         }
+        let section_small = false
         if g.section_mm2 is .Some(s) && s < min_section - EPS {
+            section_small = true
             let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "section".clone()], "Circuit ${g.id} (${g.circuit_type}) uses ${dec(s)} mm² copper; the minimum is ${dec(min_section)} mm².", "Increase `section_mm2` to at least ${dec(min_section)}.")
             v.push(set_ml(move h, s, min_section))
         }
-        if g.conduit_mm is .Some(con) && con < min_conduit - EPS {
-            let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "conduit".clone()], "Circuit ${g.id} (${g.circuit_type}) uses a ${dec(con)} mm conduit; the minimum is ${dec(min_conduit)} mm.", "Increase `conduit_mm` to at least ${dec(min_conduit)}.")
-            v.push(set_ml(move h, con, min_conduit))
+        let conduit_required = circuit_conduit_min_mm(sys, g.clone())
+        if g.conduit_mm is .Some(con) {
+            if con < min_conduit - EPS {
+                let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "conduit".clone()], "Circuit ${g.id} (${g.circuit_type}) uses a ${dec(con)} mm conduit; the minimum is ${dec(min_conduit)} mm.", "Increase `conduit_mm` to at least ${dec(min_conduit)}.")
+                v.push(set_ml(move h, con, min_conduit))
+            }
+            if con < conduit_required - EPS {
+                let h = mep_finding("elec_conduit_fill", "error", "", [g.id.clone(), "conduit".clone()], "Circuit ${g.id} (${g.circuit_type}) uses a ${dec(con)} mm conduit; ITC-BT-21 Table 5 needs ${dec(conduit_required)} mm for its wires.", "Increase `conduit_mm` to at least ${dec(conduit_required)} mm.")
+                v.push(set_ml(move h, con, conduit_required))
+            }
         }
         let pts = circuit_points(sys, g)
-        if max_points > 0.0 && pts.to_f64() > max_points + 0.0001 {
+        let pts_exceed = max_points > 0.0 && pts.to_f64() > max_points + 0.0001
+        if pts_exceed {
             let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "points".clone()], "Circuit ${g.id} (${g.circuit_type}) has $pts points; the maximum is ${dec(max_points)}.", "Split the points over another circuit.")
             v.push(set_ml(move h, pts.to_f64(), max_points))
         }
+        let phases = board_phases(sys, g.clone())
+        let voltage = board_voltage(sys, g.clone())
+        let section = circuit_effective_section(g.clone())
+        let iz = cable_ampacity_iz(section, phases)
+        let breaker = match g.breaker_a {
+            .Some(b) => b,
+            .None => nominal_a,
+        }
+        if g.breaker_a is .Some(b) && iz > 0.0 && b > iz + EPS {
+            let h = mep_finding("elec_circuit_ampacity", "error", "", [g.id.clone(), "ampacity".clone()], "Circuit ${g.id} (${g.circuit_type}) has a ${dec(b)} A breaker; its cable ampacity Iz is ${dec(iz)} A.", "Use a larger `section_mm2` or a smaller `breaker_a`.")
+            v.push(set_ml(move h, b, iz))
+        }
         let load = circuit_load_w(sys, g.clone())
-        if load > 0.0 {
-            let phases = board_phases(sys, g.clone())
-            let voltage = board_voltage(sys, g.clone())
-            let breaker = match g.breaker_a {
-                .Some(b) => b,
-                .None => match circuit_limits(g.circuit_type) { .Some(lim) => lim.0, .None => 0.0 },
+        let current = circuit_current_a(sys, g.clone())
+        let invalid_table = pts_exceed || (nominal_a > 0.0 && breaker < nominal_a - EPS) || section_small
+        if load > 0.0 && breaker > 0.0 {
+            let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0f64 }
+            let capacity = breaker * voltage * factor
+            if load > capacity + 0.0001 {
+                let sev = if invalid_table || nominal_a <= 0.0 { "error".clone() } else { "warning".clone() }
+                let h = mep_finding("elec_circuit_load", sev, "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) carries ${dec(load)} W of declared appliance load; its ${dec(breaker)} A breaker at ${dec(voltage)} V allows ${dec(capacity)} W.", "Reduce the loads on ${g.id} or split them over another circuit.")
+                v.push(set_ml(move h, load, capacity))
             }
-            if breaker > 0.0 {
-                let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0f64 }
-                let capacity = breaker * voltage * factor
-                if load > capacity + 0.0001 {
-                    let h = mep_finding("elec_circuit_load", "error", "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) carries ${dec(load)} W; its ${dec(breaker)} A breaker at ${dec(voltage)} V allows ${dec(capacity)} W.", "Reduce the loads on ${g.id} or split them over another circuit.")
-                    v.push(set_ml(move h, load, capacity))
+        }
+        if breaker > 0.0 && current > breaker + 0.0001 && invalid_table {
+            let h = mep_finding("elec_circuit_load", "error", "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) has a design current of ${dec(current)} A above its ${dec(breaker)} A breaker (Table 1 nominal ${dec(nominal_a)} A).", "Use the Table 1 nominal breaker and section, or split the points over another circuit.")
+            v.push(set_ml(move h, current, breaker))
+        }
+    }
+
+    // 4b. Main supply grade, IGA and contracted power, ITC-BT-10.
+    if electrical_main_summary(c, m, sys.clone()) is .Some(main) {
+        let min_iga: f64 = if main.grade == "elevated" { 40.0 } else { 25.0 }
+        let board_id = main_electrical(sys)
+        if main.iga_a is .Some(iga) && iga < min_iga - EPS {
+            let h = mep_finding("elec_grade_power", "error", "", [board_id.clone(), "iga".clone()], "Main board ${board_id} has a ${dec(iga)} A IGA; ${main.grade} electrification needs at least ${dec(min_iga)} A.", "Set `iga_a` on ${board_id} to at least ${dec(min_iga)} A (recommended ${dec(main.recommended_iga_a)} A).")
+            v.push(set_ml(move h, iga, min_iga))
+        }
+        for g in sys.groups {
+            if g.kind != "electricity" || !g.circuit_type.is_empty() || g.id != board_id { continue }
+            if g.contracted_kw is .Some(kw) {
+                let contracted_w = kw * 1000.0
+                if contracted_w < main.demand_w - EPS {
+                    let h = mep_finding("elec_contracted_power", "warning", "", [g.id.clone(), "contracted".clone()], "Contracted power ${dec(kw)} kW is below the estimated demand ${dec(main.demand_w / 1000.0)} kW; contracting less is allowed if it is what you want.", "Contract at least ${dec(main.recommended_contracted_w / 1000.0)} kW, or keep it lower as a deliberate choice.")
+                    v.push(set_ml(move h, contracted_w, main.demand_w))
                 }
             }
         }
