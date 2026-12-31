@@ -1,0 +1,821 @@
+/// Finds routed pipes and cables that hit the structure, openings, stairs or each other.
+/// Walls and slabs may be crossed through a hole, but not near the edge of a face.
+namespace bloodbrick
+
+/// A solid axis-aligned box in house coordinates.
+priv struct CBox {
+    x0: f64
+    y0: f64
+    z0: f64
+    x1: f64
+    y1: f64
+    z1: f64
+    id: str
+    level: str
+    kind: str
+}
+
+priv struct Bounds { x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64 }
+
+priv fn pt3(p: [f64]) -> [f64; 3] {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let z: f64 = 0.0
+    if p.len() > 0 { x = p[0] }
+    if p.len() > 1 { y = p[1] }
+    if p.len() > 2 { z = p[2] }
+    [x, y, z]
+}
+
+/// Clash findings for the MEP systems. Empty when the house has no systems.
+pub fn clash_findings(c: Compiled, frame: Option<Skeleton>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Some(sys) = c.house.systems else { return out }
+    let routed: Vec<u64> = []
+    let skipped: u64 = 0
+    for i in 0..sys.runs.len() {
+        if sys.runs[i].path.len() >= 2 { routed.push(i) } else { skipped += 1 }
+    }
+    if skipped > 0 {
+        let h = Finding {
+            code: "clash_skipped".clone(),
+            severity: "warning".clone(),
+            ids: ["schematic".clone()],
+            message: "${skipped} schematic run(s) were skipped: only routed runs are checked for clashes.",
+            fix: "Give each run a `path` to check it for clashes.".clone(),
+        }
+        out.push(h)
+    }
+    if routed.len() == 0 { return out }
+    let boxes = clash_boxes(c, frame)
+    for ri in routed {
+        let r = sys.runs[ri]
+        let radius = run_radius(sys, r.clone())
+        let bounds = run_bounds(r.clone())
+        let pts: Vec<[f64; 3]> = []
+        for p in r.path { pts.push(pt3(p)) }
+        // Named obstacles: beams, columns, footings, stairs and openings.
+        for bi in 0..boxes.len() {
+            let b = boxes[bi]
+            if b.kind == "wall" || b.kind == "slab" { continue }
+            if box_misses_bounds(bounds, b, radius) { continue }
+            if path_hits_box(pts, radius, b) is .Some(hit) {
+                let code = "clash_${b.kind}".clone()
+                let verb = if b.kind == "opening" { "crosses opening" } else { "hits ${b.kind}" }
+                let msg = "Run ${r.id} $verb ${b.id}."
+                let fix = "Move the run away from ${b.id}, or move ${b.id}.".clone()
+                add_clash(mut out, clash_error(code, b.level.clone(), [r.id.clone(), b.id.clone()], move msg, move fix, hit))
+            }
+        }
+        // Walls and slabs: a perpendicular crossing is a hole, unless it is near a face edge.
+        for kind in ["wall", "slab"] {
+            let count: u64 = 0
+            let first: Option<[f64; 3]> = .None
+            let first_level = "".clone()
+            for bi in 0..boxes.len() {
+                let b = boxes[bi]
+                if b.kind != kind { continue }
+                if box_misses_bounds(bounds, b, radius) { continue }
+                for si in 1..pts.len() {
+                    if hole_edge_hit(pts[si - 1], pts[si], b, radius) is .Some(hit) {
+                        count += 1
+                        if first is .None {
+                            first = .Some(hit)
+                            first_level = b.level.clone()
+                        }
+                    }
+                }
+            }
+            if count > 0 && first is .Some(hit) {
+                let msg = "Run ${r.id} has ${count} hole(s) within 1 cm of a ${kind} edge."
+                let fix = "Move the run at least 1 cm away from the edge of the ${kind}, or route it elsewhere.".clone()
+                let h = clash_error("clash_hole".clone(), first_level, [r.id.clone(), "hole".clone()], move msg, move fix, hit)
+                add_clash(mut out, h)
+            }
+        }
+    }
+    // Runs against each other, each pair once.
+    for a in 0..routed.len() {
+        for b in (a + 1)..routed.len() {
+            let ra = sys.runs[routed[a]]
+            let rb = sys.runs[routed[b]]
+            if shares_node(ra.clone(), rb.clone()) { continue }
+            let rra = run_radius(sys, ra.clone())
+            let rrb = run_radius(sys, rb.clone())
+            let ba = run_bounds(ra.clone())
+            let bb = run_bounds(rb.clone())
+            if ba.x1 + rra < bb.x0 - rrb || bb.x1 + rrb < ba.x0 - rra { continue }
+            if ba.y1 + rra < bb.y0 - rrb || bb.y1 + rrb < ba.y0 - rra { continue }
+            if ba.z1 + rra < bb.z0 - rrb || bb.z1 + rrb < ba.z0 - rra { continue }
+            if runs_hit(ra.clone(), rra, rb.clone(), rrb) is .Some(hit) {
+                let level = run_level(c, sys, ra.clone())
+                let msg = "Runs ${ra.id} and ${rb.id} cross each other."
+                let fix = "Move one of the runs apart.".clone()
+                let h = clash_error("clash_run".clone(), level, [ra.id.clone(), rb.id.clone()], move msg, move fix, hit)
+                add_clash(mut out, h)
+            }
+        }
+    }
+    out
+}
+
+priv fn add_clash(mut out: Vec<Finding>, move h: Finding) {
+    for q in out {
+        if same(q, h) { return }
+    }
+    out.push(move h)
+}
+
+priv fn clash_error(code: str, level: str, move ids: Vec<str>, move message: str, move fix: str, hit: [f64; 3]) -> Finding {
+    Finding {
+        code: code.clone(),
+        severity: "error".clone(),
+        level: level.clone(),
+        ids,
+        message,
+        fix,
+        at: [cm(hit[0]), cm(hit[1])],
+        z: .Some(cm(hit[2])),
+    }
+}
+
+/// Radius of a run: half its pipe diameter or half its conduit diameter.
+priv fn run_radius(sys: Systems, r: SystemRun) -> f64 {
+    let .Some(g) = find_group(sys, r.system) else { return 0.01 }
+    if g.kind == "electricity" {
+        let cg = circuit_for_run(sys, r.clone())
+        let cg_conduit: Option<f64> = .None
+        let cg_type = "".clone()
+        if cg is .Some(q) {
+            cg_conduit = q.conduit_mm
+            cg_type = q.circuit_type.clone()
+        }
+        let ct = if !g.circuit_type.is_empty() { g.circuit_type.clone() } else { cg_type }
+        let conduit = match g.conduit_mm {
+            .Some(x) => x,
+            .None => match cg_conduit {
+                .Some(x) => x,
+                .None => match circuit_limits(ct) { .Some(lim) => lim.2, .None => 16.0 },
+            },
+        }
+        return conduit / 2000.0
+    }
+    let dn = match r.dn_mm {
+        .Some(x) => x,
+        .None => match g.default_dn_mm {
+            .Some(y) => y,
+            .None => if g.kind == "drainage" { 50.0 } else { 20.0 },
+        },
+    }
+    dn / 2000.0
+}
+
+priv fn clash_boxes(c: Compiled, frame: Option<Skeleton>) -> Vec<CBox> {
+    let v: Vec<CBox> = []
+    if c.house.structure is .Some(s) {
+        for b in s.beams {
+            let .Some(k) = c.level(b.level) else { continue }
+            let n = c.levels[k]
+            let .Some(sec) = section(b.section) else { continue }
+            let top = n.n.z + n.n.height
+            let drop = (sec.h / 1000.0 - SLAB_THICK).max(0.0)
+            let z0 = top - drop
+            let z1 = z0 + sec.h / 1000.0
+            let l = beam_line(b)
+            let w = sec.b / 2000.0
+            let rr = if l.x { rect(l.pos - w, l.lo, l.pos + w, l.hi) } else { rect(l.lo, l.pos - w, l.hi, l.pos + w) }
+            v.push(CBox { x0: rr.x0, y0: rr.y0, z0, x1: rr.x1, y1: rr.y1, z1, id: b.id.clone(), level: b.level.clone(), kind: "beam".clone() })
+        }
+        for q in s.columns {
+            let .Some(k) = c.level(q.level) else { continue }
+            let n = c.levels[k]
+            let rr = column_rect(q)
+            let z0 = n.n.z
+            let z1 = n.n.z + n.n.height
+            v.push(CBox { x0: rr.x0, y0: rr.y0, z0, x1: rr.x1, y1: rr.y1, z1, id: q.id.clone(), level: q.level.clone(), kind: "column".clone() })
+        }
+    }
+    if frame is .Some(f) {
+        let fids = footing_ids(f.report.footings.clone())
+        for i in 0..f.report.footings.items.len() {
+            let ft = f.report.footings.items[i]
+            let rr = ft.rect()
+            let z0 = ft.z
+            let z1 = ft.z + ft.thick
+            let lvl = match floor_over(c, ft.x, ft.y) { .Some(k) => c.levels[k].n.id.clone(), .None => "".clone() }
+            v.push(CBox { x0: rr.x0, y0: rr.y0, z0, x1: rr.x1, y1: rr.y1, z1, id: fids[i].clone(), level: lvl, kind: "footing".clone() })
+        }
+    }
+    for k in 0..c.levels.len() {
+        let n = c.levels[k]
+        let lev = n.n.id.clone()
+        for h in n.openings {
+            v.push(CBox { x0: h.r.x0, y0: h.r.y0, z0: h.z0, x1: h.r.x1, y1: h.r.y1, z1: h.z1, id: h.id.clone(), level: lev.clone(), kind: "opening".clone() })
+        }
+        for cell in n.cells {
+            if cell.kind is .Wall {
+                let cx = cell.r.cx()
+                let cy = cell.r.cy()
+                let top = ceiling(n.n, cx, cy, cx, cy)
+                for s in cell.solids {
+                    let z0 = s.a
+                    let z1 = s.b
+                    if z1 > UNBOUNDED * 0.5 { z1 = top }
+                    if z1 > z0 + 0.0001 {
+                        v.push(CBox { x0: cell.r.x0, y0: cell.r.y0, z0, x1: cell.r.x1, y1: cell.r.y1, z1, id: "wall".clone(), level: lev.clone(), kind: "wall".clone() })
+                    }
+                }
+            }
+        }
+        let z = n.n.z
+        for r in n.footings {
+            v.push(CBox { x0: r.x0, y0: r.y0, z0: z - SLAB_THICK, x1: r.x1, y1: r.y1, z1: z, id: "slab".clone(), level: lev.clone(), kind: "slab".clone() })
+        }
+    }
+    for st in c.house.stairs {
+        for fl in st.flights {
+            let z0 = if fl.landing { fl.z - 0.2 } else { fl.z0 }
+            let z1 = if fl.landing { fl.z } else { fl.z1 }
+            v.push(CBox { x0: fl.r.x0, y0: fl.r.y0, z0, x1: fl.r.x1, y1: fl.r.y1, z1, id: st.id.clone(), level: st.from.clone(), kind: "stair".clone() })
+        }
+    }
+    v
+}
+
+priv fn run_bounds(r: SystemRun) -> Bounds {
+    let b = Bounds { x0: UNBOUNDED, y0: UNBOUNDED, z0: UNBOUNDED, x1: -UNBOUNDED, y1: -UNBOUNDED, z1: -UNBOUNDED }
+    for p in r.path {
+        let q = pt3(p)
+        b.x0 = b.x0.min(q[0])
+        b.x1 = b.x1.max(q[0])
+        b.y0 = b.y0.min(q[1])
+        b.y1 = b.y1.max(q[1])
+        b.z0 = b.z0.min(q[2])
+        b.z1 = b.z1.max(q[2])
+    }
+    b
+}
+
+priv fn box_misses_bounds(b: Bounds, q: CBox, radius: f64) -> bool {
+    b.x1 + radius < q.x0 || b.x0 - radius > q.x1 || b.y1 + radius < q.y0 || b.y0 - radius > q.y1 || b.z1 + radius < q.z0 || b.z0 - radius > q.z1
+}
+
+/// Liang-Barsky: the interval of a segment inside an axis-aligned box.
+priv fn seg_box_t(p0: [f64; 3], p1: [f64; 3], x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> Option<(f64, f64)> {
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    let dx = p1[0] - p0[0]
+    if dx.abs() < EPS {
+        if p0[0] < x0 || p0[0] > x1 { return .None }
+    } else {
+        let a = (x0 - p0[0]) / dx
+        let b = (x1 - p0[0]) / dx
+        t0 = t0.max(a.min(b))
+        t1 = t1.min(a.max(b))
+        if t0 > t1 { return .None }
+    }
+    let dy = p1[1] - p0[1]
+    if dy.abs() < EPS {
+        if p0[1] < y0 || p0[1] > y1 { return .None }
+    } else {
+        let a = (y0 - p0[1]) / dy
+        let b = (y1 - p0[1]) / dy
+        t0 = t0.max(a.min(b))
+        t1 = t1.min(a.max(b))
+        if t0 > t1 { return .None }
+    }
+    let dz = p1[2] - p0[2]
+    if dz.abs() < EPS {
+        if p0[2] < z0 || p0[2] > z1 { return .None }
+    } else {
+        let a = (z0 - p0[2]) / dz
+        let b = (z1 - p0[2]) / dz
+        t0 = t0.max(a.min(b))
+        t1 = t1.min(a.max(b))
+        if t0 > t1 { return .None }
+    }
+    .Some((t0, t1))
+}
+
+priv fn at_t(p0: [f64; 3], p1: [f64; 3], t: f64) -> [f64; 3] {
+    [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t, p0[2] + (p1[2] - p0[2]) * t]
+}
+
+priv fn path_hits_box(pts: Vec<[f64; 3]>, radius: f64, b: CBox) -> Option<[f64; 3]> {
+    for i in 1..pts.len() {
+        let p0 = pts[i - 1]
+        let p1 = pts[i]
+        let grown = seg_box_t(p0, p1, b.x0 - radius, b.y0 - radius, b.z0 - radius, b.x1 + radius, b.y1 + radius, b.z1 + radius)
+        if grown is .Some(gt) {
+            if seg_box_t(p0, p1, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1) is .Some(orig) {
+                return .Some(at_t(p0, p1, orig.0))
+            }
+            return .Some(at_t(p0, p1, (gt.0 + gt.1) / 2.0))
+        }
+    }
+    .None
+}
+
+/// Distance from a point to the boundary of a rectangle in its own face plane.
+priv fn face_edge_distance(u: f64, v: f64, u0: f64, u1: f64, v0: f64, v1: f64) -> f64 {
+    if u >= u0 && u <= u1 && v >= v0 && v <= v1 {
+        return (u - u0).min(u1 - u).min(v - v0).min(v1 - v)
+    }
+    let cu = u.max(u0).min(u1)
+    let cv = v.max(v0).min(v1)
+    let du = u - cu
+    let dv = v - cv
+    (du * du + dv * dv).sqrt()
+}
+
+/// A perpendicular crossing of a wall or slab whose hole circle comes within 1 cm of a face edge.
+priv fn hole_edge_hit(p0: [f64; 3], p1: [f64; 3], b: CBox, radius: f64) -> Option<[f64; 3]> {
+    let axis = if b.kind == "slab" { 2 } else if b.x1 - b.x0 <= b.y1 - b.y0 { 0 } else { 1 }
+    let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+    if d[axis].abs() < EPS { return .None }
+    if seg_box_t(p0, p1, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1) is .None { return .None }
+    let faces: [f64; 2] = if axis == 0 { [b.x0, b.x1] } else if axis == 1 { [b.y0, b.y1] } else { [b.z0, b.z1] }
+    let limit = radius + 0.01 + 0.000001
+    for face in faces {
+        let t = (face - p0[axis]) / d[axis]
+        if t < -0.000001 || t > 1.000001 { continue }
+        let q = at_t(p0, p1, t.max(0.0).min(1.0))
+        let dist = if axis == 0 {
+            face_edge_distance(q[1], q[2], b.y0, b.y1, b.z0, b.z1)
+        } else if axis == 1 {
+            face_edge_distance(q[0], q[2], b.x0, b.x1, b.z0, b.z1)
+        } else {
+            face_edge_distance(q[0], q[1], b.x0, b.x1, b.y0, b.y1)
+        }
+        if dist <= limit { return .Some(q) }
+    }
+    .None
+}
+
+/// Closest parameters on two 3D segments.
+priv fn seg_seg_closest(p1: V3, q1: V3, p2: V3, q2: V3) -> (f64, f64) {
+    let d1 = q1.minus(p1)
+    let d2 = q2.minus(p2)
+    let r = p1.minus(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    let tiny = 0.000000001
+    if a <= tiny && e <= tiny { return (0.0, 0.0) }
+    if a <= tiny {
+        let t = (f / e).max(0.0).min(1.0)
+        return (0.0, t)
+    }
+    let c = d1.dot(r)
+    if e <= tiny {
+        let s = (-c / a).max(0.0).min(1.0)
+        return (s, 0.0)
+    }
+    let b = d1.dot(d2)
+    let denom = a * e - b * b
+    let s: f64 = 0.0
+    if denom.abs() > tiny { s = ((b * f - c * e) / denom).max(0.0).min(1.0) }
+    let t = (b * s + f) / e
+    if t < 0.0 {
+        t = 0.0
+        s = (-c / a).max(0.0).min(1.0)
+    } else if t > 1.0 {
+        t = 1.0
+        s = ((b - c) / a).max(0.0).min(1.0)
+    }
+    (s, t)
+}
+
+priv fn runs_hit(a: SystemRun, ra: f64, b: SystemRun, rb: f64) -> Option<[f64; 3]> {
+    if a.path.len() < 2 || b.path.len() < 2 { return .None }
+    let reach = ra + rb
+    for i in 1..a.path.len() {
+        let a0 = pt3(a.path[i - 1])
+        let a1 = pt3(a.path[i])
+        for j in 1..b.path.len() {
+            let b0 = pt3(b.path[j - 1])
+            let b1 = pt3(b.path[j])
+            let (s, t) = seg_seg_closest(v3(a0[0], a0[1], a0[2]), v3(a1[0], a1[1], a1[2]), v3(b0[0], b0[1], b0[2]), v3(b1[0], b1[1], b1[2]))
+            let ca = at_t(a0, a1, s)
+            let cb = at_t(b0, b1, t)
+            let dx = ca[0] - cb[0]
+            let dy = ca[1] - cb[1]
+            let dz = ca[2] - cb[2]
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            if dist <= reach + 0.000001 {
+                return .Some([(ca[0] + cb[0]) / 2.0, (ca[1] + cb[1]) / 2.0, (ca[2] + cb[2]) / 2.0])
+            }
+        }
+    }
+    .None
+}
+
+priv fn shares_node(a: SystemRun, b: SystemRun) -> bool {
+    a.from == b.from || a.from == b.to || a.to == b.from || a.to == b.to
+}
+
+priv fn run_level(c: Compiled, sys: Systems, r: SystemRun) -> str {
+    if find_node(sys, r.from.clone()) is .Some(n) { return n.level.clone() }
+    if find_node(sys, r.to.clone()) is .Some(n) { return n.level.clone() }
+    "".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Service clearances, wall and slab cover, and load-bearing chases (#143)
+
+priv struct SepClosest {
+    gap: f64
+    pa: [f64; 3]
+    pb: [f64; 3]
+    parallel: bool
+}
+
+priv struct BWall {
+    id: str
+    level: str
+    t: f64
+    b: CBox
+}
+
+/// Clearances between services, wall and slab cover, and load-bearing wall chases.
+pub fn clearance_findings(c: Compiled, frame: Option<Skeleton>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Some(sys) = c.house.systems else { return out }
+    let routed: Vec<u64> = []
+    for i in 0..sys.runs.len() {
+        if sys.runs[i].path.len() >= 2 { routed.push(i) }
+    }
+    if routed.len() == 0 { return out }
+    let boxes = clash_boxes(c, frame)
+    let bearing = bearing_wall_boxes(c)
+    for ri in routed {
+        let r = sys.runs[ri]
+        run_fit_findings(c, sys, r.clone(), boxes, mut out)
+        if bearing.len() > 0 { run_chase_findings(sys, r.clone(), bearing, mut out) }
+    }
+    for a in 0..routed.len() {
+        for b in (a + 1)..routed.len() {
+            let ra = sys.runs[routed[a]]
+            let rb = sys.runs[routed[b]]
+            if shares_node(ra.clone(), rb.clone()) { continue }
+            let ka = run_group_kind(sys, ra.clone())
+            let kb = run_group_kind(sys, rb.clone())
+            if ka.is_empty() || kb.is_empty() || ka == kb { continue }
+            let water_a = ka == "cold_water" || ka == "hot_water"
+            let water_b = kb == "cold_water" || kb == "hot_water"
+            let elec_a = ka == "electricity"
+            let elec_b = kb == "electricity"
+            let cold_hot = (ka == "cold_water" && (kb == "hot_water" || kb == "heating")) || (kb == "cold_water" && (ka == "hot_water" || ka == "heating"))
+            let water_elec = (water_a && elec_b) || (water_b && elec_a)
+            let elec_other = (elec_a && !elec_b && !water_b) || (elec_b && !elec_a && !water_a)
+            if !cold_hot && !water_elec && !elec_other { continue }
+            let rra = run_radius(sys, ra.clone())
+            let rrb = run_radius(sys, rb.clone())
+            let .Some(hit) = closest_surface(ra.clone(), rra, rb.clone(), rrb) else { continue }
+            let level = run_level(c, sys, ra.clone())
+            emit_separation(mut out, ra.clone(), rb.clone(), ka.clone(), kb.clone(), hit, level, water_elec, cold_hot, elec_other)
+        }
+    }
+    out
+}
+
+priv fn run_group_kind(sys: Systems, r: SystemRun) -> str {
+    if find_group(sys, r.system) is .Some(g) { return g.kind.clone() }
+    "".clone()
+}
+
+priv fn dirs_parallel(a0: [f64; 3], a1: [f64; 3], b0: [f64; 3], b1: [f64; 3]) -> bool {
+    let ax = a1[0] - a0[0]
+    let ay = a1[1] - a0[1]
+    let az = a1[2] - a0[2]
+    let bx = b1[0] - b0[0]
+    let by = b1[1] - b0[1]
+    let bz = b1[2] - b0[2]
+    let al = (ax * ax + ay * ay + az * az).sqrt()
+    let bl = (bx * bx + by * by + bz * bz).sqrt()
+    if al < 0.000000001 || bl < 0.000000001 { return false }
+    let dot = (ax * bx + ay * by + az * bz).abs()
+    dot > 0.966 * al * bl
+}
+
+/// Closest approach of two routed runs between their outer surfaces.
+priv fn closest_surface(a: SystemRun, ra: f64, b: SystemRun, rb: f64) -> Option<SepClosest> {
+    let best = SepClosest { gap: UNBOUNDED, pa: [0.0, 0.0, 0.0], pb: [0.0, 0.0, 0.0], parallel: false }
+    let found = false
+    for i in 1..a.path.len() {
+        let a0 = pt3(a.path[i - 1])
+        let a1 = pt3(a.path[i])
+        for j in 1..b.path.len() {
+            let b0 = pt3(b.path[j - 1])
+            let b1 = pt3(b.path[j])
+            let (s, t) = seg_seg_closest(v3(a0[0], a0[1], a0[2]), v3(a1[0], a1[1], a1[2]), v3(b0[0], b0[1], b0[2]), v3(b1[0], b1[1], b1[2]))
+            let ca = at_t(a0, a1, s)
+            let cb = at_t(b0, b1, t)
+            let dx = ca[0] - cb[0]
+            let dy = ca[1] - cb[1]
+            let dz = ca[2] - cb[2]
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            let gap = (dist - ra - rb).max(0.0)
+            if !found || gap < best.gap {
+                found = true
+                best = SepClosest { gap, pa: ca, pb: cb, parallel: dirs_parallel(a0, a1, b0, b1) }
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn sep_error(level: str, move ids: Vec<str>, move message: str, move fix: str, hit: SepClosest, limit: f64) -> Finding {
+    let mx = (hit.pa[0] + hit.pb[0]) / 2.0
+    let my = (hit.pa[1] + hit.pb[1]) / 2.0
+    let mz = (hit.pa[2] + hit.pb[2]) / 2.0
+    Finding {
+        code: "mep_separation".clone(),
+        severity: "error".clone(),
+        level: level.clone(),
+        ids,
+        message,
+        fix,
+        measured: .Some(cm(hit.gap)),
+        limit: .Some(limit),
+        at: [cm(mx), cm(my)],
+        z: .Some(cm(mz)),
+    }
+}
+
+priv fn emit_separation(mut out: Vec<Finding>, ra: SystemRun, rb: SystemRun, ka: str, kb: str, hit: SepClosest, level: str, water_elec: bool, cold_hot: bool, elec_other: bool) {
+    if water_elec {
+        let a_is_water = ka == "cold_water" || ka == "hot_water"
+        let water = if a_is_water { ra.clone() } else { rb.clone() }
+        let elec = if a_is_water { rb.clone() } else { ra.clone() }
+        let wp = if a_is_water { hit.pa } else { hit.pb }
+        let ep = if a_is_water { hit.pb } else { hit.pa }
+        let above = wp[2] > ep[2] + 0.0001
+        let bad_min = hit.gap < 0.03 - EPS
+        let bad_par = hit.parallel && hit.gap < 0.30 - EPS
+        if above || bad_min || bad_par {
+            let limit = if hit.parallel { 0.30 } else { 0.03 }
+            let msg = if above {
+                "Water run ${water.id} is above electrical run ${elec.id}; water must stay below electricity (CTE DB-HS 4 §3.4).".clone()
+            } else if bad_par {
+                "Parallel runs ${water.id} and ${elec.id} have ${dec(hit.gap)} m between outer surfaces; water and electricity need at least 0.30 m (CTE DB-HS 4 §3.4, REBT ITC-BT-20 §2.1.1).".clone()
+            } else {
+                "Runs ${water.id} and ${elec.id} have ${dec(hit.gap)} m between outer surfaces; water and electricity need at least 0.03 m when crossing (CTE DB-HS 4 §3.4, REBT ITC-BT-20 §2.1.1).".clone()
+            }
+            let fix = "Keep water below electricity, at least 0.30 m apart in parallel or 0.03 m apart between outer surfaces when crossing.".clone()
+            let h = sep_error(level, [ra.id.clone(), rb.id.clone()], move msg, move fix, hit, limit)
+            add_clash(mut out, h)
+        }
+    } else if cold_hot {
+        let a_is_cold = ka == "cold_water"
+        let cold = if a_is_cold { ra.clone() } else { rb.clone() }
+        let hot = if a_is_cold { rb.clone() } else { ra.clone() }
+        let cp = if a_is_cold { hit.pa } else { hit.pb }
+        let hp = if a_is_cold { hit.pb } else { hit.pa }
+        let dx = cp[0] - hp[0]
+        let dy = cp[1] - hp[1]
+        let hdist = (dx * dx + dy * dy).sqrt()
+        let cold_above = hdist < 0.02 && cp[2] > hp[2] + 0.0001
+        if hit.gap < 0.04 - EPS || cold_above {
+            let msg = if cold_above {
+                "Cold water run ${cold.id} is above hot run ${hot.id} in the same vertical plane; cold must stay below hot (CTE DB-HS 4 §3.4).".clone()
+            } else {
+                "Runs ${cold.id} and ${hot.id} have ${dec(hit.gap)} m between outer surfaces; cold and hot water need at least 0.04 m (CTE DB-HS 4 §3.4).".clone()
+            }
+            let fix = "Keep cold and hot water at least 0.04 m apart between outer surfaces, with cold below hot in the same vertical plane.".clone()
+            let h = sep_error(level, [ra.id.clone(), rb.id.clone()], move msg, move fix, hit, 0.04)
+            add_clash(mut out, h)
+        }
+    } else if elec_other {
+        if hit.gap < 0.03 - EPS {
+            let msg = "Runs ${ra.id} and ${rb.id} have ${dec(hit.gap)} m between outer surfaces; electrical runs need at least 0.03 m from other services (REBT ITC-BT-20 §2.1.1).".clone()
+            let fix = "Keep electrical runs at least 0.03 m from water, drainage and ventilation runs between outer surfaces.".clone()
+            let h = sep_error(level, [ra.id.clone(), rb.id.clone()], move msg, move fix, hit, 0.03)
+            add_clash(mut out, h)
+        }
+    }
+}
+
+/// Which axis a wall or slab cell is thin along: walls in plan, slabs vertically.
+priv fn box_thin_axis(b: CBox) -> u64 {
+    if b.kind == "slab" { return 2 }
+    if b.x1 - b.x0 <= b.y1 - b.y0 { 0 } else { 1 }
+}
+
+priv fn run_fit_findings(c: Compiled, sys: Systems, r: SystemRun, boxes: Vec<CBox>, mut out: Vec<Finding>) {
+    let radius = run_radius(sys, r.clone())
+    let limit = radius + 0.01
+    let bounds = run_bounds(r.clone())
+    let kind = run_group_kind(sys, r.clone())
+    let wall_found = false
+    let wall_dist = UNBOUNDED
+    let wall_pt: [f64; 3] = [0.0, 0.0, 0.0]
+    let wall_level = "".clone()
+    let slab_found = false
+    let slab_dist = UNBOUNDED
+    let slab_pt: [f64; 3] = [0.0, 0.0, 0.0]
+    let slab_level = "".clone()
+    let along_any = false
+    for i in 1..r.path.len() {
+        let p0 = pt3(r.path[i - 1])
+        let p1 = pt3(r.path[i])
+        let dx = p1[0] - p0[0]
+        let dy = p1[1] - p0[1]
+        let dz = p1[2] - p0[2]
+        if (dx * dx + dy * dy + dz * dz).sqrt() < 0.000001 { continue }
+        for bi in 0..boxes.len() {
+            let b = boxes[bi]
+            if b.kind != "wall" && b.kind != "slab" { continue }
+            if box_misses_bounds(bounds, b, radius) { continue }
+            let .Some(span) = seg_box_t(p0, p1, b.x0, b.y0, b.z0, b.x1, b.y1, b.z1) else { continue }
+            if span.1 <= span.0 + 0.0000001 { continue }
+            let axis = box_thin_axis(b)
+            let lo = if axis == 0 { b.x0 } else if axis == 1 { b.y0 } else { b.z0 }
+            let hi = if axis == 0 { b.x1 } else if axis == 1 { b.y1 } else { b.z1 }
+            let n0 = if axis == 0 { p0[0] } else if axis == 1 { p0[1] } else { p0[2] }
+            let n1 = if axis == 0 { p1[0] } else if axis == 1 { p1[1] } else { p1[2] }
+            let crossing = false
+            if (n1 - n0).abs() > EPS {
+                let ta = (lo - n0) / (n1 - n0)
+                let tb = (hi - n0) / (n1 - n0)
+                if ta.min(tb) >= -0.000001 && ta.max(tb) <= 1.000001 { crossing = true }
+            }
+            if crossing { continue }
+            let q0 = at_t(p0, p1, span.0)
+            let q1 = at_t(p0, p1, span.1)
+            let c0 = if axis == 0 { q0[0] } else if axis == 1 { q0[1] } else { q0[2] }
+            let c1 = if axis == 0 { q1[0] } else if axis == 1 { q1[1] } else { q1[2] }
+            let d0 = (c0 - lo).min(hi - c0)
+            let d1 = (c1 - lo).min(hi - c1)
+            let dist = d0.min(d1).max(0.0)
+            let tbest = if d0 <= d1 { span.0 } else { span.1 }
+            let pt = at_t(p0, p1, tbest)
+            along_any = true
+            if b.kind == "wall" {
+                if !wall_found || dist < wall_dist {
+                    wall_found = true
+                    wall_dist = dist
+                    wall_pt = pt
+                    wall_level = b.level.clone()
+                }
+            } else {
+                if !slab_found || dist < slab_dist {
+                    slab_found = true
+                    slab_dist = dist
+                    slab_pt = pt
+                    slab_level = b.level.clone()
+                }
+            }
+        }
+    }
+    let water_like = kind == "cold_water" || kind == "hot_water" || kind == "drainage" || kind == "vent" || kind == "heating"
+    let rule = if water_like {
+        " The 1 cm cover for water pipes is an assumed design rule (CTE DB-HS 4 does not set a cover).".clone()
+    } else {
+        " REBT ITC-BT-21 sets the 1 cm cover for electrical tubes.".clone()
+    }
+    if wall_found && wall_dist < limit - EPS {
+        let msg = "Run ${r.id} runs inside a wall: its axis is ${dec(wall_dist)} m from the nearest face, less than radius + 0.01 m = ${dec(limit)} m.$rule".clone()
+        let fix = "Move run ${r.id} deeper into the wall, at least ${dec(limit)} m from each face, or route it outside the wall.".clone()
+        let h = clash_error("fit_wall".clone(), wall_level, [r.id.clone(), "wall".clone()], move msg, move fix, wall_pt)
+        h.measured = .Some(cm(wall_dist))
+        h.limit = .Some(limit)
+        add_clash(mut out, h)
+    }
+    if slab_found && slab_dist < limit - EPS {
+        let msg = "Run ${r.id} runs inside a slab: its axis is ${dec(slab_dist)} m from the nearest face, less than radius + 0.01 m = ${dec(limit)} m.$rule".clone()
+        let fix = "Move run ${r.id} deeper into the slab, at least ${dec(limit)} m from each face, or route it outside the slab.".clone()
+        let h = clash_error("fit_slab".clone(), slab_level, [r.id.clone(), "slab".clone()], move msg, move fix, slab_pt)
+        h.measured = .Some(cm(slab_dist))
+        h.limit = .Some(limit)
+        add_clash(mut out, h)
+    }
+    if along_any && (kind == "cold_water" || kind == "hot_water") {
+        let p0 = pt3(r.path[0])
+        let msg = "Embedded water run ${r.id} along a wall or slab needs registers at its ends and bends (CTE DB-HS 4 §3.2.1.2.4-3.2.1.2.5).".clone()
+        let fix = "Put embedded mains in a registrable shaft or box-out with registers at every end and bend; there is no ceiling void to reach them.".clone()
+        let h = Finding {
+            code: "plumb_embedded_register".clone(),
+            severity: "warning".clone(),
+            level: run_level(c, sys, r.clone()),
+            ids: [r.id.clone()],
+            message: msg,
+            fix,
+            at: [cm(p0[0]), cm(p0[1])],
+            z: .Some(cm(p0[2])),
+        }
+        add_clash(mut out, h)
+    }
+}
+
+priv fn line_box(l: Line, id: str, level: str, z0: f64, z1: f64) -> CBox {
+    let h = l.t / 2.0
+    if l.x {
+        CBox { x0: l.pos - h, y0: l.lo, z0, x1: l.pos + h, y1: l.hi, z1, id: id.clone(), level: level.clone(), kind: "bearing_wall".clone() }
+    } else {
+        CBox { x0: l.lo, y0: l.pos - h, z0, x1: l.hi, y1: l.pos + h, z1, id: id.clone(), level: level.clone(), kind: "bearing_wall".clone() }
+    }
+}
+
+priv fn bearing_wall_boxes(c: Compiled) -> Vec<BWall> {
+    let v: Vec<BWall> = []
+    let .Some(s) = c.house.structure else { return v }
+    for k in 0..c.levels.len() {
+        let lev = c.levels[k].n.id.clone()
+        let z0 = c.levels[k].n.z
+        let z1 = z0 + c.levels[k].n.height
+        if s.facades {
+            let fs = facade_lines(c, s, k)
+            for i in 0..fs.len() {
+                let l = fs[i]
+                let id = "facade_${k}_${i}".clone()
+                let b = line_box(l, id.clone(), lev.clone(), z0, z1)
+                v.push(BWall { id, level: lev.clone(), t: l.t, b })
+            }
+        }
+        for w in s.walls {
+            if w.level != lev { continue }
+            let lx = (w.a[0] - w.b[0]).abs() < 0.001
+            let l = if lx {
+                Line { x: true, pos: w.a[0], lo: w.a[1].min(w.b[1]), hi: w.a[1].max(w.b[1]), t: w.thickness }
+            } else {
+                Line { x: false, pos: w.a[1], lo: w.a[0].min(w.b[0]), hi: w.a[0].max(w.b[0]), t: w.thickness }
+            }
+            let id = if w.id.is_empty() { "wall".clone() } else { w.id.clone() }
+            let b = line_box(l, id.clone(), lev.clone(), z0, z1)
+            v.push(BWall { id, level: lev.clone(), t: w.thickness, b })
+        }
+    }
+    v
+}
+
+priv fn chase_width_limit_m(t: f64) -> f64 {
+    let mm = t * 1000.0
+    if mm <= 115.0 + 0.01 { 0.100 }
+    else if mm <= 175.0 + 0.01 { 0.125 }
+    else if mm <= 225.0 + 0.01 { 0.150 }
+    else if mm <= 300.0 + 0.01 { 0.175 }
+    else { 0.200 }
+}
+
+priv fn run_chase_findings(sys: Systems, r: SystemRun, walls: Vec<BWall>, mut out: Vec<Finding>) {
+    let radius = run_radius(sys, r.clone())
+    let depth = 2.0 * radius + 0.01
+    let width = 2.0 * radius
+    for w in walls {
+        let has_h = false
+        let has_d = false
+        let has_v = false
+        let found = false
+        let hp: [f64; 3] = [0.0, 0.0, 0.0]
+        for i in 1..r.path.len() {
+            let p0 = pt3(r.path[i - 1])
+            let p1 = pt3(r.path[i])
+            let .Some(span) = seg_box_t(p0, p1, w.b.x0, w.b.y0, w.b.z0, w.b.x1, w.b.y1, w.b.z1) else { continue }
+            if span.1 <= span.0 + 0.0000001 { continue }
+            let dx = p1[0] - p0[0]
+            let dy = p1[1] - p0[1]
+            let dh = (dx * dx + dy * dy).sqrt()
+            let dz = (p1[2] - p0[2]).abs()
+            if dh <= 0.001 { has_v = true }
+            else if dz <= 0.001 { has_h = true }
+            else { has_d = true }
+            if !found {
+                found = true
+                hp = at_t(p0, p1, (span.0 + span.1) / 2.0)
+            }
+        }
+        if !found { continue }
+        if has_h || has_d {
+            let shape = if has_d { "diagonally" } else { "horizontally" }
+            let msg = "Run ${r.id} runs $shape inside load-bearing wall ${w.id}; horizontal and diagonal chases are not allowed in bearing walls (CTE DB-SE-F Table 4.8).".clone()
+            let fix = "Route run ${r.id} outside bearing wall ${w.id}; only a vertical chase within the CTE DB-SE-F limits is allowed.".clone()
+            let h = clash_error("chase_wall".clone(), w.level.clone(), [r.id.clone(), w.id.clone()], move msg, move fix, hp)
+            add_clash(mut out, h)
+        } else if w.t < 0.115 - EPS {
+            let msg = "Load-bearing wall ${w.id} is ${dec(w.t)} m thick; CTE DB-SE-F 5.2.1 requires at least 0.115 m for a load-bearing wall.".clone()
+            let fix = "Make load-bearing wall ${w.id} at least 0.115 m thick, or move the run outside it.".clone()
+            let h = clash_error("chase_wall".clone(), w.level.clone(), [r.id.clone(), w.id.clone()], move msg, move fix, hp)
+            h.measured = .Some(cm(w.t))
+            h.limit = .Some(0.115)
+            add_clash(mut out, h)
+        } else if has_v && depth > 0.030 + EPS {
+            let msg = "Run ${r.id} needs a ${dec(depth)} m deep vertical chase in load-bearing wall ${w.id}; the maximum is 0.030 m (CTE DB-SE-F Table 4.8).".clone()
+            let fix = "Use a smaller conduit or pipe, or route run ${r.id} outside bearing wall ${w.id} (vertical chase depth is capped at 30 mm).".clone()
+            let h = clash_error("chase_wall".clone(), w.level.clone(), [r.id.clone(), w.id.clone()], move msg, move fix, hp)
+            h.measured = .Some(cm(depth))
+            h.limit = .Some(0.030)
+            add_clash(mut out, h)
+        } else if has_v {
+            let wlim = chase_width_limit_m(w.t)
+            if width > wlim + EPS {
+                let msg = "Run ${r.id} needs a ${dec(width)} m wide vertical chase in load-bearing wall ${w.id}; CTE DB-SE-F Table 4.8 allows at most ${dec(wlim)} m for a ${dec(w.t)} m thick wall.".clone()
+                let fix = "Use a smaller conduit or pipe, or route run ${r.id} outside bearing wall ${w.id}.".clone()
+                let h = clash_error("chase_wall".clone(), w.level.clone(), [r.id.clone(), w.id.clone()], move msg, move fix, hp)
+                h.measured = .Some(cm(width))
+                h.limit = .Some(wlim)
+                add_clash(mut out, h)
+            }
+        }
+    }
+}

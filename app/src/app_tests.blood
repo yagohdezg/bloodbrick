@@ -1075,6 +1075,17 @@ priv fn with_mep() -> State fails { bloodbrick.Invalid } {
     s
 }
 
+priv fn with_clash() -> State fails { bloodbrick.Invalid } {
+    let s = with_mep()?
+    let changes = std.json.decode<Vec<bloodbrick.Change>>(r#"[
+      {"op":"set","type":"system_node","id":"cl_a","data":{"system":"cw","kind":"manifold","level":"house","at":[5.3,1.0,1.2]}},
+      {"op":"set","type":"system_node","id":"cl_b","data":{"system":"cw","kind":"shutoff","level":"house","at":[5.3,-0.5,1.2]}},
+      {"op":"set","type":"system_run","id":"cl_run","data":{"system":"cw","from":"cl_a","to":"cl_b","dn_mm":20,"path":[[5.3,1.0,1.2],[5.3,-0.5,1.2]]}}
+    ]"#) catch { e => fail bloodbrick.Invalid { message: "test changes are invalid" } }
+    s.apply(changes, "Add clash")
+    s
+}
+
 priv fn finding_index(s: State, prefix: str) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..s.ws.report.findings.len() {
@@ -3146,5 +3157,23 @@ test "mep plan: Riser opens from the plumbing panel and redraws with the mask" {
         assert s.mode == .Plan && s.discipline == .Plumbing
         send(mut s, .Show(.Riser))
         assert s.mode == .Riser
+    }
+}
+
+test "clicking a clash finding switches to Cutaway, Coordination and marks the point" {
+    provide { std.sys.MemFs } {
+        let s = with_clash()?
+        let .Some(i) = finding_index(s, "clash_opening") else { assert false; return }
+        let f = s.ws.report.findings[i].clone()
+        assert f.z is .Some(z) && f.at.len() == 2
+        send(mut s, .Finding(i))
+        assert s.discipline == .Coordination && s.mode == .Cutaway && s.level == 0
+        let .Some(p) = s.mark else { assert false; return }
+        assert close(p[0], f.at[0]) && close(p[1], f.at[1])
+        if f.z is .Some(z) { assert close(p[2], z) }
+        let k0 = scene_key(s)
+        s.mark = .Some([1.0, 2.0, 3.0])
+        let k1 = scene_key(s)
+        assert k0 != k1
     }
 }
