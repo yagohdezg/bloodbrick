@@ -191,7 +191,7 @@ test "MEP edit operations create systems lazily and support undo and redo" {
         {"op":"set","type":"system_node","id":"h1","data":{"system":"heat","kind":"heater","level":"house","at":[1,1]}},
         {"op":"set","type":"system_node","id":"h2","data":{"system":"heat","kind":"heater","level":"house","at":[4,1,2]}},
         {"op":"set","type":"system_run","id":"hr","data":{"system":"heat","from":"h1","to":"h2","dn_mm":20}}]"#)?
-    assert r.errors == 0 && r.warnings == 1 && t.report.mep is .Some(_)
+    assert r.errors == 0 && r.warnings == 2 && t.report.mep is .Some(_)
     let .Some(s) = t.house.systems else { assert false; return }
     assert s.groups.len() == 1 && s.nodes.len() == 2 && s.runs.len() == 1
     assert s.nodes[0].at[0] == 1.0 && s.nodes[1].at[2] == 2.0
@@ -2238,4 +2238,151 @@ test "MEP compact view surfaces heating fields and omits them when unset" {
     assert !plain_text.contains("\"circuits\"") && !plain_text.contains("\"zone\"")
     assert !plain_text.contains("\"pitch_mm\"") && !plain_text.contains("\"heated_area_m2\"")
     assert !plain_text.contains("\"floor_r_m2k_w\"") && !plain_text.contains("\"heat_source\"")
+}
+
+priv fn heat_test_systems(base: House) -> Systems {
+    let s = mep_systems(base)
+    s.groups.push(SystemGroup {
+        id: "heat".clone(), kind: "heating".clone(), heat_source: "heat_pump".clone(),
+        power_kw: .Some(12.0), supply_temp_c: .Some(35.0), delta_t_k: .Some(5.0),
+        cop: .Some(3.5), floor_buildup_mm: .Some(80.0),
+    })
+    s.nodes.push(SystemNode {
+        id: "man_h".clone(), system: "heat".clone(), kind: "ufh_manifold".clone(),
+        level: "house".clone(), room: "hall".clone(), at: [1.0, 4.4], circuits: .Some(6),
+    })
+    s.nodes.push(SystemNode {
+        id: "th_h".clone(), system: "heat".clone(), kind: "thermostat".clone(),
+        level: "house".clone(), room: "living".clone(), at: [2.0, 4.0],
+    })
+    s
+}
+
+priv fn heat_test_loop(id: str, from: str, to: str, length: f64, zone: str, pitch: f64, area: f64, floor_r: f64) -> SystemRun {
+    SystemRun {
+        id: id.clone(), system: "heat".clone(), from: from.clone(), to: to.clone(),
+        path: [[0.0, 0.0, 0.0], [length, 0.0, 0.0]],
+        zone: zone.clone(), pitch_mm: .Some(pitch), heated_area_m2: .Some(area),
+        floor_r_m2k_w: .Some(floor_r),
+    }
+}
+
+priv fn heat_findings(base: House, s: Systems) -> Vec<Finding> fails { Invalid, std.json.Bad } {
+    let h = base.clone()
+    h.systems = .Some(s.clone())
+    let t = Workspace.open(h)?
+    mep_findings(t.c, t.measures)
+}
+
+test "Heating UNE-EN 1264: loop length errors at 130 m, warns at 105 m and is clean at 85 m" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s_130 = heat_test_systems(base)
+    s_130.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 130.0, "living".clone(), 150.0, 20.0, 0.02))
+    let f_130 = heat_findings(base.clone(), s_130)?
+    assert mep_has_sev(f_130, "heat_loop_length", "error")
+
+    let s_105 = heat_test_systems(base)
+    s_105.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 105.0, "living".clone(), 150.0, 20.0, 0.02))
+    let f_105 = heat_findings(base.clone(), s_105)?
+    assert mep_has_sev(f_105, "heat_loop_length", "warning")
+    assert !mep_has_sev(f_105, "heat_loop_length", "error")
+
+    let s_85 = heat_test_systems(base)
+    s_85.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 85.0, "living".clone(), 150.0, 20.0, 0.02))
+    let f_85 = heat_findings(base, s_85)?
+    assert !mep_has(f_85, "heat_loop_length")
+}
+
+test "Heating UNE-EN 1264: loops on one manifold must stay within 20% of each other" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s_bad = heat_test_systems(base)
+    s_bad.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 40.0, "living".clone(), 150.0, 15.0, 0.02))
+    s_bad.runs.push(heat_test_loop("loop_b".clone(), "man_h".clone(), "th_h".clone(), 95.0, "living".clone(), 150.0, 15.0, 0.02))
+    let f_bad = heat_findings(base.clone(), s_bad)?
+    assert mep_has_sev(f_bad, "heat_loop_balance", "warning")
+
+    let s_ok = heat_test_systems(base)
+    s_ok.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 75.0, "living".clone(), 150.0, 15.0, 0.02))
+    s_ok.runs.push(heat_test_loop("loop_b".clone(), "man_h".clone(), "th_h".clone(), 80.0, "living".clone(), 150.0, 15.0, 0.02))
+    let f_ok = heat_findings(base, s_ok)?
+    assert !mep_has(f_ok, "heat_loop_balance")
+}
+
+test "Heating UNE-EN 1264: high supply temperature errors on floor surface temperature" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = heat_test_systems(base)
+    s.groups[11].supply_temp_c = .Some(55.0)
+    s.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 85.0, "living".clone(), 150.0, 20.0, 0.02))
+    let fs = heat_findings(base, s)?
+    assert mep_has_sev(fs, "heat_surface_temp", "error")
+}
+
+test "Heating UNE-EN 1264: thick floor covering and wide pitch warn on room deficit" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = heat_test_systems(base)
+    s.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 85.0, "living".clone(), 200.0, 30.0, 0.15))
+    let fs = heat_findings(base, s)?
+    assert mep_has_sev(fs, "heat_room_deficit", "warning")
+}
+
+test "Heating UNE-EN 1264: loop hydraulics warn on high velocity or pressure drop" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = heat_test_systems(base)
+    s.groups[11].delta_t_k = .Some(1.0)
+    s.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 85.0, "living".clone(), 100.0, 40.0, 0.02))
+    let fs = heat_findings(base, s)?
+    assert mep_has_sev(fs, "heat_flow_pressure", "warning")
+}
+
+test "Heating RITE: generator power is checked against the envelope heat load" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = heat_test_systems(base)
+    s.runs.push(heat_test_loop("loop_a".clone(), "man_h".clone(), "th_h".clone(), 85.0, "living".clone(), 150.0, 20.0, 0.02))
+    let h = base.clone()
+    h.systems = .Some(s.clone())
+    let t = Workspace.open(h)?
+    let total = heat_loads(t.c, .None, .None).total_kw
+    assert total > 2.0
+
+    let s_bad = s.clone()
+    s_bad.groups[11].power_kw = .Some(total * 0.5)
+    let f_bad = heat_findings(base.clone(), s_bad)?
+    assert mep_has_sev(f_bad, "heat_pump_sizing", "error")
+
+    let s_near = s.clone()
+    s_near.groups[11].power_kw = .Some(total * 0.95)
+    let f_near = heat_findings(base.clone(), s_near)?
+    assert mep_has_sev(f_near, "heat_pump_sizing", "warning")
+    assert !mep_has_sev(f_near, "heat_pump_sizing", "error")
+
+    let s_ok = s.clone()
+    s_ok.groups[11].power_kw = .Some(total * 1.2)
+    let f_ok = heat_findings(base.clone(), s_ok)?
+    assert !mep_has(f_ok, "heat_pump_sizing")
+
+    let s_none = s
+    s_none.groups[11].power_kw = .None
+    let f_none = heat_findings(base, s_none)?
+    assert mep_has_sev(f_none, "heat_pump_sizing", "warning")
+}
+
+test "Heating UNE-EN 1264-4: floor build-up under 65 mm warns" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s_bad = heat_test_systems(base)
+    s_bad.groups[11].floor_buildup_mm = .Some(40.0)
+    let f_bad = heat_findings(base.clone(), s_bad)?
+    assert mep_has_sev(f_bad, "heat_floor_buildup", "warning")
+
+    let s_ok = heat_test_systems(base)
+    s_ok.groups[11].floor_buildup_mm = .Some(80.0)
+    let f_ok = heat_findings(base, s_ok)?
+    assert !mep_has(f_ok, "heat_floor_buildup")
+}
+
+test "Heating checks leave houses without a heating group unchanged" {
+    let t = mep_open(MEP_CLEAN)?
+    let fs = mep_findings(t.c, t.measures)
+    for f in fs { assert !f.code.starts_with("heat_") }
+    assert t.report.errors() == 0
+    assert finding_is_mep("heat_loop_length") && finding_is_mep("heat_pump_sizing")
 }

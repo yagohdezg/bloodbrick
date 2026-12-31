@@ -16,6 +16,7 @@ pub fn mep_findings_with(c: Compiled, m: Measures, frame: Option<Skeleton>) -> V
     if has_plumbing(sys) { check_plumbing(c, m, sys, mut v) }
     if has_plumbing(sys) { check_street_connections(c, sys, mut v) }
     if has_rainwater(sys) { check_rainwater(c, sys, mut v) }
+    if has_group_kind(sys, "heating") { check_heating(c, sys, mut v) }
     check_site_services(c, sys, mut v)
     for h in clash_findings(c, frame.clone()) { v.push(h.clone()) }
     for h in clearance_findings(c, frame) { v.push(h.clone()) }
@@ -2288,5 +2289,249 @@ priv fn check_rain_placement(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         let what = if n.kind == "rainwater_tank" { "Rainwater tank" } else { "Soakaway" }
         let h = mep_finding("rain_placement", "error", n.level.clone(), [n.id.clone()], "${what} ${n.id} is inside the house footprint.", "Move ${what} ${n.id} to an open part of the plot outside the house footprint.")
         v.push(set_at(move h, hx, hy))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heating: underfloor loops, floor temperature, hydraulics and heat pump sizing
+// (UNE-EN 1264 and RITE).
+
+/// Water density used to turn loop mass flow into volumetric flow, kg/m3.
+priv const HEAT_WATER_RHO: f64 = 997.0
+
+/// Defaults assumed when a heating group or loop leaves a field unset.
+priv const HEAT_DEFAULT_SUPPLY_C: f64 = 35.0
+priv const HEAT_DEFAULT_DELTA_T_K: f64 = 5.0
+priv const HEAT_DEFAULT_PITCH_MM: f64 = 150.0
+priv const HEAT_DEFAULT_FLOOR_R: f64 = 0.02
+priv const HEAT_DEFAULT_LOOP_DN: f64 = 16.0
+
+/// Loop balance group gathered from all zones on one manifold.
+priv struct HeatLoopGroup {
+    manifold: str
+    lengths: Vec<f64>
+    level: str
+    at_x: f64
+    at_y: f64
+}
+
+/// Modelled construction resistance from pipe spacing, m2*K/W (UNE-EN 1264-2).
+/// Wider spacing adds resistance; 150 mm pipe gives about 0.17 m2*K/W.
+priv fn heat_pipe_resistance(pitch_mm: f64) -> f64 {
+    0.08 + 0.0006 * pitch_mm
+}
+
+/// Maximum floor surface temperature for a zone, °C (UNE-EN 1264-2).
+priv fn heat_surface_limit(zone: str, use: str) -> f64 {
+    let z = ascii_lower(zone)
+    let u = ascii_lower(use)
+    if z.contains("perimeter") { return 35.0 }
+    if z.contains("bath") || z.contains("toilet") || u == "bathroom" || u == "toilet" { return 33.0 }
+    29.0
+}
+
+/// Manifold node connected to a heating loop, empty when there is none.
+priv fn loop_manifold(sys: Systems, r: SystemRun) -> str {
+    if find_node(sys, r.from.clone()) is .Some(n) && (n.kind == "ufh_manifold" || n.kind == "manifold") { return n.id.clone() }
+    if find_node(sys, r.to.clone()) is .Some(n) && (n.kind == "ufh_manifold" || n.kind == "manifold") { return n.id.clone() }
+    "".clone()
+}
+
+/// Anchor level and plan position of a run, taken from its first known endpoint.
+priv fn run_anchor(c: Compiled, sys: Systems, r: SystemRun) -> (str, f64, f64) {
+    let level = "".clone()
+    let at_x = 0.0
+    let at_y = 0.0
+    if find_node(sys, r.from.clone()) is .Some(n) {
+        level = n.level.clone()
+        let (x, y) = node_xy(c, n)
+        at_x = x
+        at_y = y
+    } else if find_node(sys, r.to.clone()) is .Some(n) {
+        level = n.level.clone()
+        let (x, y) = node_xy(c, n)
+        at_x = x
+        at_y = y
+    }
+    (level, at_x, at_y)
+}
+
+priv fn heat_room_by_id(loads: HeatLoadReport, id: str) -> Option<RoomHeatLoad> {
+    for q in loads.rooms { if q.id == id || q.room == id { return .Some(q.clone()) } }
+    .None
+}
+
+/// Room heated by a loop: first the declared zone, then the thermostat or endpoint.
+priv fn loop_room_load(c: Compiled, sys: Systems, r: SystemRun, loads: HeatLoadReport) -> Option<RoomHeatLoad> {
+    let z = r.zone.clone()
+    if !z.is_empty() {
+        let exact = heat_room_by_id(loads.clone(), z.clone())
+        if exact is .Some(q) { return .Some(q) }
+        let zl = ascii_lower(z)
+        for q in loads.rooms {
+            let u = ascii_lower(q.use.clone())
+            if u == zl { return .Some(q.clone()) }
+            if zl.contains("bath") && (q.use == "bathroom" || q.use == "toilet") { return .Some(q.clone()) }
+            if zl.contains("bed") && (q.use == "double" || q.use == "single") { return .Some(q.clone()) }
+        }
+    }
+    for pass in 0..2 {
+        let nid = if pass == 0 { r.to.clone() } else { r.from.clone() }
+        let .Some(n) = find_node(sys, nid) else { continue }
+        let rid = node_room_id(c, sys, n.clone())
+        if rid.is_empty() { continue }
+        let hit = heat_room_by_id(loads.clone(), rid)
+        if hit is .Some(q) { return .Some(q) }
+    }
+    .None
+}
+
+/// UNE-EN 1264 and RITE heating checks: loop lengths and balance, floor surface
+/// temperature, room output, hydraulics, generator sizing and floor build-up.
+priv fn check_heating(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let loads = heat_loads(c, .None, .None)
+    let balance_groups: Vec<HeatLoopGroup> = []
+
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "heating" { continue }
+        if r.pitch_mm is .None && r.heated_area_m2 is .None { continue }
+        let grp = match find_group(sys, r.system) {
+            .Some(x) => x,
+            .None => SystemGroup { id: "".clone(), kind: "heating".clone() },
+        }
+        let (level, at_x, at_y) = run_anchor(c, sys, r.clone())
+        let length = run_length(c, sys, r.clone())
+        let dn = effective_dn(sys, r.clone()) ?? HEAT_DEFAULT_LOOP_DN
+
+        // 1. Loop length, UNE-EN 1264.
+        let limits: (f64, f64) = if dn >= 20.0 - EPS { (140.0, 120.0) } else { (120.0, 100.0) }
+        let err_limit = limits.0
+        let warn_limit = limits.1
+        if length > err_limit + EPS {
+            let h = mep_finding("heat_loop_length", "error", level.clone(), [r.id.clone(), "length".clone()], "Underfloor loop ${r.id} is ${dec(length)} m long with DN ${dec(dn)}; UNE-EN 1264 limits a loop to ${dec(err_limit)} m.", "Split the loop over another manifold port, shorten the route, or use DN 20 pipe.")
+            v.push(set_at(set_ml(move h, length, err_limit), at_x, at_y))
+        } else if length > warn_limit + EPS {
+            let h = mep_finding("heat_loop_length", "warning", level.clone(), [r.id.clone(), "length".clone()], "Underfloor loop ${r.id} is ${dec(length)} m long with DN ${dec(dn)}; UNE-EN 1264 recommends at most ${dec(warn_limit)} m.", "Shorten the loop or split it over another manifold port before it reaches the ${dec(err_limit)} m limit.")
+            v.push(set_at(set_ml(move h, length, warn_limit), at_x, at_y))
+        }
+
+        // Collect loop lengths by manifold for the balance check.
+        let manifold = loop_manifold(sys, r.clone())
+        if !manifold.is_empty() {
+            let found = false
+            for i in 0..balance_groups.len() {
+                if !found && balance_groups[i].manifold == manifold {
+                    balance_groups[i].lengths.push(length)
+                    found = true
+                }
+            }
+            if !found {
+                let lens: Vec<f64> = []
+                lens.push(length)
+                balance_groups.push(HeatLoopGroup {
+                    manifold: manifold, lengths: lens, level: level.clone(), at_x: at_x, at_y: at_y,
+                })
+            }
+        }
+
+        // 3. Floor surface temperature and room output, UNE-EN 1264-2.
+        let room = loop_room_load(c, sys, r.clone(), loads.clone())
+        let supply = grp.supply_temp_c ?? HEAT_DEFAULT_SUPPLY_C
+        let delta_t = grp.delta_t_k ?? HEAT_DEFAULT_DELTA_T_K
+        let pitch = r.pitch_mm ?? HEAT_DEFAULT_PITCH_MM
+        let floor_r = r.floor_r_m2k_w ?? HEAT_DEFAULT_FLOOR_R
+        let indoor = match room.clone() {
+            .Some(q) => q.indoor_temp_c,
+            .None => if ascii_lower(r.zone.clone()).contains("bath") { 22.0 } else { 20.0 },
+        }
+        let use = match room.clone() { .Some(q) => q.use.clone(), .None => "".clone() }
+        let t_m = supply - delta_t / 2.0
+        let r_total = heat_pipe_resistance(pitch) + floor_r + 1.0 / 10.8
+        let q_out = ((t_m - indoor) / r_total).max(0.0)
+        let t_s = indoor + q_out / 10.8
+        let surface_limit = heat_surface_limit(r.zone.clone(), use.clone())
+        if t_s > surface_limit + EPS {
+            let where_ = if !use.is_empty() { use.clone() } else if !r.zone.is_empty() { r.zone.clone() } else { "this room".clone() }
+            let h = mep_finding("heat_surface_temp", "error", level.clone(), [r.id.clone(), "surface_temp".clone()], "Loop ${r.id} gives a floor surface of ${dec(t_s)} °C in ${where_}; UNE-EN 1264-2 allows at most ${dec(surface_limit)} °C.", "Lower `supply_temp_c`, reduce `pitch_mm` (tighter pipe), or use a floor covering with lower `floor_r_m2k_w`.")
+            v.push(set_at(set_ml(move h, t_s, surface_limit), at_x, at_y))
+        }
+        if r.heated_area_m2 is .Some(area) && area > 0.0 {
+            if room is .Some(q) && q.watts > 0.0 {
+                let delivered = q_out * area
+                if q.watts > delivered * 1.10 + EPS {
+                    let h = mep_finding("heat_room_deficit", "warning", level.clone(), [r.id.clone(), q.id.clone()], "Loop ${r.id} delivers about ${dec(delivered)} W (${dec(q_out)} W/m² over ${dec(area)} m²), but ${q.id} needs ${dec(q.watts)} W.", "Use a tighter `pitch_mm`, a lower `floor_r_m2k_w`, a higher `supply_temp_c`, or add another loop in ${q.id}.")
+                    v.push(set_at(set_ml(move h, q.watts, delivered * 1.10), at_x, at_y))
+                }
+            }
+        }
+
+        // 4. Hydraulics: flow, velocity and Darcy-Weisbach friction loss.
+        let q_loop = if r.heated_area_m2 is .Some(area) && area > 0.0 {
+            q_out * area
+        } else if room is .Some(q) && q.watts > 0.0 {
+            q.watts
+        } else { 0.0 }
+        if q_loop > 0.0 && delta_t > 0.0 {
+            let material = if !r.material.is_empty() {
+                r.material.clone()
+            } else if !grp.material.is_empty() {
+                grp.material.clone()
+            } else {
+                "pex".clone()
+            }
+            let m_dot = q_loop / (4186.0 * delta_t)
+            let q_ls = m_dot / HEAT_WATER_RHO * 1000.0
+            let velocity = water_velocity(material.clone(), dn, q_ls)
+            let hf = water_head_loss_m("hot_water", material.clone(), dn, q_ls, length)
+            let dp_kpa = hf * WATER_GRAVITY
+            if dp_kpa > 25.0 + EPS {
+                let h = mep_finding("heat_flow_pressure", "warning", level.clone(), [r.id.clone(), "pressure".clone()], "Loop ${r.id} (DN ${dec(dn)}, ${dec(length)} m) has about ${dec(dp_kpa)} kPa pressure drop; keep underfloor loops at or below 25 kPa.", "Use a shorter loop or larger pipe, or split the flow over more manifold ports.")
+                v.push(set_at(set_ml(move h, dp_kpa, 25.0), at_x, at_y))
+            }
+            if velocity > 1.0 + EPS {
+                let h = mep_finding("heat_flow_pressure", "warning", level.clone(), [r.id.clone(), "velocity".clone()], "Loop ${r.id} has water velocity ${dec(velocity)} m/s (DN ${dec(dn)}); keep underfloor loops at or below 1.0 m/s.", "Increase the pipe diameter or reduce the loop flow.")
+                v.push(set_at(set_ml(move h, velocity, 1.0), at_x, at_y))
+            }
+        }
+    }
+
+    // 2. Loop balance per manifold: lengths within 20% of the longest loop.
+    for g in balance_groups {
+        if g.lengths.len() < 2 { continue }
+        let max_len: f64 = 0.0
+        let min_len: f64 = 1000000000.0
+        for l in g.lengths {
+            max_len = max_len.max(l)
+            min_len = min_len.min(l)
+        }
+        if max_len <= EPS { continue }
+        let ratio = (max_len - min_len) / max_len
+        if ratio > 0.20 + EPS {
+            let h = mep_finding("heat_loop_balance", "warning", g.level.clone(), [g.manifold.clone(), "balance".clone()], "Loops on manifold ${g.manifold} differ by ${dec(ratio * 100.0)}% in length (${dec(min_len)} m to ${dec(max_len)} m); each manifold should stay within 20%.", "Reroute the loops or change their pitch so all loops on ${g.manifold} are within 20% of the longest.")
+            v.push(set_at(set_ml(move h, ratio, 0.20), g.at_x, g.at_y))
+        }
+    }
+
+    // 5 and 6. Generator capacity and floor build-up per heating group.
+    let total_kw = loads.total_kw
+    for g in sys.groups {
+        if g.kind != "heating" { continue }
+        if g.floor_buildup_mm is .Some(mm) && mm < 65.0 - EPS {
+            let h = mep_finding("heat_floor_buildup", "warning", "", [g.id.clone(), "floor_buildup_mm".clone()], "Heating floor build-up is ${dec(mm)} mm; insulation, pipe and screed typically need at least 65-80 mm (UNE-EN 1264-4).", "Allow at least 65-80 mm for the heated floor build-up.")
+            v.push(set_ml(move h, mm, 65.0))
+        }
+        if total_kw > EPS {
+            if g.power_kw is .Some(p) {
+                if p < total_kw - EPS {
+                    let short = total_kw - p
+                    let severity = if short > total_kw * 0.10 + EPS { "error".clone() } else { "warning".clone() }
+                    let h = mep_finding("heat_pump_sizing", severity, "", [g.id.clone(), "power_kw".clone()], "Heating group ${g.id} has ${dec(p)} kW; the envelope heat load needs ${dec(total_kw)} kW, ${dec(short)} kW short.", "Use a generator of at least ${dec(total_kw)} kW or reduce the envelope heat loss.")
+                    v.push(set_ml(move h, p, total_kw))
+                }
+            } else {
+                let h = mep_finding("heat_pump_sizing", "warning", "", [g.id.clone(), "power_kw".clone()], "Heating group ${g.id} has no `power_kw`; the recommended peak is about ${dec(total_kw)} kW, assumed from the envelope heat load.", "Set `power_kw` to at least ${dec(total_kw)} kW on heating group ${g.id} (choose the heat pump or generator accordingly).")
+                v.push(h)
+            }
+        }
     }
 }
