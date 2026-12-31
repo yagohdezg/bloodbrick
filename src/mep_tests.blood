@@ -2387,6 +2387,88 @@ test "Heating checks leave houses without a heating group unchanged" {
     assert finding_is_mep("heat_loop_length") && finding_is_mep("heat_pump_sizing")
 }
 
+priv fn elec_row(e: ElectricalTakeoff, key: str) -> Option<ElectricalRow> {
+    for r in e.rows { if r.key == key { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn elec_has_note(notes: [str], text: str) -> bool {
+    for n in notes { if n.contains(text) { return true } }
+    false
+}
+
+test "electrical takeoff: MEP_CLEAN wires, boxes, board and earthing" {
+    let t = mep_open(MEP_CLEAN)?
+    let .Some(e) = electrical_takeoff(t.c) else { assert false; return }
+    assert e.circuits == 6 && e.points == 45 && e.runs == 1 && e.estimated_runs == 1
+    let .Some(ph) = elec_row(e.clone(), "wire_2_5_phase") else { assert false; return }
+    assert (ph.qty - 0.8).abs() < 0.001 && ph.unit == "m" && ph.estimated && ph.label.contains("estimated")
+    let .Some(ne) = elec_row(e.clone(), "wire_2_5_neutral") else { assert false; return }
+    let .Some(er) = elec_row(e.clone(), "wire_2_5_earth") else { assert false; return }
+    assert (ne.qty - 0.8).abs() < 0.001 && (er.qty - 0.8).abs() < 0.001
+    let .Some(cd) = elec_row(e.clone(), "conduit_20") else { assert false; return }
+    assert (cd.qty - 0.8).abs() < 0.001 && cd.estimated
+    let .Some(box) = elec_row(e.clone(), "box_100x100") else { assert false; return }
+    assert (box.qty - 45.0).abs() < 0.001
+    for pair in [("light_basic".clone(), 10.0f64), ("switch_basic".clone(), 8.0), ("socket_16a_basic".clone(), 23.0), ("socket_20a_basic".clone(), 3.0), ("socket_25a_basic".clone(), 1.0), ("breaker_10".clone(), 1.0), ("breaker_16".clone(), 3.0), ("breaker_20".clone(), 1.0), ("breaker_25".clone(), 1.0), ("iga_40".clone(), 1.0), ("rcd_30ma".clone(), 2.0), ("panel_12".clone(), 1.0), ("meter_box".clone(), 1.0), ("earth_electrode_kit".clone(), 1.0), ("earth_cable_16".clone(), 10.0)] {
+        let .Some(r) = elec_row(e.clone(), pair.0.clone()) else { assert false; return }
+        assert (r.qty - pair.1).abs() < 0.001
+        assert r.bucket == "electricity"
+    }
+    assert elec_has_note(e.notes.clone(), "estimated") && elec_has_note(e.notes.clone(), "earthing")
+    let .Some(m) = t.report.mep else { assert false; return }
+    assert m.electrical is .Some(_)
+    let seen_takeoff = false
+    for q in t.measures.takeoffs {
+        if q.material == "wire_2_5_phase" {
+            seen_takeoff = true
+            assert q.discipline == "electricity" && q.pack_size is .Some(p) && (p - 100.0).abs() < 0.001
+            assert q.packs is .Some(1) && (q.order_qty - 100.0).abs() < 0.001 && (q.waste - 0.10).abs() < 0.0001
+        }
+    }
+    assert seen_takeoff
+}
+
+test "electrical takeoff: switch extra phase, conduit 16/20/25, Manhattan estimate and better tier" {
+    let t = mep_open(MEP_CLEAN)?
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"r_sw","data":{"system":"c1","from":"l_liv1","to":"sw_liv1","path":[[0,0,0],[2,0,0]]}},
+        {"op":"set","type":"system_run","id":"r_c3","data":{"system":"c3","from":"panel","to":"l_bath","path":[[0,0,0],[3,0,0]],"section_mm2":10}},
+        {"op":"set","type":"system_run","id":"r_est","data":{"system":"c10","from":"panel","to":"k10"}}]"#)?
+    let .Some(e) = electrical_takeoff(t.c) else { assert false; return }
+    assert e.runs == 4 && e.estimated_runs == 2
+    let .Some(ph15) = elec_row(e.clone(), "wire_1_5_phase") else { assert false; return }
+    assert (ph15.qty - 4.0).abs() < 0.001 && !ph15.estimated
+    let .Some(ne15) = elec_row(e.clone(), "wire_1_5_neutral") else { assert false; return }
+    assert (ne15.qty - 2.0).abs() < 0.001
+    let .Some(ph10) = elec_row(e.clone(), "wire_10_phase") else { assert false; return }
+    assert (ph10.qty - 3.0).abs() < 0.001
+    let .Some(ph25) = elec_row(e.clone(), "wire_2_5_phase") else { assert false; return }
+    assert (ph25.qty - 9.9).abs() < 0.001 && ph25.estimated
+    let .Some(c16) = elec_row(e.clone(), "conduit_16") else { assert false; return }
+    let .Some(c20) = elec_row(e.clone(), "conduit_20") else { assert false; return }
+    let .Some(c25) = elec_row(e.clone(), "conduit_25") else { assert false; return }
+    assert (c16.qty - 2.0).abs() < 0.001 && (c20.qty - 9.9).abs() < 0.001 && (c25.qty - 3.0).abs() < 0.001
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"budget":{"mechanisms":"better"}}}]"#)?
+    let .Some(b) = electrical_takeoff(t.c) else { assert false; return }
+    assert elec_row(b.clone(), "light_better") is .Some(_) && elec_row(b.clone(), "light_basic") is .None
+    let .Some(swb) = elec_row(b.clone(), "switch_better") else { assert false; return }
+    let .Some(s16b) = elec_row(b.clone(), "socket_16a_better") else { assert false; return }
+    assert swb.qty == 8.0 && s16b.qty == 23.0
+}
+
+test "electrical takeoff: no circuits gives no rows and missing endpoint is skipped with a note" {
+    let t = mep_open(MEP_TWO)?
+    assert electrical_takeoff(t.c) is .None
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    let .Some(sys) = h.systems else { assert false; return }
+    sys.runs[0].to = "ghost".clone()
+    h.systems = .Some(sys.clone())
+    let c = compile(h)
+    let .Some(e) = electrical_takeoff(c) else { assert false; return }
+    assert elec_row(e.clone(), "wire_2_5_phase") is .None
+    assert elec_has_note(e.notes.clone(), "skipped")
+    assert elec_has_note(e.notes.clone(), "missing")
+}
 
 priv fn earth_test_house(soil: str, study: str) -> House fails { std.json.Bad } {
     let h = std.json.decode<House>(MEP_CLEAN)?

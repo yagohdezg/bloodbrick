@@ -103,6 +103,9 @@ pub struct VatLine {
 pub struct Budget {
     /// `basic`, `standard` or `high`.
     pub quality: str = "standard"
+    /// Mechanism price tier for electrical outlets, switches and luminaires: `basic` (default) or `better`.
+    @std.Json(omit_empty)
+    pub mechanisms: str = ""
     /// Maximum all-in price. A zero removes the limit.
     pub cap: f64 = 0.0
     pub timber_roof: bool = false
@@ -405,6 +408,136 @@ pub fn heating_definition(key: str) -> Option<HeatingDefinition> {
     .None
 }
 
+/// One electrical item definition: unit, waste, pack, reference labor and assumed default price.
+@derive(std.Json)
+pub struct ElectricalDefinition {
+    pub key: str,
+    pub label: str,
+    pub unit: str,
+    pub waste: f64,
+    pub pack_size: Option<f64> = .None,
+    pub ref_labor: Option<f64> = .None,
+    pub default_price: Option<f64> = .None,
+    pub source: str = "assumed",
+    pub price_source: str = "assumed, 2026",
+}
+
+priv fn edef(key: str, label: str, unit: str, waste: f64, pack_size: Option<f64>, ref_labor: Option<f64>, default_price: Option<f64>) -> ElectricalDefinition {
+    ElectricalDefinition {
+        key: key.clone(), label: label.clone(), unit: unit.clone(), waste, pack_size,
+        ref_labor, default_price, source: "assumed".clone(), price_source: "assumed, 2026".clone(),
+    }
+}
+
+/// Built-in definitions for the keys the electrical takeoff produces. All prices are assumed 2026 defaults.
+pub fn electrical_definitions() -> Vec<ElectricalDefinition> {
+    let v: Vec<ElectricalDefinition> = []
+    // Insulated copper wires by section and colour.
+    let sections: [f64; 6] = [1.5, 2.5, 4.0, 6.0, 10.0, 16.0]
+    let prices: [f64; 6] = [0.55, 0.78, 1.25, 1.85, 3.10, 4.60]
+    let labors: [f64; 6] = [0.28, 0.36, 0.48, 0.62, 0.90, 1.25]
+    let colours: [str; 3] = ["brown".clone(), "blue".clone(), "green-yellow".clone()]
+    let parts: [str; 3] = ["phase".clone(), "neutral".clone(), "earth".clone()]
+    for i in 0..6 {
+        let d = electrical_section_text(sections[i])
+        let size = plumbing_dn_text(sections[i])
+        for j in 0..3 {
+            let role = match j {
+                0 => "Phase",
+                1 => "Neutral",
+                _ => "Earth",
+            }
+            let key = "wire_${d}_${parts[j]}".clone()
+            let label = "${role} wire ${size} mm² (${colours[j]})".clone()
+            v.push(edef(key, label, "m".clone(), 0.10, .Some(100.0), .Some(labors[i]), .Some(prices[i])))
+        }
+    }
+    // Conduits.
+    let cond_d: [str; 3] = ["16".clone(), "20".clone(), "25".clone()]
+    let cond_p: [f64; 3] = [0.65, 0.85, 1.15]
+    let cond_l: [f64; 3] = [0.45, 0.55, 0.65]
+    for i in 0..3 {
+        let key = "conduit_${cond_d[i]}".clone()
+        let label = "Corrugated conduit Ø${cond_d[i]} mm".clone()
+        v.push(edef(key, label, "m".clone(), 0.10, .Some(50.0), .Some(cond_l[i]), .Some(cond_p[i])))
+    }
+    // Boxes.
+    v.push(edef("box_100x100".clone(), "Wall box 100×100 mm".clone(), "pcs".clone(), 0.0, .None, .Some(1.5), .Some(1.4)))
+    // Mechanisms, per tier.
+    let tiers: [str; 2] = ["basic".clone(), "better".clone()]
+    let s16p: [f64; 2] = [9.5, 24.0]
+    let s16l: [f64; 2] = [6.0, 8.0]
+    let s20p: [f64; 2] = [12.0, 28.0]
+    let s20l: [f64; 2] = [6.0, 8.0]
+    let s25p: [f64; 2] = [17.0, 38.0]
+    let s25l: [f64; 2] = [7.0, 9.0]
+    let swp: [f64; 2] = [7.5, 18.0]
+    let swl: [f64; 2] = [5.0, 7.0]
+    let bpp: [f64; 2] = [12.0, 26.0]
+    let bpl: [f64; 2] = [6.0, 8.0]
+    let ltp: [f64; 2] = [32.0, 85.0]
+    let ltl: [f64; 2] = [10.0, 14.0]
+    for i in 0..2 {
+        let t = tiers[i]
+        v.push(edef("socket_16a_${t}".clone(), "Socket 16 A (${t})".clone(), "pcs".clone(), 0.0, .None, .Some(s16l[i]), .Some(s16p[i])))
+        v.push(edef("socket_20a_${t}".clone(), "Socket 20 A (${t})".clone(), "pcs".clone(), 0.0, .None, .Some(s20l[i]), .Some(s20p[i])))
+        v.push(edef("socket_25a_${t}".clone(), "Socket 25 A (${t})".clone(), "pcs".clone(), 0.0, .None, .Some(s25l[i]), .Some(s25p[i])))
+        v.push(edef("switch_${t}".clone(), "Switch (${t})".clone(), "pcs".clone(), 0.0, .None, .Some(swl[i]), .Some(swp[i])))
+        v.push(edef("bell_push_${t}".clone(), "Bell push (${t})".clone(), "pcs".clone(), 0.0, .None, .Some(bpl[i]), .Some(bpp[i])))
+        v.push(edef("light_${t}".clone(), "Luminaire (${t})".clone(), "pcs".clone(), 0.0, .None, .Some(ltl[i]), .Some(ltp[i])))
+    }
+    // Protection and distribution board.
+    let amps: [str; 6] = ["10".clone(), "16".clone(), "20".clone(), "25".clone(), "32".clone(), "40".clone()]
+    let brp: [f64; 6] = [4.5, 4.5, 5.5, 6.5, 9.0, 12.0]
+    let brl: [f64; 6] = [4.0, 4.0, 5.0, 5.0, 6.0, 7.0]
+    for i in 0..6 {
+        let a = amps[i]
+        v.push(edef("breaker_${a}".clone(), "Circuit breaker ${a} A".clone(), "pcs".clone(), 0.0, .None, .Some(brl[i]), .Some(brp[i])))
+    }
+    for a in ["25".clone(), "32".clone(), "40".clone(), "63".clone()] {
+        let p = if a == "25" { 22.0 } else if a == "32" { 26.0 } else if a == "40" { 32.0 } else { 46.0 }
+        v.push(edef("iga_${a}".clone(), "Main switch (IGA) ${a} A".clone(), "pcs".clone(), 0.0, .None, .Some(15.0), .Some(p)))
+    }
+    v.push(edef("rcd_30ma".clone(), "30 mA RCD".clone(), "pcs".clone(), 0.0, .None, .Some(15.0), .Some(38.0)))
+    let pmod: [str; 4] = ["12".clone(), "24".clone(), "36".clone(), "48".clone()]
+    let pp: [f64; 4] = [55.0, 85.0, 120.0, 160.0]
+    let pl: [f64; 4] = [25.0, 35.0, 45.0, 55.0]
+    for i in 0..4 {
+        v.push(edef("panel_${pmod[i]}".clone(), "Distribution board enclosure ${pmod[i]} modules".clone(), "pcs".clone(), 0.0, .None, .Some(pl[i]), .Some(pp[i])))
+    }
+    v.push(edef("meter_box".clone(), "Electricity meter box".clone(), "pcs".clone(), 0.0, .None, .Some(35.0), .Some(95.0)))
+    // Earthing assumptions.
+    v.push(edef("earth_electrode_kit".clone(), "Earthing electrode kit (assumed)".clone(), "pcs".clone(), 0.0, .None, .Some(20.0), .Some(45.0)))
+    v.push(edef("earth_cable_16".clone(), "Bare copper earthing conductor 16 mm² (10 m assumed)".clone(), "m".clone(), 0.05, .Some(50.0), .Some(1.0), .Some(4.2)))
+    v
+}
+
+/// Electrical definition for a key, including generic patterned keys.
+pub fn electrical_definition(key: str) -> Option<ElectricalDefinition> {
+    let k = budget_key_for(key)
+    for d in electrical_definitions() { if d.key == key { return .Some(d.clone()) } }
+    for d in electrical_definitions() { if d.key == k { return .Some(d.clone()) } }
+    if k.starts_with("wire_") {
+        return .Some(edef(k.clone(), k.clone(), "m".clone(), 0.10, .Some(100.0), .Some(0.45), .Some(1.0)))
+    }
+    if k.starts_with("conduit_") {
+        return .Some(edef(k.clone(), "Corrugated conduit".clone(), "m".clone(), 0.10, .Some(50.0), .Some(0.55), .Some(0.90)))
+    }
+    if k.starts_with("breaker_") {
+        return .Some(edef(k.clone(), "Circuit breaker".clone(), "pcs".clone(), 0.0, .None, .Some(5.0), .Some(8.0)))
+    }
+    if k.starts_with("iga_") {
+        return .Some(edef(k.clone(), "Main switch (IGA)".clone(), "pcs".clone(), 0.0, .None, .Some(15.0), .Some(32.0)))
+    }
+    if k.starts_with("panel_") {
+        return .Some(edef(k.clone(), "Distribution board enclosure".clone(), "pcs".clone(), 0.0, .None, .Some(35.0), .Some(85.0)))
+    }
+    if k.starts_with("socket_") || k.starts_with("switch_") || k.starts_with("bell_push_") || k.starts_with("light_") {
+        return .Some(edef(k.clone(), k.clone(), "pcs".clone(), 0.0, .None, .Some(7.0), .Some(18.0)))
+    }
+    .None
+}
+
 pub fn quality_factor(c: str) -> Option<f64> {
     match c {
         "basic" => .Some(0.86),
@@ -549,6 +682,7 @@ pub fn expected_price_unit(house: House, material: str) -> Option<str> {
     }
     if plumbing_definition(key.clone()) is .Some(d) { return .Some(d.unit.clone()) }
     if heating_definition(key.clone()) is .Some(d) { return .Some(d.unit.clone()) }
+    if electrical_definition(key.clone()) is .Some(d) { return .Some(d.unit.clone()) }
     match key {
         "excavate" | "haul_away" | "backfill" | "bring_soil" => .Some("m³"),
         "earth_wall" | "structure" | "top_slab" | "basement" | "garage" | "unfinished" | "services" => .Some("m²"),
@@ -574,6 +708,9 @@ pub fn price_reference_labor(house: House, material: str) -> Option<f64> {
         if d.ref_labor is .Some(r) { return .Some(r) }
     }
     if heating_definition(key.clone()) is .Some(d) {
+        if d.ref_labor is .Some(r) { return .Some(r) }
+    }
+    if electrical_definition(key.clone()) is .Some(d) {
         if d.ref_labor is .Some(r) { return .Some(r) }
     }
     match key {
@@ -695,6 +832,8 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
     let pl_rows: Vec<PlumbingRow> = if split_services { plumbing_takeoff(c) } else { [] }
     let heating_detail = heating_group && !mut_installed_heating
     let ht_rows: Vec<HeatingRow> = if heating_detail { heating_takeoff(c) } else { [] }
+    let el_takeoff: Option<ElectricalTakeoff> = if split_services { electrical_takeoff(c) } else { .None }
+    let el_rows: Vec<ElectricalRow> = match el_takeoff { .Some(t) => t.rows.clone(), .None => [] }
     let services_qty = habitable + (garage + m.below_ground) * 0.5
     let v: Vec<CalcRow> = [
         calc_priced("excavate", "Groundworks", "Excavation", dug, "m³", p.excavate),
@@ -764,6 +903,21 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
             })
         }
     }
+    if split_services {
+        for row in el_rows {
+            if row.bucket != "electricity" { continue }
+            let .Some(def) = electrical_definition(row.key.clone()) else { continue }
+            let .Some(price) = def.default_price else { continue }
+            let amount = (row.qty * price).round()
+            v.push(CalcRow {
+                row: Row {
+                    group: "Services".clone(), text: row.label.clone(), quantity: .Some(row.qty), unit: row.unit.clone(),
+                    price: .Some(price), amount, material: row.key.clone(), source: def.source.clone(),
+                },
+                key: row.key.clone(), keep: true, exact_material: .None, exact_labor: .None,
+            })
+        }
+    }
     for x in q.items { v.push(calc_fixed("", x.group, x.text, x.amount)) }
 
     // Price table: installed prices replace a whole work row; material prices replace only the material
@@ -808,6 +962,7 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
         if service_detail_entry && mut_installed_services { continue }
         if mut_installed_services && plumbing_definition(e.material.clone()) is .Some(_) { continue }
         if mut_installed_heating && heating_definition(e.material.clone()) is .Some(_) { continue }
+        if mut_installed_services && electrical_definition(e.material.clone()) is .Some(_) { continue }
         let bk = budget_key_for(e.material)
         let bi: Option<u64> = .None
         for i in 0..v.len() { if v[i].key == bk { bi = .Some(i) } }
@@ -817,6 +972,8 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
         for i in 0..pl_rows.len() { if pl_rows[i].key == bk { pi = .Some(i) } }
         let hi: Option<u64> = .None
         for i in 0..ht_rows.len() { if ht_rows[i].key == bk { hi = .Some(i) } }
+        let ei: Option<u64> = .None
+        for i in 0..el_rows.len() { if el_rows[i].key == bk { ei = .Some(i) } }
         let unit_net = unit_price_net(e)
         if e.covers == "installed" {
             if bi is .Some(i) {
@@ -830,6 +987,20 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
                     date: e.date.clone(), vat_rate: .Some(e.vat_rate),
                 }
                 v[i] = CalcRow { row, key: bk, keep: true, exact_material: .None, exact_labor: .None }
+                applied_any = true
+                if e.source == "ours" { ours_total += amount }
+            } else if ei is .Some(ei_i) {
+                let er = el_rows[ei_i]
+                let qty = er.qty
+                let amount = (qty * unit_net).round()
+                let text = if !e.label.is_empty() { e.label.clone() } else { er.label.clone() }
+                let unit = if e.unit.is_empty() { er.unit.clone() } else { e.unit.clone() }
+                let row = Row {
+                    group: "Services".clone(), text, quantity: .Some(qty), unit, price: .Some(unit_net), amount,
+                    material: e.material.clone(), source: e.source.clone(), covers: "installed".clone(), supplier: e.supplier.clone(),
+                    date: e.date.clone(), vat_rate: .Some(e.vat_rate),
+                }
+                v.push(CalcRow { row, key: bk, keep: true, exact_material: .None, exact_labor: .None })
                 applied_any = true
                 if e.source == "ours" { ours_total += amount }
             } else if ti is .Some(ti_i) {
@@ -894,6 +1065,13 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
                 base_unit = old.unit.clone()
                 target = .Some(i)
                 found = true
+            } else if ei is .Some(ei_i) {
+                let er = el_rows[ei_i]
+                qty = er.qty
+                base_group = "Services".clone()
+                base_text = if !e.label.is_empty() { e.label.clone() } else { er.label.clone() }
+                base_unit = if e.unit.is_empty() { er.unit.clone() } else { e.unit.clone() }
+                found = true
             } else if ti is .Some(ti_i) {
                 let t = m.takeoffs[ti_i]
                 qty = t.net_qty
@@ -922,13 +1100,17 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
             let spec = find_material(c.house, e.material)
             let pdef = plumbing_definition(e.material.clone())
             let hdef = heating_definition(e.material.clone())
+            let edef = electrical_definition(e.material.clone())
             let waste = match e.waste {
                 .Some(w) => w,
                 .None => match spec {
                     .Some(s) => s.waste,
                     .None => match pdef {
                         .Some(d) => d.waste,
-                        .None => match hdef { .Some(d) => d.waste, .None => 0.0 },
+                        .None => match hdef {
+                            .Some(d) => d.waste,
+                            .None => match edef { .Some(d) => d.waste, .None => 0.0 },
+                        },
                     },
                 },
             }
@@ -938,7 +1120,10 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
                     .Some(s) => s.pack_size,
                     .None => match pdef {
                         .Some(d) => d.pack_size,
-                        .None => match hdef { .Some(d) => d.pack_size, .None => .None },
+                        .None => match hdef {
+                            .Some(d) => d.pack_size,
+                            .None => match edef { .Some(d) => d.pack_size, .None => .None },
+                        },
                     },
                 },
             }
@@ -990,6 +1175,7 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
             if disc.is_empty() {
                 let material_key = budget_key_for(cr.row.material.clone())
                 for p in pl_rows { if p.key == material_key { disc = "plumbing".clone() } }
+                for er in el_rows { if er.key == material_key { disc = "electricity".clone() } }
             }
             if disc == "plumbing" { d_plumbing += cr.row.amount }
             else if disc == "electricity" { d_electricity += cr.row.amount }
@@ -1125,12 +1311,34 @@ pub fn estimate_cost(c: Compiled, m: Measures, earth: Option<EarthPlan>) -> Esti
             if !overridden { assumed_heating.push(h.key.clone()) }
         }
     }
+    let assumed_electrical: Vec<str> = []
+    let electrical_estimated = false
+    if el_takeoff is .Some(et) {
+        if et.estimated_runs > 0 { electrical_estimated = true }
+    }
+    if split_services {
+        for row in el_rows {
+            if row.estimated { electrical_estimated = true }
+            if includes(assumed_electrical, row.key.clone()) { continue }
+            let .Some(def) = electrical_definition(row.key.clone()) else { continue }
+            if !def.source.starts_with("assumed") { continue }
+            if def.default_price is .None { continue }
+            let overridden = false
+            for e in active { if budget_key_for(e.material.clone()) == row.key { overridden = true } }
+            if !overridden { assumed_electrical.push(row.key.clone()) }
+        }
+    }
     let notes: Vec<str> = ["The price of the plot is not included. This is an estimate to compare ideas, not a quote."]
     if split_services { notes.push("The split of services into plumbing, electricity and ventilation is assumed. Change the shares or mark a discipline complete in `budget.prices`.") }
     if assumed_plumbing.len() > 0 { notes.push("${assumed_plumbing.len()} plumbing prices are assumed: ask for quotes and add them to the price table.") }
     if assumed_dn { notes.push("Some pipe diameters were assumed: 20 mm for water and 50 mm for drainage and vent.") }
     if assumed_heating.len() > 0 { notes.push("${assumed_heating.len()} heating prices are assumed: ask for quotes and add them to the price table.") }
     if assumed_heating_dn { notes.push("Some heating pipe diameters were assumed: 16 mm for underfloor loops and 25 mm for feeders.") }
+    if assumed_electrical.len() > 0 { notes.push("${assumed_electrical.len()} electrical prices are assumed: ask for quotes and add them to the price table.") }
+    if electrical_estimated { notes.push("Some electrical run lengths were estimated from Manhattan distances because `path` is missing; add `path` for measured lengths.") }
+    if split_services && el_takeoff is .Some(_) {
+        notes.push("The earthing conductor is assumed: one electrode kit and 10 m of 16 mm² bare copper, because the model has no earthing route.")
+    }
     if q.items.len() == 0 { notes.push("Nothing on the plot is counted: add the fence, utility connections, terraces and other outdoor work in `budget.items`.") }
     for n in incomplete_notes { notes.push(n.clone()) }
     if earth is .Some(e) {
