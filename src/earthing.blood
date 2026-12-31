@@ -1,0 +1,375 @@
+/// Earthing, soil resistivity and lightning risk (ITC-BT-18, ITC-BT-24 and CTE DB-SUA 8).
+/// Every resistance is an estimate from the soil and geometry; it never replaces a measurement on site.
+namespace bloodbrick
+
+pub const EARTH_DEFAULT_RING_MM2: f64 = 35.0
+pub const EARTH_MIN_RING_MM2: f64 = 25.0
+pub const EARTH_DEFAULT_ROD_LENGTH_M: f64 = 2.0
+pub const EARTH_DEFAULT_RHO: f64 = 500.0
+/// 50 V divided by a 30 mA RCD (ITC-BT-18 1.1 and ITC-BT-24).
+pub const EARTH_RCD_LIMIT_OHM: f64 = 50.0 / 0.03
+pub const EARTH_DEFAULT_NG: f64 = 4.0
+
+/// Earthing estimate for the main electricity group.
+@derive(std.Json)
+pub struct EarthingSummary {
+    pub ring_mm2: f64
+    /// Length of the buried earthing ring, following the outer edge of the ground-bearing footings.
+    pub ring_length_m: f64
+    pub rods: u64
+    pub rod_length_m: f64
+    /// Soil resistivity used for the estimate, in ohm·metres.
+    pub soil_rho: f64
+    /// True when the soil resistivity was assumed from a default or guessed `ground` layers.
+    pub soil_assumed: bool = false
+    /// Always true: the resistance is an estimate and must be measured on site.
+    pub estimated: bool = true
+    @std.Json(omit_empty)
+    pub ring_resistance_ohm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub rod_resistance_ohm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub resistance_ohm: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub pe_mm2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub main_bonding_mm2: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub note: str = ""
+}
+
+/// Lightning risk assessment by CTE DB-SUA 8 section 1.
+@derive(std.Json)
+pub struct LightningSummary {
+    pub ng: f64
+    pub ng_assumed: bool = false
+    /// Equivalent collection area Ae in m².
+    pub ae_m2: f64
+    pub c1: f64
+    pub c2: f64
+    pub c3: f64 = 1.0
+    pub c4: f64 = 1.0
+    pub c5: f64 = 1.0
+    /// Expected number of dangerous events per year.
+    pub ne: f64
+    /// Acceptable number of dangerous events per year.
+    pub na: f64
+    /// Protection efficiency E = 1 - Na/Ne.
+    pub efficiency: f64
+    pub protection_needed: bool = false
+    /// Required protection level 1 to 4, or 0 when no system is needed.
+    pub level: u64 = 0
+    @std.Json(omit_empty)
+    pub note: str = ""
+}
+
+/// Cautious dry-ground resistivity in ohm·metres for each soil in `SOILS`,
+/// picked from ITC-BT-18 Tables 3 to 5. Higher values are more cautious for earthing.
+pub fn soil_rho_for(soil: str) -> f64 {
+    match soil {
+        "topsoil" | "organic" => 50.0,
+        "fill" => 500.0,
+        "loose_sand" => 3000.0,
+        "medium_sand" => 1500.0,
+        "dense_sand" => 800.0,
+        "clayey_sand" => 300.0,
+        "loose_gravel" | "medium_gravel" | "dense_gravel" => 500.0,
+        "soft_clay" => 200.0,
+        "firm_clay" => 150.0,
+        "very_firm_clay" => 100.0,
+        "hard_clay" => 50.0,
+        "silt" => 200.0,
+        "expansive_clay" => 100.0,
+        "weathered_rock" => 500.0,
+        "rock" => 3000.0,
+        _ => EARTH_DEFAULT_RHO,
+    }
+}
+
+/// Perimeter of the union of rectangles, including the exposed edge of any opening.
+pub fn union_perimeter(rs: [Rect]) -> f64 {
+    if rs.len() == 0 { return 0.0 }
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for r in rs {
+        xs.push(r.x0)
+        xs.push(r.x1)
+        ys.push(r.y0)
+        ys.push(r.y1)
+    }
+    let gx = cuts(move xs)
+    let gy = cuts(move ys)
+    let p: f64 = 0.0
+    for j in 1..gy.len() {
+        for i in 1..gx.len() {
+            let r = rect(gx[i - 1], gy[j - 1], gx[i], gy[j])
+            let cx = r.cx()
+            let cy = r.cy()
+            if !in_any(rs, cx, cy) { continue }
+            let w = r.width()
+            let h = r.depth()
+            if i == 1 || !in_any(rs, (gx[i - 2] + gx[i - 1]) / 2.0, cy) { p += h }
+            if i + 1 == gx.len() || !in_any(rs, (gx[i] + gx[i + 1]) / 2.0, cy) { p += h }
+            if j == 1 || !in_any(rs, cx, (gy[j - 2] + gy[j - 1]) / 2.0) { p += w }
+            if j + 1 == gy.len() || !in_any(rs, cx, (gy[j] + gy[j + 1]) / 2.0) { p += w }
+        }
+    }
+    p
+}
+
+/// Length of the earthing ring around the ground-bearing footings, in metres.
+/// Zero when the house has no structure.
+pub fn earth_ring_length(c: Compiled) -> f64 {
+    if c.house.structure is .None { return 0.0 }
+    union_perimeter(c.bearing)
+}
+
+/// Conservative dry-ground resistivity from the `ground` boreholes: the highest layer value found.
+pub fn ground_soil_rho(house: House) -> f64 {
+    let .Some(g) = house.ground else { return EARTH_DEFAULT_RHO }
+    let rho: f64 = 0.0
+    let found = false
+    for b in g.boreholes {
+        for l in b.layers {
+            if soil_named(l.soil) is .None { continue }
+            let q = soil_rho_for(l.soil)
+            if q > rho { rho = q }
+            found = true
+        }
+    }
+    if found && rho > 0.0 { rho } else { EARTH_DEFAULT_RHO }
+}
+
+/// True when the soil resistivity comes from missing or guessed ground.
+pub fn ground_rho_assumed(house: House) -> bool {
+    match house.ground {
+        .None => true,
+        .Some(g) => g.study.is_empty() || g.boreholes.len() == 0,
+    }
+}
+
+/// The main electricity group: the first electrical group that is not a circuit.
+pub fn main_electrical_group(sys: Systems) -> Option<SystemGroup> {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() && g.parent.is_empty() { return .Some(g.clone()) }
+    }
+    for g in sys.groups {
+        if g.kind == "electricity" && g.circuit_type.is_empty() { return .Some(g.clone()) }
+    }
+    for g in sys.groups { if g.kind == "electricity" { return .Some(g.clone()) } }
+    .None
+}
+
+/// Protective conductor section in mm² by phase conductor section S (ITC-BT-18 3.2, 8).
+pub fn pe_section_mm2(phase_mm2: f64) -> f64 {
+    if phase_mm2 <= 16.0 { phase_mm2 } else if phase_mm2 <= 35.0 { 16.0 } else { phase_mm2 / 2.0 }
+}
+
+/// Main bonding conductor section in mm²: at least half the PE, and never below 6 mm² Cu.
+pub fn main_bonding_mm2(pe_mm2: f64) -> f64 { (pe_mm2 / 2.0).max(6.0) }
+
+pub fn earthing_summary(c: Compiled, sys: Systems) -> Option<EarthingSummary> {
+    let .Some(main) = main_electrical_group(sys) else { return .None }
+    let ring_mm2 = main.earth_ring_mm2 ?? EARTH_DEFAULT_RING_MM2
+    let rods = main.earth_rods ?? 0
+    let rod_len = main.rod_length_m ?? EARTH_DEFAULT_ROD_LENGTH_M
+    let override = main.earth_soil_rho is .Some(_)
+    let rho = match main.earth_soil_rho {
+        .Some(x) => x,
+        .None => ground_soil_rho(c.house),
+    }
+    let soil_assumed = if override { false } else { ground_rho_assumed(c.house) }
+    let ring_len = earth_ring_length(c)
+    let ring_r: Option<f64> = if ring_len > 0.001 { .Some(2.0 * rho / ring_len) } else { .None }
+    let rod_r: Option<f64> = if rods > 0 && rod_len > 0.0 { .Some(rho / rod_len) } else { .None }
+    let cond: f64 = 0.0
+    if ring_r is .Some(r) { cond += 1.0 / r }
+    if rod_r is .Some(r) { cond += rods.to_f64() / r }
+    let resistance: Option<f64> = if cond > 0.0 { .Some(1.0 / cond) } else { .None }
+    // Largest phase conductor section declared on the electrical groups.
+    let phase: f64 = 0.0
+    for g in sys.groups {
+        if g.kind != "electricity" { continue }
+        if g.section_mm2 is .Some(s) && s > phase { phase = s }
+    }
+    let pe: Option<f64> = if phase > 0.0 { .Some(pe_section_mm2(phase)) } else { .None }
+    let bond: Option<f64> = if pe is .Some(x) { .Some(main_bonding_mm2(x)) } else { .None }
+    let note = if override {
+        "Soil resistivity is ${dec(rho)} ohm*m from `earth_soil_rho`; the resistance is an estimate only (estimated from soil resistivity and geometry) and must be measured on site."
+    } else if soil_assumed {
+        if c.house.ground is .None {
+            "Soil resistivity is assumed ${dec(rho)} ohm*m because the house has no `ground` boreholes; the resistance is an estimate only (estimated from soil resistivity and geometry) and must be measured on site."
+        } else {
+            "Soil resistivity is assumed ${dec(rho)} ohm*m from guessed `ground` layers (`study` is empty); the resistance is an estimate only (estimated from soil resistivity and geometry) and must be measured on site."
+        }
+    } else {
+        "Soil resistivity is ${dec(rho)} ohm*m from the `ground` boreholes; the resistance is an estimate only (estimated from soil resistivity and geometry) and must be measured on site."
+    }
+    let round_opt: Option<f64> = match resistance {
+        .Some(x) => .Some(round2_earth(x)),
+        .None => .None,
+    }
+    let ring_round: Option<f64> = match ring_r { .Some(x) => .Some(round2_earth(x)), .None => .None }
+    let rod_round: Option<f64> = match rod_r { .Some(x) => .Some(round2_earth(x)), .None => .None }
+    .Some(EarthingSummary {
+        ring_mm2,
+        ring_length_m: round2_earth(ring_len),
+        rods,
+        rod_length_m: round2_earth(rod_len),
+        soil_rho: round2_earth(rho),
+        soil_assumed,
+        estimated: true,
+        ring_resistance_ohm: ring_round,
+        rod_resistance_ohm: rod_round,
+        resistance_ohm: round_opt,
+        pe_mm2: pe,
+        main_bonding_mm2: bond,
+        note: note.clone(),
+    })
+}
+
+priv fn round2_earth(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+priv fn footprint_box(c: Compiled) -> Option<Rect> {
+    if c.bearing.len() == 0 { return .None }
+    let r = c.bearing[0]
+    let x0 = r.x0
+    let y0 = r.y0
+    let x1 = r.x1
+    let y1 = r.y1
+    for q in c.bearing {
+        if q.x0 < x0 { x0 = q.x0 }
+        if q.y0 < y0 { y0 = q.y0 }
+        if q.x1 > x1 { x1 = q.x1 }
+        if q.y1 > y1 { y1 = q.y1 }
+    }
+    .Some(rect(x0, y0, x1, y1))
+}
+
+/// Building height used for the lightning collection area, from the lowest floor to the top of the highest level.
+pub fn earth_building_height(c: Compiled) -> f64 {
+    if c.levels.len() == 0 { return 0.0 }
+    let top = -UNBOUNDED
+    let base = UNBOUNDED
+    for n in c.levels {
+        top = top.max(n.n.z + n.n.height)
+        base = base.min(n.n.z)
+    }
+    (top - base).max(0.0)
+}
+
+/// Collection area Ae: bounding footprint L x W expanded by 3H, with rounded corners.
+pub fn lightning_ae(bbox: Rect, height: f64) -> f64 {
+    let l = bbox.width().max(0.0)
+    let w = bbox.depth().max(0.0)
+    let h3 = 3.0 * height.max(0.0)
+    l * w + 2.0 * (l + w) * h3 + std.f64.PI * h3 * h3
+}
+
+priv fn lightning_c1(c: Compiled, bbox: Rect, height: f64) -> f64 {
+    let cp = c.frame.to_plot(bbox.cx(), bbox.cy())
+    let tall: u64 = 0
+    if c.house.context is .Some(ctx) {
+        for nb in ctx.neighbors {
+            let reach: f64 = if nb.height + nb.ridge_height >= height { 50.0 } else { 0.0 }
+            if reach <= 0.0 { continue }
+            let near = if nb.r is .Some(r) {
+                r.distance(cp.x, cp.y) <= reach
+            } else if nb.outline.len() >= 3 {
+                let x0 = nb.outline[0][0]
+                let y0 = nb.outline[0][1]
+                let x1 = x0
+                let y1 = y0
+                for v in nb.outline {
+                    if v.len() >= 2 {
+                        if v[0] < x0 { x0 = v[0] }
+                        if v[1] < y0 { y0 = v[1] }
+                        if v[0] > x1 { x1 = v[0] }
+                        if v[1] > y1 { y1 = v[1] }
+                    }
+                }
+                rect(x0, y0, x1, y1).distance(cp.x, cp.y) <= reach
+            } else { false }
+            if near { tall += 1 }
+        }
+    }
+    for p in c.house.plants {
+        if p.kind != "tree" && p.kind != "olive" { continue }
+        if p.height < height { continue }
+        let dx = p.x - cp.x
+        let dy = p.y - cp.y
+        if (dx * dx + dy * dy).sqrt() <= 50.0 { tall += 1 }
+    }
+    if tall >= 3 { 0.25 } else if tall >= 1 { 0.5 } else { 1.0 }
+}
+
+priv fn lightning_c2(c: Compiled) -> f64 {
+    let ids: Vec<str> = []
+    for n in c.levels {
+        for f in n.n.roof_planes { if !f.material.is_empty() { ids.push(f.material.clone()) } }
+    }
+    if c.house.materials is .Some(m) { if !m.roof.is_empty() { ids.push(m.roof.clone()) } }
+    let metal = false
+    let combustible = false
+    for id in ids {
+        let q = ascii_lower(id.clone())
+        if q.contains("zinc") || q.contains("metal") || q.contains("steel") || q.contains("alu") || q.contains("copper") {
+            metal = true
+        }
+        if q.contains("wood") || q.contains("timber") || q.contains("thatch") || q.contains("straw") || q.contains("shingle") {
+            combustible = true
+        }
+        for m in c.house.materials_catalog {
+            if m.id == id {
+                let n = ascii_lower(m.name.clone())
+                if n.contains("zinc") || n.contains("metal") || n.contains("steel") || n.contains("copper") || n.contains("alu") { metal = true }
+                if n.contains("wood") || n.contains("timber") || n.contains("thatch") || n.contains("straw") { combustible = true }
+            }
+        }
+    }
+    if combustible { return 2.0 }
+    if metal { return 0.5 }
+    if c.house.structure is .Some(s) {
+        let any = s.beams.len() + s.columns.len() > 0
+        let timber = false
+        for b in s.beams {
+            let q = ascii_lower(b.section.clone())
+            if q.contains("c24") || q.contains("gl24") || q.contains("timber") || q.contains("wood") { timber = true }
+        }
+        for col in s.columns {
+            let q = ascii_lower(col.section.clone())
+            if q.contains("c24") || q.contains("gl24") || q.contains("timber") || q.contains("wood") { timber = true }
+        }
+        if any && !timber { return 0.5 }
+    }
+    1.0
+}
+
+/// Lightning risk only when the house has a `location`. Ng is assumed when `lightning_ng` is missing.
+pub fn lightning_risk(c: Compiled) -> Option<LightningSummary> {
+    let .Some(loc) = c.house.location else { return .None }
+    let ng_assumed = loc.lightning_ng is .None
+    let ng = loc.lightning_ng ?? EARTH_DEFAULT_NG
+    let .Some(bbox) = footprint_box(c) else { return .None }
+    let height = earth_building_height(c)
+    let ae = lightning_ae(bbox, height)
+    let c1 = lightning_c1(c, bbox, height)
+    let c2 = lightning_c2(c)
+    let ne = ng * ae * c1 * 0.000001
+    let na = 0.0055 / (c2 * 1.0 * 1.0 * 1.0)
+    let efficiency = if ne > 0.0 { 1.0 - na / ne } else { 0.0 }
+    let needed = ne > na && efficiency >= 0.80 - 1e-12
+    let level = if !needed { 0 } else if efficiency > 0.98 { 1 } else if efficiency > 0.95 { 2 } else if efficiency > 0.90 { 3 } else { 4 }
+    let note = if ng_assumed {
+        "Ng is assumed ${dec(ng)} impacts/km²/year because `lightning_ng` is missing."
+    } else {
+        "".clone()
+    }
+    .Some(LightningSummary {
+        ng, ng_assumed, ae_m2: round2_earth(ae), c1, c2, c3: 1.0, c4: 1.0, c5: 1.0,
+        ne: round4_earth(ne), na: round4_earth(na), efficiency: round4_earth(efficiency),
+        protection_needed: needed, level, note,
+    })
+}
+
+priv fn round4_earth(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 }
