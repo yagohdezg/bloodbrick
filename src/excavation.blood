@@ -3,7 +3,7 @@
 namespace bloodbrick
 
 @derive(std.Json)
-pub struct DigStep { pub title: str, pub detail: str, pub volume: f64, pub rule: str = "" }
+pub struct DigStep { pub title: str, pub detail: str, pub volume: f64, pub rule: str = "", pub care: str = "" }
 
 /// A side of a dig. `how` is vertical, slope or shoring; `run` is how far the slope reaches from the wall.
 @derive(std.Json)
@@ -389,7 +389,8 @@ priv fn steps_of(c: Compiled, r: EarthPlan, per_level: [f64], over: f64, back: f
     v.push(DigStep { title: "Before digging", detail: "Ask the companies for the pipes and cables under the plot, photograph the neighbors' walls, mark out the house and set a fixed height reference. Fence the works.", volume: 0.0 })
     if r.topsoil > 0.5 { v.push(DigStep { title: "Take off the topsoil", detail: "Pile it apart, away from the traffic, to spread it at the end. No footing or fill goes over it.", volume: r.topsoil }) }
     if r.water is .Some(w) && w < 0.5 {
-        v.push(DigStep { title: "Keep the water out", detail: if w < 0.0 { "The dig goes ${dec(-w)} m under the water. Lower it with wells or a pumped sump before getting there, and keep pumping until the concrete has set." } else { "The water is only ${dec(w)} m under the bottom of the dig. Have a pump ready." }, volume: 0.0, rule: "DB SE-C 4.5.1.3.4" })
+        let care = if w < 0.0 { "${dec(-w)} m under water: pump until the concrete sets" } else { "Water ${dec(w)} m below: have a pump ready" }
+        v.push(DigStep { title: "Keep the water out", detail: if w < 0.0 { "The dig goes ${dec(-w)} m under the water. Lower it with wells or a pumped sump before getting there, and keep pumping until the concrete has set." } else { "The water is only ${dec(w)} m under the bottom of the dig. Have a pump ready." }, volume: 0.0, rule: "DB SE-C 4.5.1.3.4", care })
     }
     // Deepest first, so that nothing already built loses its support.
     let order: Vec<u64> = []
@@ -398,25 +399,38 @@ priv fn steps_of(c: Compiled, r: EarthPlan, per_level: [f64], over: f64, back: f
     for k in order {
         let id = c.levels[k].n.id
         let t = "Down to ${dec(c.levels[k].n.z - UNDER_FLOOR)}, in layers of up to 1.30 m."
+        let shores: Vec<str> = []
         for s in r.sides {
             if s.level != id || s.how == "vertical" { continue }
             if s.how == "slope" { t.push(" The ${s.side} side, ${dec(s.height)} m high, sloped at ${s.angle.round().to_i64()}°: it reaches ${dec(s.run)} m out from the wall.") } else { t.push(" The ${s.side} side, ${dec(s.height)} m high, needs shoring along ${dec(s.length)} m: there is no room to slope it inside the plot.") }
+            if s.how == "shoring" { shores.push("the ${s.side} side, ${dec(s.length)} m") }
         }
         t.push(" Keep soil and machines away from the edge, at least as far as the dig is deep.")
-        v.push(DigStep { title: "Dig for ${if c.levels[k].n.name.is_empty() { id } else { c.levels[k].n.name.clone() }}", detail: t, volume: per_level[k], rule: "NTP 278" })
+        let care = if shores.len() == 0 { "Keep machines away from the edge".clone() } else {
+            let out = "Shore"
+            for j in 0..shores.len() {
+                out.push(if j == 0 { " " } else { "; " })
+                out.push(shores[j].clone())
+            }
+            out
+        }
+        v.push(DigStep { title: "Dig for ${if c.levels[k].n.name.is_empty() { id } else { c.levels[k].n.name.clone() }}", detail: t, volume: per_level[k], rule: "NTP 278", care })
     }
     if per_level[c.levels.len()] > 0.5 { v.push(DigStep { title: "Lower the garden", detail: "Cut the platforms to their height, with their banks.", volume: per_level[c.levels.len()] }) }
     if r.trenches > 0.0 {
         let t = "Start with the deepest ones. Leave the last 10 to 15 cm until the concrete is about to arrive, so that the bottom does not get soft; then clean it and tamp it lightly."
         if r.shored_holes > 0 { t.push(" ${r.shored_holes} holes are deeper than their sides can hold, up to ${dec(r.deepest_hole)} m: shore them before anyone goes in.") }
-        v.push(DigStep { title: "Open the holes for the footings", detail: t, volume: r.trenches, rule: "DB SE-C 4.5.1.3" })
-        v.push(DigStep { title: "Have the bottom checked", detail: "The architect or the geologist looks at the ground before the concrete. If it is not the expected layer, go deeper there.", volume: 0.0 })
+        let care = if r.shored_holes > 0 { "Shore ${r.shored_holes} holes, up to ${dec(r.deepest_hole)} m deep".clone() } else { "" }
+        v.push(DigStep { title: "Open the footing holes", detail: t, volume: r.trenches, rule: "DB SE-C 4.5.1.3", care })
+        v.push(DigStep { title: "Check the bottom", detail: "The architect or the geologist looks at the ground before the concrete. If it is not the expected layer, go deeper there.", volume: 0.0, care: "Before any concrete" })
         v.push(DigStep { title: "Pour the footings", detail: "10 cm of blinding concrete (${m3(r.blinding)}) and then the footings, the same day the hole is finished.", volume: r.concrete })
     }
     if r.backfill > 0.5 {
         let t = "In layers of 20 to 30 cm, each one compacted."
-        if r.backfill - over > 0.5 { t.push(" Against basement walls, only when they are waterproofed, have their drain and are held at the top by the floor slab.") }
-        v.push(DigStep { title: "Fill around the house", detail: t, volume: r.backfill, rule: "DB SE-C 7.3" })
+        let walls = r.backfill - over > 0.5
+        if walls { t.push(" Against basement walls, only when they are waterproofed, have their drain and are held at the top by the floor slab.") }
+        let care = if walls { "Only when the walls are drained and held by the slab".clone() } else { "" }
+        v.push(DigStep { title: "Fill around the house", detail: t, volume: r.backfill, rule: "DB SE-C 7.3", care })
     }
     if r.raise > 0.5 { v.push(DigStep { title: "Raise the garden", detail: "In compacted layers of 20 to 30 cm, over ground without topsoil. No footing rests on it.", volume: r.raise, rule: "DB SE-C 7.3" }) }
     if r.bought > 0.5 { v.push(DigStep { title: "Buy soil", detail: "The dig does not give enough good soil. Order granular fill.", volume: r.bought }) }
