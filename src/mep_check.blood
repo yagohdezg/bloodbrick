@@ -343,7 +343,7 @@ priv fn group_kind(sys: Systems, id: str) -> str {
 priv fn has_electrical(sys: Systems) -> bool {
     for g in sys.groups { if g.kind == "electricity" { return true } }
     for n in sys.nodes {
-        if group_kind(sys, n.system) == "" && (n.kind == "panel" || n.kind == "socket_16a" || n.kind == "socket_25a" || n.kind == "socket_20a" || n.kind == "light" || n.kind == "switch" || n.kind == "ev_charger" || n.kind == "ac" || n.kind == "sensor" || n.kind == "tv" || n.kind == "data") { return true }
+        if group_kind(sys, n.system) == "" && (n.kind == "panel" || n.kind == "socket_16a" || n.kind == "socket_25a" || n.kind == "socket_20a" || n.kind == "light" || n.kind == "switch" || n.kind == "ev_charger" || n.kind == "heater" || n.kind == "ac" || n.kind == "sensor" || n.kind == "tv" || n.kind == "data") { return true }
     }
     false
 }
@@ -445,6 +445,17 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         }
     }
 
+    // 1b. EV charger connector height, ITC-BT-52: at least 0.60 m above the floor.
+    for n in sys.nodes {
+        if n.kind != "ev_charger" { continue }
+        let z = node_local_z(c, n)
+        if z < 0.60 - EPS {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("elec_ev_height", "error", n.level.clone(), [n.id.clone(), "height".clone()], "EV charger ${n.id} is at ${dec(z)} m above the floor; its connector must be at least 0.60 m high (ITC-BT-52).", "Place the charger at 0.60 m or higher above the floor.")
+            v.push(set_at(set_ml(move h, z, 0.60), x, y))
+        }
+    }
+
     // 2. Grade of electrification and extra circuits, ITC-BT-25 2.3 and ITC-BT-52.
     let missing: Vec<str> = []
     for ct in ["C1", "C2", "C3", "C4", "C5"] { if !has_circuit(sys, ct) { missing.push(ct.clone()) } }
@@ -498,8 +509,12 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             v.push(mep_finding("elec_grade_circuits", "error", "", ["C13".clone()], "An EV charger needs the dedicated circuit C13.", "Add circuit C13 with a dedicated 30 mA RCD (ITC-BT-52)."))
         }
         for g in sys.groups {
-            if g.kind == "electricity" && g.circuit_type == "C13" && !g.dedicated_rcd {
-                v.push(mep_finding("elec_grade_circuits", "error", "", [g.id.clone(), "C13_rcd".clone()], "Circuit C13 (EV charger) needs a dedicated 30 mA RCD.", "Set `dedicated_rcd: true` on the C13 group, or give it its own RCD."))
+            if g.kind != "electricity" || g.circuit_type != "C13" { continue }
+            if !g.dedicated_rcd {
+                v.push(mep_finding("elec_grade_circuits", "error", "", [g.id.clone(), "C13_rcd".clone()], "Circuit C13 (EV charger) needs a dedicated 30 mA class A (or B) RCD.", "Set `dedicated_rcd: true` and `rcd_type: \"A\"` on the C13 group, or give it its own RCD."))
+            } else if g.rcd_type != "A" && g.rcd_type != "B" {
+                let got = if g.rcd_type.is_empty() { "no rcd_type".clone() } else { "rcd_type ${g.rcd_type}".clone() }
+                v.push(mep_finding("elec_grade_circuits", "error", "", [g.id.clone(), "C13_rcd".clone()], "Circuit ${g.id} (C13) needs a class A or B 30 mA RCD ($got).", "Set `rcd_type: \"A\"` (or \"B\") on ${g.id} and keep `dedicated_rcd: true` (ITC-BT-52)."))
             }
         }
     }
@@ -560,9 +575,24 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         let voltage = board_voltage(sys, g.clone())
         let section = circuit_effective_section(g.clone())
         let iz = cable_ampacity_iz(section, phases)
-        let breaker = match g.breaker_a {
-            .Some(b) => b,
-            .None => nominal_a,
+        let breaker = circuit_effective_breaker_a(sys.clone(), g.clone())
+        if g.circuit_type == "C13" {
+            let ev_p = circuit_ev_power_w(sys.clone(), g.clone())
+            if ev_p > 0.0 {
+                let required = ev_required_breaker_a(ev_p)
+                if g.breaker_a is .Some(b) && b < required - EPS {
+                    let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "breaker".clone()], "Circuit ${g.id} (C13) feeds ${dec(ev_p)} W of EV charging and needs a ${dec(required)} A breaker; it has ${dec(b)} A.", "Set `breaker_a` to at least ${dec(required)} A for the EV charger power (ITC-BT-52), with a cable whose Iz covers it.")
+                    v.push(set_ml(move h, b, required))
+                }
+            }
+        }
+        if g.circuit_type == "C8" || g.circuit_type == "C9" {
+            let declared = circuit_load_w(sys.clone(), g.clone())
+            if declared > HVAC_MAX_CIRCUIT_W + EPS {
+                let what = if g.circuit_type == "C8" { "heating" } else { "air conditioning" }
+                let h = mep_finding("elec_hvac_circuit", "error", "", [g.id.clone(), g.circuit_type.clone()], "Circuit ${g.id} (${g.circuit_type}) carries ${dec(declared)} W of ${what} load; ITC-BT-25 Table 1 limits one ${g.circuit_type} circuit to ${dec(HVAC_MAX_CIRCUIT_W)} W.", "Split the ${what} loads over another ${g.circuit_type} circuit or reduce their power_w.")
+                v.push(set_ml(move h, declared, HVAC_MAX_CIRCUIT_W))
+            }
         }
         if g.breaker_a is .Some(b) && iz > 0.0 && b > iz + EPS {
             let h = mep_finding("elec_circuit_ampacity", "error", "", [g.id.clone(), "ampacity".clone()], "Circuit ${g.id} (${g.circuit_type}) has a ${dec(b)} A breaker; its cable ampacity Iz is ${dec(iz)} A.", "Use a larger `section_mm2` or a smaller `breaker_a`.")
@@ -574,6 +604,7 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         if load > 0.0 && breaker > 0.0 {
             let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0f64 }
             let capacity = breaker * voltage * factor
+            capacity = capacity.max(hvac_capacity_w(g.circuit_type.clone(), breaker))
             if load > capacity + 0.0001 {
                 let sev = if invalid_table || nominal_a <= 0.0 { "error".clone() } else { "warning".clone() }
                 let h = mep_finding("elec_circuit_load", sev, "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) carries ${dec(load)} W of declared appliance load; its ${dec(breaker)} A breaker at ${dec(voltage)} V allows ${dec(capacity)} W.", "Reduce the loads on ${g.id} or split them over another circuit.")
@@ -585,6 +616,9 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             v.push(set_ml(move h, current, breaker))
         }
     }
+
+    // 4a. Air conditioning on C9 and electric heating/heat pump on C8, ITC-BT-25 Table 1.
+    check_hvac_circuits(c, sys, mut v)
 
     // 4b. Main supply grade, IGA and contracted power, ITC-BT-10.
     if electrical_main_summary(c, m, sys.clone()) is .Some(main) {
@@ -602,6 +636,20 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
                     let h = mep_finding("elec_contracted_power", "warning", "", [g.id.clone(), "contracted".clone()], "Contracted power ${dec(kw)} kW is below the estimated demand ${dec(main.demand_w / 1000.0)} kW; contracting less is allowed if it is what you want.", "Contract at least ${dec(main.recommended_contracted_w / 1000.0)} kW, or keep it lower as a deliberate choice.")
                     v.push(set_ml(move h, contracted_w, main.demand_w))
                 }
+            }
+        }
+    }
+
+    // 4c. EV load control is advice, never an error (ITC-BT-52 scheme 4a without SPL).
+    if ev_supply_info(c, m, sys.clone()) is .Some(info) {
+        if info.ev_power_w > 0.0 && info.contracted_w is .Some(cw) && info.total_demand_w > cw + EPS {
+            if !info.all_load_controlled {
+                let main_id = main_electrical(sys)
+                let ref_note = if info.from_iga { " (derived from iga_a)" } else { "" }
+                let msg = "House demand ${dec(info.base_demand_w / 1000.0)} kW plus EV charging ${dec(info.ev_power_w / 1000.0)} kW exceeds contracted power ${dec(cw / 1000.0)} kW$ref_note; without dynamic load control the charger may trip the supply."
+                let fix = "Add dynamic load control on the EV charger (`load_control: true`) or lower the charger current or `power_w`."
+                let h = mep_finding("ev_load_control", "warning", "", [main_id.clone(), "ev_load_control".clone()], msg, fix)
+                v.push(set_ml(move h, info.total_demand_w, cw))
             }
         }
     }
@@ -816,6 +864,40 @@ priv fn check_buried_electrical(c: Compiled, sys: Systems, mut v: Vec<Finding>) 
         if counted && worst < 0.40 - EPS {
             let h = mep_finding("elec_buried_depth", "error", level, [r.id.clone(), "depth".clone()], "Buried electrical run ${r.id} is only ${dec(worst)} m below finished ground; ITC-BT-21 requires at least 0.40 m (guide 0.45 m under paving and 0.60 m elsewhere).", "Lower the buried electrical run to at least 0.40 m below finished ground (0.45 m under paving, 0.60 m elsewhere).")
             v.push(set_at(set_ml(move h, worst, 0.40), wx, wy))
+        }
+    }
+}
+
+priv fn hvac_capacity_w(circuit_type: str, breaker: f64) -> f64 {
+    if circuit_type == "C8" || circuit_type == "C9" { return 5750.0 }
+    if circuit_type != "C13" { return 0.0 }
+    if breaker >= 40.0 - EPS { return 9200.0 }
+    if breaker >= 32.0 - EPS { return 7400.0 }
+    if breaker >= 20.0 - EPS { return 4600.0 }
+    if breaker >= 16.0 - EPS { return 3700.0 }
+    if breaker >= 10.0 - EPS { return 2300.0 }
+    0.0
+}
+
+priv fn check_hvac_circuits(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for n in sys.nodes {
+        if n.kind == "ac" && node_in_electrical(sys, n.clone()) {
+            let ct = node_circuit_type(sys, n.clone())
+            if ct != "C9" {
+                let got = if ct.is_empty() { "no circuit".clone() } else { "circuit $ct".clone() }
+                let (x, y) = node_xy(c, n)
+                let h = mep_finding("elec_hvac_circuit", "error", n.level.clone(), [n.id.clone(), "C9".clone()], "Air-conditioning unit ${n.id} is on $got; it must belong to circuit C9.", "Assign the air-conditioning unit to circuit C9 (ITC-BT-25 Table 1).")
+                v.push(set_at(h, x, y))
+            }
+        }
+        if n.kind == "heater" && node_in_electrical(sys, n.clone()) {
+            let ct = node_circuit_type(sys, n.clone())
+            if ct != "C8" {
+                let got = if ct.is_empty() { "no circuit".clone() } else { "circuit $ct".clone() }
+                let (x, y) = node_xy(c, n)
+                let h = mep_finding("elec_hvac_circuit", "error", n.level.clone(), [n.id.clone(), "C8".clone()], "Electric heating or heat-pump node ${n.id} is on $got; it must belong to circuit C8.", "Assign the heating load to circuit C8 (ITC-BT-25 Table 1).")
+                v.push(set_at(h, x, y))
+            }
         }
     }
 }

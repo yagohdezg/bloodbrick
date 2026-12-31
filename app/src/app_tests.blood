@@ -1166,6 +1166,33 @@ test "picture redraws when the discipline changes" {
     }
 }
 
+test "electricity panel draws circuit RCD type and EV load control" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        let changes = std.json.decode<Vec<bloodbrick.Change>>(r#"[
+          {"op":"set","type":"system_group","id":"c1","data":{"rcd_type":"A"}},
+          {"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","circuit_type":"C13","breaker_a":32,"section_mm2":6.0,"conduit_mm":25,"dedicated_rcd":true,"rcd_type":"A"}},
+          {"op":"set","type":"system_node","id":"ev1","data":{"system":"c1","kind":"ev_charger","level":"house","at":[1.0,1.0],"circuit":"c13","power_w":7400,"load_control":true}}
+        ]"#) catch { e => fail bloodbrick.Invalid { message: "test changes are invalid" } }
+        s.apply(changes, "Add EV")
+        assert s.ws.house.systems is .Some(_)
+        send(mut s, .Discipline(.Electricity))
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let .Some(m) = s.ws.report.mep else { assert false; return }
+        let found = false
+        for q in m.circuits {
+            if q.id == "c13" {
+                found = true
+                assert q.rcd_type == "A" && (q.ev_mode.contains("Mode 3")) && q.load_control is .Some(true)
+            }
+        }
+        assert found
+    }
+}
+
 test "disciplines, prices, wall finishes and walk mode work in the same house" {
     provide { std.sys.MemFs } {
         let s = with_mep()?
