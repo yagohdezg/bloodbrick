@@ -10,6 +10,7 @@ pub fn mep_findings(c: Compiled, m: Measures) -> Vec<Finding> {
     if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
     if has_plumbing(sys) { check_plumbing(c, sys, mut v) }
     if has_plumbing(sys) { check_street_connections(c, sys, mut v) }
+    if has_rainwater(sys) { check_rainwater(c, sys, mut v) }
     v
 }
 
@@ -65,6 +66,11 @@ priv fn has_plumbing(sys: Systems) -> bool {
     for n in sys.nodes {
         if group_kind(sys, n.system) == "" && (n.kind == "manifold" || n.kind == "shutoff" || n.kind == "stack" || n.kind == "siphon_box" || n.kind == "manhole" || n.kind == "fixture_in" || n.kind == "fixture_out" || n.kind == "sink") { return true }
     }
+    false
+}
+
+priv fn has_rainwater(sys: Systems) -> bool {
+    for g in sys.groups { if g.kind == "rainwater" { return true } }
     false
 }
 
@@ -593,6 +599,15 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
 
     // 12. Drainage slopes, downstream diameters and minimum diameters, HS 5.
     check_drain_slopes_and_diameters(c, sys, mut v)
+
+    // 13. Shared branches (Table 4.3) and horizontal collectors (Table 4.5), HS 5.
+    check_drain_collectors(c, sys, mut v)
+
+    // 14. Manholes at buried stack feet, spacing and sizes, HS 5 3.3.1.4 and Table 4.13.
+    check_drain_manholes(c, sys, mut v)
+
+    // 15. Primary, secondary and tertiary venting, HS 5 3.3.3 and 4.4.
+    check_drain_venting(c, sys, mut v)
 }
 
 priv fn fixture_min_dn(c: Compiled, n: SystemNode) -> f64 {
@@ -804,6 +819,137 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
 priv const STACK_SIZES: [f64; 10] = [50.0, 63.0, 75.0, 90.0, 110.0, 125.0, 160.0, 200.0, 250.0, 315.0]
 priv const STACK_UD_UP3: [f64; 10] = [10.0, 19.0, 27.0, 135.0, 360.0, 540.0, 1208.0, 2200.0, 3800.0, 6000.0]
 priv const STACK_UD_OVER3: [f64; 10] = [25.0, 38.0, 53.0, 280.0, 740.0, 1100.0, 2240.0, 3600.0, 5600.0, 9240.0]
+/// Maximum UDs in each incoming branch of a stack, Table 4.4.
+priv const STACK_BRANCH_UP3: [f64; 10] = [6.0, 11.0, 21.0, 70.0, 181.0, 280.0, 1120.0, 1680.0, 2500.0, 4320.0]
+priv const STACK_BRANCH_OVER3: [f64; 10] = [6.0, 9.0, 13.0, 53.0, 134.0, 200.0, 400.0, 600.0, 1000.0, 1650.0]
+
+/// Shared branches (ramales colectores), CTE DB-HS 5 Table 4.3.
+priv const BRANCH_SIZES: [f64; 10] = [32.0, 40.0, 50.0, 63.0, 75.0, 90.0, 110.0, 125.0, 160.0, 200.0]
+priv const BRANCH_UD_1: [f64; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 47.0, 123.0, 180.0, 438.0, 870.0]
+priv const BRANCH_UD_2: [f64; 10] = [1.0, 2.0, 6.0, 11.0, 21.0, 70.0, 151.0, 234.0, 582.0, 1150.0]
+priv const BRANCH_UD_4: [f64; 10] = [1.0, 3.0, 8.0, 14.0, 28.0, 75.0, 181.0, 280.0, 800.0, 1680.0]
+
+/// Horizontal collectors, CTE DB-HS 5 Table 4.5.
+priv const COLLECTOR_SIZES: [f64; 11] = [50.0, 63.0, 75.0, 90.0, 110.0, 125.0, 160.0, 200.0, 250.0, 315.0, 350.0]
+priv const COLLECTOR_UD_1: [f64; 11] = [0.0, 0.0, 0.0, 96.0, 264.0, 390.0, 880.0, 1600.0, 2900.0, 5710.0, 8300.0]
+priv const COLLECTOR_UD_2: [f64; 11] = [20.0, 24.0, 38.0, 130.0, 321.0, 480.0, 1056.0, 1920.0, 3500.0, 6920.0, 10000.0]
+priv const COLLECTOR_UD_4: [f64; 11] = [25.0, 29.0, 57.0, 160.0, 382.0, 580.0, 1300.0, 2300.0, 4200.0, 8290.0, 12000.0]
+
+/// UDs upstream of a node along drainage runs (including the node itself).
+priv fn drainage_upstream_ids(sys: Systems, start: str) -> Vec<str> {
+    let ids: Vec<str> = [start.clone()]
+    let grew = true
+    while grew {
+        grew = false
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "drainage" { continue }
+            if includes(ids, r.to) && !includes(ids, r.from) {
+                ids.push(r.from.clone())
+                grew = true
+            }
+        }
+    }
+    ids
+}
+
+priv fn drainage_upstream_ud(c: Compiled, sys: Systems, start: str) -> f64 {
+    if find_node(sys, start.clone()) is .Some(first) && first.ud is .Some(u) { return u }
+    let ud: f64 = 0.0
+    for id in drainage_upstream_ids(sys, start) {
+        let .Some(q) = find_node(sys, id) else { continue }
+        ud += node_ud(c, q)
+    }
+    ud
+}
+
+priv fn upstream_fixture_count(c: Compiled, sys: Systems, start: str) -> u64 {
+    let k: u64 = 0
+    for id in drainage_upstream_ids(sys, start) {
+        let .Some(q) = find_node(sys, id) else { continue }
+        if is_fixture_node(c, q) && node_ud(c, q) > 0.0 { k += 1 }
+    }
+    k
+}
+
+/// Nodes reachable downstream from any drainage stack.
+priv fn drainage_downstream_ids(sys: Systems) -> Vec<str> {
+    let ids: Vec<str> = []
+    for n in sys.nodes {
+        if n.kind == "stack" && group_kind(sys, n.system) == "drainage" && !includes(ids, n.id.clone()) {
+            ids.push(n.id.clone())
+        }
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "drainage" { continue }
+            if includes(ids, r.from) && !includes(ids, r.to) {
+                ids.push(r.to.clone())
+                grew = true
+            }
+        }
+    }
+    ids
+}
+
+priv fn slope_column(slope: f64) -> u64 {
+    if slope >= 0.04 - EPS { 4 } else if slope >= 0.02 - EPS { 2 } else { 1 }
+}
+
+priv fn drainage_slope(r: SystemRun) -> f64 {
+    let lo = if r.buried { 0.02 } else { 0.01 }
+    let sl = r.slope ?? lo
+    if sl < lo { lo } else { sl }
+}
+
+priv fn branch_need_dn(ud: f64, slope: f64) -> f64 {
+    if ud <= 0.0 { return 0.0 }
+    let col = slope_column(slope)
+    for i in 0..BRANCH_SIZES.len() {
+        let lim = if col == 4 { BRANCH_UD_4[i] } else if col == 2 { BRANCH_UD_2[i] } else { BRANCH_UD_1[i] }
+        if ud <= lim + EPS { return BRANCH_SIZES[i] }
+    }
+    BRANCH_SIZES[BRANCH_SIZES.len() - 1]
+}
+
+priv fn collector_need_dn(ud: f64, slope: f64) -> f64 {
+    if ud <= 0.0 { return 0.0 }
+    let col = slope_column(slope)
+    for i in 0..COLLECTOR_SIZES.len() {
+        let lim = if col == 4 { COLLECTOR_UD_4[i] } else if col == 2 { COLLECTOR_UD_2[i] } else { COLLECTOR_UD_1[i] }
+        if ud <= lim + EPS { return COLLECTOR_SIZES[i] }
+    }
+    COLLECTOR_SIZES[COLLECTOR_SIZES.len() - 1]
+}
+
+priv fn stack_branch_need_dn(ud: f64, floors: u64) -> f64 {
+    if ud <= 0.0 { return 0.0 }
+    for i in 0..STACK_SIZES.len() {
+        let lim = if floors > 3 { STACK_BRANCH_OVER3[i] } else { STACK_BRANCH_UP3[i] }
+        if ud <= lim + EPS { return STACK_SIZES[i] }
+    }
+    STACK_SIZES[STACK_SIZES.len() - 1]
+}
+
+priv fn is_collector_run(sys: Systems, r: SystemRun, downstream: Vec<str>) -> bool {
+    if includes(downstream, r.from.clone()) { return true }
+    if find_node(sys, r.from) is .Some(n) && (n.kind == "manhole" || n.kind == "cleanout") { return true }
+    false
+}
+
+priv fn is_shared_branch_run(c: Compiled, sys: Systems, r: SystemRun, downstream: Vec<str>) -> bool {
+    if is_collector_run(sys, r.clone(), downstream) { return false }
+    let .Some(from) = find_node(sys, r.from) else { return false }
+    let .Some(to) = find_node(sys, r.to) else { return false }
+    let from_fix = is_fixture_node(c, from)
+    let to_fix = is_fixture_node(c, to)
+    let fix_count = upstream_fixture_count(c, sys, r.from.clone())
+    if from_fix && !to_fix && fix_count <= 1 { return false }
+    if from_fix && to_fix { return false }
+    if !from_fix && to_fix && fix_count <= 1 { return false }
+    true
+}
 
 /// Nodes upstream of a stack along directed drainage runs (toward the stack).
 priv fn drainage_upstream(sys: Systems, stack_id: str, stack_system: str) -> Vec<str> {
@@ -839,24 +985,29 @@ priv fn stack_need(c: Compiled, sys: Systems, stack: SystemNode) -> (f64, f64, b
     for id in up {
         if id == stack.id { continue }
         let .Some(q) = find_node(sys, id) else { continue }
-        if !is_fixture_node(c, q) { continue }
         ud += node_ud(c, q)
         if node_fixture_type(c, q) == "wc" { has_wc = true }
-        widest = widest.max(drain_min_fixture_dn(c, q))
+        if is_fixture_node(c, q) { widest = widest.max(drain_min_fixture_dn(c, q)) }
     }
+    let floors: u64 = c.levels.len()
+    let no_downstream: Vec<str> = []
+    let branch_dn: f64 = 0.0
     for r in sys.runs {
         if r.system != stack.system || group_kind(sys, r.system) != "drainage" { continue }
         if r.to != stack.id { continue }
         if effective_dn(sys, r.clone()) is .Some(x) { widest = widest.max(x) }
+        if is_shared_branch_run(c, sys, r.clone(), no_downstream.clone()) {
+            let bud = drainage_upstream_ud(c, sys, r.from.clone())
+            branch_dn = branch_dn.max(stack_branch_need_dn(bud, floors))
+        }
     }
-    let floors: u64 = c.levels.len()
     let table_dn: f64 = 0.0
     for i in 0..STACK_SIZES.len() {
         let limit = if floors > 3 { STACK_UD_OVER3[i] } else { STACK_UD_UP3[i] }
         if table_dn <= 0.0 && ud <= limit + EPS { table_dn = STACK_SIZES[i] }
     }
     if table_dn <= 0.0 { table_dn = STACK_SIZES[STACK_SIZES.len() - 1] }
-    let raw: f64 = table_dn.max(widest)
+    let raw: f64 = table_dn.max(widest).max(branch_dn)
     let need: f64 = STACK_SIZES[STACK_SIZES.len() - 1]
     for i in 0..STACK_SIZES.len() {
         if STACK_SIZES[i] >= raw - EPS { need = STACK_SIZES[i]; break }
@@ -1253,5 +1404,521 @@ priv fn check_sewer_below_water(c: Compiled, sys: Systems, mut v: Vec<Finding>) 
                 }
             }
         }
+    }
+}
+
+priv fn check_drain_collectors(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let downstream = drainage_downstream_ids(sys)
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "drainage" { continue }
+        let from: Option<SystemNode> = find_node(sys, r.from)
+        let to: Option<SystemNode> = find_node(sys, r.to)
+        let from_kind = match from { .Some(n) => n.kind.clone(), .None => "".clone() }
+        let to_kind = match to { .Some(n) => n.kind.clone(), .None => "".clone() }
+        if from_kind == "vent_terminal" || to_kind == "vent_terminal" { continue }
+        let level = "".clone()
+        let at_x = 0.0
+        let at_y = 0.0
+        if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(c, n); at_x = px; at_y = py }
+        let sl = drainage_slope(r.clone())
+        if is_collector_run(sys, r.clone(), downstream.clone()) {
+            let ud = drainage_upstream_ud(c, sys, r.from.clone())
+            let need = collector_need_dn(ud, sl)
+            if need > 0.0 && effective_dn(sys, r.clone()) is .Some(x) && x < need - EPS {
+                let h = mep_finding("drain_slope_diameter", "error", level.clone(), [r.id.clone(), "dn".clone()], "Horizontal collector ${r.id} carries ${dec(ud)} UDs at ${dec(sl * 100.0)}%; CTE DB-HS 5 Table 4.5 requires at least ${dec(need)} mm (it has ${dec(x)} mm).", "Increase `dn_mm` to at least ${dec(need)} mm or increase the slope of this collector.")
+                v.push(set_at(set_ml(move h, x, need), at_x, at_y))
+            }
+        } else if is_shared_branch_run(c, sys, r.clone(), downstream.clone()) {
+            let ud = drainage_upstream_ud(c, sys, r.from.clone())
+            let need = branch_need_dn(ud, sl)
+            if need > 0.0 && effective_dn(sys, r.clone()) is .Some(x) && x < need - EPS {
+                let h = mep_finding("drain_slope_diameter", "error", level.clone(), [r.id.clone(), "dn".clone()], "Shared branch ${r.id} carries ${dec(ud)} UDs at ${dec(sl * 100.0)}%; CTE DB-HS 5 Table 4.3 requires at least ${dec(need)} mm (it has ${dec(x)} mm).", "Increase `dn_mm` to at least ${dec(need)} mm or increase the slope of this branch.")
+                v.push(set_at(set_ml(move h, x, need), at_x, at_y))
+            }
+        }
+    }
+}
+
+priv fn manhole_min_size_cm(dn: f64) -> f64 {
+    if dn <= 100.0 + EPS { return 40.0 }
+    if dn <= 150.0 + EPS { return 50.0 }
+    if dn <= 200.0 + EPS { return 60.0 }
+    if dn <= 250.0 + EPS { return 60.0 }
+    if dn <= 300.0 + EPS { return 70.0 }
+    if dn <= 350.0 + EPS { return 70.0 }
+    if dn <= 400.0 + EPS { return 80.0 }
+    if dn <= 450.0 + EPS { return 80.0 }
+    90.0
+}
+
+priv fn check_drain_manholes(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    // Manhole at the foot of each stack connected to buried collectors, HS 5 3.3.1.4.2.3.
+    for n in sys.nodes {
+        if n.kind != "stack" || group_kind(sys, n.system) != "drainage" { continue }
+        let buried = false
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "drainage" || !r.buried { continue }
+            if r.from == n.id || r.to == n.id { buried = true }
+        }
+        if !buried { continue }
+        let has_manhole = false
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "drainage" || !r.buried { continue }
+            if r.from != n.id && r.to != n.id { continue }
+            let other = if r.from == n.id { r.to.clone() } else { r.from.clone() }
+            if find_node(sys, other) is .Some(q) && q.kind == "manhole" { has_manhole = true }
+        }
+        if !has_manhole {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("drain_manhole", "error", n.level.clone(), [n.id.clone(), "foot".clone()], "Stack ${n.id} connects to a buried collector without a manhole at its foot (CTE DB-HS 5 3.3.1.4.2.3).", "Add a `manhole` node at the foot of ${n.id} and connect it with the buried run.")
+            v.push(set_at(move h, x, y))
+        }
+    }
+    // Registro spacing along buried collectors, HS 5 3.3.1.4.
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "drainage" || !r.buried { continue }
+        let l = run_horizontal(c, sys, r.clone())
+        if l > 15.0 + EPS {
+            let level = "".clone()
+            let at_x = 0.0
+            let at_y = 0.0
+            if find_node(sys, r.from) is .Some(a) { level = a.level.clone(); let (px, py) = node_xy(c, a); at_x = px; at_y = py }
+            let h = mep_finding("drain_manhole", "error", level, [r.id.clone(), "spacing".clone()], "Buried collector ${r.id} is ${dec(l)} m long without a manhole or cleanout; CTE DB-HS 5 3.3.1.4 allows at most 15.00 m between consecutive registros.", "Add a manhole along the buried collector or split it so no stretch exceeds 15.00 m.")
+            v.push(set_at(set_ml(move h, l, 15.0), at_x, at_y))
+        }
+    }
+    // Manhole sizes, HS 5 Table 4.13.
+    for n in sys.nodes {
+        if n.kind != "manhole" || group_kind(sys, n.system) != "drainage" { continue }
+        let .Some(size) = n.size_cm else { continue }
+        let has_out = false
+        let out_dn: f64 = 0.0
+        let any = false
+        let any_dn: f64 = 0.0
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "drainage" { continue }
+            if r.from != n.id && r.to != n.id { continue }
+            if effective_dn(sys, r.clone()) is .Some(x) {
+                any = true
+                any_dn = any_dn.max(x)
+                if r.from == n.id { has_out = true; out_dn = out_dn.max(x) }
+            }
+        }
+        let dn = if has_out { out_dn } else if any { any_dn } else { 0.0 }
+        if dn <= 0.0 { continue }
+        let need = manhole_min_size_cm(dn)
+        if size < need - EPS {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("drain_manhole", "error", n.level.clone(), [n.id.clone(), "size_cm".clone()], "Manhole ${n.id} is ${dec(size)} cm wide for a ${dec(dn)} mm collector; CTE DB-HS 5 Table 4.13 requires at least ${dec(need)} cm.", "Increase `size_cm` to at least ${dec(need)} or more for the outgoing collector.")
+            v.push(set_at(set_ml(move h, size, need), x, y))
+        }
+    }
+}
+
+/// Roof area (m²) served by a rain node: its own catchment plus all upstream rainwater runs.
+priv fn rain_served_area(sys: Systems, catches: Vec<RainCatchment>, start: str) -> f64 {
+    let queue: Vec<str> = [start.clone()]
+    let seen: Vec<str> = []
+    let area: f64 = 0.0
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        if includes(seen, cur.clone()) { continue }
+        seen.push(cur.clone())
+        for q in catches { if q.id == cur { area += q.area } }
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "rainwater" { continue }
+            if r.to == cur && !includes(seen, r.from.clone()) { queue.push(r.from.clone()) }
+        }
+    }
+    area
+}
+
+priv fn rain_node_slope(sys: Systems, n: SystemNode, fallback: f64) -> f64 {
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "rainwater" { continue }
+        if r.from == n.id || r.to == n.id {
+            if r.slope is .Some(s) { return s }
+        }
+    }
+    fallback
+}
+
+priv fn rain_group_min_slope(sys: Systems, id: str) -> Option<f64> {
+    for g in sys.groups {
+        if g.id == id { return g.min_slope }
+    }
+    .None
+}
+
+/// Checks rainwater collection, gutters, downpipes, collectors, mixed collectors and manholes (CTE DB-HS 5 4.2, 4.3).
+priv fn check_rainwater(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let factor = rain_factor(c.house)
+    let catches = rain_catchments(c, sys)
+
+    // Roof surfaces without catchment and flat-roof drain count, Table 4.6.
+    for k in 0..c.levels.len() {
+        let lv = c.levels[k]
+        for plane in lv.n.roof_planes {
+            if plane.hidden { continue }
+            let area = plane.r.area()
+            if area <= EPS { continue }
+            let count: u64 = 0
+            for n in sys.nodes {
+                if n.level != lv.n.id || group_kind(sys, n.system) != "rainwater" { continue }
+                if n.kind != "gutter" && n.kind != "downpipe" { continue }
+                let (x, y) = node_xy(c, n)
+                if plane.r.touches(x, y) { count += 1 }
+            }
+            if count == 0 {
+                let h = mep_finding("rain_roof_uncollected", "error", lv.n.id.clone(), [plane.id.clone(), "roof_plane".clone()], "Roof plane ${plane.id} on ${lv.n.id} (${dec(area)} m²) has no gutter or downpipe catchment.", "Add a `gutter` or `downpipe` node inside the rectangle of ${plane.id}.")
+                h.measured = .Some(cm(area))
+                v.push(set_at(move h, plane.r.cx(), plane.r.cy()))
+            }
+        }
+        let rects = level_flat_rects(c, k)
+        let flat = area_union(rects)
+        if flat > 0.01 {
+            let count: u64 = 0
+            for n in sys.nodes {
+                if n.level != lv.n.id || group_kind(sys, n.system) != "rainwater" { continue }
+                if n.kind != "roof_drain" { continue }
+                let (x, y) = node_xy(c, n)
+                if in_any(rects, x, y) { count += 1 }
+            }
+            let cx = if rects.len() > 0 { rects[0].cx() } else { 0.0 }
+            let cy = if rects.len() > 0 { rects[0].cy() } else { 0.0 }
+            if count == 0 {
+                let h = mep_finding("rain_roof_uncollected", "error", lv.n.id.clone(), [lv.n.id.clone(), "flat_roof".clone()], "Flat roof on ${lv.n.id} (${dec(flat)} m²) has no roof drain catchment.", "Add a `roof_drain` node inside the uncovered flat roof.")
+                h.measured = .Some(cm(flat))
+                v.push(set_at(move h, cx, cy))
+            } else {
+                let need = flat_roof_drains_required(flat)
+                if count.to_f64() < need.to_f64() - EPS {
+                    let h = mep_finding("rain_sizing", "error", lv.n.id.clone(), [lv.n.id.clone(), "roof_drain".clone()], "Flat roof on ${lv.n.id} (${dec(flat)} m²) has $count roof drain(s); CTE DB-HS 5 Table 4.6 requires at least $need.", "Add roof drains until there are at least $need on this flat roof.")
+                    v.push(set_at(set_ml(move h, count.to_f64(), need.to_f64()), cx, cy))
+                }
+            }
+        }
+    }
+
+    // Gutter and downpipe nodes, Tables 4.7 and 4.8.
+    for n in sys.nodes {
+        if group_kind(sys, n.system) != "rainwater" { continue }
+        let (x, y) = node_xy(c, n)
+        let area = rain_served_area(sys, catches.clone(), n.id.clone()) * factor
+        if n.kind == "gutter" {
+            let fallback = match rain_group_min_slope(sys, n.system) { .Some(s) => s, .None => 0.01 }
+            let sl = rain_node_slope(sys, n, fallback)
+            if sl < 0.005 - EPS || sl > 0.04 + EPS {
+                let lim = if sl < 0.005 { 0.005 } else { 0.04 }
+                let h = mep_finding("rain_sizing", "error", n.level.clone(), [n.id.clone(), "slope".clone()], "Gutter ${n.id} has slope ${dec(sl * 100.0)}%; CTE DB-HS 5 Table 4.7 covers 0.50% to 4.00%.", "Set the gutter slope within 0.50% and 4.00%.")
+                v.push(set_at(set_ml(move h, sl, lim), x, y))
+            }
+            if n.dn_mm is .Some(dn) {
+                let need = gutter_required_dn(area, sl)
+                if need > 0.0 && dn < need - EPS {
+                    let h = mep_finding("rain_sizing", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Gutter ${n.id} serves ${dec(area)} m² effective at ${dec(sl * 100.0)}%; CTE DB-HS 5 Table 4.7 requires at least ${dec(need)} mm (it has ${dec(dn)} mm).", "Increase the gutter `dn_mm` to at least ${dec(need)} mm or increase its slope.")
+                    v.push(set_at(set_ml(move h, dn, need), x, y))
+                }
+            }
+        } else if n.kind == "downpipe" {
+            if n.dn_mm is .Some(dn) {
+                let need = downpipe_required_dn(area)
+                if need > 0.0 && dn < need - EPS {
+                    let h = mep_finding("rain_sizing", "error", n.level.clone(), [n.id.clone(), "dn".clone()], "Downpipe ${n.id} serves ${dec(area)} m² effective; CTE DB-HS 5 Table 4.8 requires at least ${dec(need)} mm (it has ${dec(dn)} mm).", "Increase the downpipe `dn_mm` to at least ${dec(need)} mm.")
+                    v.push(set_at(set_ml(move h, dn, need), x, y))
+                }
+            }
+        }
+    }
+
+    // Rainwater runs: gutter runs use Table 4.7; collectors use Table 4.9.
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "rainwater" { continue }
+        let from = find_node(sys, r.from)
+        let to = find_node(sys, r.to)
+        let from_kind = match from { .Some(n) => n.kind.clone(), .None => "".clone() }
+        let to_kind = match to { .Some(n) => n.kind.clone(), .None => "".clone() }
+        let level = match from { .Some(n) => n.level.clone(), .None => "".clone() }
+        let xy: (f64, f64) = match from { .Some(n) => node_xy(c, n), .None => (0.0, 0.0) }
+        let (x, y) = xy
+        let gmin = rain_group_min_slope(sys, r.system)
+        if from_kind == "gutter" || to_kind == "gutter" {
+            let gid = if from_kind == "gutter" { r.from.clone() } else { r.to.clone() }
+            let area = rain_served_area(sys, catches.clone(), gid) * factor
+            let sl = match r.slope { .Some(s) => s, .None => gmin ?? 0.01 }
+            if r.slope is .Some(s0) && (s0 < 0.005 - EPS || s0 > 0.04 + EPS) {
+                let lim = if s0 < 0.005 { 0.005 } else { 0.04 }
+                let h = mep_finding("rain_sizing", "error", level.clone(), [r.id.clone(), "slope".clone()], "Gutter run ${r.id} has slope ${dec(s0 * 100.0)}%; CTE DB-HS 5 Table 4.7 covers 0.50% to 4.00%.", "Set the gutter run slope within 0.50% and 4.00%.")
+                v.push(set_at(set_ml(move h, s0, lim), x, y))
+            }
+            if effective_dn(sys, r.clone()) is .Some(dn) {
+                let need = gutter_required_dn(area, sl)
+                if need > 0.0 && dn < need - EPS {
+                    let h = mep_finding("rain_sizing", "error", level.clone(), [r.id.clone(), "dn".clone()], "Gutter run ${r.id} serves ${dec(area)} m² effective at ${dec(sl * 100.0)}%; CTE DB-HS 5 Table 4.7 requires at least ${dec(need)} mm (it has ${dec(dn)} mm).", "Increase the gutter `dn_mm` to at least ${dec(need)} mm or increase its slope.")
+                    v.push(set_at(set_ml(move h, dn, need), x, y))
+                }
+            }
+        } else {
+            let lo = if r.buried { 0.02 } else { 0.01 }
+            if r.slope is .Some(s0) && s0 < lo - EPS {
+                let kind = if r.buried { "buried".clone() } else { "suspended".clone() }
+                let h = mep_finding("rain_sizing", "error", level.clone(), [r.id.clone(), "slope".clone()], "Rainwater collector ${r.id} has slope ${dec(s0 * 100.0)}%; a $kind collector needs at least ${dec(lo * 100.0)}%.", "Increase the collector slope to at least ${dec(lo * 100.0)}%.")
+                v.push(set_at(set_ml(move h, s0, lo), x, y))
+            }
+            let sl = match r.slope { .Some(s) => s, .None => gmin ?? lo }.max(lo)
+            let area = rain_served_area(sys, catches.clone(), r.from.clone()) * factor
+            if effective_dn(sys, r.clone()) is .Some(dn) {
+                let need = rain_collector_required_dn(area, sl)
+                if need > 0.0 && dn < need - EPS {
+                    let h = mep_finding("rain_sizing", "error", level.clone(), [r.id.clone(), "dn".clone()], "Rainwater collector ${r.id} serves ${dec(area)} m² effective at ${dec(sl * 100.0)}%; CTE DB-HS 5 Table 4.9 requires at least ${dec(need)} mm (it has ${dec(dn)} mm).", "Increase `dn_mm` to at least ${dec(need)} mm or increase the slope of this collector.")
+                    v.push(set_at(set_ml(move h, dn, need), x, y))
+                }
+            }
+        }
+    }
+
+    // Mixed collectors: rainwater joins a drainage collector at a manhole (HS 5 4.3).
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "drainage" { continue }
+        let .Some(from_node) = find_node(sys, r.from) else { continue }
+        if from_node.kind != "manhole" { continue }
+        let rain_area = rain_served_area(sys, catches.clone(), r.from.clone())
+        if rain_area <= EPS { continue }
+        let rain_ae = rain_area * factor
+        let ud = drainage_upstream_ud(c, sys, r.from.clone())
+        let equiv = mixed_collector_area(ud, factor, rain_ae)
+        let sl = drainage_slope(r.clone())
+        let need = rain_collector_required_dn(equiv, sl)
+        if need > 0.0 && effective_dn(sys, r.clone()) is .Some(x) && x < need - EPS {
+            let (px, py) = node_xy(c, from_node)
+            let h = mep_finding("rain_sizing", "error", from_node.level.clone(), [r.id.clone(), "dn".clone()], "Mixed collector ${r.id} carries ${dec(ud)} UDs and ${dec(rain_ae)} m² of rainwater (${dec(equiv)} m² equivalent) at ${dec(sl * 100.0)}%; CTE DB-HS 5 Table 4.9 requires at least ${dec(need)} mm (it has ${dec(x)} mm).", "Increase `dn_mm` to at least ${dec(need)} mm or increase the slope of this mixed collector.")
+            v.push(set_at(set_ml(move h, x, need), px, py))
+        }
+    }
+
+    // Rainwater manholes: Table 4.13 sizes and 15 m spacing.
+    for n in sys.nodes {
+        if n.kind != "manhole" || group_kind(sys, n.system) != "rainwater" { continue }
+        let .Some(size) = n.size_cm else { continue }
+        let has_out = false
+        let out_dn: f64 = 0.0
+        let any = false
+        let any_dn: f64 = 0.0
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "rainwater" { continue }
+            if r.from != n.id && r.to != n.id { continue }
+            if effective_dn(sys, r.clone()) is .Some(x) {
+                any = true
+                any_dn = any_dn.max(x)
+                if r.from == n.id { has_out = true; out_dn = out_dn.max(x) }
+            }
+        }
+        let dn = if has_out { out_dn } else if any { any_dn } else { 0.0 }
+        if dn <= 0.0 { continue }
+        let need = manhole_min_size_cm(dn)
+        if size < need - EPS {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("rain_manhole", "error", n.level.clone(), [n.id.clone(), "size_cm".clone()], "Rainwater manhole ${n.id} is ${dec(size)} cm wide for a ${dec(dn)} mm collector; CTE DB-HS 5 Table 4.13 requires at least ${dec(need)} cm.", "Increase `size_cm` to at least ${dec(need)} cm for the outgoing collector.")
+            v.push(set_at(set_ml(move h, size, need), x, y))
+        }
+    }
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "rainwater" { continue }
+        let l = run_horizontal(c, sys, r.clone())
+        if l > 15.0 + EPS {
+            let level = match find_node(sys, r.from) { .Some(n) => n.level.clone(), .None => "".clone() }
+            let xyt: (f64, f64) = match find_node(sys, r.from) { .Some(n) => node_xy(c, n), .None => (0.0, 0.0) }
+            let (x, y) = xyt
+            let h = mep_finding("rain_manhole", "error", level, [r.id.clone(), "spacing".clone()], "Rainwater collector ${r.id} is ${dec(l)} m long without a manhole; CTE DB-HS 5 3.3.1.4 allows at most 15.00 m between registros.", "Add a manhole along this rainwater collector or split it so no stretch exceeds 15.00 m.")
+            v.push(set_at(set_ml(move h, l, 15.0), x, y))
+        }
+    }
+}
+
+priv fn roof_top_at(c: Compiled, x: f64, y: f64) -> f64 {
+    let found = false
+    let top: f64 = 0.0
+    for k in c.levels {
+        for q in k.n.outline {
+            if q.r.inside(x, y, 0.001) { found = true; top = top.max(k.n.z + k.n.height) }
+        }
+        for f in k.n.roof_planes {
+            if f.hidden { continue }
+            if f.r.inside(x, y, 0.001) {
+                let z = f.p[0] + f.p[1] * x + f.p[2] * y
+                found = true
+                top = top.max(z)
+            }
+        }
+    }
+    if !found {
+        for k in c.levels { top = top.max(k.n.z + k.n.height) }
+    }
+    top
+}
+
+priv fn secondary_vent_dn(stack_dn: f64) -> f64 {
+    if stack_dn <= 50.0 + EPS { return 32.0 }
+    if stack_dn <= 63.0 + EPS { return 40.0 }
+    if stack_dn <= 75.0 + EPS { return 40.0 }
+    if stack_dn <= 90.0 + EPS { return 50.0 }
+    if stack_dn <= 110.0 + EPS { return 63.0 }
+    if stack_dn <= 125.0 + EPS { return 75.0 }
+    if stack_dn <= 160.0 + EPS { return 90.0 }
+    if stack_dn <= 200.0 + EPS { return 110.0 }
+    if stack_dn <= 250.0 + EPS { return 125.0 }
+    160.0
+}
+
+/// Runs on the path from `start` to `target` through vent or drainage runs, avoiding
+/// fixture branches so a stack reaches its terminal along the vent connection.
+priv fn node_path_runs(c: Compiled, sys: Systems, start: str, target: str) -> Option<Vec<str>> {
+    let nodes: Vec<str> = [start.clone()]
+    let pnode: Vec<i64> = [-1]
+    let prun: Vec<str> = [""]
+    let head: u64 = 0
+    while head < nodes.len() {
+        let cur = nodes[head].clone()
+        if cur == target {
+            let runs: Vec<str> = []
+            let idx = head
+            while pnode[idx] >= 0 {
+                let r = prun[idx].clone()
+                if !r.is_empty() { runs.push(r) }
+                idx = pnode[idx].to_u64()
+            }
+            return .Some(runs)
+        }
+        for r in sys.runs {
+            let gk = group_kind(sys, r.system)
+            if gk != "vent" && gk != "drainage" { continue }
+            if gk == "drainage" {
+                let .Some(a) = find_node(sys, r.from) else { continue }
+                let .Some(b) = find_node(sys, r.to) else { continue }
+                if is_fixture_node(c, a) || is_fixture_node(c, b) { continue }
+            }
+            let other = if r.from == cur { r.to.clone() } else if r.to == cur { r.from.clone() } else { continue }
+            if includes(nodes, other.clone()) { continue }
+            nodes.push(other)
+            pnode.push(head.to_i64())
+            prun.push(r.id.clone())
+        }
+        head += 1
+    }
+    .None
+}
+
+priv fn branch_has_vent(sys: Systems, upstream: Vec<str>) -> bool {
+    for n in sys.nodes {
+        if n.kind == "vent_terminal" && includes(upstream, n.id.clone()) { return true }
+    }
+    for r in sys.runs {
+        let gk = group_kind(sys, r.system)
+        if gk != "vent" && gk != "drainage" { continue }
+        if includes(upstream, r.from.clone()) || includes(upstream, r.to.clone()) {
+            let other = if includes(upstream, r.from.clone()) { r.to.clone() } else { r.from.clone() }
+            if find_node(sys, other) is .Some(q) && q.kind == "vent_terminal" { return true }
+        }
+    }
+    false
+}
+
+priv fn check_drain_venting(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    // Height of every vent terminal above the roof, HS 5 3.3.3.1.
+    for n in sys.nodes {
+        if n.kind != "vent_terminal" { continue }
+        let gk = group_kind(sys, n.system)
+        if gk != "drainage" && gk != "vent" { continue }
+        let p = node_pos(c, n)
+        let roof = roof_top_at(c, p[0], p[1])
+        let clear = p[2] - roof
+        if clear < 1.30 - EPS {
+            let (x, y) = node_xy(c, n)
+            let h = mep_finding("drain_vent", "error", n.level.clone(), [n.id.clone(), "height".clone()], "Vent terminal ${n.id} is ${dec(clear)} m above the roof; CTE DB-HS 5 3.3.3.1 requires at least 1.30 m.", "Raise the `at` z of ${n.id} so it ends at least 1.30 m above the roof.")
+            v.push(set_at(set_ml(move h, clear, 1.30), x, y))
+        }
+    }
+    let levels = c.levels.len()
+    // Primary vent from every residual stack, and secondary vent above 6 floors.
+    for n in sys.nodes {
+        if n.kind != "stack" || group_kind(sys, n.system) != "drainage" { continue }
+        let (x, y) = node_xy(c, n)
+        let stack_dn = n.dn_mm ?? 0.0
+        let terminals: Vec<str> = []
+        for t in sys.nodes {
+            if t.kind != "vent_terminal" { continue }
+            if node_path_runs(c, sys, n.id.clone(), t.id.clone()) is .Some(_) { terminals.push(t.id.clone()) }
+        }
+        if terminals.len() == 0 {
+            let h = mep_finding("drain_vent", "warning", n.level.clone(), [n.id.clone(), "vent".clone()], "Stack ${n.id} has no primary vent to a `vent_terminal` above the roof (CTE DB-HS 5 3.3.3.1).", "Add a `vent_terminal` node above the roof and a vent run from ${n.id} with the same diameter as the stack.")
+            v.push(set_at(move h, x, y))
+        } else {
+            let primary = terminals[0].clone()
+            let path: Vec<str> = match node_path_runs(c, sys, n.id.clone(), primary.clone()) { .Some(p) => p, .None => [] }
+            if stack_dn > 0.0 {
+                let bad = false
+                let bad_dn: f64 = 0.0
+                for rid in path {
+                    let .Some(run) = find_run(sys, rid) else { continue }
+                    if effective_dn(sys, run) is .Some(d) && (d - stack_dn).abs() > EPS {
+                        bad = true
+                        bad_dn = d
+                    }
+                }
+                if find_node(sys, primary.clone()) is .Some(t) && t.dn_mm is .Some(d) && (d - stack_dn).abs() > EPS {
+                    bad = true
+                    bad_dn = d
+                }
+                if bad {
+                    let h = mep_finding("drain_vent", "error", n.level.clone(), [n.id.clone(), primary.clone(), "dn".clone()], "Primary vent of stack ${n.id} has dn ${dec(bad_dn)} mm; CTE DB-HS 5 4.4.1 requires the same diameter as the stack (${dec(stack_dn)} mm).", "Set the vent run and `vent_terminal` `dn_mm` to ${dec(stack_dn)} mm.")
+                    v.push(set_at(set_ml(move h, bad_dn, stack_dn), x, y))
+                }
+            }
+            if levels > 6 {
+                if terminals.len() < 2 {
+                    let h = mep_finding("drain_vent", "warning", n.level.clone(), [n.id.clone(), "secondary".clone()], "Stack ${n.id} is in a building with ${levels} floors and needs a secondary vent (CTE DB-HS 5 3.3.3.2).", "Add a second vent connection from ${n.id} to a `vent_terminal` of at least ${dec(secondary_vent_dn(stack_dn))} mm.")
+                    v.push(set_at(move h, x, y))
+                } else {
+                    let sec = terminals[1].clone()
+                    let need = secondary_vent_dn(stack_dn)
+                    let sp: Vec<str> = match node_path_runs(c, sys, n.id.clone(), sec.clone()) { .Some(p) => p, .None => [] }
+                    let found = false
+                    let sdn: f64 = 0.0
+                    for rid in sp {
+                        let .Some(run) = find_run(sys, rid) else { continue }
+                        if effective_dn(sys, run) is .Some(d) { found = true; sdn = sdn.max(d) }
+                    }
+                    if find_node(sys, sec.clone()) is .Some(t) && t.dn_mm is .Some(d) { found = true; sdn = sdn.max(d) }
+                    if found && sdn < need - EPS {
+                        let h = mep_finding("drain_vent", "error", n.level.clone(), [n.id.clone(), sec.clone(), "secondary".clone()], "Secondary vent of stack ${n.id} has dn ${dec(sdn)} mm; CTE DB-HS 5 Table 4.11 requires at least ${dec(need)} mm for a ${dec(stack_dn)} mm stack.", "Increase the secondary vent `dn_mm` to at least ${dec(need)} mm.")
+                        v.push(set_at(set_ml(move h, sdn, need), x, y))
+                    }
+                }
+            }
+        }
+    }
+    // Drainage branches longer than 5 m need secondary or tertiary ventilation, HS 5 3.3.3.1 and 3.3.3.3.
+    let downstream = drainage_downstream_ids(sys)
+    for r in sys.runs {
+        if group_kind(sys, r.system) != "drainage" { continue }
+        let from: Option<SystemNode> = find_node(sys, r.from)
+        let to: Option<SystemNode> = find_node(sys, r.to)
+        let from_kind = match from { .Some(n) => n.kind.clone(), .None => "".clone() }
+        let to_kind = match to { .Some(n) => n.kind.clone(), .None => "".clone() }
+        if from_kind == "vent_terminal" || to_kind == "vent_terminal" { continue }
+        if is_collector_run(sys, r.clone(), downstream.clone()) { continue }
+        let l = run_horizontal(c, sys, r.clone())
+        if l <= 5.0 + EPS { continue }
+        let upstream = drainage_upstream_ids(sys, r.from.clone())
+        if branch_has_vent(sys, upstream) { continue }
+        let level = "".clone()
+        let at_x = 0.0
+        let at_y = 0.0
+        if from is .Some(n) { level = n.level.clone(); let (px, py) = node_xy(c, n); at_x = px; at_y = py }
+        let h = mep_finding("drain_vent", "warning", level, [r.id.clone(), "long_branch".clone()], "Drainage branch ${r.id} is ${dec(l)} m long; CTE DB-HS 5 3.3.3.1 and 3.3.3.3 require secondary or tertiary ventilation for branches longer than 5.00 m.", "Add a vent connection from the branch to a `vent_terminal`, or shorten the branch.")
+        v.push(set_at(set_ml(move h, l, 5.0), at_x, at_y))
     }
 }
