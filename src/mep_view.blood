@@ -2,13 +2,14 @@
 namespace bloodbrick
 
 @derive(Copy, Eq)
-pub enum Discipline { House, Plumbing, Electricity, Coordination }
+pub enum Discipline { House, Plumbing, Electricity, Heating, Coordination }
 
 pub fn parse_discipline(s: str) -> Option<Discipline> {
     match s {
         "house" => .Some(.House),
         "plumbing" => .Some(.Plumbing),
         "electricity" => .Some(.Electricity),
+        "heating" => .Some(.Heating),
         "coordination" => .Some(.Coordination),
         _ => .None,
     }
@@ -19,6 +20,7 @@ pub fn Discipline.as_str(d: Discipline) -> str {
         .House => "house",
         .Plumbing => "plumbing",
         .Electricity => "electricity",
+        .Heating => "heating",
         .Coordination => "coordination",
     }
 }
@@ -29,6 +31,7 @@ pub fn group_visible(d: Discipline, g: SystemGroup) -> bool {
         .House => false,
         .Plumbing => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "rainwater",
         .Electricity => g.kind == "electricity",
+        .Heating => g.kind == "heating",
         .Coordination => g.kind == "cold_water" || g.kind == "hot_water" || g.kind == "drainage" || g.kind == "vent" || g.kind == "electricity" || g.kind == "rainwater" || g.kind == "heating" || g.kind == "ventilation",
     }
 }
@@ -109,7 +112,7 @@ pub enum LinePattern { Solid, ShortDash, DashDot }
 
 /// The diagram symbol of a system in a legend.
 @derive(Copy, Eq)
-pub enum MepSymbol { None, Valve, Stack, FlowArrow, Panel }
+pub enum MepSymbol { None, Valve, Stack, FlowArrow, Panel, Loop, Manifold, Thermostat, Tank, Radiator }
 
 /// One row of the shared style table: color, line, width, symbol and legend words.
 pub struct MepStyle {
@@ -137,7 +140,7 @@ pub fn system_style(kind: str, ct: str) -> MepStyle {
             label: if ct.is_empty() { "Electricity".clone() } else { ct.clone() },
             flow_arrows: false,
         },
-        "heating" => MepStyle { color: mep_rgb(217.0, 70.0, 239.0), pattern: .Solid, width: 2.2, symbol: .Valve, label: "Heating".clone(), flow_arrows: false },
+        "heating" => MepStyle { color: mep_rgb(217.0, 70.0, 239.0), pattern: .Solid, width: 2.2, symbol: .Loop, label: "Heating".clone(), flow_arrows: false },
         "ventilation" => MepStyle { color: mep_rgb(13.0, 148.0, 136.0), pattern: .ShortDash, width: 2.0, symbol: .Stack, label: "Ventilation".clone(), flow_arrows: false },
         _ => MepStyle { color: mep_rgb(100.0, 116.0, 139.0), pattern: .Solid, width: 2.4, symbol: .None, label: kind.replace("_", " "), flow_arrows: false },
     }
@@ -186,6 +189,7 @@ pub fn finding_visible(d: Discipline, code: str) -> bool {
         .House => true,
         .Plumbing => code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || shared,
         .Electricity => code.starts_with("elec_") || shared,
+        .Heating => code.starts_with("heat_") || shared,
         .Coordination => true,
     }
 }
@@ -277,6 +281,33 @@ pub fn legend_items(sys: Systems, d: Discipline, mask: MepMask) -> Vec<LegendIte
             id: g.id.clone(), kind: g.kind.clone(), label, color, pattern: st.pattern, width: st.width,
             symbol: st.symbol, flow_arrows: st.flow_arrows,
         })
+        if g.kind == "heating" {
+            let kinds: [str; 4] = ["ufh_manifold", "thermostat", "buffer_tank", "radiator"]
+            for kind in kinds {
+                let present = false
+                for n in sys.nodes {
+                    if n.system == g.id && n.kind == kind { present = true }
+                }
+                if present {
+                    let label = match kind {
+                        "ufh_manifold" => "Underfloor manifold".clone(),
+                        "thermostat" => "Thermostat".clone(),
+                        "buffer_tank" => "Buffer tank".clone(),
+                        _ => "Radiator".clone(),
+                    }
+                    let symbol: MepSymbol = match kind {
+                        "ufh_manifold" => .Manifold,
+                        "thermostat" => .Thermostat,
+                        "buffer_tank" => .Tank,
+                        _ => .Radiator,
+                    }
+                    out.push(LegendItem {
+                        id: "${g.id}:${kind}", kind: kind.clone(), label, color, pattern: .Solid, width: st.width,
+                        symbol, flow_arrows: false,
+                    })
+                }
+            }
+        }
     }
     out
 }
@@ -290,6 +321,7 @@ pub fn discipline_label(d: Discipline) -> str {
         .House => "House".clone(),
         .Plumbing => "Plumbing".clone(),
         .Electricity => "Electricity".clone(),
+        .Heating => "Heating".clone(),
         .Coordination => "Coordination".clone(),
     }
 }
@@ -312,11 +344,35 @@ fn short_num(x: f64) -> str {
     if (r - r.round()).abs() < 0.0001 { "${r.round().to_i64()}" } else { std.text.fmt_f64_fixed(r, 1) }
 }
 
-fn run_label(sys: Systems, r: SystemRun, g: SystemGroup, ids: bool) -> str {
+fn run_label(c: Compiled, sys: Systems, r: SystemRun, g: SystemGroup, ids: bool) -> str {
     let s = ""
     if g.kind == "electricity" {
         let ct = run_circuit_type(sys, r.clone(), g)
         if !ct.is_empty() { s = ct } else { s = "".clone() }
+        if ids && !r.id.is_empty() {
+            if !s.is_empty() { s.push(" · ") }
+            s.push(r.id.clone())
+        }
+        return s
+    }
+    if g.kind == "heating" {
+        let zone = r.zone.clone()
+        if zone.is_empty() {
+            if find_node(sys, r.from.clone()) is .Some(n) { if !n.room.is_empty() { zone = n.room.clone() } }
+        }
+        if zone.is_empty() {
+            if find_node(sys, r.to.clone()) is .Some(n) { if !n.room.is_empty() { zone = n.room.clone() } }
+        }
+        if !zone.is_empty() { s = zone }
+        let len = run_length(c, sys, r.clone())
+        if len > 0.001 {
+            if !s.is_empty() { s.push(" · ") }
+            s.push("${short_num(len)} m")
+        }
+        if r.pitch_mm is .Some(p) {
+            if !s.is_empty() { s.push(" · ") }
+            s.push("pitch ${short_num(p / 10.0)} cm")
+        }
         if ids && !r.id.is_empty() {
             if !s.is_empty() { s.push(" · ") }
             s.push(r.id.clone())
@@ -624,6 +680,48 @@ fn draw_mep_node_at(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: Syste
             l.line(x - q * 0.65, y - q * 0.65, x + q * 0.25, y, u * 1.6, col)
             l.line(x + q * 0.25, y, x - q * 0.65, y + q * 0.65, u * 1.6, col)
         },
+        "ufh_manifold" => {
+            let qx = u * 15.0
+            let qy = u * 7.0
+            l.fill_rect(x - qx, y - qy, x + qx, y + qy, v3(255.0, 255.0, 255.0), 0.88)
+            l.frame(x - qx, y - qy, x + qx, y + qy, u * 1.9, col)
+            l.line(x - qx, y, x + qx, y, u * 1.5, col)
+            let ports: u64 = 5
+            for i in 0..ports {
+                let px = x - qx + (i.to_f64() + 1.0) / (ports.to_f64() + 1.0) * 2.0 * qx
+                l.line(px, y - qy, px, y - qy * 0.35, u * 1.4, col)
+                l.line(px, y + qy, px, y + qy * 0.35, u * 1.4, col)
+            }
+            label(mut l, x, y + u * 18.0, u * 0.82, if ids { "${n.id} UFH" } else { "UFH" }, col)
+        },
+        "thermostat" => {
+            let q = u * 9.5
+            l.fill_rect(x - q, y - q, x + q, y + q, v3(255.0, 255.0, 255.0), 0.9)
+            mep_circle(mut l, x, y, q, u * 1.9, col)
+            let t = "T"
+            l.text(x - text_width(t, u * 1.5) / 2.0, y - u * 5.2, u * 1.5, t, col)
+            if ids { label(mut l, x, y + u * 17.0, u * 0.78, n.id.clone(), col) }
+        },
+        "buffer_tank" => {
+            let q = u * 10.0
+            l.fill_rect(x - q, y - q, x + q, y + q, v3(255.0, 255.0, 255.0), 0.9)
+            mep_circle(mut l, x, y, q, u * 1.9, col)
+            l.line(x - q * 0.72, y - q * 0.28, x + q * 0.72, y - q * 0.28, u * 1.25, col)
+            l.line(x - q * 0.72, y + q * 0.28, x + q * 0.72, y + q * 0.28, u * 1.25, col)
+            if ids { label(mut l, x, y + u * 18.0, u * 0.78, n.id.clone(), col) } else { label(mut l, x, y + u * 18.0, u * 0.78, "BT".clone(), col) }
+        },
+        "radiator" => {
+            let qx = u * 13.0
+            let qy = u * 7.0
+            l.fill_rect(x - qx, y - qy, x + qx, y + qy, v3(255.0, 255.0, 255.0), 0.88)
+            l.frame(x - qx, y - qy, x + qx, y + qy, u * 1.9, col)
+            let fins: u64 = 6
+            for i in 1..fins {
+                let fx = x - qx + i.to_f64() / fins.to_f64() * 2.0 * qx
+                l.line(fx, y - qy * 0.72, fx, y + qy * 0.72, u * 1.25, col)
+            }
+            if ids { label(mut l, x, y + u * 18.0, u * 0.78, n.id.clone(), col) }
+        },
         _ => {
             let q = if n.kind == "manifold" { r * 0.9 } else if n.kind == "junction_box" { r * 0.7 } else { r * 0.6 }
             l.disc(x, y, q, col)
@@ -661,6 +759,42 @@ pub fn run_plan_points(c: Compiled, sys: Systems, r: SystemRun) -> Vec<(f64, f64
         pts.push((pb[0], pb[1]))
     }
     pts
+}
+
+fn heating_loop_plan_points(c: Compiled, sys: Systems, r: SystemRun, g: SystemGroup) -> Vec<(f64, f64)> {
+    let base = run_plan_points(c, sys, r.clone())
+    if g.kind != "heating" { return base }
+    if r.path.len() >= 2 { return base }
+    let looped = !r.zone.is_empty() || r.pitch_mm is .Some(_) || r.heated_area_m2 is .Some(_)
+    if !looped || base.len() < 2 { return base }
+    let a = base[0]
+    let b = base[base.len() - 1]
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let dist = (dx * dx + dy * dy).sqrt()
+    if dist < 0.25 { return base }
+    let ux = dx / dist
+    let uy = dy / dist
+    let vx = -uy
+    let vy = ux
+    let cx = (a.0 + b.0) / 2.0
+    let cy = (a.1 + b.1) / 2.0
+    let half = dist / 2.0
+    let area = match r.heated_area_m2 { .Some(x) => x, .None => 0.0 }
+    let depth = if area > 0.0 { (area / (dist * 3.5)).max(0.35).min(1.1) } else { 0.8 }
+    let lanes: u64 = 5
+    let out: Vec<(f64, f64)> = []
+    out.push(a)
+    for i in 0..lanes {
+        let t = if lanes > 1 { i.to_f64() / (lanes - 1).to_f64() } else { 0.5 }
+        let off = -depth / 2.0 + depth * t
+        let side = if i % 2u64 == 0u64 { -half } else { half }
+        let side2 = -side
+        out.push((cx + ux * side + vx * off, cy + uy * side + vy * off))
+        out.push((cx + ux * side2 + vx * off, cy + uy * side2 + vy * off))
+    }
+    out.push(b)
+    out
 }
 
 @derive(Copy)
@@ -798,7 +932,7 @@ pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: 
             let st = group_style(g.clone())
             let pattern = run_line_pattern(r.clone(), st.clone())
             let col = run_color(sys, r.clone(), g.clone())
-            let pts = run_plan_points(c, sys, r.clone())
+            let pts = heating_loop_plan_points(c, sys, r.clone(), g.clone())
             if pts.len() < 2 { continue }
             let segs: Vec<Seg2> = []
             plans.push(RunPlan { run: r.clone(), group: g.clone(), style: st, pattern, color: col, pts_m: pts, segs })
@@ -971,7 +1105,7 @@ pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: 
         }
         // Labels try candidate places along each segment and keep clear of everything already drawn.
         for i in 0..plans.len() {
-            let text = run_label(sys, plans[i].run.clone(), plans[i].group.clone(), ids)
+            let text = run_label(c, sys, plans[i].run.clone(), plans[i].group.clone(), ids)
             if text.is_empty() { continue }
             let p = u * 0.9
             let tw = text_width(text, p)
@@ -1006,6 +1140,40 @@ pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: 
                         let dist = hh + u * 2.4
                         let cx = cx0 + nx * side * dist
                         let cy = cy0 + ny * side * dist
+                        let box = rect(cx - hw, cy - hh, cx + hw, cy + hh)
+                        if occ_clear(occ, box, l.w.to_f64(), l.h.to_f64(), u * 3.0) {
+                            label(mut l, cx, cy, p, text, plans[i].color)
+                            occ.boxes.push(box)
+                            placed_labels.push(box)
+                            placed = true
+                        }
+                    }
+                }
+            }
+            if !placed {
+                let minx = 1.0e300
+                let maxx = -1.0e300
+                let miny = 1.0e300
+                let maxy = -1.0e300
+                for q in plans[i].pts_m {
+                    let sx = e.px(q.0)
+                    let sy = e.py(q.1)
+                    if sx < minx { minx = sx }
+                    if sx > maxx { maxx = sx }
+                    if sy < miny { miny = sy }
+                    if sy > maxy { maxy = sy }
+                }
+                let mx = (minx + maxx) / 2.0
+                let my = (miny + maxy) / 2.0
+                let gaps: [f64; 4] = [4.0f64, 12.0, 24.0, 36.0]
+                for gap in gaps {
+                    if placed { break }
+                    let tries: [(f64, f64); 4] = [
+                        (mx, miny - hh - u * gap), (mx, maxy + hh + u * gap),
+                        (minx - hw - u * gap, my), (maxx + hw + u * gap, my),
+                    ]
+                    for (cx, cy) in tries {
+                        if placed { break }
                         let box = rect(cx - hw, cy - hh, cx + hw, cy + hh)
                         if occ_clear(occ, box, l.w.to_f64(), l.h.to_f64(), u * 3.0) {
                             label(mut l, cx, cy, p, text, plans[i].color)
@@ -1052,7 +1220,7 @@ pub fn mep_plot_overlay(mut l: Canvas, e: Scale, c: Compiled, u: f64, ids: bool)
         let tp = match find_node(sys, r.to.clone()) { .Some(n) => node_on_plot(c, n), .None => false }
         if !fp && !tp { continue }
         let col = run_color(sys, r.clone(), g.clone())
-        let pts = run_plan_points(c, sys, r.clone())
+        let pts = heating_loop_plan_points(c, sys, r.clone(), g.clone())
         if pts.len() < 2 { continue }
         let st = group_style(g.clone())
         let pattern = run_line_pattern(r.clone(), st.clone())
@@ -1066,7 +1234,7 @@ pub fn mep_plot_overlay(mut l: Canvas, e: Scale, c: Compiled, u: f64, ids: bool)
             let y1 = e.py(b.y)
             mep_stroke(mut l, x0, y0, x1, y1, thick, col, pattern, u)
         }
-        let text = run_label(sys, r, g, ids)
+        let text = run_label(c, sys, r, g, ids)
         if !text.is_empty() && pts.len() >= 2 {
             let mid = pts.len() / 2
             let p0 = c.frame.to_plot(pts[mid - 1].0, pts[mid - 1].1)
@@ -1420,6 +1588,10 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
             "treatment_unit" => mep_box(mut tris, x, y, z + 0.35, 0.30, 0.30, 0.35, slot, tag),
             "soakaway" | "well" => mep_box(mut tris, x, y, z + 0.15, 0.35, 0.35, 0.15, slot, tag),
             "garden_tap" => mep_box(mut tris, x, y, z + 0.35, 0.06, 0.06, 0.25, slot, tag),
+            "ufh_manifold" => mep_box(mut tris, x, y, z, 0.24, 0.12, 0.08, slot, tag),
+            "thermostat" => mep_box(mut tris, x, y, z, 0.07, 0.04, 0.07, slot, tag),
+            "buffer_tank" => mep_box(mut tris, x, y, z + 0.55, 0.24, 0.24, 0.55, slot, tag),
+            "radiator" => mep_box(mut tris, x, y, z, 0.45, 0.06, 0.26, slot, tag),
             _ => mep_box(mut tris, x, y, z, 0.10, 0.10, 0.10, slot, tag),
         }
     }

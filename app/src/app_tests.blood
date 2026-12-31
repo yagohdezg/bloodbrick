@@ -3029,6 +3029,124 @@ test "mep plan: start plumbing creates cw, hw and dr in one batch" {
     }
 }
 
+test "mep plan: heating starts, places manifold and thermostat, edits pitch and diameter and undoes" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .Discipline(.Heating))
+        assert s.discipline == .Heating && mep_editable(s) && mep_discipline_editable(.Heating)
+        let kinds = mep_kinds_for_group("heating")
+        assert kinds.len() == 7
+        assert kinds[0] == "ufh_manifold" && kinds[1] == "thermostat" && kinds[2] == "heater"
+        assert kinds[3] == "buffer_tank" && kinds[4] == "pump" && kinds[5] == "shutoff" && kinds[6] == "radiator"
+        assert s.ws.house.systems is .None && !mep_has_heating(s)
+        let rev0 = s.rev
+        send(mut s, .MepStart)
+        assert s.rev == rev0 + 1 && mep_has_heating(s)
+        let .Some(sys0) = s.ws.house.systems else { assert false; return }
+        let .Some(ht) = bloodbrick.find_group(sys0, "ht") else { assert false; return }
+        assert ht.kind == "heating" && ht.heat_source == "heat_pump"
+        assert ht.supply_temp_c is .Some(t) && close(t, 35.0)
+        assert ht.delta_t_k is .Some(dt) && close(dt, 5.0)
+        assert s.mep.system == "ht"
+        send(mut s, .Undo)
+        assert !mep_has_heating(s) && s.ws.house.systems is .None
+        send(mut s, .MepStart)
+        assert mep_has_heating(s)
+        // Place a manifold and a thermostat from the heating palette.
+        send(mut s, .MepPlace("ufh_manifold".clone()))
+        assert s.mep.placing == "ufh_manifold" && mep_placing_hint(s) == .Some("Click the plan to place a ufh manifold")
+        drag(mut s, 2.0, 4.0, 2.0, 4.0)
+        let .Some(pm) = s.pick.clone() else { assert false; return }
+        assert pm.kind == .Point
+        let mid = pm.id.clone()
+        send(mut s, .MepPlace("thermostat".clone()))
+        drag(mut s, 3.0, 4.0, 3.0, 4.0)
+        let .Some(pt) = s.pick.clone() else { assert false; return }
+        assert pt.kind == .Point
+        let tid = pt.id.clone()
+        let .Some(sys1) = s.ws.house.systems else { assert false; return }
+        let .Some(nm) = bloodbrick.find_node(sys1, mid.clone()) else { assert false; return }
+        let .Some(nt) = bloodbrick.find_node(sys1, tid.clone()) else { assert false; return }
+        assert nm.kind == "ufh_manifold" && nm.system == "ht" && nm.level == "house"
+        assert nt.kind == "thermostat" && nt.system == "ht" && nt.level == "house"
+        // Join them into a heating loop and edit its diameter and pitch.
+        drag(mut s, 2.0, 4.0, 2.0, 4.0)
+        send(mut s, .MepJoin)
+        assert s.mep.joining
+        drag(mut s, 3.0, 4.0, 3.0, 4.0)
+        assert !s.mep.joining
+        let .Some(pr) = s.pick.clone() else { assert false; return }
+        assert pr.kind == .Run
+        let rid = pr.id.clone()
+        send(mut s, .MepDiameter("16".clone()))
+        send(mut s, .MepPitch("150".clone()))
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        let .Some(r2) = bloodbrick.find_run(sys2, rid.clone()) else { assert false; return }
+        assert r2.dn_mm is .Some(dn) && close(dn, 16.0)
+        assert r2.pitch_mm is .Some(p) && close(p, 150.0)
+        assert s.draft_of(rid.clone(), "pitch_mm") is .None
+        // A bad pitch stays a draft and does not change the run.
+        send(mut s, .MepPitch("bad".clone()))
+        let .Some(sys3) = s.ws.house.systems else { assert false; return }
+        let .Some(r3) = bloodbrick.find_run(sys3, rid.clone()) else { assert false; return }
+        assert r3.pitch_mm is .Some(p3) && close(p3, 150.0)
+        assert s.draft_of(rid.clone(), "pitch_mm") == .Some("bad")
+        send(mut s, .MepPitch("120".clone()))
+        let .Some(sys4) = s.ws.house.systems else { assert false; return }
+        let .Some(r4) = bloodbrick.find_run(sys4, rid.clone()) else { assert false; return }
+        assert r4.pitch_mm is .Some(p4) && close(p4, 120.0) && s.draft_of(rid.clone(), "pitch_mm") is .None
+        // Clearing pitch works and undo brings it back.
+        send(mut s, .MepPitch("".clone()))
+        let .Some(sys5) = s.ws.house.systems else { assert false; return }
+        let .Some(r5) = bloodbrick.find_run(sys5, rid.clone()) else { assert false; return }
+        assert r5.pitch_mm is .None
+        send(mut s, .Undo)
+        let .Some(sys6) = s.ws.house.systems else { assert false; return }
+        let .Some(r6) = bloodbrick.find_run(sys6, rid.clone()) else { assert false; return }
+        assert r6.pitch_mm is .Some(p6) && close(p6, 120.0)
+        send(mut s, .Undo)
+        let .Some(sys7) = s.ws.house.systems else { assert false; return }
+        let .Some(r7) = bloodbrick.find_run(sys7, rid.clone()) else { assert false; return }
+        assert r7.pitch_mm is .Some(p7) && close(p7, 150.0)
+        // Removing the heating so far undoes cleanly: the thermostat is gone but the manifold stays.
+        drag(mut s, 3.0, 4.0, 3.0, 4.0)
+        assert s.pick == .Some(Pick { kind: .Point, id: tid.clone() })
+        send(mut s, .Delete)
+        let .Some(sys8) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_node(sys8, tid.clone()) is .None && bloodbrick.find_run(sys8, rid.clone()) is .None
+        assert bloodbrick.find_node(sys8, mid.clone()) is .Some(_)
+        send(mut s, .Undo)
+        let .Some(sys9) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_node(sys9, tid.clone()) is .Some(_) && bloodbrick.find_run(sys9, rid.clone()) is .Some(_)
+    }
+}
+
+test "mep plan: start heating adds heating alongside existing systems and undoes" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Heating))
+        assert s.ws.house.systems is .Some(_) && !mep_has_heating(s)
+        let .Some(before) = s.ws.house.systems else { assert false; return }
+        let count0 = before.groups.len()
+        let rev0 = s.rev
+        send(mut s, .MepStartHeat)
+        assert s.rev == rev0 + 1 && mep_has_heating(s)
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        assert sys.groups.len() == count0 + 1
+        let .Some(ht) = bloodbrick.find_group(sys, "ht") else { assert false; return }
+        assert ht.kind == "heating" && ht.heat_source == "heat_pump"
+        assert bloodbrick.find_group(sys, "cw") is .Some(_) && bloodbrick.find_group(sys, "dr") is .Some(_)
+        // Asking again changes nothing.
+        let rev1 = s.rev
+        send(mut s, .MepStartHeat)
+        assert s.rev == rev1 && !s.bad
+        send(mut s, .Undo)
+        assert !mep_has_heating(s)
+        let .Some(sys2) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_group(sys2, "cw") is .Some(_) && sys2.groups.len() == count0
+    }
+}
+
 test "mep plan: changing a point kind clears its ud and diameter overrides" {
     provide { std.sys.MemFs } {
         let s = with_mep()?

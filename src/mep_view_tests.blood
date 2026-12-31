@@ -77,21 +77,25 @@ test "mep views: parse disciplines, filter groups and color code systems" {
     assert parse_discipline("house") is .Some(.House)
     assert parse_discipline("plumbing") is .Some(.Plumbing)
     assert parse_discipline("electricity") is .Some(.Electricity)
+    assert parse_discipline("heating") is .Some(.Heating)
     assert parse_discipline("coordination") is .Some(.Coordination)
     assert parse_discipline("gas") is .None && parse_discipline("") is .None
     assert Discipline.as_str(.House) == "house" && Discipline.as_str(.Plumbing) == "plumbing"
-    assert Discipline.as_str(.Electricity) == "electricity" && Discipline.as_str(.Coordination) == "coordination"
+    assert Discipline.as_str(.Electricity) == "electricity" && Discipline.as_str(.Heating) == "heating"
+    assert Discipline.as_str(.Coordination) == "coordination"
 
     let cold = SystemGroup { id: "cw".clone(), kind: "cold_water".clone() }
     let hot = SystemGroup { id: "hw".clone(), kind: "hot_water".clone() }
     let drain = SystemGroup { id: "dr".clone(), kind: "drainage".clone() }
     let vent = SystemGroup { id: "vt".clone(), kind: "vent".clone() }
     let elec = SystemGroup { id: "c1".clone(), kind: "electricity".clone(), circuit_type: "C1".clone() }
+    let heat = SystemGroup { id: "ht".clone(), kind: "heating".clone() }
     assert !group_visible(.House, cold) && !group_visible(.House, elec)
     assert group_visible(.Plumbing, cold) && group_visible(.Plumbing, hot) && group_visible(.Plumbing, drain) && group_visible(.Plumbing, vent)
-    assert !group_visible(.Plumbing, elec)
-    assert group_visible(.Electricity, elec) && !group_visible(.Electricity, cold)
-    assert group_visible(.Coordination, cold) && group_visible(.Coordination, elec) && group_visible(.Coordination, drain)
+    assert !group_visible(.Plumbing, elec) && !group_visible(.Plumbing, heat)
+    assert group_visible(.Electricity, elec) && !group_visible(.Electricity, cold) && !group_visible(.Electricity, heat)
+    assert group_visible(.Heating, heat) && !group_visible(.Heating, cold) && !group_visible(.Heating, elec)
+    assert group_visible(.Coordination, cold) && group_visible(.Coordination, elec) && group_visible(.Coordination, drain) && group_visible(.Coordination, heat)
 
     assert color_u32(system_color(cold)) == 0x2563eb
     assert color_u32(system_color(hot)) == 0xdc2626
@@ -113,7 +117,8 @@ test "mep views: parse disciplines, filter groups and color code systems" {
     assert finding_visible(.Coordination, "fit_slab") && finding_visible(.Coordination, "chase_wall")
     assert finding_visible(.Plumbing, "plumb_embedded_register") && finding_visible(.Electricity, "fit_wall")
     assert finding_visible(.Plumbing, "mep_separation") && !finding_visible(.Plumbing, "clash_beam")
-    assert finding_is_mep("elec_wet_zone") && finding_is_mep("drain_distance") && finding_is_mep("clash_beam") && !finding_is_mep("door_too_narrow")
+    assert finding_visible(.Heating, "heat_loop_pitch") && finding_visible(.Heating, "mep_separation") && !finding_visible(.Heating, "plumb_pipe_diameter")
+    assert finding_is_mep("heat_loop_pitch") && finding_is_mep("elec_wet_zone") && finding_is_mep("drain_distance") && finding_is_mep("clash_beam") && !finding_is_mep("door_too_narrow")
     assert finding_is_mep("mep_separation") && finding_is_mep("fit_wall") && finding_is_mep("fit_slab")
     assert finding_is_mep("chase_wall") && finding_is_mep("plumb_embedded_register")
 }
@@ -184,6 +189,92 @@ test "mep views: plot nodes and connected runs draw in Plot, not in the plan of 
     let plot0 = site_plan(c0, 500)
     let plot1 = site_plan(c1, 500)
     assert mv_diff(plot0, plot1)
+}
+
+priv fn mv_heating() -> Workspace fails { Invalid, std.json.Bad } {
+    let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
+    let sys = match base.systems { .Some(x) => x.clone(), .None => Systems {} }
+    sys.groups.push(SystemGroup {
+        id: "ht".clone(), kind: "heating".clone(), heat_source: "heat_pump".clone(),
+        supply_temp_c: .Some(35.0), delta_t_k: .Some(5.0),
+    })
+    sys.nodes.push(SystemNode { id: "hp".clone(), system: "ht".clone(), kind: "heater".clone(), level: "g".clone(), room: "r".clone(), at: [0.7f64, 1.0].to_vec() })
+    sys.nodes.push(SystemNode { id: "ufh".clone(), system: "ht".clone(), kind: "ufh_manifold".clone(), level: "g".clone(), room: "r".clone(), at: [1.2f64, 1.0].to_vec(), circuits: .Some(4) })
+    sys.nodes.push(SystemNode { id: "th".clone(), system: "ht".clone(), kind: "thermostat".clone(), level: "g".clone(), room: "r".clone(), at: [2.0f64, 2.8].to_vec() })
+    sys.nodes.push(SystemNode { id: "bt".clone(), system: "ht".clone(), kind: "buffer_tank".clone(), level: "g".clone(), room: "r".clone(), at: [0.7f64, 2.8].to_vec() })
+    sys.nodes.push(SystemNode { id: "rad".clone(), system: "ht".clone(), kind: "radiator".clone(), level: "g".clone(), room: "r".clone(), at: [4.8f64, 1.0].to_vec() })
+    sys.runs.push(SystemRun { id: "feed".clone(), system: "ht".clone(), from: "hp".clone(), to: "ufh".clone(), dn_mm: .Some(22.0) })
+    sys.runs.push(SystemRun {
+        id: "loop".clone(), system: "ht".clone(), from: "ufh".clone(), to: "th".clone(),
+        zone: "living".clone(), pitch_mm: .Some(150.0), heated_area_m2: .Some(12.0),
+    })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    Workspace.open(h)?
+}
+
+priv fn mv_heat_px(img: image.Image) -> u64 {
+    let n: u64 = 0
+    for i in 0..(img.w.to_u64() * img.h.to_u64()) {
+        let q = i * 4
+        let r = img.pixels[q].to_i64()
+        let g = img.pixels[q + 1].to_i64()
+        let b = img.pixels[q + 2].to_i64()
+        if r > g + 60 && b > g + 60 && r > 130 && b > 150 { n += 1 }
+    }
+    n
+}
+
+test "mep views: heating discipline draws heating nodes, loops, legend and hides other systems" {
+    let t = mv_heating()?
+    let f: [Finding] = []
+    let heat = plan_discipline(t.c, 0, f, .Heating, 900, 0)
+    let base = mv_open()?
+    let plain = plan_discipline(base.c, 0, f, .Heating, 900, 0)
+    assert mv_heat_px(plain) == 0 && mv_heat_px(heat) > 50
+    assert mv_diff(heat, plain)
+    let elec = plan_discipline(t.c, 0, f, .Electricity, 900, 0)
+    let plumb = plan_discipline(t.c, 0, f, .Plumbing, 900, 0)
+    assert mv_diff(heat, elec) && mv_diff(heat, plumb)
+    let .Some(sys) = t.house.systems else { assert false; return }
+    for n in sys.nodes {
+        let shown = node_visible(.Heating, sys, n.clone())
+        if n.system == "ht" { assert shown } else { assert !shown }
+    }
+    let items = mep_legend_items(sys.clone(), .Heating, MepMask {})
+    let seen_heat = false
+    let seen_ufh = false
+    let seen_th = false
+    let seen_bt = false
+    let seen_rad = false
+    for it in items {
+        if it.kind == "heating" { seen_heat = true; assert it.label == "Heating" && it.symbol == .Loop }
+        if it.kind == "ufh_manifold" { seen_ufh = true; assert it.label == "Underfloor manifold" && it.symbol == .Manifold }
+        if it.kind == "thermostat" { seen_th = true; assert it.label == "Thermostat" && it.symbol == .Thermostat }
+        if it.kind == "buffer_tank" { seen_bt = true; assert it.label == "Buffer tank" && it.symbol == .Tank }
+        if it.kind == "radiator" { seen_rad = true; assert it.label == "Radiator" && it.symbol == .Radiator }
+        assert it.kind == "heating" || it.kind == "ufh_manifold" || it.kind == "thermostat" || it.kind == "buffer_tank" || it.kind == "radiator"
+    }
+    assert seen_heat && seen_ufh && seen_th && seen_bt && seen_rad
+    assert plan_sheet_title(.Heating, "Ground".clone()) == "Heating — Ground"
+    let sheet = plan_discipline_sheet(t.c, 0, f, false, .Heating, 900, 600, MepMask {})
+    assert sheet.w == 900 && sheet.h == 600 && mv_heat_px(sheet) > 50
+    let boxes = plan_discipline_label_boxes(t.c, 0, f, true, .Heating, 900, 0, MepMask {})
+    assert boxes.len() >= 2
+    for i in 0..boxes.len() {
+        let a = boxes[i]
+        assert a.x0 >= 0.0 && a.y0 >= 0.0 && a.x1 <= 900.0 && a.y1 > a.y0
+        for j in (i + 1)..boxes.len() { assert a.overlap(boxes[j]) == 0.0 }
+    }
+    provide { std.sys.MemFs } {
+        let vh = view(t, ViewArgs { view: "plan".clone(), discipline: "heating".clone(), width: 600 })?
+        let vp = view(t, ViewArgs { view: "plan".clone(), discipline: "plumbing".clone(), width: 600 })?
+        assert mv_diff(vh, vp)
+        let sheet_v = view(t, ViewArgs { view: "sheet".clone(), discipline: "heating".clone(), width: 600, height: 400 })?
+        assert sheet_v.w == 600 && sheet_v.h == 400
+        let cut = view(t, ViewArgs { view: "cutaway".clone(), discipline: "heating".clone(), width: 600 })?
+        assert cut.w == 600 && cut.h > 0
+    }
 }
 
 priv const MEP_SHEET_HOUSE: str = r#"{

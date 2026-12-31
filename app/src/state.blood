@@ -216,9 +216,11 @@ pub enum Msg {
     MepJoin
     MepKind(str)
     MepDiameter(str)
+    MepPitch(str)
     MepHeight(str)
     MepDnStep(i64)
     MepStart
+    MepStartHeat
     /// Toggle one view-only plumbing layer: cold_water, hot_water, drainage or vent.
     MepLayer(str)
     PlanSave
@@ -1223,7 +1225,7 @@ pub fn State.dragged(s: State) -> (f64, f64) {
 /// Picks a point or run of the visible MEP systems in a discipline plan, nearest first, and
 /// otherwise falls back to rooms, openings and furniture. Points beat pipes at equal distance.
 pub fn State.pick_at(s: State, x: f64, y: f64) -> Option<Pick> {
-    if s.mode == .Plan && (s.discipline == .Plumbing || s.discipline == .Electricity) {
+    if s.mode == .Plan && mep_discipline_editable(s.discipline) {
         let .Some(sys) = s.ws.house.systems else { return find(s, x, y) }
         let f = s.fit()
         let (px, py) = f.point(x, y)
@@ -2376,6 +2378,7 @@ pub fn State.typed(mut s: State, msg: Msg) -> bool {
         .EditLocation { field, value } => edit_location(mut s, field, value)
         .EditSite { kind, id, field, value } => edit_site(mut s, kind, id, field, value)
         .MepDiameter(v) => { s.menu = ""; mep_set_diameter(mut s, v) }
+        .MepPitch(v) => { s.menu = ""; mep_set_pitch(mut s, v) }
         .MepHeight(v) => { s.menu = ""; mep_set_height(mut s, v) }
         .Note(m) => if m is .Type(t) { s.note_type(t) } else if m is .Say(t) { s.note_say(t) } else { return false }
         _ => return false,
@@ -2876,9 +2879,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let h = s.ws.report.findings[i].clone()
             let elec = h.code.starts_with("elec_")
             let plumb = h.code.starts_with("plumb_") || h.code.starts_with("drain_")
+            let heat = h.code.starts_with("heat_")
             let clash = h.code.starts_with("clash_")
-            if elec || plumb {
-                s.discipline = if elec { .Electricity } else { .Plumbing }
+            if elec || plumb || heat {
+                s.discipline = if heat { .Heating } else if elec { .Electricity } else { .Plumbing }
                 if s.mode != .Plan && s.mode != .Cutaway && s.mode != .Exterior { s.mode = .Plan }
             }
             if clash {
@@ -2892,7 +2896,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
             if s.ws.c.level(h.level) is .Some(k) {
                 s.level = k
-                if !elec && !plumb && !clash { s.mode = .Plan }
+                if !elec && !plumb && !heat && !clash { s.mode = .Plan }
                 s.pick = .None
                 let n = s.ws.house.levels[k].clone()
                 for id in h.ids {
@@ -3099,7 +3103,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MepJoin => mep_join_arm(mut s)
         .MepKind(kind) => { s.menu = ""; mep_set_kind(mut s, kind) }
         .MepDnStep(dir) => mep_dn_step(mut s, dir)
-        .MepStart => mep_start_plumbing(mut s)
+        .MepStart => if s.discipline == .Heating { mep_start_heating(mut s) } else { mep_start_plumbing(mut s) }
+        .MepStartHeat => mep_start_heating(mut s)
         .MepLayer(kind) => s.mep_mask = s.mep_mask.toggled(kind)
         .PlanSave => if s.has_house() && s.discipline != .House {
             s.job = .Some(.SavePlan)
@@ -3233,7 +3238,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .WalkBlur => if s.mode == .Walk { s.walk_blur() }
         .Pin => s.pin_walk()
         // Done by `typed`.
-        .TypeHouseName(_) | .EditPriceField { .. } | .MatSearch(_) | .MatEdit { .. } | .MatLayerThickness { .. } | .EditLocation { .. } | .EditSite { .. } | .MepDiameter(_) | .MepHeight(_) => ()
+        .TypeHouseName(_) | .EditPriceField { .. } | .MatSearch(_) | .MatEdit { .. } | .MatLayerThickness { .. } | .EditLocation { .. } | .EditSite { .. } | .MepDiameter(_) | .MepPitch(_) | .MepHeight(_) => ()
         .Note(m) => s.note_msg(move m)
         .EyeUp => s.walk_eye_up()
         .EyeDown => s.walk_eye_down()
