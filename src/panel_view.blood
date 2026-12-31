@@ -1,0 +1,368 @@
+/// One-line diagram of the electrical boards: a design drawing to discuss with the electrician,
+/// not a signed professional project document.
+namespace bloodbrick
+
+priv const PANEL_NOTE: str = "Design drawing for discussion with the electrician — not a signed project document"
+
+priv fn pv_shrink(l: Canvas, ss: u64) -> image.Image {
+    let w = l.w / ss
+    let h = l.h / ss
+    let px: Vec<u8> = Vec.filled(w * h * 4, 255)
+    let k = (ss * ss).to_f64()
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                let s: f64 = 0.0
+                for j in 0..ss {
+                    for i in 0..ss { s += l.px[((y * ss + j) * l.w + x * ss + i) * 3 + c].to_f64() }
+                }
+                px[(y * w + x) * 4 + c] = (s / k).round().to_u8()
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px }
+}
+
+priv fn pv_fit_dot(s: str, max_w: f64, desired: f64) -> f64 {
+    let need = text_width(s, 1.0)
+    if need <= 0.01 || max_w <= 0.0 { return desired }
+    desired.min(max_w / need)
+}
+
+priv fn pv_circle(mut l: Canvas, cx: f64, cy: f64, r: f64, g: f64, col: V3) {
+    let seg: u64 = 20
+    let px = cx + r
+    let py = cy
+    for i in 1..=seg {
+        let a = i.to_f64() / seg.to_f64() * 2.0 * std.f64.PI
+        let nx = cx + r * a.cos()
+        let ny = cy + r * a.sin()
+        l.line(px, py, nx, ny, g, col)
+        px = nx
+        py = ny
+    }
+}
+
+priv fn pv_breaker_h(mut l: Canvas, cx: f64, cy: f64, s: f64, col: V3, g: f64) {
+    let fx = cx - s * 0.25
+    let ox = cx + s * 0.30
+    l.line(cx - s, cy, fx, cy, g, col)
+    l.line(fx, cy, ox, cy - s * 0.85, g, col)
+    l.line(ox, cy, cx + s, cy, g, col)
+    let r = s * 0.22
+    l.line(fx - r, cy - r, fx + r, cy + r, g * 0.85, col)
+    l.line(fx - r, cy + r, fx + r, cy - r, g * 0.85, col)
+}
+
+priv fn pv_breaker_v(mut l: Canvas, cx: f64, cy: f64, s: f64, col: V3, g: f64) {
+    let fy = cy - s * 0.25
+    let oy = cy + s * 0.30
+    l.line(cx, cy - s, cx, fy, g, col)
+    l.line(cx, fy, cx + s * 0.85, oy, g, col)
+    l.line(cx, oy, cx, cy + s, g, col)
+    let r = s * 0.22
+    l.line(cx - r, fy - r, cx + r, fy + r, g * 0.85, col)
+    l.line(cx - r, fy + r, cx + r, fy - r, g * 0.85, col)
+}
+
+priv fn pv_rcd_h(mut l: Canvas, cx: f64, cy: f64, s: f64, col: V3, g: f64) {
+    pv_circle(mut l, cx - s * 0.55, cy, s * 0.42, g, col)
+    pv_breaker_h(mut l, cx + s * 0.35, cy, s * 0.65, col, g)
+}
+
+priv fn pv_arrow_down(mut l: Canvas, x: f64, y0: f64, y1: f64, g: f64, col: V3) {
+    l.line(x, y0, x, y1, g, col)
+    let a = (g * 2.3).max(3.0)
+    l.line(x, y1, x - a * 0.6, y1 - a, g, col)
+    l.line(x, y1, x + a * 0.6, y1 - a, g, col)
+}
+
+priv fn pv_earth(mut l: Canvas, cx: f64, y: f64, u: f64, col: V3) {
+    l.line(cx - u * 11.0, y, cx + u * 11.0, y, u * 1.1, col)
+    l.line(cx - u * 6.5, y + u * 3.2, cx + u * 6.5, y + u * 3.2, u * 1.1, col)
+    l.line(cx - u * 2.5, y + u * 6.4, cx + u * 2.5, y + u * 6.4, u * 1.1, col)
+}
+
+priv fn pv_dashed(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, dash: f64, gap: f64, col: V3) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt()
+    if len <= 0.001 { return }
+    let t = 0.0
+    while t < len {
+        let t2 = (t + dash).min(len)
+        l.line(x0 + dx * t / len, y0 + dy * t / len, x0 + dx * t2 / len, y0 + dy * t2 / len, g, col)
+        t += dash + gap
+    }
+}
+
+priv fn pv_dashed_frame(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, dash: f64, gap: f64, col: V3) {
+    pv_dashed(mut l, x0, y0, x1, y0, g, dash, gap, col)
+    pv_dashed(mut l, x1, y0, x1, y1, g, dash, gap, col)
+    pv_dashed(mut l, x1, y1, x0, y1, g, dash, gap, col)
+    pv_dashed(mut l, x0, y1, x0, y0, g, dash, gap, col)
+}
+
+priv fn pv_supply_label(sys: Systems, plan: PanelPlan) -> str {
+    let phases = 1u64
+    let voltage = 230.0
+    match find_group(sys.clone(), plan.board_id.clone()) {
+        .Some(b) => {
+            phases = board_phases(sys.clone(), b.clone())
+            voltage = board_voltage(sys.clone(), b)
+        },
+        .None => (),
+    }
+    let ph = if phases == 3u64 { "3+N+PE" } else { "1+N+PE" }
+    let base = "${plumbing_dn_text(voltage)} V · $ph"
+    if plan.is_main { base } else { "from ${plan.parent} · $base" }
+}
+
+priv fn pv_incoming_label(plan: PanelPlan) -> str {
+    if plan.is_main {
+        return match plan.iga_a {
+            .Some(a) => "IGA ${plumbing_dn_text(a)} A",
+            .None => "IGA missing".clone(),
+        }
+    }
+    let head = match plan.feed_breaker_a {
+        .Some(a) => "P1 ${plumbing_dn_text(a)} A",
+        .None => "P1 missing".clone(),
+    }
+    match plan.feed_section_mm2 {
+        .Some(s) => "${head} · ${plumbing_dn_text(s)} mm² Cu",
+        .None => head,
+    }
+}
+
+priv fn pv_rcd_label(grp: PanelRcdGroup) -> str {
+    let base = "RCD ${grp.id} · ${grp.rating_ma} mA"
+    if grp.rcd_type == "A" || grp.rcd_type == "B" {
+        "${base} · type ${grp.rcd_type}"
+    } else {
+        base
+    }
+}
+
+priv fn pv_circuit_label(sys: Systems, entry: PanelCircuitEntry) -> str {
+    let head = if entry.circuit_type.is_empty() {
+        entry.id.clone()
+    } else if entry.circuit_type == entry.id || entry.id.is_empty() {
+        entry.circuit_type.clone()
+    } else {
+        "${entry.circuit_type} · ${entry.id}"
+    }
+    let out = head
+    if entry.breaker_a > 0.0 {
+        out = "${out} · ${plumbing_dn_text(entry.breaker_a)} A"
+    } else {
+        out = "${out} · no breaker"
+    }
+    out = "${out} · ${entry.points} pts"
+    if entry.section_mm2 > 0.0 {
+        out = "${out} · ${plumbing_dn_text(entry.section_mm2)} mm² Cu"
+    }
+    if find_group(sys.clone(), entry.id.clone()) is .Some(g) {
+        if g.conduit_mm is .Some(c) {
+            if c > 0.0 { out = "${out} · Ø${plumbing_dn_text(c)}" }
+        }
+    }
+    out
+}
+
+priv fn pv_board_height(plan: PanelPlan, u: f64, p_head: f64, p_sec: f64, p_body: f64, lh: f64, padb: f64) -> f64 {
+    let h = padb * 2.0
+    h += p_head * 9.0
+    h += p_sec * 9.0 + u * 5.0
+    h += p_body * 9.0 + u * 2.0
+    h += lh * 1.1
+    if plan.spd { h += lh * 2.15 }
+    h += lh * 0.9
+    if plan.rcds.len() == 0 {
+        h += lh
+    } else {
+        for grp in plan.rcds {
+            h += lh * 1.15
+            h += grp.circuits.len().to_f64() * lh
+            h += lh * 0.35
+        }
+    }
+    h += lh * 0.35
+    h += p_sec * 9.0 + u * 5.0
+    if plan.spare_modules > 0u64 { h += u * 18.0 }
+    h
+}
+
+priv fn pv_draw_board(mut l: Canvas, plan: PanelPlan, sys: Systems, x0: f64, x1: f64, y0: f64, y1: f64, u: f64, p_head: f64, p_sec: f64, p_body: f64, lh: f64, padb: f64) {
+    l.frame(x0, y0, x1, y1, u * 1.4, INK)
+    let tx = x0 + padb
+    let xt = tx + u * 24.0
+    let xr = xt + u * 48.0
+    let x_lab_in = xt + u * 60.0
+    let x_lab_c = xr + u * 72.0
+    let mut_y = y0 + padb
+    let kind = if plan.is_main { "Main board" } else { "Sub-panel" }
+    l.text(tx, mut_y, p_head, "${kind} · ${plan.board_id}", INK)
+    mut_y += p_head * 9.0
+    let box_label = "${plan.box_modules} modules · ${plan.used_modules} used · ${plan.spare_modules} spare"
+    l.text(tx, mut_y, p_sec, box_label, INK)
+    mut_y += p_sec * 9.0 + u * 5.0
+    let y_in = mut_y
+    l.text(x_lab_in, y_in, p_body, pv_supply_label(sys.clone(), plan.clone()), INK)
+    mut_y += p_body * 9.0 + u * 2.0
+    let y_br = mut_y + lh * 0.55
+    let s_br = u * 7.0
+    l.line(xt, y_in, xt, y_br - s_br, u * 1.3, INK)
+    pv_breaker_v(mut l, xt, y_br, s_br, INK, u * 1.25)
+    l.text(x_lab_in, y_br - p_body * 3.5, p_body, pv_incoming_label(plan.clone()), INK)
+    mut_y += lh * 1.1
+    if plan.spd {
+        let ys = mut_y + lh * 0.35
+        let rect_x0 = xt + u * 16.0
+        let rect_w = u * 38.0
+        let rect_h = u * 14.0
+        l.line(xt, ys, rect_x0, ys, u * 1.2, INK)
+        l.fill_rect(rect_x0, ys - rect_h / 2.0, rect_x0 + rect_w, ys + rect_h / 2.0, PAPER, 1.0)
+        l.frame(rect_x0, ys - rect_h / 2.0, rect_x0 + rect_w, ys + rect_h / 2.0, u * 1.25, INK)
+        let arrow_end = ys + rect_h / 2.0 + u * 9.0
+        pv_arrow_down(mut l, rect_x0 + rect_w / 2.0, ys + rect_h / 2.0, arrow_end, u * 1.2, INK)
+        pv_earth(mut l, rect_x0 + rect_w / 2.0, arrow_end + u * 1.5, u, INK)
+        label(mut l, rect_x0 + rect_w + u * 24.0, ys, p_body, "SPD", INK)
+        mut_y += lh * 2.15
+    }
+    let bus_y = mut_y + lh * 0.45
+    l.line(xt, y_br + s_br, xt, bus_y, u * 1.3, INK)
+    l.line(xt, bus_y, x1 - padb, bus_y, u * 3.0, INK)
+    mut_y += lh * 0.9
+    if plan.rcds.len() == 0 {
+        l.text(tx, mut_y + p_body * 4.0, p_body, "No circuits defined.", INK)
+        mut_y += lh
+    } else {
+        for grp in plan.rcds.clone() {
+            let rcd_y = mut_y + lh * 0.45
+            let rs = u * 6.0
+            let rcx = (xt + xr) / 2.0
+            l.line(xt, rcd_y, rcx - rs * 1.05, rcd_y, u * 1.2, INK)
+            pv_rcd_h(mut l, rcx, rcd_y, rs, INK, u * 1.1)
+            l.line(rcx + rs * 1.05, rcd_y, xr, rcd_y, u * 1.2, INK)
+            l.text(x_lab_in, rcd_y - p_body * 3.5, p_body, pv_rcd_label(grp.clone()), INK)
+            let n_c = grp.circuits.len()
+            let yc_first = mut_y + lh * 1.15 + lh * 0.5
+            let yc_last = if n_c > 0u64 { yc_first + (n_c - 1u64).to_f64() * lh } else { rcd_y + lh * 0.5 }
+            l.line(xr, rcd_y, xr, yc_last, u * 1.2, INK)
+            mut_y += lh * 1.15
+            for entry in grp.circuits.clone() {
+                let yc = mut_y + lh * 0.5
+                let x_end = x_lab_c - u * 10.0
+                let xc = xr + u * 26.0
+                let cs = u * 5.5
+                l.line(xr, yc, xc - cs, yc, u * 1.2, INK)
+                pv_breaker_h(mut l, xc, yc, cs, INK, u * 1.1)
+                l.line(xc + cs, yc, x_end, yc, u * 1.2, INK)
+                l.text(x_lab_c, yc - p_body * 3.5, p_body, pv_circuit_label(sys.clone(), entry), INK)
+                mut_y += lh
+            }
+            mut_y += lh * 0.35
+        }
+    }
+    mut_y += lh * 0.35
+    let spare_label = "${plan.box_modules} modules · ${plan.used_modules} used · ${plan.spare_modules} spare"
+    l.text(tx, mut_y, p_sec, spare_label, INK)
+    mut_y += p_sec * 9.0 + u * 5.0
+    if plan.spare_modules > 0u64 {
+        let slot_w = u * 13.0
+        let slot_h = u * 18.0
+        let gap = u * 4.0
+        let shown = std.num.min(plan.spare_modules, 16u64)
+        for i in 0..shown {
+            let sx = tx + i.to_f64() * (slot_w + gap)
+            pv_dashed_frame(mut l, sx, mut_y, sx + slot_w, mut_y + slot_h, u * 1.0, u * 4.0, u * 2.5, INK)
+        }
+        if plan.spare_modules > shown {
+            let extra = "+${plan.spare_modules - shown}"
+            l.text(tx + shown.to_f64() * (slot_w + gap) + u * 3.0, mut_y + p_sec * 3.0, p_sec, extra, INK)
+        }
+        mut_y += slot_h
+    }
+}
+
+/// One-line diagram of the electrical boards of the house, at `width` pixels.
+pub fn panel_diagram(c: Compiled, width: u64) -> image.Image {
+    let w0 = std.num.max(width, 200u64)
+    let ss: u64 = 2u64
+    let W = w0 * ss
+    let u = (W.to_f64() / 1200.0).max(0.75)
+    let mx = u * 32.0
+    let padb = u * 16.0
+    let p_title0 = (u * 2.6).max(3.3)
+    let p_head0 = (u * 1.9).max(2.7)
+    let p_note0 = (u * 1.35).max(2.1)
+    let p_body0 = (u * 1.5).max(2.25)
+    let p_sec0 = (u * 1.3).max(2.05)
+    let name = if c.house.name.is_empty() { "House".clone() } else { c.house.name.clone() }
+    let p_title = pv_fit_dot(name.clone(), W.to_f64() - 2.0 * mx, p_title0)
+    let p_head = pv_fit_dot("One-line diagram".clone(), W.to_f64() - 2.0 * mx, p_head0)
+    let p_note = pv_fit_dot(PANEL_NOTE.clone(), W.to_f64() - 2.0 * mx, p_note0)
+    let head_h = u * 24.0 + p_title * 9.0 + p_head * 9.0 + p_note * 9.0 + u * 24.0
+
+    let plans: Vec<PanelPlan> = []
+    let sys = match c.house.systems {
+        .Some(s) => s.clone(),
+        .None => Systems {},
+    }
+    if c.house.systems is .Some(_) {
+        let all = all_panel_plans(sys.clone())
+        for p in all { if p.is_main { plans.push(p.clone()) } }
+        for p in all { if !p.is_main { plans.push(p.clone()) } }
+    }
+    let w_f = W.to_f64()
+    let x_lab_in = mx + padb + u * 24.0 + u * 60.0
+    let x_lab_c = mx + padb + u * 24.0 + u * 48.0 + u * 72.0
+    let avail_c = ((w_f - mx - padb) - x_lab_c).max(20.0)
+    let avail_in = ((w_f - mx - padb) - x_lab_in).max(20.0)
+    let need_c: f64 = 0.0
+    let need_in: f64 = 0.0
+    for p in plans {
+        need_in = need_in.max(text_width(pv_supply_label(sys.clone(), p.clone()), 1.0))
+        need_in = need_in.max(text_width(pv_incoming_label(p.clone()), 1.0))
+        need_in = need_in.max(text_width("Surge protective device (SPD)".clone(), 1.0))
+        for g in p.rcds.clone() {
+            need_in = need_in.max(text_width(pv_rcd_label(g.clone()), 1.0))
+            for e in g.circuits { need_c = need_c.max(text_width(pv_circuit_label(sys.clone(), e.clone()), 1.0)) }
+        }
+    }
+    let p_body = p_body0.min(if need_c > 0.0 { avail_c / need_c } else { p_body0 }).min(if need_in > 0.0 { avail_in / need_in } else { p_body0 }).max(1.6)
+    let p_sec = p_sec0
+    let lh = p_body * 9.5
+
+    let e_msg = "No electrical panel defined.".clone()
+    let p_msg = pv_fit_dot(e_msg.clone(), w_f - 2.0 * mx, (p_body * 1.2).max(2.6))
+    let mut_H = head_h
+    if plans.len() == 0 {
+        mut_H += p_msg * 9.0 + u * 28.0
+    } else {
+        for p in plans.clone() { mut_H += pv_board_height(p, u, p_head, p_sec, p_body, lh, padb) + u * 16.0 }
+        mut_H += u * 6.0
+    }
+    let H = ((mut_H.ceil().to_u64() + ss - 1u64) / ss) * ss
+    let l = Canvas.new(W, H, PAPER)
+    let mut_y = u * 24.0
+    l.text(mx, mut_y, p_title, name, INK)
+    mut_y += p_title * 9.0
+    l.text(mx, mut_y, p_head, "One-line diagram", INK)
+    mut_y += p_head * 9.0
+    l.text(mx, mut_y, p_note, PANEL_NOTE, INK)
+    mut_y += p_note * 9.0 + u * 10.0
+    l.line(mx, mut_y, w_f - mx, mut_y, u * 1.1, INK)
+    mut_y += u * 14.0
+    if plans.len() == 0 {
+        label(mut l, w_f / 2.0, mut_y + p_msg * 7.0, p_msg, e_msg, INK)
+    } else {
+        for p in plans.clone() {
+            let bh = pv_board_height(p.clone(), u, p_head, p_sec, p_body, lh, padb)
+            pv_draw_board(mut l, p, sys.clone(), mx, w_f - mx, mut_y, mut_y + bh, u, p_head, p_sec, p_body, lh, padb)
+            mut_y += bh + u * 16.0
+        }
+    }
+    pv_shrink(l, ss)
+}

@@ -1066,3 +1066,81 @@ test "mep views: wall_face and sockets snap to south and north walls" {
     assert (f_min_y - 2.0).abs() < 0.0005
     assert f_max_y > 2.01 && f_max_y < 2.02
 }
+
+test "mep views: electrical panel one-line diagram is deterministic and shows changes" {
+    provide { std.sys.MemFs } {
+        let t = mv_open()?
+        let img = panel_diagram(t.c, 900u64)
+        assert img.w == 900 && img.h > 0u64
+        assert img.pixels.len() == 900u64 * img.h.to_u64() * 4u64
+        assert mv_dark_neutral_px(img) > 200u64
+        let again = panel_diagram(t.c, 900u64)
+        assert !mv_diff(img, again)
+
+        // A house with no electrical board gets a clean minimal sheet that says so.
+        let s = mv_sheet_open()?
+        let none = panel_diagram(s.c, 600u64)
+        assert none.w == 600 && none.h > 0u64
+        assert none.pixels.len() == 600u64 * none.h.to_u64() * 4u64
+        assert mv_dark_neutral_px(none) > 30u64
+
+        // Adding an SPD changes the diagram.
+        let h1 = mv_open()?.house.clone()
+        let .Some(sys1) = h1.systems else { assert false; return }
+        for g in mut sys1.groups { if g.id == "elec" { g.spd = true } }
+        h1.systems = .Some(sys1)
+        let t1 = Workspace.open(h1)?
+        let with_spd = panel_diagram(t1.c, 900u64)
+        assert mv_diff(img, with_spd)
+
+        // Adding a second RCD changes the diagram.
+        let h2 = mv_open()?.house.clone()
+        let .Some(sys2) = h2.systems else { assert false; return }
+        for g in mut sys2.groups {
+            if g.id == "elec" { g.rcds = .Some(2u64) }
+            if g.id == "c2" { g.rcd_id = "rcd2".clone() }
+        }
+        h2.systems = .Some(sys2)
+        let t2 = Workspace.open(h2)?
+        let two_rcd = panel_diagram(t2.c, 900u64)
+        assert mv_diff(img, two_rcd)
+
+        // Removing a circuit changes the diagram.
+        let h3 = mv_open()?.house.clone()
+        let .Some(sys3) = h3.systems else { assert false; return }
+        let kept: Vec<SystemGroup> = []
+        for g in sys3.groups { if g.id != "c2" { kept.push(g.clone()) } }
+        sys3.groups = kept
+        for n in mut sys3.nodes { if n.circuit == "c2" { n.circuit = "".clone() } }
+        let kept_runs: Vec<SystemRun> = []
+        for r in sys3.runs { if r.system != "c2" { kept_runs.push(r.clone()) } }
+        sys3.runs = kept_runs
+        h3.systems = .Some(sys3)
+        let t3 = Workspace.open(h3)?
+        let fewer = panel_diagram(t3.c, 900u64)
+        assert mv_diff(img, fewer)
+
+        // A house with a sub-panel renders cleanly.
+        let h4 = mv_open()?.house.clone()
+        let .Some(sys4) = h4.systems else { assert false; return }
+        sys4.groups.push(SystemGroup {
+            id: "sub".clone(), kind: "electricity".clone(), parent: "elec".clone(),
+            rcds: .Some(1), breaker_a: .Some(25.0), section_mm2: .Some(6.0),
+        })
+        sys4.groups.push(SystemGroup {
+            id: "c6".clone(), kind: "electricity".clone(), parent: "sub".clone(),
+            circuit_type: "C6".clone(), breaker_a: .Some(10.0), section_mm2: .Some(1.5),
+            conduit_mm: .Some(16.0), rcd_id: "rcd1".clone(),
+        })
+        h4.systems = .Some(sys4)
+        let t4 = Workspace.open(h4)?
+        let sub = panel_diagram(t4.c, 900u64)
+        assert sub.w == 900 && sub.h > img.h
+        assert sub.pixels.len() == 900u64 * sub.h.to_u64() * 4u64
+        assert mv_diff(img, sub)
+
+        // The view entry point accepts panel without a level and ignores discipline.
+        let via_view = view(t4, ViewArgs { view: "panel".clone(), width: 600 })?
+        assert via_view.w == 600 && via_view.h > 0u64
+    }
+}

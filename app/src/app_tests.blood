@@ -3832,3 +3832,51 @@ test "electrical plan: wall points slide on their wall and lights drag inside th
         assert ln2.at[0] > 5.9 && ln2.at[0] <= 6.0 && close(ln2.at[1], 4.45)
     }
 }
+
+test "electrical panel: Open one-line diagram opens the panel and Escape closes it" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .Show(.Plan))
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let btn = ui.key("page_stack").child("root").child("body").child("side").child("page").child("panel_card").child("panel_open")
+        assert w.rect_of(btn) is .Some(_)
+        click_app(mut s, mut w, mut sh, btn)
+        assert s.panel_open && s.discipline == .Electricity
+        // The cached drawing is kept until the house or the panel changes.
+        s.area = Spot { x: 360.0, y: 260.0 }
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        // Escape closes the diagram.
+        send(mut s, .Clear)
+        assert !s.panel_open
+        // Switching discipline or mode also closes it.
+        send(mut s, .PanelOpen)
+        assert s.panel_open
+        send(mut s, .Discipline(.Plumbing))
+        assert !s.panel_open
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .PanelOpen)
+        assert s.panel_open
+        send(mut s, .Show(.Exterior))
+        assert !s.panel_open
+    }
+}
+
+test "electrical panel: Save PNG writes <house>-panel.png in the folder" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        std.sys.Fs.make_dir_all("/p")?
+        s.folder = "/p"
+        s.path = "/p/One.json"
+        send(mut s, .PanelSavePng)
+        assert file_exists("/p/One-panel.png")
+        let b = std.sys.Fs.read("/p/One-panel.png")?
+        assert b.len() > 8u64 && b[0] == 137u8 && b[1] == 80u8 && b[2] == 78u8 && b[3] == 71u8
+        assert !s.bad && s.note.contains("One-panel.png")
+    }
+}
