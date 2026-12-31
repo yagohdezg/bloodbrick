@@ -619,6 +619,9 @@ priv fn check_plumbing(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Findin
 
     // 15. Primary, secondary and tertiary venting, HS 5 3.3.3 and 4.4.
     check_drain_venting(c, sys, mut v)
+
+    // 13. Basement drainage pumps, HS 5 3.3.1.2, 4.6 and 5.5.
+    check_drain_pumps(c, sys, mut v)
 }
 
 priv fn check_water_sizing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
@@ -807,7 +810,7 @@ priv fn check_drain_distances(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     let stacks: Vec<str> = []
     let siphons: Vec<str> = []
     for n in sys.nodes {
-        if n.kind == "stack" { stacks.push(n.id.clone()) }
+        if n.kind == "stack" || n.kind == "pump" { stacks.push(n.id.clone()) }
         if n.kind == "siphon_box" { siphons.push(n.id.clone()) }
     }
     // WC to stack: max 1.00 m (CTE DB-HS 5 3.3.1.2).
@@ -1159,6 +1162,207 @@ priv fn check_drain_slopes_and_diameters(c: Compiled, sys: Systems, mut v: Vec<F
                 v.push(set_ml(move h, d2, d1))
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drainage pumps in basements below the sewer (CTE DB-HS 5 3.3.1.2, 4.6, 5.5)
+
+priv fn level_is_underground(c: Compiled, id: str) -> bool {
+    for k in c.levels { if k.n.id == id { return k.n.underground } }
+    false
+}
+
+priv fn node_abs_z(c: Compiled, n: SystemNode) -> f64 {
+    node_pos(c, n)[2]
+}
+
+/// Whether two drainage nodes are connected by any run, in either direction.
+priv fn drain_connected(sys: Systems, a_id: str, b_id: str) -> bool {
+    if a_id == b_id { return true }
+    let seen: Vec<str> = [a_id.clone()]
+    let queue: Vec<str> = [a_id.clone()]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        for r in sys.runs {
+            let rk = group_kind(sys, r.system)
+            if rk != "drainage" && rk != "vent" { continue }
+            let other = if r.from == cur { r.to.clone() } else if r.to == cur { r.from.clone() } else { continue }
+            if other == b_id { return true }
+            if !includes(seen, other.clone()) {
+                seen.push(other.clone())
+                queue.push(other)
+            }
+        }
+    }
+    false
+}
+
+/// Whether a fixture's downstream drainage chain, or the sewer/manholes above its floor, requires lifting.
+priv fn fixture_drains_uphill(c: Compiled, sys: Systems, fx: SystemNode) -> bool {
+    let z0 = node_abs_z(c, fx.clone())
+    let seen: Vec<str> = [fx.id.clone()]
+    let queue: Vec<str> = [fx.id.clone()]
+    let head: u64 = 0
+    let reached = false
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        for r in sys.runs {
+            if group_kind(sys, r.system) != "drainage" || r.from != cur { continue }
+            let .Some(nx) = find_node(sys, r.to.clone()) else { continue }
+            if nx.kind == "sewer_out" || nx.kind == "manhole" || nx.kind == "stack" {
+                reached = true
+                let z1 = if nx.kind == "sewer_out" || nx.kind == "manhole" { node_invert(c, nx.clone()).0 } else { node_abs_z(c, nx.clone()) }
+                if z1 > z0 + 0.001 { return true }
+                continue
+            }
+            if !includes(seen, nx.id.clone()) {
+                seen.push(nx.id.clone())
+                queue.push(nx.id.clone())
+            }
+        }
+    }
+    if reached { return false }
+    // An unconnected basement fixture below a sewer or manhole still cannot fall by gravity.
+    for n in sys.nodes {
+        if group_kind(sys, n.system) != "drainage" { continue }
+        if n.kind == "sewer_out" || n.kind == "manhole" {
+            if node_invert(c, n).0 > z0 + 0.001 { return true }
+        }
+    }
+    false
+}
+
+priv fn check_drain_pumps(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let pumps: Vec<SystemNode> = []
+    let vents: Vec<SystemNode> = []
+    let outlets: Vec<SystemNode> = []
+    for n in sys.nodes {
+        let gk = group_kind(sys, n.system)
+        if gk == "drainage" {
+            if n.kind == "pump" { pumps.push(n.clone()) }
+            if n.kind == "sewer_out" { outlets.push(n.clone()) }
+        }
+        if (gk == "drainage" || gk == "vent") && n.kind == "vent_terminal" { vents.push(n.clone()) }
+    }
+
+    // drain_pump_required: an underground fixture below its exit needs a pump on that level.
+    for i in 0..c.levels.len() {
+        let lev = c.levels[i]
+        if !lev.n.underground { continue }
+        let level_id = lev.n.id.clone()
+        let has_pump = false
+        for p in pumps.clone() { if p.level == level_id { has_pump = true } }
+        if has_pump { continue }
+        for n in sys.nodes {
+            if n.level != level_id || group_kind(sys, n.system) != "drainage" { continue }
+            if !is_fixture_node(c, n.clone()) { continue }
+            if !fixture_drains_uphill(c, sys, n.clone()) { continue }
+            let (x, y) = node_xy(c, n.clone())
+            let h = mep_finding("drain_pump_required", "error", level_id.clone(), [n.id.clone(), level_id.clone()], "Basement fixture ${n.id} on ${level_id} drains uphill to a sewer or manhole above its floor and there is no pump on that level.", "Add a drainage `pump` on ${level_id} with a vent_terminal of at least 80 mm, a check_valve on its rising discharge run, and a discharge to a manhole or stack above the sewer invert.")
+            v.push(set_at(move h, x, y))
+            break
+        }
+    }
+
+    for p in pumps {
+        let (px, py) = node_xy(c, p.clone())
+        // HS 5 3.3.1.2 j: pumped drainage is not gravity drainage.
+        let w = mep_finding("drain_pump_gravity", "warning", p.level.clone(), [p.id.clone()], "Pump ${p.id} lifts drainage from ${p.level}; pumped drainage is not by gravity (CTE DB-HS 5 3.3.1.2 j).", "Use pumping only for the part that cannot drain by gravity; keep the rest of the house on gravity drains.")
+        v.push(set_at(move w, px, py))
+
+        // Sump vent: HS 5 4.6.1 / 5.5.1, at least 80 mm.
+        let vent_found = false
+        let vent_ok = false
+        let best_vent_id = "".clone()
+        let best_vent_dn = 0.0
+        let best_vent: Option<SystemNode> = .None
+        for n in vents.clone() {
+            if !drain_connected(sys.clone(), p.id.clone(), n.id.clone()) && n.level != p.level { continue }
+            let dn = n.dn_mm ?? 0.0
+            if !vent_found {
+                vent_found = true
+                best_vent_id = n.id.clone()
+                best_vent_dn = dn
+                best_vent = .Some(n.clone())
+            }
+            if dn >= 80.0 - EPS {
+                vent_ok = true
+                if !vent_found || best_vent_dn < 80.0 - EPS {
+                    best_vent_id = n.id.clone()
+                    best_vent_dn = dn
+                    best_vent = .Some(n.clone())
+                }
+            }
+        }
+        if !vent_found {
+            let h = mep_finding("drain_pump_vent", "error", p.level.clone(), [p.id.clone(), "vent".clone()], "Pump ${p.id} has no sump vent; CTE DB-HS 5 4.6.1 requires a vent of at least 80 mm.", "Add a `vent_terminal` node with `dn_mm` at least 80 on the drainage group and connect it to the sump.")
+            v.push(set_at(move h, px, py))
+        } else if !vent_ok {
+            let (vx, vy) = match best_vent { .Some(n) => node_xy(c, n), .None => (px, py) }
+            let h = mep_finding("drain_pump_vent", "error", p.level.clone(), [p.id.clone(), best_vent_id.clone()], "Pump ${p.id} sump vent ${best_vent_id} has dn ${dec(best_vent_dn)} mm; CTE DB-HS 5 4.6.1 requires at least 80 mm.", "Increase the vent `dn_mm` to at least 80 mm.")
+            v.push(set_at(set_ml(move h, best_vent_dn, 80.0), vx, vy))
+        }
+
+        // Rising discharge: needs a check_valve on the path and must end at a manhole or stack above the sewer invert.
+        let search_ids: Vec<str> = [p.id.clone()]
+        let search_seen_valve: Vec<bool> = [false]
+        let search_visited: Vec<str> = []
+        let head: u64 = 0
+        let reached_terminal = false
+        let terminal_ok = false
+        let terminal_has_valve = true
+        let valve_missing = false
+        let terminal_id = "".clone()
+        let terminal_level = p.level.clone()
+        let terminal_z: f64 = 0.0
+        let target_low = if outlets.len() > 0 { outlets[0].clone() } else { p.clone() }
+        let sewer_invert = if outlets.len() > 0 { node_invert(c, target_low).0 } else { -UNBOUNDED }
+        while head < search_ids.len() {
+            let cur = search_ids[head].clone()
+            let passed = search_seen_valve[head]
+            head += 1
+            let .Some(cur_n) = find_node(sys, cur.clone()) else { continue }
+            if cur_n.kind == "manhole" || cur_n.kind == "stack" {
+                reached_terminal = true
+                let tz = if cur_n.kind == "manhole" { node_invert(c, cur_n.clone()).0 } else { node_abs_z(c, cur_n.clone()) }
+                let above = outlets.len() == 0 || tz >= sewer_invert - 0.001
+                if above {
+                    terminal_ok = true
+                    terminal_id = cur_n.id.clone()
+                    terminal_level = cur_n.level.clone()
+                    terminal_z = tz
+                    if passed { terminal_has_valve = true } else { terminal_has_valve = false; }
+                }
+                continue
+            }
+            for r in sys.runs {
+                if group_kind(sys, r.system) != "drainage" || r.from != cur { continue }
+                let .Some(nx) = find_node(sys, r.to.clone()) else { continue }
+                let next_valve = passed || nx.kind == "check_valve"
+                let state = if next_valve { "${nx.id}|v" } else { "${nx.id}|n" }
+                if includes(search_visited, state.clone()) { continue }
+                search_visited.push(state)
+                search_ids.push(nx.id.clone())
+                search_seen_valve.push(next_valve)
+            }
+        }
+        if !reached_terminal {
+            let h = mep_finding("drain_pump_discharge", "error", p.level.clone(), [p.id.clone(), "discharge".clone()], "Pump ${p.id} has no discharge to a manhole or stack above the sewer invert.", "Add a discharge run from the pump to a `manhole` or `stack` above the sewer invert (a manhole is recommended so it can be opened).")
+            v.push(set_at(move h, px, py))
+        } else if !terminal_ok {
+            let h = mep_finding("drain_pump_discharge", "error", p.level.clone(), [p.id.clone(), "discharge".clone()], "Pump ${p.id} discharges below the sewer invert.", "Raise the pump discharge to a `manhole` or `stack` above the sewer invert.")
+            v.push(set_at(move h, px, py))
+        } else if !terminal_has_valve {
+            let h = mep_finding("drain_pump_valve", "error", p.level.clone(), [p.id.clone(), "check_valve".clone()], "Pump ${p.id} has no `check_valve` (non-return valve) on its rising discharge run to ${terminal_id}.", "Add a `check_valve` node on the drainage group in the pump discharge run, before the manhole or stack.")
+            v.push(set_at(move h, px, py))
+        }
+        let _ = valve_missing
+        let _ = terminal_level
+        let _ = terminal_z
     }
 }
 
