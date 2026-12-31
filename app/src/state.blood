@@ -321,6 +321,14 @@ pub struct State {
     /// Plan and Plot have their own zoom and pan, each in its own axes.
     pub plan_view: View2D = View2D {}
     pub plot_view: View2D = View2D {}
+    /// Ground drawings keep their own zoom and pan: maps (before, after, dig), pads and section.
+    pub map_view: View2D = View2D {}
+    pub pads_view: View2D = View2D {}
+    pub section_view: View2D = View2D {}
+    /// Structure over the plan.
+    pub structure_view: View2D = View2D {}
+    /// The cut the section view was last reset for.
+    section_cut: Vec<f64> = []
     pub pick: Option<Pick> = .None
     pub grab: Grab = .None
     pub from: Spot = Spot {}
@@ -917,30 +925,116 @@ pub fn State.lay(mut s: State, file: str, text: str) {
     }
 }
 
-pub fn State.fit(s: State) -> Fit {
-    // The maps of the ground are centered in the whole area when they are drawn.
-    if s.mode == .Ground { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
-    if s.mode == .Plot {
-        let g = bloodbrick.sheet_bounds(bloodbrick.site_bounds(s.ws.house), s.area.x, s.area.y)
-        // `site_plan_view` never makes it taller than 1.4 times its width.
-        let w = s.area.x.max(50.0).floor()
-        let (e0, h) = bloodbrick.site_scale(g, w.to_u64())
-        let e = bloodbrick.view_scale(e0, w.to_u64(), h, s.plot_view.zoom, s.plot_view.pan_x, s.plot_view.pan_y)
-        return Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e }
+/// True in the modes drawn as a flat zoomable sheet.
+pub fn State.is_flat_drawing(s: State) -> bool {
+    s.mode == .Plan || s.mode == .Plot || s.mode == .Ground || (s.mode == .Frame && s.flat)
+}
+
+/// The Ground drawing actually shown: Pads falls back to the section when there is no structure yet.
+pub fn State.ground_drawing(s: State) -> Chart {
+    if s.chart == .Footings && s.ws.report.frame is .None { .Section } else { s.chart }
+}
+
+/// Bounds of a Ground drawing, in its own axes.
+pub fn State.ground_bounds_for(s: State, chart: Chart) -> bloodbrick.Rect {
+    let t: Option<bloodbrick.FootingPlan> = if s.ws.report.frame is .Some(f) { .Some(f.report.footings.clone()) } else { .None }
+    match chart {
+        .Natural | .Finished => bloodbrick.contour_bounds(s.ws.c),
+        .Dig => bloodbrick.dig_bounds(s.ws.c),
+        .Footings => if t is .Some(f) { bloodbrick.footing_bounds(s.ws.c, f) } else {
+            let (a, b) = bloodbrick.best_cut(s.ws.c)
+            bloodbrick.section_bounds(s.ws.c, t, a, b)
+        },
+        .Section => {
+            let (a, b) = bloodbrick.best_cut(s.ws.c)
+            bloodbrick.section_bounds(s.ws.c, t, a, b)
+        },
     }
-    let g = bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings)
-    // The sheet of the plan takes the whole area, so that nothing is cut in the middle of it when it is zoomed.
-    if s.mode == .Plan { g = bloodbrick.sheet_bounds(g, s.area.x, s.area.y) }
-    let w = (if s.mode == .Plan { s.area.x } else { s.area.x.min(s.area.y * g.width() / g.depth()) }).max(50.0).floor()
-    let (e0, h) = bloodbrick.plan_scale(g, w.to_u64())
-    let e = if s.mode == .Plan { bloodbrick.view_scale(e0, w.to_u64(), h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y) } else { e0 }
-    Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e }
+}
+
+pub fn State.ground_bounds(s: State) -> bloodbrick.Rect { s.ground_bounds_for(s.ground_drawing()) }
+
+/// The zoom and pan of the drawing shown now.
+pub fn State.active_view(s: State) -> View2D {
+    match s.mode {
+        .Plan => s.plan_view,
+        .Plot => s.plot_view,
+        .Frame => if s.flat { s.structure_view } else { View2D {} },
+        .Ground => match s.ground_drawing() {
+            .Footings => s.pads_view,
+            .Section => s.section_view,
+            _ => s.map_view,
+        },
+        _ => View2D {},
+    }
+}
+
+pub fn State.set_active_view(mut s: State, v: View2D) {
+    match s.mode {
+        .Plan => s.plan_view = v,
+        .Plot => s.plot_view = v,
+        .Frame => if s.flat { s.structure_view = v },
+        .Ground => match s.ground_drawing() {
+            .Footings => s.pads_view = v,
+            .Section => s.section_view = v,
+            _ => s.map_view = v,
+        },
+        _ => (),
+    }
+}
+
+/// Resets the section view whenever the cut moves.
+pub fn State.sync_section(mut s: State) {
+    let (a, b) = bloodbrick.best_cut(s.ws.c)
+    let same = s.section_cut.len() == 4u64 && s.section_cut[0] == a[0] && s.section_cut[1] == a[1]
+        && s.section_cut[2] == b[0] && s.section_cut[3] == b[1]
+    if same { return }
+    s.section_view = View2D {}
+    s.section_cut = []
+    s.section_cut.push(a[0])
+    s.section_cut.push(a[1])
+    s.section_cut.push(b[0])
+    s.section_cut.push(b[1])
+}
+
+priv fn State.clear_panning(mut s: State) {
+    s.plan_view.panning = false
+    s.plot_view.panning = false
+    s.map_view.panning = false
+    s.pads_view.panning = false
+    s.section_view.panning = false
+    s.structure_view.panning = false
+}
+
+priv fn State.begin_panning(mut s: State) {
+    let v = s.active_view()
+    s.set_active_view(View2D { zoom: v.zoom, pan_x: v.pan_x, pan_y: v.pan_y, panning: true })
+    s.grab = .Pan
+}
+
+priv fn flat_fit(area: Spot, bounds: bloodbrick.Rect, max_ratio: f64, v: View2D) -> Fit {
+    let g = bloodbrick.sheet_bounds(bounds, area.x, area.y)
+    let w = area.x.max(50.0).floor()
+    let (e0, h) = bloodbrick.rect_scale(g, w.to_u64(), max_ratio)
+    let e = bloodbrick.view_scale(e0, w.to_u64(), h, v.zoom, v.pan_x, v.pan_y)
+    Fit { x: ((area.x - w) / 2.0).floor(), y: ((area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e }
+}
+
+pub fn State.fit(s: State) -> Fit {
+    if s.mode == .Ground { return flat_fit(s.area, s.ground_bounds(), 1.4, s.active_view()) }
+    if s.mode == .Plot { return flat_fit(s.area, bloodbrick.site_bounds(s.ws.house), 1.4, s.plot_view) }
+    let bounds = bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings)
+    if s.mode == .Plan { return flat_fit(s.area, bounds, 1.6, s.plan_view) }
+    if s.mode == .Frame && s.flat { return flat_fit(s.area, bounds, 1.6, s.structure_view) }
+    let w = (s.area.x.min(s.area.y * bounds.width() / bounds.depth())).max(50.0).floor()
+    let (e0, h) = bloodbrick.plan_scale(bounds, w.to_u64())
+    Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e0 }
 }
 
 /// Zooms the current flat view around a point of the area, keeping the drawn point under it fixed.
 pub fn State.plan_zoom_at(mut s: State, x: f64, y: f64, dy: f64) {
-    if (s.mode != .Plan && s.mode != .Plot) || dy == 0.0 { return }
-    let v = if s.mode == .Plot { s.plot_view } else { s.plan_view }
+    if !s.is_flat_drawing() || dy == 0.0 { return }
+    let v = s.active_view()
     let old = v.zoom
     let f = (1.0 + dy * 0.0025).clamp(0.5, 2.0)
     let next = (old * f).clamp(1.0, 8.0)
@@ -958,12 +1052,14 @@ pub fn State.plan_zoom_at(mut s: State, x: f64, y: f64, dy: f64) {
         px += rx * (1.0 - keep)
         py += ry * (1.0 - keep)
     }
-    let next_view = View2D { zoom: next, pan_x: px, pan_y: py, panning: v.panning }
-    if s.mode == .Plot { s.plot_view = next_view } else { s.plan_view = next_view }
+    s.set_active_view(View2D { zoom: next, pan_x: px, pan_y: py, panning: v.panning })
 }
 
 /// True while a flat view is being dragged.
-pub fn State.flat_panning(s: State) -> bool { s.plan_view.panning || s.plot_view.panning }
+pub fn State.flat_panning(s: State) -> bool {
+    s.plan_view.panning || s.plot_view.panning || s.map_view.panning || s.pads_view.panning
+        || s.section_view.panning || s.structure_view.panning
+}
 
 /// From a point of the area to meters in the house.
 pub fn Fit.house(f: Fit, x: f64, y: f64) -> (f64, f64) { (f.s.x + (x - f.x) / f.s.k, f.s.y - (y - f.y) / f.s.k) }
@@ -1073,6 +1169,7 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     s.load_offer = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.shape().len() == 0 { s.pick = .None }
+    s.sync_section()
     let t = what.clone()
     if r.difference.abs() >= 1.0 { t.push(" · ${signed(r.difference)}") }
     if r.introduced.len() > 0 { t.push(" · ${r.introduced[0].message}") } else if r.resolved.len() > 0 { t.push(" · ${r.resolved.len()} fixed") }
@@ -1368,6 +1465,7 @@ pub fn State.reload_disk(mut s: State, move house: bloodbrick.House, force: bool
     s.ground_step = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.shape().len() == 0 { s.pick = .None }
+    s.sync_section()
     let t = "Reloaded changes from disk"
     if q.introduced.len() > 0 { s.say("$t · ${q.introduced[0].message}", true) } else if q.resolved.len() > 0 { s.say("$t · ${q.resolved.len()} fixed", false) } else { s.say(t, false) }
     true
@@ -1384,6 +1482,12 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.level = 0
     s.plan_view = View2D {}
     s.plot_view = View2D {}
+    s.map_view = View2D {}
+    s.pads_view = View2D {}
+    s.section_view = View2D {}
+    s.structure_view = View2D {}
+    s.section_cut = []
+    s.sync_section()
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
@@ -2362,6 +2466,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.menu = ""
             if m != .Plan { s.plan_view.panning = false }
             if m != .Plot { s.plot_view.panning = false }
+            if m != .Ground { s.map_view.panning = false; s.pads_view.panning = false; s.section_view.panning = false }
+            if m != .Frame { s.structure_view.panning = false }
+            if m == .Ground { s.sync_section() }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
             if m == .Frame { s.sync_breakdown() }
             } else { s.say("There is only a plot so far. Ask your agent for a house on it.", false) }
@@ -2439,8 +2546,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Press { x, y } => {
             s.from = Spot { x: x.to_f64(), y: y.to_f64() }
             s.to = s.from
-            s.plan_view.panning = false
-            s.plot_view.panning = false
+            s.clear_panning()
             if s.mode == .Plan {
                 let (hx, hy) = s.fit().house(s.from.x, s.from.y)
                 if wall_at(s, hx, hy) is .Some(k) { s.grab = .Wall(k) } else {
@@ -2451,44 +2557,36 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                             s.grab = .Move
                         } else {
                             // Clicking a room selects it; dragging on its floor pans the plan smoothly.
-                            s.grab = .Pan
-                            s.plan_view.panning = true
+                            s.begin_panning()
                         }
                     } else {
-                        s.grab = .Pan
-                        s.plan_view.panning = true
+                        s.begin_panning()
                     }
                 }
-            } else if s.mode == .Plot {
-                // Nothing can be picked on the plot: either button drags the drawing.
-                s.grab = .Pan
-                s.plot_view.panning = true
+            } else if s.mode == .Plot || s.mode == .Ground || (s.mode == .Frame && s.flat) {
+                // Nothing can be picked on these drawings: either button drags them.
+                s.begin_panning()
             } else if !s.is_flat() { s.grab = .Orbit }
         }
-        .PlanPan { x, y } => if s.mode == .Plan || s.mode == .Plot {
+        .PlanPan { x, y } => if s.is_flat_drawing() {
             let p = Spot { x: x.to_f64(), y: y.to_f64() }
             s.from = p
             s.to = p
-            if s.mode == .Plot { s.plot_view.panning = true } else { s.plan_view.panning = true }
-            s.grab = .Pan
+            s.begin_panning()
         }
         .PlanWheel { x, y, dy } => s.plan_zoom_at(x.to_f64(), y.to_f64(), dy.to_f64())
         .ResetPlanView => {
-            if s.mode == .Plot { s.plot_view = View2D {} } else { s.plan_view = View2D {} }
+            if s.is_flat_drawing() { s.set_active_view(View2D {}) }
         }
         .Drag { x, y } => {
             let p = Spot { x: x.to_f64(), y: y.to_f64() }
-            if s.mode == .Plan && s.plan_view.panning {
-                let k = s.fit().s.k
-                if k > 0.0 {
-                    s.plan_view.pan_x -= (p.x - s.to.x) / k
-                    s.plan_view.pan_y += (p.y - s.to.y) / k
-                }
-            } else if s.mode == .Plot && s.plot_view.panning {
-                let k = s.fit().s.k
-                if k > 0.0 {
-                    s.plot_view.pan_x -= (p.x - s.to.x) / k
-                    s.plot_view.pan_y += (p.y - s.to.y) / k
+            if s.is_flat_drawing() {
+                let v = s.active_view()
+                if v.panning {
+                    let k = s.fit().s.k
+                    if k > 0.0 {
+                        s.set_active_view(View2D { zoom: v.zoom, pan_x: v.pan_x - (p.x - s.to.x) / k, pan_y: v.pan_y + (p.y - s.to.y) / k, panning: true })
+                    }
                 }
             }
             if s.grab == .Orbit {
@@ -2501,8 +2599,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let d = s.dragged()
             let g = s.grab
             s.grab = .None
-            s.plan_view.panning = false
-            s.plot_view.panning = false
+            s.clear_panning()
             match g {
                 .Move => s.move_by(d.0, d.1),
                 .Wall(k) => s.stretch(side(k), match k { 0 => d.1, 1 => -d.1, 2 => d.0, _ => -d.0 }),
@@ -2511,10 +2608,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Cancel => {
             s.grab = .None
-            s.plan_view.panning = false
-            s.plot_view.panning = false
+            s.clear_panning()
         }
-        .Zoom(k) => if s.mode == .Plan || s.mode == .Plot {
+        .Zoom(k) => if s.is_flat_drawing() {
             let f = s.fit()
             s.plan_zoom_at(f.x + f.w / 2.0, f.y + f.h / 2.0, k.to_f64())
         } else {
@@ -2574,7 +2670,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 }
             }
         }
-        .Flat(x) => s.flat = x
+        .Flat(x) => {
+            s.flat = x
+            if !x { s.structure_view.panning = false }
+        }
         .Propose(i) => s.reframe(match i { 0 => "steel", 1 => "timber", _ => "concrete" })
         .Resize => s.reframe("")
         .Live(d) => {
@@ -2628,7 +2727,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .PreviewLoads(t) => s.preview_loads(t)
         .AcceptLoads => s.accept_loads()
         .CancelLoads => s.load_offer = .None
-        .Chart(x) => s.chart = x
+        .Chart(x) => {
+            s.chart = x
+            s.map_view.panning = false
+            s.pads_view.panning = false
+            s.section_view.panning = false
+            s.sync_section()
+        }
         .GroundStep(i) => s.ground_step = if s.ground_step == .Some(i) { .None } else { .Some(i) }
         .Soil(name) => {
             let g = bloodbrick.Ground { boreholes: [bloodbrick.Borehole { id: "guess", layers: [bloodbrick.Layer { soil: "topsoil", thickness: 0.3 }, bloodbrick.Layer { soil: name.clone() }] }] }
