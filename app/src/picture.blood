@@ -48,6 +48,8 @@ priv struct PhotoKey {
 @derive(Copy, Eq)
 pub struct PlanShot {
     pub mode: Mode
+    /// Ground drawing shown: Map, Pads or Section.
+    pub chart: Chart = .Natural
     pub rev: u64
     pub level: u64
     pub discipline: bloodbrick.Discipline
@@ -59,6 +61,11 @@ pub struct PlanShot {
     pub h: u64
     /// Height passed to the view drawing for sheet proportions (0 means `h`).
     pub sheet_h: u64 = 0u64
+    pub tests: u64 = 0u64
+    pub sel: u64 = 0u64
+    pub color_load: bool = false
+    pub sim_seq: u64 = 0u64
+    pub sim_step: i64 = -1i64
 }
 
 /// Where the cached plan image is drawn inside the stage, in points.
@@ -108,7 +115,7 @@ pub struct Picture {
     pub plan_settling: bool = false
     /// Counts crisp CPU plan renders.
     pub plan_renders: u64 = 0u64
-    plan_view: Option<(Mode, f64, f64, f64)> = .None
+    plan_view: Option<(Mode, Chart, f64, f64, f64)> = .None
     plan_was_panning: bool = false
     /// The progressive path-traced picture while Photo mode is open.
     photo: Option<bloodbrick.Photo> = .None
@@ -393,10 +400,11 @@ priv fn plan_render_dims(f: Fit, scale: f64) -> (u64, u64) {
 /// Maps every house point to the same screen pixel as `State.fit` while the texture is steady.
 pub fn plan_affine(s: State, f: Fit, r: PlanShot) -> PlanAffine {
     let sh = if r.sheet_h == 0u64 { r.h } else { r.sheet_h }
-    let e = if r.mode == .Plot {
-        bloodbrick.site_view_pixel_scale(s.ws.c, r.w, sh, r.zoom, r.pan_x, r.pan_y)
-    } else {
-        bloodbrick.plan_view_pixel_scale(s.ws.c, s.level, s.ws.report.findings, r.w, sh, r.zoom, r.pan_x, r.pan_y)
+    let e = match r.mode {
+        .Plot => bloodbrick.site_view_pixel_scale(s.ws.c, r.w, sh, r.zoom, r.pan_x, r.pan_y),
+        .Ground => bloodbrick.ground_pixel_scale(s.ground_bounds_for(r.chart), r.w, sh, r.zoom, r.pan_x, r.pan_y),
+        .Frame => bloodbrick.plan_view_pixel_scale(s.ws.c, r.level, s.ws.report.findings, r.w, sh, r.zoom, r.pan_x, r.pan_y),
+        _ => bloodbrick.plan_view_pixel_scale(s.ws.c, s.level, s.ws.report.findings, r.w, sh, r.zoom, r.pan_x, r.pan_y),
     }
     if e.k <= 0.0 || f.s.k <= 0.0 { return PlanAffine { x: f.x, y: f.y, w: f.w, h: f.h } }
     let k = f.s.k / e.k
@@ -408,17 +416,18 @@ pub fn plan_affine(s: State, f: Fit, r: PlanShot) -> PlanAffine {
     }
 }
 
-/// Keeps the plan texture as is while dragging or scrolling, then redraws it once when still.
+/// Keeps the flat drawing as is while dragging or scrolling, then redraws it once when still.
 priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: u64, h: u64, now: u64) -> bool needs { ui.WindowHost } {
     p.rough = false
     p.walk_shot = .None
     // A 3D snapshot from before a flat mode must not look current when leaving it.
     p.shot = .None
     let mode = s.mode
-    let v = if mode == .Plot { s.plot_view } else { s.plan_view }
-    let view = (mode, v.zoom, v.pan_x, v.pan_y)
+    let chart: Chart = if mode == .Ground { s.ground_drawing() } else { .Natural }
+    let v = s.active_view()
+    let view = (mode, chart, v.zoom, v.pan_x, v.pan_y)
     let moved = match p.plan_view {
-        .Some(prev) => prev.0 != view.0 || prev.1 != view.1 || prev.2 != view.2 || prev.3 != view.3,
+        .Some(prev) => prev.0 != view.0 || prev.1 != view.1 || prev.2 != view.2 || prev.3 != view.3 || prev.4 != view.4,
         .None => false,
     }
     if moved { p.plan_moved_ns = now }
@@ -426,9 +435,13 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
     let panning = s.grab == .Pan || v.panning
     let released = p.plan_was_panning && !panning
     p.plan_was_panning = panning
+    let sel = pick_key(s)
+    let sim_seq = s.sim_seq()
+    let sim_step = s.sim_code()
     let same_geom = match p.plan_rendered {
-        .Some(r) => r.mode == mode && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.w == w
-            && (if r.sheet_h == 0u64 { r.h } else { r.sheet_h }) == h,
+        .Some(r) => r.mode == mode && r.chart == chart && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.w == w
+            && (if r.sheet_h == 0u64 { r.h } else { r.sheet_h }) == h
+            && (if mode == .Frame { r.tests == s.tests && r.sel == sel && r.color_load == s.load_colors && r.sim_seq == sim_seq && r.sim_step == sim_step } else { true }),
         .None => false,
     }
     let same_view = match p.plan_rendered {
@@ -448,17 +461,23 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
         p.plan_settling = true
         return false
     }
-    let i = if mode == .Plot {
-        bloodbrick.site_plan_view(s.ws.c, w, h, v.zoom, v.pan_x, v.pan_y)
-    } else {
-        bloodbrick.plan_view(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y)
+    let i = match mode {
+        .Plan => bloodbrick.plan_view(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y),
+        .Plot => bloodbrick.site_plan_view(s.ws.c, w, h, v.zoom, v.pan_x, v.pan_y),
+        .Ground => ground_view_image(s, w, h, v),
+        .Frame if s.flat => {
+            if s.sim_shown() is .Some(state) { bloodbrick.frame_plan_state_view(s.ws.c, s.level, s.ws.report.findings, state, w, h, v.zoom, v.pan_x, v.pan_y) }
+            else { let load = s.selected_load(); bloodbrick.frame_plan_marked_view(s.ws.c, s.level, s.ws.report.findings, s.members(), s.breakdown, s.load_colors, load, w, h, v.zoom, v.pan_x, v.pan_y) }
+        },
+        _ => bloodbrick.plan_view(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y),
     }
     let aw = i.w.to_u64()
     let ah = i.h.to_u64()
     p.plan_rendered = .Some(PlanShot {
-        mode, rev: s.rev, level: s.level, discipline: s.discipline,
+        mode, chart, rev: s.rev, level: s.level, discipline: s.discipline,
         zoom: v.zoom, pan_x: v.pan_x, pan_y: v.pan_y,
         w: aw, h: ah, sheet_h: h,
+        tests: s.tests, sel, color_load: s.load_colors, sim_seq, sim_step,
     })
     p.plan_renders += 1u64
     p.plan_settling = false
@@ -634,13 +653,14 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
     p.walk_shot = .None
     // The price table is text, not a picture of the house.
     if s.mode == .Prices { p.plan_rendered = .None; p.plan_settling = false; return false }
-    if s.mode == .Plan || s.mode == .Plot {
+    if s.is_flat_drawing() {
         let f = s.fit()
         let (w, h) = plan_render_dims(f, scale)
         return update_plan_picture(mut p, mut s, mut sh, w, h, std.perf.now_ns())
     }
     p.plan_rendered = .None
     p.plan_settling = false
+    p.plan_was_panning = false
     let flat = s.is_flat()
     let now = std.perf.now_ns()
     let sun = s.sun_dir()
@@ -720,13 +740,14 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
     }
     p.walk_shot = .None
     if s.mode == .Prices { p.plan_rendered = .None; p.plan_settling = false; return false }
-    if s.mode == .Plan || s.mode == .Plot {
+    if s.is_flat_drawing() {
         let f = s.fit()
         let (w, h) = plan_render_dims(f, scale)
         return update_plan_picture(mut p, mut s, mut sh, w, h, std.perf.now_ns())
     }
     p.plan_rendered = .None
     p.plan_settling = false
+    p.plan_was_panning = false
     let flat = s.is_flat()
     let now = std.perf.now_ns()
     let sun = s.sun_dir()
@@ -779,10 +800,28 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
     true
 }
 
+/// A flat Ground drawing at a zoom and pan, in its own axes.
+priv fn ground_view_image(s: State, w: u64, h: u64, v: View2D) -> image.Image {
+    let t: Option<bloodbrick.FootingPlan> = if s.ws.report.frame is .Some(f) { .Some(f.report.footings.clone()) } else { .None }
+    match s.ground_drawing() {
+        .Natural => bloodbrick.contour_view(s.ws.c, w, h, false, v.zoom, v.pan_x, v.pan_y),
+        .Finished => bloodbrick.contour_view(s.ws.c, w, h, true, v.zoom, v.pan_x, v.pan_y),
+        .Dig => bloodbrick.dig_view(s.ws.c, s.ws.earth(), w, h, v.zoom, v.pan_x, v.pan_y),
+        .Footings => if t is .Some(f) { bloodbrick.footing_view(s.ws.c, f, w, h, v.zoom, v.pan_x, v.pan_y) } else {
+            let (a, b) = bloodbrick.best_cut(s.ws.c)
+            bloodbrick.section_view(s.ws.c, t, a, b, w, h, v.zoom, v.pan_x, v.pan_y)
+        },
+        .Section => {
+            let (a, b) = bloodbrick.best_cut(s.ws.c)
+            bloodbrick.section_view(s.ws.c, t, a, b, w, h, v.zoom, v.pan_x, v.pan_y)
+        },
+    }
+}
+
 /// A map of the ground as big as it fits in `w` × `h`, centered on white.
 pub fn ground_picture(s: State, w: u64, h: u64) -> image.Image {
-    let i = chart_of(s, w)
-    if i.h.to_u64() > h { i = chart_of(s, std.num.max(w * h / i.h.to_u64(), 64)) }
+    let i = ground_view_image(s, w, h, View2D {})
+    if i.w.to_u64() == w && i.h.to_u64() == h { return i }
     let out: Vec<u8> = Vec.filled(w * h * 4, 255)
     let iw = std.num.min(i.w.to_u64(), w)
     let ih = std.num.min(i.h.to_u64(), h)
@@ -790,18 +829,4 @@ pub fn ground_picture(s: State, w: u64, h: u64) -> image.Image {
     let y0 = (h - ih) / 2
     for y in 0..ih { for x in 0..(iw * 4) { out[((y + y0) * w + x0) * 4 + x] = i.pixels[y * i.w.to_u64() * 4 + x] } }
     image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out }
-}
-
-priv fn chart_of(s: State, w: u64) -> image.Image {
-    let t: Option<bloodbrick.FootingPlan> = if s.ws.report.frame is .Some(f) { .Some(f.report.footings.clone()) } else { .None }
-    match s.chart {
-        .Natural => bloodbrick.contour_map(s.ws.c, w, false),
-        .Finished => bloodbrick.contour_map(s.ws.c, w, true),
-        .Dig => bloodbrick.dig_map(s.ws.c, s.ws.earth(), w),
-        _ => {
-            if s.chart == .Footings && t is .Some(f) { return bloodbrick.footing_map(s.ws.c, f, w) }
-            let (a, b) = bloodbrick.best_cut(s.ws.c)
-            bloodbrick.ground_section(s.ws.c, t, a, b, w)
-        }
-    }
 }
