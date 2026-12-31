@@ -1959,3 +1959,80 @@ test "HS 4 4.2.1: hot tap circuit adds the cold main to the heater" {
     let .Some(m) = t.report.mep else { assert false; return }
     assert m.worst_fixture == "hwb" && (m.worst_pressure_kpa - warm.pressure_end_kpa).abs() < 0.01
 }
+
+priv fn view_run(v: SystemsView, id: str) -> Option<SystemRunView> {
+    for r in v.runs { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn view_node(v: SystemsView, id: str) -> Option<SystemNodeView> {
+    for n in v.nodes { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+test "MEP compact view lists groups, nodes and runs, omits defaults and rounds lengths" {
+    let t = mep_open(MEP_TWO)?
+    let text = systems_view(t.c, "", "")
+    assert !text.contains("\"room\":\"\"") && !text.contains("\"fixture\":\"\"") && !text.contains("\"parent\":\"\"")
+    assert !text.contains("\"auto\":false") && !text.contains("\"dedicated_rcd\":false") && !text.contains("\"path_points\":0")
+    let v = std.json.decode<SystemsView>(text)?
+    assert v.groups.len() == 3 && v.nodes.len() == 6 && v.runs.len() == 4
+    let .Some(r1) = view_run(v.clone(), "r1") else { assert false; return }
+    assert (r1.length_m - 1.1).abs() < 0.001 && r1.path_points is .None && r1.auto is .None
+    let .Some(n1) = view_node(v.clone(), "n1") else { assert false; return }
+    assert n1.auto is .Some(true) && n1.room == "groom" && n1.system == "cw"
+    let .Some(n3) = view_node(v, "n3") else { assert false; return }
+    assert n3.room.is_empty() && n3.auto is .None && n3.fixture.is_empty()
+}
+
+test "MEP compact view filters by level and system" {
+    let t = mep_open(MEP_TWO)?
+    let cw = std.json.decode<SystemsView>(systems_view(t.c, "", "cw"))?
+    assert cw.groups.len() == 1 && cw.groups[0].id == "cw"
+    assert cw.nodes.len() == 3 && cw.runs.len() == 3
+    for n in cw.nodes { assert n.system == "cw" }
+    for r in cw.runs { assert r.system == "cw" }
+    let first = std.json.decode<SystemsView>(systems_view(t.c, "first", ""))?
+    assert first.nodes.len() == 1 && first.nodes[0].id == "f0"
+    assert first.runs.len() == 1 && first.runs[0].id == "r4"
+    assert first.groups.len() == 2
+    let dr = std.json.decode<SystemsView>(systems_view(t.c, "ground", "dr"))?
+    assert dr.groups.len() == 1 && dr.groups[0].id == "dr"
+    assert dr.nodes.len() == 2 && dr.runs.len() == 1 && dr.runs[0].id == "r3"
+    let none = std.json.decode<SystemsView>(systems_view(t.c, "nope", ""))?
+    assert none.nodes.len() == 0 && none.runs.len() == 0 && none.groups.len() == 0
+}
+
+test "MEP compact view says no systems when the house has none" {
+    let t = mep_example()?
+    assert systems_view(t.c, "", "") == "no systems"
+    assert systems_view(t.c, "house", "cw") == "no systems"
+}
+
+test "MEP edit returns blank auto ids in created" {
+    let t = mep_example()?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","data":{"kind":"heating"}},
+        {"op":"set","type":"system_node","data":{"system":"g1","kind":"heater","level":"house","at":[1,1]}},
+        {"op":"set","type":"system_run","data":{"system":"g1","from":"n1","to":"n1"}}]"#)?
+    assert includes(r.created, "system_group g1".clone())
+    assert includes(r.created, "system_node n1".clone())
+    assert includes(r.created, "system_run r1".clone())
+    let .Some(s) = t.house.systems else { assert false; return }
+    assert s.groups[0].id == "g1" && s.nodes[0].id == "n1" && s.runs[0].id == "r1"
+}
+
+test "MEP edit returns removed ids from the request and from cascades" {
+    let t = mep_open(MEP_TWO)?
+    let r = mep_edit(mut t, r#"[{"op":"remove","type":"furniture","level":"ground","id":"gsofa"}]"#)?
+    assert includes(r.removed, "furniture gsofa".clone())
+    assert includes(r.removed, "system_node n2".clone())
+    assert includes(r.removed, "system_run r1".clone())
+    assert includes(r.removed, "system_run r2".clone())
+    assert !includes(r.removed, "system_node n1".clone())
+    let _ = t.undo()?
+    let r = mep_edit(mut t, r#"[{"op":"remove","type":"system_node","id":"n2"}]"#)?
+    assert includes(r.removed, "system_node n2".clone())
+    assert includes(r.removed, "system_run r1".clone())
+    assert includes(r.removed, "system_run r2".clone())
+    assert !includes(r.removed, "system_node n3".clone())
+}

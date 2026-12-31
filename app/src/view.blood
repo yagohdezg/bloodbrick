@@ -1009,6 +1009,13 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     v.scroll("page", ui.Box { h: .Fill, gap: SP_8 }) { mut v =>
         mep_palette_card(mut v, s, k)
         mep_selected_card(mut v, s, k)
+        if s.discipline == .Plumbing {
+            let pw_st = card(mut v)
+            v.col("propose_water_card", ui.Box { style: pw_st, gap: SP_8 }) { mut v =>
+                v.text_box("propose_water_hint", "Lay out cold and hot water from the furniture and wet rooms.", .Fill, .Hug, k.small)
+                wide_button(mut v, "propose_water", "Propose water", .Secondary, false, .ProposeWater)
+            }
+        }
         section(mut v, "legend_s", "COLOR LEGEND", k)
         if s.discipline == .Plumbing || s.discipline == .Coordination { mep_layers(mut v, s) }
         let st = card(mut v)
@@ -1125,6 +1132,25 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
+/// The shared Propose → Look → Apply card over the plan.
+priv fn proposal_overlay(mut v: ui.View<Msg>, s: State, k: Look) {
+    let .Some(p) = s.proposal.clone() else { return }
+    let st = card(mut v)
+    v.col("proposal_layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(PAD_PANEL), justify: .End, align: .Start }) { mut v =>
+        v.col("proposal_card", ui.Box { w: .Hug, h: .Hug, gap: SP_8, style: st }) { mut v =>
+            v.text("proposal_title", p.title.clone(), k.strong)
+            v.text_box("proposal_counts", "${p.nodes} points · ${p.runs} runs", .Hug, .Hug, k.num)
+            for i in 0..p.notes.len() {
+                v.text_box("proposal_note_$i", p.notes[i].clone(), .Hug, .Hug, k.small)
+            }
+            v.row("proposal_actions", ui.Box { w: .Hug, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                button(mut v, "proposal_cancel", "Cancel", .Secondary, false, .CancelProposal)
+                button(mut v, "proposal_apply", p.apply_label.clone(), .Primary, false, .ApplyProposal)
+            }
+        }
+    }
+}
+
 /// Progress, quality, stop, resume, save and close, floating over the photo.
 priv fn photo_overlay(mut v: ui.View<Msg>, s: State, k: Look) {
     let st = box_st(mut v, BG_CARD, BORDER_STRONG, ui.Insets.all(PAD_CARD))
@@ -1201,6 +1227,7 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
             }
         }
         if s.mode == .Plan { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
+        if s.mode == .Plan && s.proposal is .Some(_) { proposal_overlay(mut v, s, k) }
         if s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk {
             if !s.photo.active { v.canvas_static("note_marks", ui.Size { w, h }) { mut c => note_marks(mut c, s, w, h) } }
         }
@@ -1521,6 +1548,29 @@ priv fn marks(s: State, f: Fit, mut c: ui.canvas.Ctx) {
                     }
                 }
             }
+        }
+    }
+    if s.proposal is .Some(p) && s.level < s.ws.house.levels.len() {
+        let cur = s.ws.house.levels[s.level].id.clone()
+        let sys = p.systems.clone()
+        let ghost_p = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(GHOST, 1.0) }
+        for r in sys.runs {
+            if !r.auto { continue }
+            let .Some(a) = bloodbrick.find_node(sys, r.from.clone()) else { continue }
+            let .Some(b) = bloodbrick.find_node(sys, r.to.clone()) else { continue }
+            if a.level != cur && b.level != cur { continue }
+            let pts = bloodbrick.run_plan_points(s.ws.c, sys, r.clone())
+            for i in 1..pts.len() {
+                let (ax, ay) = f.point(pts[i - 1].0, pts[i - 1].1)
+                let (bx, by) = f.point(pts[i].0, pts[i].1)
+                c.line(ui.canvas.Pt.new(ax.to_f32(), ay.to_f32()), ui.canvas.Pt.new(bx.to_f32(), by.to_f32()), ghost_p)
+            }
+        }
+        for n in sys.nodes {
+            if !n.auto || n.level != cur { continue }
+            let np = bloodbrick.node_pos(s.ws.c, n)
+            let (sx, sy) = f.point(np[0], np[1])
+            mark_ring(mut c, sx.to_f32(), sy.to_f32(), SP_8, ghost_p)
         }
     }
 }

@@ -3177,3 +3177,83 @@ test "clicking a clash finding switches to Cutaway, Coordination and marks the p
         assert k0 != k1
     }
 }
+
+priv fn proposal_sample() -> bloodbrick.Systems {
+    bloodbrick.Systems {
+        groups: [bloodbrick.SystemGroup { id: "cw".clone(), kind: "cold_water".clone() }],
+        nodes: [
+            bloodbrick.SystemNode { id: "auto_man".clone(), system: "cw".clone(), kind: "manifold".clone(), level: "house".clone(), room: "living".clone(), at: [2.0f64, 4.0].to_vec() },
+            bloodbrick.SystemNode { id: "auto_fix".clone(), system: "cw".clone(), kind: "shutoff".clone(), level: "house".clone(), room: "bath".clone(), at: [7.0f64, 7.0].to_vec() },
+        ],
+        runs: [
+            bloodbrick.SystemRun { id: "auto_run".clone(), system: "cw".clone(), from: "auto_man".clone(), to: "auto_fix".clone(), path: [[2.0f64, 4.0, 0.1].to_vec(), [2.0f64, 4.0, 2.4].to_vec(), [7.0f64, 7.0, 2.4].to_vec(), [7.0f64, 7.0, 0.1].to_vec()] },
+        ],
+    }
+}
+
+test "mep plan: proposal preview and Cancel change nothing, Apply is one undo step" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        assert s.ws.house.systems is .None && !s.ws.can_undo()
+        let rev0 = s.rev
+        let notes: Vec<str> = ["Ceiling runs need 0.10 m below the structural slab.".clone()]
+        s.preview_proposal("Proposed routes".clone(), "Apply routes".clone(), proposal_sample(), notes)
+        let .Some(p) = s.proposal.clone() else { assert false; return }
+        assert p.title == "Proposed routes" && p.nodes == 2 && p.runs == 1 && p.notes.len() == 1
+        // Nothing in the house changes before Apply.
+        assert s.ws.house.systems is .None && s.rev == rev0 && !s.dirty && !s.ws.can_undo()
+        // The plan draws the preview and its Apply / Cancel controls.
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        // Cancel discards it and changes nothing.
+        send(mut s, .CancelProposal)
+        assert s.proposal is .None && s.ws.house.systems is .None && s.rev == rev0 && !s.dirty && !s.ws.can_undo()
+        // Preview again and Apply: the house changes in one undo step.
+        s.preview_proposal("Proposed routes".clone(), "Apply routes".clone(), proposal_sample(), notes)
+        send(mut s, .ApplyProposal)
+        assert s.proposal is .None && s.rev == rev0 + 1 && s.dirty && s.ws.can_undo()
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        let .Some(n) = bloodbrick.find_node(sys, "auto_man".clone()) else { assert false; return }
+        assert n.auto && bloodbrick.find_run(sys, "auto_run".clone()) is .Some(_)
+        send(mut s, .Undo)
+        assert s.ws.house.systems is .None && !s.ws.can_undo()
+    }
+}
+
+test "mep plan: propose water button previews, Cancel changes nothing, Apply is one undo step" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        assert s.ws.house.systems is .None && !s.ws.can_undo()
+        send(mut s, .Discipline(.Plumbing))
+        let rev0 = s.rev
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        // The button lives in the Plumbing panel and opens the shared proposal overlay.
+        let button = ui.key("page_stack").child("root").child("body").child("side").child("none_card").child("propose_water")
+        assert w.rect_of(button) is .Some(_)
+        click_app(mut s, mut w, mut sh, button)
+        let .Some(p) = s.proposal.clone() else { assert false; return }
+        assert p.title.contains("water") && p.nodes > 0 && p.runs > 0
+        assert s.ws.house.systems is .None && s.rev == rev0 && !s.dirty && !s.ws.can_undo()
+        // Cancel leaves the house as it was.
+        send(mut s, .CancelProposal)
+        assert s.proposal is .None && s.ws.house.systems is .None && s.rev == rev0 && !s.dirty && !s.ws.can_undo()
+        // Propose again and Apply: one undo step with automatic water groups and points.
+        send(mut s, .ProposeWater)
+        assert s.proposal is .Some(_)
+        send(mut s, .ApplyProposal)
+        assert s.proposal is .None && s.rev == rev0 + 1 && s.dirty && s.ws.can_undo()
+        let .Some(sys) = s.ws.house.systems else { assert false; return }
+        assert bloodbrick.find_group(sys.clone(), "cw".clone()) is .Some(_)
+        assert bloodbrick.find_group(sys.clone(), "hw".clone()) is .Some(_)
+        let auto: u64 = 0
+        for r in sys.runs { if r.auto { auto += 1 } }
+        assert auto > 0
+        send(mut s, .Undo)
+        assert s.ws.house.systems is .None && !s.ws.can_undo()
+    }
+}

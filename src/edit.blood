@@ -643,7 +643,7 @@ pub fn Workspace.open_on(move house: House, today: Option<std.time.Date>) -> Wor
     prepare(move house, today)?
 }
 
-/// What changed: errors that appear and errors that go away.
+/// What changed: errors that appear and errors that go away, and the ids created or removed.
 @derive(std.Json)
 pub struct Summary {
     pub errors: u64
@@ -656,6 +656,57 @@ pub struct Summary {
     pub all_in: f64
     pub difference: f64
     pub undo_steps: u64
+    /// New elements as "type id", including auto g/n/r ids.
+    @std.Json(omit_empty)
+    pub created: Vec<str> = []
+    /// Elements removed by the edit or by a cascade, as "type id".
+    @std.Json(omit_empty)
+    pub removed: Vec<str> = []
+}
+
+priv fn id_entry(mut v: Vec<str>, kind: str, id: str) {
+    if id.is_empty() { return }
+    let key = "$kind $id"
+    if !includes(v, key.clone()) { v.push(key) }
+}
+
+priv fn house_ids(h: House) -> Vec<str> {
+    let v: Vec<str> = []
+    for l in h.levels {
+        id_entry(mut v, "level", l.id.clone())
+        for r in l.rooms { id_entry(mut v, "room", r.id.clone()) }
+        for o in l.openings { id_entry(mut v, "opening", o.id.clone()) }
+        for f in l.furniture { id_entry(mut v, "furniture", f.id.clone()) }
+        for r in l.roof_planes { id_entry(mut v, "roof_plane", r.id.clone()) }
+    }
+    for s in h.stairs { id_entry(mut v, "stair", s.id.clone()) }
+    for p in h.platforms { id_entry(mut v, "platform", p.id.clone()) }
+    for t in h.terraces { id_entry(mut v, "terrace", t.id.clone()) }
+    for o in h.obstacles { id_entry(mut v, "obstacle", o.id.clone()) }
+    for p in h.plants { id_entry(mut v, "plant", p.id.clone()) }
+    for o in h.outdoor { id_entry(mut v, "outdoor", o.id.clone()) }
+    if h.boundary is .Some(b) { for g in b.gates { id_entry(mut v, "gate", g.id.clone()) } }
+    for p in h.ground_patches { id_entry(mut v, "ground_patch", p.id.clone()) }
+    for p in h.paths { id_entry(mut v, "path", p.id.clone()) }
+    for r in h.railings { id_entry(mut v, "railing", r.id.clone()) }
+    if h.context is .Some(q) {
+        for s in q.streets { id_entry(mut v, "street", s.id.clone()) }
+        for n in q.neighbors { id_entry(mut v, "neighbor", n.id.clone()) }
+    }
+    for m in h.materials_catalog { id_entry(mut v, "material", m.id.clone()) }
+    for a in h.assemblies { id_entry(mut v, "assembly", a.id.clone()) }
+    for p in h.budget.price_table { id_entry(mut v, "price", p.id.clone()) }
+    if h.structure is .Some(s) {
+        for b in s.beams { id_entry(mut v, "beam", b.id.clone()) }
+        for c in s.columns { id_entry(mut v, "column", c.id.clone()) }
+        for w in s.walls { id_entry(mut v, "bearing_wall", w.id.clone()) }
+    }
+    if h.systems is .Some(s) {
+        for g in s.groups { id_entry(mut v, "system_group", g.id.clone()) }
+        for n in s.nodes { id_entry(mut v, "system_node", n.id.clone()) }
+        for r in s.runs { id_entry(mut v, "system_run", r.id.clone()) }
+    }
+    v
 }
 
 priv fn Workspace.replace_with(mut t: Workspace, move other: Workspace) -> Summary {
@@ -671,9 +722,15 @@ priv fn Workspace.replace_with(mut t: Workspace, move other: Workspace) -> Summa
         for h in other.report.findings { if same(q, h) { still = true } }
         if !still { resolved.push("${q.code} ${std.text.join(q.ids, ", ")}".trim()) }
     }
+    let before = house_ids(t.house)
+    let after = house_ids(other.house)
+    let created: Vec<str> = []
+    for k in after { if !includes(before, k.clone()) { created.push(k.clone()) } }
+    let removed: Vec<str> = []
+    for k in before { if !includes(after, k.clone()) { removed.push(k.clone()) } }
     let errors = other.report.errors()
     let m = other.measures.rounded()
-    let r = Summary { errors, warnings: other.report.findings.len() - errors, introduced, resolved, built: m.built, usable: m.usable, all_in: other.report.estimate.all_in, difference: other.report.estimate.all_in - t.report.estimate.all_in, undo_steps: other.history.len() }
+    let r = Summary { errors, warnings: other.report.findings.len() - errors, introduced, resolved, built: m.built, usable: m.usable, all_in: other.report.estimate.all_in, difference: other.report.estimate.all_in - t.report.estimate.all_in, undo_steps: other.history.len(), created, removed }
     t = other
     r
 }

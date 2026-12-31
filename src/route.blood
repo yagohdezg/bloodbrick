@@ -1,0 +1,1053 @@
+/// One way to find routes for pipes and cables through floors, ceilings and walls.
+/// It also holds the shared Propose → Look → Apply merge used by the engine and the window.
+namespace bloodbrick
+
+/// Spacing of the floor and ceiling routing grids, in meters.
+pub const ROUTE_GRID: f64 = 0.25
+/// Cost of changing direction once, in meters of equivalent pipe.
+pub const ROUTE_BEND_COST: f64 = 0.25
+/// Cost factor for a meter through an open room.
+pub const ROUTE_ROOM_COST: f64 = 2.4
+/// Cost factor for a meter through a hallway or other circulation space.
+pub const ROUTE_CORRIDOR_COST: f64 = 0.85
+/// Cost factor for a meter along a wall or through a wall shaft.
+pub const ROUTE_WALL_COST: f64 = 0.55
+/// Cost factor when a run shares a parallel lane with an existing run.
+pub const ROUTE_SHARE_DISCOUNT: f64 = 0.4
+/// Height that ceiling runs need below the structural slab, in meters.
+pub const ROUTE_CEILING_CLEARANCE: f64 = 0.10
+/// Height of floor runs above the finished floor, in meters.
+pub const ROUTE_FLOOR_CLEARANCE: f64 = 0.05
+/// Distance from an existing run where a parallel lane counts as shared, in meters.
+pub const ROUTE_LANE_BAND: f64 = 0.6
+/// How far from an endpoint the router looks for a floor, ceiling or wall node, in meters.
+pub const ROUTE_ENDPOINT_REACH: f64 = 0.75
+
+/// Settings for one route. `existing` are the paths of other runs; `separation` is the
+/// distance to keep from them, and a lane near one is cheaper by `share_discount`.
+@derive(std.Json)
+pub struct RouteOptions {
+    pub separation: f64 = 0.0
+    pub share_discount: f64 = ROUTE_SHARE_DISCOUNT
+    pub bend_cost: f64 = ROUTE_BEND_COST
+    pub room_cost: f64 = ROUTE_ROOM_COST
+    pub corridor_cost: f64 = ROUTE_CORRIDOR_COST
+    pub wall_cost: f64 = ROUTE_WALL_COST
+    pub ceiling_clearance: f64 = ROUTE_CEILING_CLEARANCE
+    pub floor_clearance: f64 = ROUTE_FLOOR_CLEARANCE
+    /// Minimum fall for a straight drainage run (meters of drop per meter).
+    pub slope: f64 = 0.0
+    /// Existing routes: each is a 3D polyline `[[x, y, z], ...]`.
+    pub existing: Vec<Vec<Vec<f64>>> = []
+    pub avoid_footings: bool = true
+}
+
+/// The result of finding one route.
+@derive(std.Json)
+pub struct RouteResult {
+    pub ok: bool = false
+    pub path: Vec<Vec<f64>> = []
+    pub error: str = ""
+    pub length_m: f64 = 0.0
+    pub bends: u64 = 0
+    /// True when the route uses a ceiling plane.
+    pub ceiling: bool = false
+    /// Height that ceiling runs need below the slab, in meters. Zero when there is no ceiling run.
+    pub ceiling_clearance_m: f64 = 0.0
+}
+
+priv struct Obstacles {
+    pub windows: Vec<Rect>
+    pub doors: Vec<(Rect, f64, f64)>
+    pub stairs: Vec<Rect>
+    pub columns: Vec<Rect>
+    pub beams: Vec<Rect>
+    pub foundations: Vec<(Rect, f64, f64)>
+    pub stair_rooms: Vec<Rect>
+}
+
+priv fn level_is_wall(lev: BuiltLevel, x: f64, y: f64) -> bool {
+    in_any(lev.footings, x, y) && room_at(lev.n, x, y) is .None
+}
+
+priv fn level_factor(lev: BuiltLevel, x: f64, y: f64, opts: RouteOptions) -> f64 {
+    if level_is_wall(lev, x, y) { return opts.wall_cost }
+    match room_at(lev.n, x, y) {
+        .Some(i) => {
+            let use = lev.n.rooms[i].use
+            if use == "hallway" { opts.corridor_cost } else { opts.room_cost }
+        },
+        .None => opts.wall_cost,
+    }
+}
+
+priv fn obstacles_for_level(c: Compiled, k: u64, foundations: [Foundation]) -> Obstacles {
+    let lev = c.levels[k]
+    let n = lev.n
+    let windows: Vec<Rect> = []
+    let doors: Vec<(Rect, f64, f64)> = []
+    for h in lev.openings {
+        if h.type == "window" {
+            windows.push(h.r)
+        } else {
+            doors.push((h.r, h.z0, h.z1))
+        }
+    }
+    let stairs: Vec<Rect> = []
+    for s in c.house.stairs {
+        for f in s.flights {
+            let lo = f.z0.min(f.z1).min(f.z)
+            let hi = f.z0.max(f.z1).max(f.z)
+            if lo <= n.z + n.height + 0.05 && hi >= n.z - 0.05 { stairs.push(f.r) }
+        }
+    }
+    let columns: Vec<Rect> = []
+    let beams: Vec<Rect> = []
+    match c.house.structure {
+        .Some(st) => {
+            for q in st.columns {
+                if q.level != n.id || q.at.len() < 2 { continue }
+                let half = match section(q.section) { .Some(sec) => sec.b / 2000.0, .None => 0.1 }
+                columns.push(rect(q.at[0] - half, q.at[1] - half, q.at[0] + half, q.at[1] + half))
+            }
+            for b in st.beams {
+                if b.level != n.id || b.a.len() < 2 || b.b.len() < 2 { continue }
+                let half = match section(b.section) { .Some(sec) => sec.b / 2000.0 + 0.005, .None => 0.105 }
+                let l = beam_line(b)
+                if l.x {
+                    beams.push(rect(l.pos - half, l.lo, l.pos + half, l.hi))
+                } else {
+                    beams.push(rect(l.lo, l.pos - half, l.hi, l.pos + half))
+                }
+            }
+        },
+        .None => (),
+    }
+    let fnd: Vec<(Rect, f64, f64)> = []
+    for f in foundations {
+        fnd.push((f.rect(), f.z, f.z + f.thick))
+    }
+    let stair_rooms: Vec<Rect> = []
+    for r in n.rooms {
+        if r.use == "stair" {
+            for q in r.r.rs { stair_rooms.push(q) }
+        }
+    }
+    Obstacles { windows, doors, stairs, columns, beams, foundations: fnd, stair_rooms }
+}
+
+priv fn in_grown(r: Rect, x: f64, y: f64) -> bool { r.grow(0.005).touches(x, y) }
+
+priv fn blocked_reason(obs: Obstacles, x: f64, y: f64, z: f64, ceiling: bool) -> str {
+    for r in obs.windows { if in_grown(r, x, y) { return "a window" } }
+    for o in obs.doors {
+        if in_grown(o.0, x, y) && z >= o.1 - 0.005 && z <= o.2 + 0.005 { return "a door" }
+    }
+    for r in obs.stairs { if in_grown(r, x, y) { return "the stairs" } }
+    for r in obs.stair_rooms { if in_grown(r, x, y) { return "the stairwell" } }
+    for r in obs.columns { if in_grown(r, x, y) { return "a column" } }
+    if ceiling { for r in obs.beams { if in_grown(r, x, y) { return "a beam" } } }
+    for f in obs.foundations {
+        if z >= f.1 - 0.005 && z <= f.2 + 0.005 && in_grown(f.0, x, y) { return "a footing" }
+    }
+    "".clone()
+}
+
+/// Segment against an axis-aligned rectangle, by Liang-Barsky, with a small tolerance.
+priv fn seg_hits_rect(ax: f64, ay: f64, bx: f64, by: f64, r: Rect) -> bool {
+    let q = r.grow(0.003)
+    let dx = bx - ax
+    let dy = by - ay
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    if dx.abs() < 0.000001 {
+        if ax < q.x0 || ax > q.x1 { return false }
+    } else {
+        let a = (q.x0 - ax) / dx
+        let b = (q.x1 - ax) / dx
+        if a > b { let tmp = a; a = b; b = tmp }
+        t0 = t0.max(a)
+        t1 = t1.min(b)
+        if t0 > t1 { return false }
+    }
+    if dy.abs() < 0.000001 {
+        if ay < q.y0 || ay > q.y1 { return false }
+    } else {
+        let a = (q.y0 - ay) / dy
+        let b = (q.y1 - ay) / dy
+        if a > b { let tmp = a; a = b; b = tmp }
+        t0 = t0.max(a)
+        t1 = t1.min(b)
+        if t0 > t1 { return false }
+    }
+    true
+}
+
+priv fn seg_blocked_reason(obs: Obstacles, z: f64, ceiling: bool, ax: f64, ay: f64, bx: f64, by: f64) -> str {
+    for r in obs.windows { if seg_hits_rect(ax, ay, bx, by, r) { return "a window" } }
+    for o in obs.doors {
+        if z >= o.1 - 0.005 && z <= o.2 + 0.005 && seg_hits_rect(ax, ay, bx, by, o.0) { return "a door" }
+    }
+    for r in obs.stairs { if seg_hits_rect(ax, ay, bx, by, r) { return "the stairs" } }
+    for r in obs.stair_rooms { if seg_hits_rect(ax, ay, bx, by, r) { return "the stairwell" } }
+    for r in obs.columns { if seg_hits_rect(ax, ay, bx, by, r) { return "a column" } }
+    if ceiling { for r in obs.beams { if seg_hits_rect(ax, ay, bx, by, r) { return "a beam" } } }
+    for f in obs.foundations {
+        if z >= f.1 - 0.005 && z <= f.2 + 0.005 && seg_hits_rect(ax, ay, bx, by, f.0) { return "a footing" }
+    }
+    "".clone()
+}
+
+priv fn point_path_dist(x: f64, y: f64, z: f64, paths: [Vec<Vec<f64>>]) -> f64 {
+    let best = 1.0e30
+    for path in paths {
+        let n = path.len()
+        if n == 0 { continue }
+        if n == 1 {
+            let p = path[0]
+            let px = if p.len() > 0 { p[0] } else { 0.0 }
+            let py = if p.len() > 1 { p[1] } else { 0.0 }
+            let pz = if p.len() > 2 { p[2] } else { 0.0 }
+            let d = ((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz)).sqrt()
+            best = best.min(d)
+            continue
+        }
+        for i in 1..n {
+            let a = path[i - 1]
+            let b = path[i]
+            let ax = if a.len() > 0 { a[0] } else { 0.0 }
+            let ay = if a.len() > 1 { a[1] } else { 0.0 }
+            let az = if a.len() > 2 { a[2] } else { 0.0 }
+            let bx = if b.len() > 0 { b[0] } else { 0.0 }
+            let by = if b.len() > 1 { b[1] } else { 0.0 }
+            let bz = if b.len() > 2 { b[2] } else { 0.0 }
+            let dx = bx - ax
+            let dy = by - ay
+            let dz = bz - az
+            let l2 = dx * dx + dy * dy + dz * dz
+            let t = if l2 > 0.0000000001 { (((x - ax) * dx + (y - ay) * dy + (z - az) * dz) / l2).max(0.0).min(1.0) } else { 0.0 }
+            let qx = ax + dx * t
+            let qy = ay + dy * t
+            let qz = az + dz * t
+            let d = ((x - qx) * (x - qx) + (y - qy) * (y - qy) + (z - qz) * (z - qz)).sqrt()
+            best = best.min(d)
+        }
+    }
+    best
+}
+
+priv fn edge_hits_existing(opts: RouteOptions, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> bool {
+    if opts.separation <= 0.0 || opts.existing.len() == 0 { return false }
+    for i in 0..=4u64 {
+        let t = i.to_f64() / 4.0
+        let d = point_path_dist(ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t, opts.existing)
+        if d < opts.separation - 0.000001 { return true }
+    }
+    false
+}
+
+priv fn lane_discount(opts: RouteOptions, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    if opts.existing.len() == 0 || opts.share_discount >= 1.0 { return 1.0 }
+    let mx = (ax + bx) / 2.0
+    let my = (ay + by) / 2.0
+    let mz = (az + bz) / 2.0
+    let d = point_path_dist(mx, my, mz, opts.existing)
+    if d <= opts.separation + ROUTE_LANE_BAND { return opts.share_discount.max(0.05).min(1.0) }
+    1.0
+}
+
+priv struct RouteNode {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub level: u64,
+    /// 0 grid floor, 1 grid ceiling, 2 wall floor, 3 wall ceiling.
+    pub kind: u8,
+    pub factor: f64,
+}
+
+@derive(Copy)
+priv struct RouteEdge {
+    pub to: u64,
+    pub dir: u8,
+    pub cost: f64,
+}
+
+priv struct LevelGraph {
+    pub k: u64,
+    pub x0: f64,
+    pub y0: f64,
+    pub nx: u64,
+    pub ny: u64,
+    pub floor_z: f64,
+    pub ceil_z: f64,
+    pub floor_grid: Vec<i64>,
+    pub ceil_grid: Vec<i64>,
+    pub wall_floor: Vec<i64>,
+    pub wall_ceil: Vec<i64>,
+}
+
+priv struct RouteGraph {
+    pub nodes: Vec<RouteNode>,
+    pub adj: Vec<Vec<RouteEdge>>,
+    pub levels: Vec<LevelGraph>,
+    pub risers: u64,
+}
+
+priv fn opposite_dir(d: u8) -> u8 {
+    match d { 0 => 1, 1 => 0, 2 => 3, 3 => 2, 4 => 5, _ => 4 }
+}
+
+priv fn dir_of(dx: f64, dy: f64, dz: f64) -> u8 {
+    let ax = dx.abs()
+    let ay = dy.abs()
+    let az = dz.abs()
+    if az > ax && az > ay { return if dz > 0.0 { 4 } else { 5 } }
+    if ax >= ay { if dx >= 0.0 { 0 } else { 1 } } else { if dy >= 0.0 { 2 } else { 3 } }
+}
+
+priv fn add_node(mut g: RouteGraph, x: f64, y: f64, z: f64, level: u64, kind: u8, factor: f64) -> u64 {
+    g.nodes.push(RouteNode { x, y, z, level, kind, factor })
+    let empty: Vec<RouteEdge> = []
+    g.adj.push(empty)
+    g.nodes.len() - 1
+}
+
+priv fn add_edge(mut g: RouteGraph, a: u64, b: u64, opts: RouteOptions) {
+    if a == b { return }
+    let na = g.nodes[a]
+    let nb = g.nodes[b]
+    if edge_hits_existing(opts, na.x, na.y, na.z, nb.x, nb.y, nb.z) { return }
+    let dx = nb.x - na.x
+    let dy = nb.y - na.y
+    let dz = nb.z - na.z
+    let length = (dx * dx + dy * dy + dz * dz).sqrt()
+    if length < 0.000001 { return }
+    let factor = (na.factor + nb.factor) / 2.0
+    let cost = length * factor * lane_discount(opts, na.x, na.y, na.z, nb.x, nb.y, nb.z)
+    let d = dir_of(dx, dy, dz)
+    g.adj[a].push(RouteEdge { to: b, dir: d, cost })
+    g.adj[b].push(RouteEdge { to: a, dir: opposite_dir(d), cost })
+}
+
+priv fn build_level_graph(mut g: RouteGraph, c: Compiled, k: u64, obs: Obstacles, opts: RouteOptions) -> LevelGraph {
+    let lev = c.levels[k]
+    let n = lev.n
+    let floor_z = n.z + opts.floor_clearance
+    let ceil_z = n.z + n.height - opts.ceiling_clearance
+    if ceil_z <= floor_z + 0.02 { ceil_z = floor_z + 0.02 }
+    if lev.footings.len() == 0 {
+        return LevelGraph { k, x0: 0.0, y0: 0.0, nx: 0, ny: 0, floor_z, ceil_z, floor_grid: [], ceil_grid: [], wall_floor: [], wall_ceil: [] }
+    }
+    let minx = lev.footings[0].x0
+    let maxx = lev.footings[0].x1
+    let miny = lev.footings[0].y0
+    let maxy = lev.footings[0].y1
+    for r in lev.footings {
+        minx = minx.min(r.x0)
+        maxx = maxx.max(r.x1)
+        miny = miny.min(r.y0)
+        maxy = maxy.max(r.y1)
+    }
+    let x0 = (minx / ROUTE_GRID).floor() * ROUTE_GRID
+    let y0 = (miny / ROUTE_GRID).floor() * ROUTE_GRID
+    let nx = (((maxx - x0) / ROUTE_GRID).ceil().max(0.0).to_u64()) + 1
+    let ny = (((maxy - y0) / ROUTE_GRID).ceil().max(0.0).to_u64()) + 1
+    let cell_count = nx * ny
+    let floor_grid: Vec<i64> = Vec.filled(cell_count, -1i64)
+    let ceil_grid: Vec<i64> = Vec.filled(cell_count, -1i64)
+    for j in 0..ny {
+        for i in 0..nx {
+            let x = x0 + i.to_f64() * ROUTE_GRID
+            let y = y0 + j.to_f64() * ROUTE_GRID
+            if !in_any(lev.footings, x, y) { continue }
+            let idx = i * ny + j
+            let fac = level_factor(lev, x, y, opts)
+            if blocked_reason(obs, x, y, floor_z, false).is_empty() {
+                floor_grid[idx] = add_node(mut g, x, y, floor_z, k, 0, fac).to_i64()
+            }
+            if blocked_reason(obs, x, y, ceil_z, true).is_empty() {
+                ceil_grid[idx] = add_node(mut g, x, y, ceil_z, k, 1, fac).to_i64()
+            }
+        }
+    }
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = i * ny + j
+            let x = x0 + i.to_f64() * ROUTE_GRID
+            let y = y0 + j.to_f64() * ROUTE_GRID
+            if i + 1 < nx {
+                let idx2 = (i + 1) * ny + j
+                let bx = x + ROUTE_GRID
+                let fa = floor_grid[idx]
+                let fb = floor_grid[idx2]
+                if fa >= 0 && fb >= 0 && seg_blocked_reason(obs, floor_z, false, x, y, bx, y).is_empty() { add_edge(mut g, fa.to_u64(), fb.to_u64(), opts) }
+                let ca = ceil_grid[idx]
+                let cb = ceil_grid[idx2]
+                if ca >= 0 && cb >= 0 && seg_blocked_reason(obs, ceil_z, true, x, y, bx, y).is_empty() { add_edge(mut g, ca.to_u64(), cb.to_u64(), opts) }
+            }
+            if j + 1 < ny {
+                let idx2 = i * ny + (j + 1)
+                let by = y + ROUTE_GRID
+                let fa = floor_grid[idx]
+                let fb = floor_grid[idx2]
+                if fa >= 0 && fb >= 0 && seg_blocked_reason(obs, floor_z, false, x, y, x, by).is_empty() { add_edge(mut g, fa.to_u64(), fb.to_u64(), opts) }
+                let ca = ceil_grid[idx]
+                let cb = ceil_grid[idx2]
+                if ca >= 0 && cb >= 0 && seg_blocked_reason(obs, ceil_z, true, x, y, x, by).is_empty() { add_edge(mut g, ca.to_u64(), cb.to_u64(), opts) }
+            }
+        }
+    }
+    let lnx = lev.nx()
+    let lny = lev.ny()
+    let cell_total = lev.cells.len()
+    let wall_floor: Vec<i64> = Vec.filled(cell_total, -1i64)
+    let wall_ceil: Vec<i64> = Vec.filled(cell_total, -1i64)
+    for j in 0..lny {
+        for i in 0..lnx {
+            let ci = j * lnx + i
+            if ci >= cell_total { continue }
+            let cell = lev.cells[ci]
+            let wall = match cell.kind { .Wall => true, _ => false }
+            if !wall { continue }
+            let x = cell.r.cx()
+            let y = cell.r.cy()
+            let fac = opts.wall_cost
+            if blocked_reason(obs, x, y, floor_z, false).is_empty() {
+                wall_floor[ci] = add_node(mut g, x, y, floor_z, k, 2, fac).to_i64()
+            }
+            if blocked_reason(obs, x, y, ceil_z, true).is_empty() {
+                wall_ceil[ci] = add_node(mut g, x, y, ceil_z, k, 3, fac).to_i64()
+            }
+        }
+    }
+    // Adjacent wall cells form the exact lines along walls; each cell centre is on the wall centre line.
+    for j in 0..lny {
+        for i in 0..lnx {
+            let ci = j * lnx + i
+            if ci >= cell_total { continue }
+            let cell = lev.cells[ci]
+            let wall = match cell.kind { .Wall => true, _ => false }
+            if !wall { continue }
+            let x = cell.r.cx()
+            let y = cell.r.cy()
+            if i + 1 < lnx {
+                let c2 = j * lnx + (i + 1)
+                if c2 < cell_total {
+                    let b = lev.cells[c2]
+                    if match b.kind { .Wall => true, _ => false } {
+                        if wall_floor[ci] >= 0 && wall_floor[c2] >= 0 && seg_blocked_reason(obs, floor_z, false, x, y, b.r.cx(), b.r.cy()).is_empty() {
+                            add_edge(mut g, wall_floor[ci].to_u64(), wall_floor[c2].to_u64(), opts)
+                        }
+                        if wall_ceil[ci] >= 0 && wall_ceil[c2] >= 0 && seg_blocked_reason(obs, ceil_z, true, x, y, b.r.cx(), b.r.cy()).is_empty() {
+                            add_edge(mut g, wall_ceil[ci].to_u64(), wall_ceil[c2].to_u64(), opts)
+                        }
+                    }
+                }
+            }
+            if j + 1 < lny {
+                let c2 = (j + 1) * lnx + i
+                if c2 < cell_total {
+                    let b = lev.cells[c2]
+                    if match b.kind { .Wall => true, _ => false } {
+                        if wall_floor[ci] >= 0 && wall_floor[c2] >= 0 && seg_blocked_reason(obs, floor_z, false, x, y, b.r.cx(), b.r.cy()).is_empty() {
+                            add_edge(mut g, wall_floor[ci].to_u64(), wall_floor[c2].to_u64(), opts)
+                        }
+                        if wall_ceil[ci] >= 0 && wall_ceil[c2] >= 0 && seg_blocked_reason(obs, ceil_z, true, x, y, b.r.cx(), b.r.cy()).is_empty() {
+                            add_edge(mut g, wall_ceil[ci].to_u64(), wall_ceil[c2].to_u64(), opts)
+                        }
+                    }
+                }
+            }
+            // Link the exact wall line to the 0.25 m grid beside it.
+            let gi_c = ((x - x0) / ROUTE_GRID).round().to_i64()
+            let gj_c = ((y - y0) / ROUTE_GRID).round().to_i64()
+            for dj in -2i64..=2 {
+                for di in -2i64..=2 {
+                    let gi = gi_c + di
+                    let gj = gj_c + dj
+                    if gi < 0 || gj < 0 || gi >= nx.to_i64() || gj >= ny.to_i64() { continue }
+                    let idx = gi.to_u64() * ny + gj.to_u64()
+                    let gx = x0 + gi.to_f64() * ROUTE_GRID
+                    let gy = y0 + gj.to_f64() * ROUTE_GRID
+                    if ((gx - x) * (gx - x) + (gy - y) * (gy - y)).sqrt() > 0.45 { continue }
+                    if wall_floor[ci] >= 0 && floor_grid[idx] >= 0 && seg_blocked_reason(obs, floor_z, false, x, y, gx, gy).is_empty() {
+                        add_edge(mut g, wall_floor[ci].to_u64(), floor_grid[idx].to_u64(), opts)
+                    }
+                    if wall_ceil[ci] >= 0 && ceil_grid[idx] >= 0 && seg_blocked_reason(obs, ceil_z, true, x, y, gx, gy).is_empty() {
+                        add_edge(mut g, wall_ceil[ci].to_u64(), ceil_grid[idx].to_u64(), opts)
+                    }
+                }
+            }
+            // The only vertical step in a floor is inside a wall.
+            if wall_floor[ci] >= 0 && wall_ceil[ci] >= 0 {
+                add_edge(mut g, wall_floor[ci].to_u64(), wall_ceil[ci].to_u64(), opts)
+            }
+        }
+    }
+    LevelGraph { k, x0, y0, nx, ny, floor_z, ceil_z, floor_grid, ceil_grid, wall_floor, wall_ceil }
+}
+
+priv fn add_risers(mut g: RouteGraph, c: Compiled, opts: RouteOptions) {
+    let n = c.levels.len()
+    if n < 2 { return }
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b => if c.levels[a].n.z < c.levels[b].n.z { Ordering.Less } else if c.levels[a].n.z > c.levels[b].n.z { Ordering.Greater } else { Ordering.Equal } }
+    for oi in 1..order.len() {
+        let lk = order[oi - 1]
+        let uk = order[oi]
+        let lower_z = c.levels[lk].n.z
+        let upper_z = c.levels[uk].n.z
+        if upper_z <= lower_z + 0.05 { continue }
+        let lw = g.levels[lk].wall_ceil.clone()
+        if lw.len() == 0 { continue }
+        let upper_cells = c.levels[uk].cells
+        let u_floor = g.levels[uk].wall_floor.clone()
+        let lnx = c.levels[lk].nx()
+        let lny = c.levels[lk].ny()
+        let total = lw.len()
+        for j in 0..lny {
+            for i in 0..lnx {
+                let ci = j * lnx + i
+                if ci >= total || lw[ci] < 0 { continue }
+                let node_id = lw[ci].to_u64()
+                let p = g.nodes[node_id]
+                if !level_is_wall(c.levels[uk], p.x, p.y) { continue }
+                let best: i64 = -1
+                let best_d = 1.0e30
+                for ui in 0..upper_cells.len() {
+                    if ui >= u_floor.len() || u_floor[ui] < 0 { continue }
+                    let cell = upper_cells[ui]
+                    if match cell.kind { .Wall => true, _ => false } && cell.r.grow(0.002).touches(p.x, p.y) {
+                        let q = g.nodes[u_floor[ui].to_u64()]
+                        let d = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
+                        if d < best_d {
+                            best_d = d
+                            best = u_floor[ui]
+                        }
+                    }
+                }
+                if best >= 0 {
+                    add_edge(mut g, node_id, best.to_u64(), opts)
+                    g.risers += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn build_graph(c: Compiled, opts: RouteOptions) -> RouteGraph {
+    let g = RouteGraph { nodes: [], adj: [], levels: [], risers: 0 }
+    let foundations: Vec<Foundation> = []
+    if opts.avoid_footings {
+        match c.house.structure {
+            .Some(st) => {
+                if st.beams.len() > 0 || st.columns.len() > 0 || st.walls.len() > 0 {
+                    let plan = plan_footings(c, st, trace(c, st, ""), subsoil(c.house))
+                    for f in plan.items { foundations.push(f.clone()) }
+                }
+            },
+            .None => (),
+        }
+    }
+    for k in 0..c.levels.len() {
+        let obs = obstacles_for_level(c, k, foundations)
+        let lg = build_level_graph(mut g, c, k, obs, opts)
+        g.levels.push(lg)
+    }
+    add_risers(mut g, c, opts)
+    g
+}
+
+priv struct Candidate {
+    pub node: u64,
+    pub cost: f64,
+}
+
+priv fn endpoint_candidates(g: RouteGraph, c: Compiled, obs: Obstacles, k: u64, x: f64, y: f64, z: f64, opts: RouteOptions) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let _ = opts
+    let lg = g.levels[k]
+    let want_ceil = (z - lg.ceil_z).abs() < (z - lg.floor_z).abs()
+    let plane_z = if want_ceil { lg.ceil_z } else { lg.floor_z }
+    // The terminal drop is vertical over the point; the rest stays on its plane.
+    let drop_clear = true
+    for s in 0..=8u64 {
+        let t = s.to_f64() / 8.0
+        let sz = z + (plane_z - z) * t
+        if !blocked_reason(obs, x, y, sz, want_ceil).is_empty() { drop_clear = false; break }
+    }
+    if !drop_clear { return out }
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.level != k { continue }
+        let n_ceil = n.kind == 1 || n.kind == 3
+        if n_ceil != want_ceil { continue }
+        let dx = n.x - x
+        let dy = n.y - y
+        let d2 = dx * dx + dy * dy
+        if d2 > ROUTE_ENDPOINT_REACH * ROUTE_ENDPOINT_REACH { continue }
+        let planar = d2.sqrt()
+        if planar > 0.0001 && !seg_blocked_reason(obs, plane_z, want_ceil, x, y, n.x, n.y).is_empty() { continue }
+        let d = (z - plane_z).abs() + planar
+        out.push(Candidate { node: i, cost: d.max(0.01) * n.factor })
+    }
+    out.sort_by { a, b => if a.cost < b.cost { Ordering.Less } else if a.cost > b.cost { Ordering.Greater } else if a.node < b.node { Ordering.Less } else if a.node > b.node { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+@derive(Copy)
+priv struct HeapItem {
+    pub f: f64,
+    pub state: u64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+priv fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    if (a.f - b.f).abs() > 0.000000001 { return a.f < b.f }
+    if (a.x - b.x).abs() > 0.000000001 { return a.x < b.x }
+    if (a.y - b.y).abs() > 0.000000001 { return a.y < b.y }
+    if (a.z - b.z).abs() > 0.000000001 { return a.z < b.z }
+    a.state < b.state
+}
+
+priv fn heap_push(mut h: Vec<HeapItem>, item: HeapItem) {
+    h.push(item)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !heap_less(h[i], h[p]) { break }
+        let t = h[p]
+        h[p] = h[i]
+        h[i] = t
+        i = p
+    }
+}
+
+priv fn heap_pop(mut h: Vec<HeapItem>) -> Option<HeapItem> {
+    if h.len() == 0 { return .None }
+    let top = h[0]
+    let last = h[h.len() - 1]
+    let _ = h.pop() catch { NotFound { .. } => last }
+    if h.len() == 0 { return .Some(top) }
+    h[0] = last
+    let i = 0
+    while true {
+        let l = 2 * i + 1
+        if l >= h.len() { break }
+        let r = l + 1
+        let s = if r < h.len() && heap_less(h[r], h[l]) { r } else { l }
+        if !heap_less(h[s], h[i]) { break }
+        let t = h[i]
+        h[i] = h[s]
+        h[s] = t
+        i = s
+    }
+    .Some(top)
+}
+
+priv fn simplify_path(points: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    // Remove consecutive duplicates first.
+    let clean: Vec<Vec<f64>> = []
+    for p in points {
+        if p.len() < 3 { continue }
+        let same = false
+        if clean.len() > 0 {
+            let q = clean[clean.len() - 1]
+            let d = (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] - q[2]).abs()
+            if d < 0.0001 { same = true }
+        }
+        if !same { clean.push(p.clone()) }
+    }
+    if clean.len() <= 2 { return clean }
+    let out: Vec<Vec<f64>> = []
+    out.push(clean[0].clone())
+    for i in 1..clean.len() - 1 {
+        let a = clean[i - 1]
+        let b = clean[i]
+        let c = clean[i + 1]
+        let dx1 = b[0] - a[0]
+        let dy1 = b[1] - a[1]
+        let dz1 = b[2] - a[2]
+        let dx2 = c[0] - b[0]
+        let dy2 = c[1] - b[1]
+        let dz2 = c[2] - b[2]
+        let l1 = (dx1 * dx1 + dy1 * dy1 + dz1 * dz1).sqrt()
+        let l2 = (dx2 * dx2 + dy2 * dy2 + dz2 * dz2).sqrt()
+        let straight = false
+        if l1 > 0.000001 && l2 > 0.000001 {
+            let cross = ((dy1 * dz2 - dz1 * dy2) * (dy1 * dz2 - dz1 * dy2)
+                + (dz1 * dx2 - dx1 * dz2) * (dz1 * dx2 - dx1 * dz2)
+                + (dx1 * dy2 - dy1 * dx2) * (dx1 * dy2 - dy1 * dx2)).sqrt()
+            let dot = dx1 * dx2 + dy1 * dy2 + dz1 * dz2
+            if cross / (l1 * l2) < 0.0001 && dot > 0.0 { straight = true }
+        }
+        if !straight { out.push(b.clone()) }
+    }
+    out.push(clean[clean.len() - 1].clone())
+    out
+}
+
+priv fn path_metrics(path: [Vec<f64>], opts: RouteOptions, ceiling: bool) -> RouteResult {
+    let length: f64 = 0.0
+    for i in 1..path.len() {
+        let a = path[i - 1]
+        let b = path[i]
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        let dz = b[2] - a[2]
+        length += (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+    let bends: u64 = if path.len() > 2 { path.len() - 2 } else { 0 }
+    let out: Vec<Vec<f64>> = []
+    for p in path { out.push(p.clone()) }
+    RouteResult { ok: true, path: out, error: "".clone(), length_m: length, bends, ceiling, ceiling_clearance_m: if ceiling { opts.ceiling_clearance } else { 0.0 } }
+}
+
+priv fn fail_route(message: str) -> RouteResult {
+    RouteResult { ok: false, path: [], error: message.clone(), length_m: 0.0, bends: 0, ceiling: false, ceiling_clearance_m: 0.0 }
+}
+
+/// Finds the shortest route between two 3D points, each on its own level.
+/// Points are absolute `[x, y, z]` in house axes. The result is deterministic.
+pub fn route(c: Compiled, from_level: str, from: Vec<f64>, to_level: str, to: Vec<f64>, opts: RouteOptions) -> RouteResult {
+    let .Some(fk) = c.level(from_level.clone()) else {
+        return fail_route("No route exists: there is no level \"${from_level}\".")
+    }
+    let .Some(tk) = c.level(to_level.clone()) else {
+        return fail_route("No route exists: there is no level \"${to_level}\".")
+    }
+    if from.len() < 3 || to.len() < 3 {
+        return fail_route("No route exists: both ends need three coordinates [x, y, z].")
+    }
+    let fx = from[0]
+    let fy = from[1]
+    let fz = from[2]
+    let tx = to[0]
+    let ty = to[1]
+    let tz = to[2]
+    let flev = c.levels[fk]
+    let tlev = c.levels[tk]
+    if !in_any(flev.footings, fx, fy) {
+        return fail_route("No route exists: the starting point (${dec(fx)}, ${dec(fy)}) is outside the floor of \"${from_level}\".")
+    }
+    if !in_any(tlev.footings, tx, ty) {
+        return fail_route("No route exists: the target point (${dec(tx)}, ${dec(ty)}) is outside the floor of \"${to_level}\".")
+    }
+    let foundations: Vec<Foundation> = []
+    if opts.avoid_footings {
+        match c.house.structure {
+            .Some(st) => {
+                if st.beams.len() > 0 || st.columns.len() > 0 || st.walls.len() > 0 {
+                    let plan = plan_footings(c, st, trace(c, st, ""), subsoil(c.house))
+                    for f in plan.items { foundations.push(f.clone()) }
+                }
+            },
+            .None => (),
+        }
+    }
+    let fobs = obstacles_for_level(c, fk, foundations)
+    let tobs = obstacles_for_level(c, tk, foundations)
+    let fceil = fz >= c.levels[fk].n.z + c.levels[fk].n.height - opts.ceiling_clearance - 0.02
+    let tceil = tz >= c.levels[tk].n.z + c.levels[tk].n.height - opts.ceiling_clearance - 0.02
+    let r0 = blocked_reason(fobs, fx, fy, fz, fceil)
+    if !r0.is_empty() {
+        return fail_route("No route exists: the starting point is on ${r0} at (${dec(fx)}, ${dec(fy)}) on \"${from_level}\".")
+    }
+    let r1 = blocked_reason(tobs, tx, ty, tz, tceil)
+    if !r1.is_empty() {
+        return fail_route("No route exists: the target point is on ${r1} at (${dec(tx)}, ${dec(ty)}) on \"${to_level}\".")
+    }
+    let g = build_graph(c, opts)
+    let starts = endpoint_candidates(g, c, fobs, fk, fx, fy, fz, opts)
+    if starts.len() == 0 {
+        return fail_route("No route exists: there is no clear floor, ceiling or wall to start from at (${dec(fx)}, ${dec(fy)}) on \"${from_level}\".")
+    }
+    let ends = endpoint_candidates(g, c, tobs, tk, tx, ty, tz, opts)
+    if ends.len() == 0 {
+        return fail_route("No route exists: there is no clear floor, ceiling or wall to reach (${dec(tx)}, ${dec(ty)}) on \"${to_level}\".")
+    }
+    let n_states = g.nodes.len() * 7
+    if n_states == 0 {
+        return fail_route("No route exists: the house has no floor to route through.")
+    }
+    let dist: Vec<f64> = Vec.filled(n_states, 1.0e300)
+    let prev: Vec<i64> = Vec.filled(n_states, -1i64)
+    let target_cost: Vec<f64> = Vec.filled(g.nodes.len(), -1.0)
+    for e in ends {
+        let cur = target_cost[e.node]
+        if cur < 0.0 || e.cost < cur { target_cost[e.node] = e.cost }
+    }
+    let heap: Vec<HeapItem> = []
+    for s in starts {
+        let state = s.node * 7 + 6
+        if s.cost < dist[state] {
+            dist[state] = s.cost
+            prev[state] = -2
+            let n = g.nodes[s.node]
+            heap_push(mut heap, HeapItem { f: s.cost, state, x: n.x, y: n.y, z: n.z })
+        }
+    }
+    let best_total = 1.0e300
+    let best_state = -1i64
+    while heap.len() > 0 {
+        let .Some(item) = heap_pop(mut heap) else { break }
+        if item.f >= best_total - 0.000000001 { break }
+        let state = item.state
+        let d_here = dist[state]
+        if item.f > d_here + 0.000000001 { continue }
+        let node = state / 7
+        let cd = (state % 7).to_u8()
+        let tc = target_cost[node]
+        if tc >= 0.0 {
+            let total = d_here + tc
+            if total < best_total - 0.000000001 || (total <= best_total + 0.000000001 && (best_state < 0 || state < best_state.to_u64())) {
+                best_total = total
+                best_state = state.to_i64()
+            }
+        }
+        let cur_node = g.nodes[node]
+        let edges = g.adj[node]
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            let nd = d_here + e.cost
+            if cd != 6 && cd != e.dir { nd += opts.bend_cost }
+            let ns = e.to * 7 + e.dir.to_u64()
+            if nd < dist[ns] - 0.000000001 {
+                dist[ns] = nd
+                prev[ns] = state.to_i64()
+                let nn = g.nodes[e.to]
+                heap_push(mut heap, HeapItem { f: nd, state: ns, x: nn.x, y: nn.y, z: nn.z })
+            }
+        }
+    }
+    if best_state < 0 {
+        if fk != tk {
+            if g.risers == 0 {
+                return fail_route("No route exists from \"${from_level}\" to \"${to_level}\": there is no wall on both floors that can carry a riser.")
+            }
+            return fail_route("No route exists from \"${from_level}\" to \"${to_level}\": stairs, columns, beams, windows and walls block every way.")
+        }
+        return fail_route("No route exists between (${dec(fx)}, ${dec(fy)}) and (${dec(tx)}, ${dec(ty)}) on \"${from_level}\": doors, windows, stairs, columns and beams block every way.")
+    }
+    // Reconstruct the graph nodes, then add the exact endpoints.
+    let states: Vec<u64> = []
+    let st = best_state.to_u64()
+    while true {
+        states.push(st)
+        let p = prev[st]
+        if p == -2 { break }
+        if p < 0 { break }
+        st = p.to_u64()
+    }
+    let pts: Vec<Vec<f64>> = []
+    pts.push([fx, fy, fz].to_vec())
+    let used_ceiling = false
+    let last_node_x = fx
+    let last_node_y = fy
+    let last_node_z = fz
+    for i in 0..states.len() {
+        let si = states[states.len() - 1 - i]
+        let node = g.nodes[si / 7]
+        if node.kind == 1 || node.kind == 3 { used_ceiling = true }
+        if i == 0 {
+            let planar = ((node.x - fx) * (node.x - fx) + (node.y - fy) * (node.y - fy)).sqrt()
+            if (node.z - fz).abs() > 0.0001 && planar > 0.0001 {
+                pts.push([fx, fy, node.z].to_vec())
+            }
+        }
+        let p = [node.x, node.y, node.z].to_vec()
+        let last = pts[pts.len() - 1]
+        if (p[0] - last[0]).abs() + (p[1] - last[1]).abs() + (p[2] - last[2]).abs() > 0.0001 { pts.push(p) }
+        last_node_x = node.x
+        last_node_y = node.y
+        last_node_z = node.z
+    }
+    let last_planar = ((tx - last_node_x) * (tx - last_node_x) + (ty - last_node_y) * (ty - last_node_y)).sqrt()
+    if (tz - last_node_z).abs() > 0.0001 && last_planar > 0.0001 {
+        pts.push([tx, ty, last_node_z].to_vec())
+    }
+    let endp = [tx, ty, tz].to_vec()
+    let lastp = pts[pts.len() - 1]
+    if (endp[0] - lastp[0]).abs() + (endp[1] - lastp[1]).abs() + (endp[2] - lastp[2]).abs() > 0.0001 { pts.push(endp) }
+    let clean = simplify_path(pts)
+    path_metrics(clean, opts, used_ceiling)
+}
+
+/// Routes between two system nodes, reading their levels and positions from the house.
+pub fn route_nodes(c: Compiled, from: SystemNode, to: SystemNode, opts: RouteOptions) -> RouteResult {
+    let a = node_pos(c, from.clone())
+    let b = node_pos(c, to.clone())
+    route(c, from.level, [a[0], a[1], a[2]].to_vec(), to.level, [b[0], b[1], b[2]].to_vec(), opts)
+}
+
+/// Collection of routed paths of existing runs, to pass as `RouteOptions.existing`.
+pub fn existing_paths(c: Compiled, sys: Systems, skip_system: str) -> Vec<Vec<Vec<f64>>> {
+    let out: Vec<Vec<Vec<f64>>> = []
+    for r in sys.runs {
+        if !skip_system.is_empty() && r.system == skip_system { continue }
+        if r.path.len() >= 2 {
+            let pts: Vec<Vec<f64>> = []
+            for p in r.path { pts.push(p.clone()) }
+            out.push(pts)
+        } else {
+            let .Some(a) = find_node(sys, r.from.clone()) else { continue }
+            let .Some(b) = find_node(sys, r.to.clone()) else { continue }
+            let pa = node_pos(c, a)
+            let pb = node_pos(c, b)
+            let pts: Vec<Vec<f64>> = [[pa[0], pa[1], pa[2]].to_vec(), [pb[0], pb[1], pb[2]].to_vec()]
+            out.push(pts)
+        }
+    }
+    out
+}
+
+/// A straight run with a slope, for drainage. It reuses the same obstacles without the 3D grid search.
+pub fn route_straight(c: Compiled, from_level: str, from: Vec<f64>, to_level: str, to: Vec<f64>, opts: RouteOptions) -> RouteResult {
+    let .Some(fk) = c.level(from_level.clone()) else {
+        return fail_route("No straight run exists: there is no level \"${from_level}\".")
+    }
+    let .Some(tk) = c.level(to_level.clone()) else {
+        return fail_route("No straight run exists: there is no level \"${to_level}\".")
+    }
+    if from.len() < 3 || to.len() < 3 {
+        return fail_route("No straight run exists: both ends need three coordinates [x, y, z].")
+    }
+    if fk != tk {
+        if (from[0] - to[0]).abs() > 0.001 || (from[1] - to[1]).abs() > 0.001 {
+            return fail_route("No straight sloped run exists between \"${from_level}\" and \"${to_level}\": a run between floors needs the same x and y in a wall.")
+        }
+        let p = [from[0], from[1]].to_vec()
+        if !level_is_wall(c.levels[fk], from[0], from[1]) || !level_is_wall(c.levels[tk], to[0], to[1]) {
+            return fail_route("No straight riser exists at (${dec(from[0])}, ${dec(from[1])}): it must be inside a wall on both floors.")
+        }
+        let path: Vec<Vec<f64>> = [from.clone(), to.clone()]
+        return path_metrics(path, opts, false)
+    }
+    let lev = c.levels[fk]
+    let foundations: Vec<Foundation> = []
+    if opts.avoid_footings {
+        match c.house.structure {
+            .Some(st) => {
+                if st.beams.len() > 0 || st.columns.len() > 0 || st.walls.len() > 0 {
+                    let plan = plan_footings(c, st, trace(c, st, ""), subsoil(c.house))
+                    for f in plan.items { foundations.push(f.clone()) }
+                }
+            },
+            .None => (),
+        }
+    }
+    let obs = obstacles_for_level(c, fk, foundations)
+    let dx = to[0] - from[0]
+    let dy = to[1] - from[1]
+    let horiz = (dx * dx + dy * dy).sqrt()
+    if horiz > 0.0001 {
+        let fall = from[2] - to[2]
+        let actual = fall / horiz
+        if opts.slope > 0.0 && actual < opts.slope - 0.000001 {
+            return fail_route("No straight sloped drain exists from (${dec(from[0])}, ${dec(from[1])}) to (${dec(to[0])}, ${dec(to[1])}): the fall is ${dec(actual * 100.0)}% over ${dec(horiz)} m, less than the required ${dec(opts.slope * 100.0)}%.")
+        }
+    } else if opts.slope > 0.0 {
+        return fail_route("No straight sloped drain exists: a sloped run needs a horizontal distance greater than zero.")
+    }
+    let steps = (horiz / 0.05).ceil().max(1.0).to_u64()
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let x = from[0] + dx * t
+        let y = from[1] + dy * t
+        let z = from[2] + (to[2] - from[2]) * t
+        let r = blocked_reason(obs, x, y, z, false)
+        if !r.is_empty() {
+            return fail_route("No straight sloped drain exists from (${dec(from[0])}, ${dec(from[1])}) to (${dec(to[0])}, ${dec(to[1])}): the line hits ${r} at (${dec(x)}, ${dec(y)}).")
+        }
+        if opts.separation > 0.0 && opts.existing.len() > 0 {
+            if point_path_dist(x, y, z, opts.existing) < opts.separation - 0.000001 {
+                return fail_route("No straight sloped drain exists from (${dec(from[0])}, ${dec(from[1])}) to (${dec(to[0])}, ${dec(to[1])}): it comes closer than ${dec(opts.separation)} m to another run.")
+            }
+        }
+    }
+    let _ = lev
+    let path: Vec<Vec<f64>> = [from.clone(), to.clone()]
+    path_metrics(path, opts, false)
+}
+
+// ---------------------------------------------------------------------------
+// Shared Propose → Look → Apply merge
+
+/// Whether a proposal covers a group, by id or by kind.
+priv fn proposal_covers(base: Systems, group_ids: [str], group_kinds: [str], group_id: str) -> bool {
+    if includes(group_ids, group_id.clone()) { return true }
+    for g in base.groups {
+        if g.id == group_id { return includes(group_kinds, g.kind.clone()) }
+    }
+    false
+}
+
+/// Replaces only what is still `auto` in `base` for the systems the proposal covers.
+/// Manually edited nodes and runs (`auto: false`) are kept, and so are automatic parts of
+/// other systems. Proposed nodes and runs are marked `auto`.
+pub fn apply_proposal(base: Systems, proposal: Systems) -> Systems {
+    let prop = proposal.clone()
+    for n in mut prop.nodes { n.auto = true }
+    for r in mut prop.runs { r.auto = true }
+    let groups: Vec<SystemGroup> = []
+    for g in base.groups { groups.push(g.clone()) }
+    for g in prop.groups {
+        if find_group(Systems { groups: groups.clone() }, g.id) is .None {
+            groups.push(g.clone())
+        } else if g.has_return_loop {
+            for x in mut groups {
+                if x.id == g.id && !x.has_return_loop { x.has_return_loop = true }
+            }
+        }
+    }
+    let prop_group_ids: Vec<str> = []
+    let prop_group_kinds: Vec<str> = []
+    for g in prop.groups {
+        prop_group_ids.push(g.id.clone())
+        prop_group_kinds.push(g.kind.clone())
+    }
+    let nodes: Vec<SystemNode> = []
+    for n in base.nodes {
+        if !n.auto || !proposal_covers(base.clone(), prop_group_ids.view_of(), prop_group_kinds.view_of(), n.system.clone()) {
+            nodes.push(n.clone())
+        }
+    }
+    let used_ids: Vec<str> = []
+    for n in nodes { used_ids.push(n.id.clone()) }
+    for n in prop.nodes {
+        if !includes(used_ids, n.id.clone()) {
+            nodes.push(n.clone())
+            used_ids.push(n.id.clone())
+        }
+    }
+    let node_ids: Vec<str> = []
+    for n in nodes { node_ids.push(n.id.clone()) }
+    let runs: Vec<SystemRun> = []
+    let used_run_ids: Vec<str> = []
+    for r in base.runs {
+        let covered = proposal_covers(base.clone(), prop_group_ids.view_of(), prop_group_kinds.view_of(), r.system.clone())
+        if (!r.auto || !covered) && includes(node_ids, r.from.clone()) && includes(node_ids, r.to.clone()) {
+            runs.push(r.clone())
+            used_run_ids.push(r.id.clone())
+        }
+    }
+    for r in prop.runs {
+        if !includes(node_ids, r.from.clone()) || !includes(node_ids, r.to.clone()) { continue }
+        if includes(used_run_ids, r.id.clone()) { continue }
+        runs.push(r.clone())
+        used_run_ids.push(r.id.clone())
+    }
+    Systems { groups, nodes, runs }
+}
+
+/// The house with a proposed installations layout merged into its current systems.
+/// Nothing is changed until the caller adopts or applies the returned house.
+pub fn proposal_house(house: House, proposal: Systems) -> House {
+    let h = house.clone()
+    let base = match h.systems { .Some(s) => s.clone(), .None => Systems {} }
+    h.systems = .Some(apply_proposal(base, proposal))
+    h
+}
