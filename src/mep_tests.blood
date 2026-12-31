@@ -247,7 +247,7 @@ test "REBT 2: grade circuits, missing basics and elevated triggers" {
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","dedicated_rcd":false}}]"#)?
     assert mep_has_sev(r.introduced, "elec_grade_circuits", "error")
     let _ = t.undo()?
-    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","dedicated_rcd":true}},
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","dedicated_rcd":true,"rcd_type":"A"}},
         {"op":"set","type":"system_group","id":"elec_main","data":{"rcds":2}}]"#)?
     assert !mep_has(r.introduced, "elec_grade_circuits")
     let _ = t.undo()?
@@ -373,7 +373,7 @@ test "REBT 7: split paths sum their drops to the farthest point" {
 test "REBT 7: C13 allows 5% and unrouted or partial paths warn" {
     let t = mep_open(MEP_CLEAN)?
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"rcds":2}},
-        {"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true}},
+        {"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true,"rcd_type":"A"}},
         {"op":"set","type":"system_node","id":"ev1","data":{"system":"elec_main","kind":"ev_charger","level":"house","room":"hall","at":[8.5,4.2],"circuit":"c13"}},
         {"op":"set","type":"system_run","id":"rv13","data":{"system":"c13","from":"panel","to":"ev1","path":[[0,0,0],[34.5,0,0]]}}]"#)?
     assert !mep_has(r.introduced, "elec_voltage_drop")
@@ -2403,6 +2403,7 @@ test "Electrical model: supply, boards, points and JSON round-trip" {
     assert !old.contains("\"phases\"") && !old.contains("\"voltage\"") && !old.contains("\"contracted_kw\"")
     assert !old.contains("\"earthing\"") && !old.contains("\"rcd_ids\"")
     assert !old.contains("\"outlets\"") && !old.contains("\"dimmer\"") && !old.contains("\"power_w\"") && !old.contains("\"ip\"")
+    assert !old.contains("\"rcd_type\"") && !old.contains("\"load_control\"")
     let s = mep_systems(base)
     for g in mut s.groups {
         if g.id == "elec_main" {
@@ -2416,6 +2417,7 @@ test "Electrical model: supply, boards, points and JSON round-trip" {
     }
     for g in mut s.groups {
         if g.kind == "electricity" && !g.circuit_type.is_empty() { g.rcd_id = "rcd_a".clone() }
+        if g.id == "c2" { g.rcd_type = "A".clone() }
     }
     for n in mut s.nodes {
         if n.id == "s_liv_0" {
@@ -2423,7 +2425,7 @@ test "Electrical model: supply, boards, points and JSON round-trip" {
             n.power_w = .Some(100.0)
             n.ip = .Some(55)
         }
-        if n.id == "sw_liv1" { n.dimmer = true }
+        if n.id == "sw_liv1" { n.dimmer = true; n.load_control = true }
     }
     let h = base.clone()
     h.systems = .Some(s)
@@ -2432,18 +2434,21 @@ test "Electrical model: supply, boards, points and JSON round-trip" {
     assert a.contains("\"phases\":3") && a.contains("\"voltage\":400.0") && a.contains("\"contracted_kw\":9.2")
     assert a.contains("\"earthing\":\"TT\"") && a.contains("\"rcd_ids\":[\"rcd_a\",\"rcd_b\"]")
     assert a.contains("\"outlets\":2") && a.contains("\"dimmer\":true") && a.contains("\"power_w\":100.0") && a.contains("\"ip\":55")
+    assert a.contains("\"rcd_type\":\"A\"") && a.contains("\"load_control\":true") && !a.contains("\"load_control\":false")
     let again = std.json.decode<House>(a)?
     assert std.json.encode(again) == a
     let .Some(ss) = again.systems else { assert false; return }
     let .Some(g) = find_group(ss, "elec_main") else { assert false; return }
     assert g.phases == .Some(3) && g.voltage == .Some(400.0) && g.contracted_kw == .Some(9.2)
     assert g.earthing == "TT" && g.rcd_ids.len() == 2 && g.rcd_ids[1] == "rcd_b"
+    let .Some(c2g) = find_group(ss, "c2") else { assert false; return }
+    assert c2g.rcd_type == "A"
     let .Some(sock) = find_node(ss, "s_liv_0") else { assert false; return }
     assert sock.outlets == .Some(2) && sock.power_w == .Some(100.0) && sock.ip == .Some(55) && !sock.dimmer
     let .Some(sw) = find_node(ss, "sw_liv1") else { assert false; return }
-    assert sw.dimmer && sw.outlets is .None && sw.power_w is .None && sw.ip is .None
+    assert sw.dimmer && sw.load_control && sw.outlets is .None && sw.power_w is .None && sw.ip is .None
     let .Some(sw2) = find_node(ss, "sw_liv2") else { assert false; return }
-    assert !sw2.dimmer
+    assert !sw2.dimmer && !sw2.load_control
 }
 
 test "Electrical model: board helpers, compatibility table and point defaults" {
@@ -2503,6 +2508,12 @@ test "Electrical validation: supply, boards, circuits and point fields" {
     let s = mep_systems(base)
     for g in mut s.groups { if g.id == "c1" { g.rcd_id = "rcd9".clone() } }
     assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "c1" { g.rcd_type = "D".clone() } }
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    for g in mut s.groups { if g.id == "c1" { g.rcd_type = "B".clone() } }
+    assert mep_v(base, s).len() == 0
     let s = mep_systems(base)
     s.groups.push(SystemGroup { id: "c1b".clone(), kind: "electricity".clone(), parent: "elec_main".clone(), circuit_type: "C1".clone(), breaker_a: .Some(10.0), section_mm2: .Some(1.5), conduit_mm: .Some(16.0), rcd_id: "rcd1".clone() })
     assert mep_v(base, s).len() > 0
@@ -2953,4 +2964,73 @@ test "Electrical load sizing: breaker above Iz and tight conduit error" {
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"phases":3}}]"#)?
     assert mep_has_id_sev(r.introduced, "elec_conduit_fill", "error", "c4")
     assert !mep_has_id_sev(r.introduced, "elec_circuit_limits", "error", "c4")
+}
+
+test "REBT 166: EV C13 breaker follows ITC-BT-52 power steps" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":6.0,"conduit_mm":25,"dedicated_rcd":true,"rcd_type":"A"}},
+        {"op":"set","type":"system_node","id":"ev1","data":{"system":"elec_main","kind":"ev_charger","level":"house","room":"hall","at":[8.5,4.2],"circuit":"c13","power_w":7400}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_circuit_limits", "error", "c13")
+    assert !mep_has(r.introduced, "elec_ev_height")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"breaker_a":32}}]"#)?
+    assert !mep_has_id_sev(r.introduced, "elec_circuit_limits", "error", "c13")
+    assert !mep_has(r.introduced, "elec_circuit_load")
+    let .Some(c13) = mep_circuit(t, "c13") else { assert false; return }
+    assert c13.ev_mode.contains("Mode 3") && (c13.power_w - 7400.0).abs() < 0.01
+}
+
+test "REBT 166: C13 needs an exclusive class A or B RCD" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_grade_circuits", "error", "c13")
+    let _ = t.undo()?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true,"rcd_type":"AC"}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_grade_circuits", "error", "c13")
+    let _ = t.undo()?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true,"rcd_type":"B"}},
+        {"op":"set","type":"system_node","id":"ev1","data":{"system":"elec_main","kind":"ev_charger","level":"house","room":"hall","at":[8.5,4.2],"circuit":"c13"}}]"#)?
+    assert !mep_has_id_sev(r.introduced, "elec_grade_circuits", "error", "c13")
+    let .Some(c13) = mep_circuit(t, "c13") else { assert false; return }
+    assert c13.rcd_type == "B" && c13.ev_mode.contains("Mode 2")
+}
+
+test "REBT 166: EV charger connector height must be at least 0.60 m" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true,"rcd_type":"A"}},
+        {"op":"set","type":"system_node","id":"ev1","data":{"system":"elec_main","kind":"ev_charger","level":"house","room":"hall","at":[8.5,4.2,0.40],"circuit":"c13"}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_ev_height", "error", "ev1")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"ev1","data":{"at":[8.5,4.2,0.60]}}]"#)?
+    assert !mep_has(r.introduced, "elec_ev_height")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"ev1","data":{"at":[8.5,4.2]}}]"#)?
+    assert !mep_has(r.introduced, "elec_ev_height")
+}
+
+test "REBT 166: EV charger demand over contracted power warns and load control removes it" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"contracted_kw":18.0}},
+        {"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true,"rcd_type":"A"}},
+        {"op":"set","type":"system_node","id":"ev1","data":{"system":"elec_main","kind":"ev_charger","level":"house","room":"hall","at":[8.5,4.2],"circuit":"c13"}}]"#)?
+    assert mep_has_sev(r.introduced, "ev_load_control", "warning")
+    assert !mep_has_sev(r.introduced, "ev_load_control", "error")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"ev1","data":{"load_control":true}}]"#)?
+    assert !mep_has(t.report.findings, "ev_load_control")
+    let .Some(c13) = mep_circuit(t, "c13") else { assert false; return }
+    assert c13.load_control is .Some(true) && c13.ev_headroom_w is .Some(_) && c13.ev_headroom_a is .Some(_)
+}
+
+test "REBT 166: heat pump and air conditioning belong to C8 and C9 within 5750 W" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"furniture","id":"hp","data":{"t":"heat_pump","x":5.0,"y":7.5,"f":"S"}},
+        {"op":"set","type":"system_node","id":"hp_h","data":{"system":"elec_main","kind":"heater","level":"house","room":"living","at":[4.5,7.5],"fixture":"hp","circuit":"c2"}},
+        {"op":"set","type":"system_node","id":"ac1","data":{"system":"elec_main","kind":"ac","level":"house","room":"living","at":[5.0,3.0],"circuit":"c2"}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_hvac_circuit", "error", "hp_h")
+    assert mep_has_id_sev(r.introduced, "elec_hvac_circuit", "error", "ac1")
+    let _ = t.undo()?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c8","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C8","breaker_a":25,"section_mm2":6.0,"conduit_mm":25,"rcd_id":"rcd1"}},
+        {"op":"set","type":"system_group","id":"c9","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C9","breaker_a":25,"section_mm2":6.0,"conduit_mm":25,"rcd_id":"rcd1"}},
+        {"op":"set","type":"system_node","id":"hp_h","data":{"system":"elec_main","kind":"heater","level":"house","room":"living","at":[4.5,7.5],"circuit":"c8","power_w":6000}},
+        {"op":"set","type":"system_node","id":"ac1","data":{"system":"elec_main","kind":"ac","level":"house","room":"living","at":[5.0,3.0],"circuit":"c9","power_w":3000}}]"#)?
+    assert mep_has_id_sev(r.introduced, "elec_hvac_circuit", "error", "c8")
+    assert !mep_has_id_sev(r.introduced, "elec_hvac_circuit", "error", "hp_h")
+    assert !mep_has_id_sev(r.introduced, "elec_hvac_circuit", "error", "ac1")
 }
