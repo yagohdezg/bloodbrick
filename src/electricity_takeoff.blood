@@ -1,0 +1,305 @@
+/// Orderable electrical quantities measured from the MEP systems graph.
+namespace bloodbrick
+
+/// One orderable electrical item: wire, conduit, box, mechanism, board part or earthing.
+@derive(std.Json)
+pub struct ElectricalRow {
+    pub key: str,
+    pub label: str,
+    pub unit: str,
+    pub qty: f64,
+    pub bucket: str,
+    /// True when any part of the quantity comes from a run without a routed `path`.
+    pub estimated: bool = false,
+}
+
+/// Electrical takeoff with its notes about estimated lengths and assumed defaults.
+@derive(std.Json)
+pub struct ElectricalTakeoff {
+    pub rows: Vec<ElectricalRow>,
+    @std.Json(omit_empty)
+    pub notes: Vec<str> = [],
+    pub circuits: u64 = 0,
+    pub points: u64 = 0,
+    pub runs: u64 = 0,
+    pub estimated_runs: u64 = 0,
+}
+
+/// Section text for wire keys: 1.5 -> `1_5`, 2.5 -> `2_5`, 4 -> `4`.
+pub fn electrical_section_text(section: f64) -> str {
+    plumbing_dn_text(section).replace(".", "_")
+}
+
+priv struct ElecAcc {
+    key: str,
+    label: str,
+    unit: str,
+    qty: f64,
+    estimated_qty: f64,
+}
+
+priv fn elec_add(mut acc: Vec<ElecAcc>, key: str, label: str, unit: str, qty: f64, estimated_qty: f64) {
+    if qty <= 0.0 { return }
+    for i in 0..acc.len() {
+        if acc[i].key == key {
+            acc[i].qty += qty
+            acc[i].estimated_qty += estimated_qty
+            return
+        }
+    }
+    acc.push(ElecAcc { key: key.clone(), label: label.clone(), unit: unit.clone(), qty, estimated_qty })
+}
+
+priv fn electrical_group_kind(sys: Systems, id: str) -> str {
+    for g in sys.groups { if g.id == id { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn is_electrical_kind(kind: str) -> bool { kind == "electricity" }
+
+priv fn is_box_kind(kind: str) -> bool {
+    kind == "socket_16a" || kind == "socket_20a" || kind == "socket_25a"
+        || kind == "switch" || kind == "bell_push" || kind == "light" || kind == "junction_box"
+}
+
+priv fn is_mechanism_kind(kind: str) -> bool {
+    kind == "socket_16a" || kind == "socket_20a" || kind == "socket_25a"
+        || kind == "switch" || kind == "bell_push" || kind == "light"
+}
+
+priv fn mechanism_tier(mechanisms: str) -> str {
+    let t = ascii_lower(mechanisms.trim())
+    if t == "better" { "better".clone() } else { "basic".clone() }
+}
+
+priv fn mechanism_label(kind: str, tier: str) -> str {
+    match kind {
+        "socket_16a" => "Socket 16 A (${tier})".clone(),
+        "socket_20a" => "Socket 20 A (${tier})".clone(),
+        "socket_25a" => "Socket 25 A (${tier})".clone(),
+        "switch" => "Switch (${tier})".clone(),
+        "bell_push" => "Bell push (${tier})".clone(),
+        "light" => "Luminaire (${tier})".clone(),
+        _ => "${kind} (${tier})".clone(),
+    }
+}
+
+priv fn electrical_run_section(sys: Systems, r: SystemRun, circuit: Option<SystemGroup>, ct: str) -> (f64, bool) {
+    if r.section_mm2 is .Some(x) { return (x, false) }
+    if circuit is .Some(cg) {
+        if cg.section_mm2 is .Some(x) { return (x, false) }
+    }
+    if find_group(sys, r.system.clone()) is .Some(g) {
+        if g.section_mm2 is .Some(x) { return (x, false) }
+    }
+    if circuit_limits(ct) is .Some(lim) { return (lim.1, false) }
+    (1.5, true)
+}
+
+priv fn electrical_run_conduit(sys: Systems, r: SystemRun, circuit: Option<SystemGroup>, ct: str) -> (f64, bool) {
+    if r.conduit_mm is .Some(x) { return (x, false) }
+    if circuit is .Some(cg) {
+        if cg.conduit_mm is .Some(x) { return (x, false) }
+    }
+    if find_group(sys, r.system.clone()) is .Some(g) {
+        if g.conduit_mm is .Some(x) { return (x, false) }
+    }
+    if circuit_limits(ct) is .Some(lim) { return (lim.2, false) }
+    (16.0, true)
+}
+
+/// Quantities of electrical work from the MEP systems, or `.None` when there are no electrical circuits.
+pub fn electrical_takeoff(c: Compiled) -> Option<ElectricalTakeoff> {
+    let .Some(sys) = c.house.systems else { return .None }
+    let circuits: u64 = 0
+    for g in sys.groups {
+        if g.kind == "electricity" && !g.circuit_type.is_empty() { circuits += 1 }
+    }
+    if circuits == 0 { return .None }
+
+    let acc: Vec<ElecAcc> = []
+    let notes: Vec<str> = []
+    let tier = mechanism_tier(c.house.budget.mechanisms)
+    let est_ids: Vec<str> = []
+    let fallback_section: u64 = 0
+    let fallback_conduit: u64 = 0
+    let skipped_runs: u64 = 0
+    let run_count: u64 = 0
+
+    // Wires and conduit per electrical run.
+    for r in sys.runs {
+        let bkind = electrical_group_kind(sys, r.system.clone())
+        if !is_electrical_kind(bkind) { continue }
+        run_count += 1
+        let length = run_length(c, sys, r.clone())
+        if length <= 0.0 {
+            skipped_runs += 1
+            notes.push("Electrical run ${r.id} has no length because an endpoint or its path is missing; skipped.".clone())
+            continue
+        }
+        let estimated = r.path.len() < 2
+        if estimated && !includes(est_ids, r.id.clone()) { est_ids.push(r.id.clone()) }
+        let circuit: Option<SystemGroup> = circuit_for_run(sys, r.clone())
+        let circuit_type = match circuit {
+            .Some(cg) => cg.circuit_type.clone(),
+            .None => {
+                match find_group(sys, r.system.clone()) {
+                    .Some(g) => if !g.circuit_type.is_empty() { g.circuit_type.clone() } else { "".clone() },
+                    .None => "".clone(),
+                }
+            }
+        }
+        let (section, section_assumed) = electrical_run_section(sys, r.clone(), circuit.clone(), circuit_type.clone())
+        if section_assumed { fallback_section += 1 }
+        let (conduit, conduit_assumed) = electrical_run_conduit(sys, r.clone(), circuit.clone(), circuit_type.clone())
+        if conduit_assumed { fallback_conduit += 1 }
+        let touches_switch = match find_node(sys, r.from.clone()) {
+            .Some(n) => n.kind == "switch" || n.kind == "bell_push",
+            .None => false,
+        } || match find_node(sys, r.to.clone()) {
+            .Some(n) => n.kind == "switch" || n.kind == "bell_push",
+            .None => false,
+        }
+        let phase_factor = if touches_switch { 2.0 } else { 1.0 }
+        let s_text = electrical_section_text(section)
+        let size = plumbing_dn_text(section)
+        let est_phase = if estimated { length * phase_factor } else { 0.0 }
+        let est_one = if estimated { length } else { 0.0 }
+        elec_add(mut acc, "wire_${s_text}_phase".clone(), "Phase wire ${size} mm² (brown)".clone(), "m".clone(), length * phase_factor, est_phase)
+        elec_add(mut acc, "wire_${s_text}_neutral".clone(), "Neutral wire ${size} mm² (blue)".clone(), "m".clone(), length, est_one)
+        elec_add(mut acc, "wire_${s_text}_earth".clone(), "Earth wire ${size} mm² (green-yellow)".clone(), "m".clone(), length, est_one)
+        let cond_text = plumbing_dn_text(conduit)
+        elec_add(mut acc, "conduit_${cond_text}".clone(), "Corrugated conduit Ø${cond_text} mm".clone(), "m".clone(), length, est_one)
+    }
+
+    // Boxes, mechanisms and luminaires.
+    let points: u64 = 0
+    for n in sys.nodes {
+        if !is_electrical_kind(electrical_group_kind(sys, n.system.clone())) { continue }
+        if !is_box_kind(n.kind.clone()) { continue }
+        points += 1
+        elec_add(mut acc, "box_100x100".clone(), "Wall box 100×100 mm".clone(), "pcs".clone(), 1.0, 0.0)
+        if is_mechanism_kind(n.kind.clone()) {
+            let key = "${n.kind}_${tier}".clone()
+            let label = mechanism_label(n.kind.clone(), tier.clone())
+            elec_add(mut acc, key, label, "pcs".clone(), 1.0, 0.0)
+        }
+    }
+
+    // Distribution board: breakers, main switch, RCDs, enclosure, meter box.
+    let used_modules: u64 = 0
+    let iga_count: u64 = 0
+    let rcd_count: u64 = 0
+    let main_count: u64 = 0
+    for g in sys.groups {
+        if g.kind != "electricity" { continue }
+        let is_main = g.parent.is_empty() && g.circuit_type.is_empty()
+        if is_main {
+            main_count += 1
+            if g.iga_a is .Some(a) {
+                let at = plumbing_dn_text(a)
+                elec_add(mut acc, "iga_${at}".clone(), "Main switch (IGA) ${at} A".clone(), "pcs".clone(), 1.0, 0.0)
+                iga_count += 1
+            }
+            if g.rcds is .Some(k) { rcd_count += k }
+        }
+        if !g.circuit_type.is_empty() {
+            let amps = match g.breaker_a {
+                .Some(b) => b,
+                .None => match circuit_limits(g.circuit_type.clone()) {
+                    .Some(lim) => if lim.0 > 0.0 { lim.0 } else { 16.0 },
+                    .None => 16.0,
+                },
+            }
+            let at = plumbing_dn_text(amps)
+            elec_add(mut acc, "breaker_${at}".clone(), "Circuit breaker ${at} A".clone(), "pcs".clone(), 1.0, 0.0)
+            used_modules += 1
+            if g.dedicated_rcd { rcd_count += 1 }
+        }
+    }
+    if rcd_count > 0 {
+        elec_add(mut acc, "rcd_30ma".clone(), "30 mA RCD".clone(), "pcs".clone(), rcd_count.to_f64(), 0.0)
+        used_modules += rcd_count * 2
+    }
+    if iga_count > 0 { used_modules += iga_count * 2 }
+    if used_modules > 0 {
+        let size: u64 = if used_modules <= 12 { 12 } else if used_modules <= 24 { 24 } else if used_modules <= 36 { 36 } else { 48 }
+        elec_add(mut acc, "panel_${size}".clone(), "Distribution board enclosure ${size} modules".clone(), "pcs".clone(), 1.0, 0.0)
+    }
+    if main_count > 0 {
+        elec_add(mut acc, "meter_box".clone(), "Electricity meter box".clone(), "pcs".clone(), main_count.to_f64(), 0.0)
+    }
+
+    // Earthing is not routed in the model: state the assumption.
+    elec_add(mut acc, "earth_electrode_kit".clone(), "Earthing electrode kit (assumed)".clone(), "pcs".clone(), 1.0, 0.0)
+    elec_add(mut acc, "earth_cable_16".clone(), "Bare copper earthing conductor 16 mm² (10 m assumed)".clone(), "m".clone(), 10.0, 0.0)
+    notes.push("The earthing conductor is assumed as 10 m of 16 mm² bare copper because the model has no earthing route.".clone())
+
+    if est_ids.len() > 0 {
+        notes.push("${est_ids.len()} electrical run length(s) were estimated from Manhattan distance because `path` is missing; add `path` to route them.".clone())
+    }
+    if skipped_runs > 0 {
+        notes.push("$skipped_runs electrical run(s) were skipped because they have no measurable length.".clone())
+    }
+    if fallback_section > 0 {
+        notes.push("$fallback_section electrical run(s) had no section or circuit type; 1.5 mm² was assumed.".clone())
+    }
+    if fallback_conduit > 0 {
+        notes.push("$fallback_conduit electrical run(s) had no conduit diameter or circuit type; 16 mm was assumed.".clone())
+    }
+
+    let rows: Vec<ElectricalRow> = []
+    for a in acc {
+        let estimated = a.estimated_qty > 0.0000001
+        let label = if estimated {
+            if a.estimated_qty >= a.qty - 0.000001 { "${a.label} (estimated length)".clone() }
+            else { "${a.label} (part estimated length)".clone() }
+        } else { a.label.clone() }
+        rows.push(ElectricalRow {
+            key: a.key.clone(), label, unit: a.unit.clone(), qty: a.qty, bucket: "electricity".clone(), estimated,
+        })
+    }
+    .Some(ElectricalTakeoff {
+        rows, notes, circuits, points, runs: run_count, estimated_runs: est_ids.len(),
+    })
+}
+
+/// Converts an electrical takeoff to normal material takeoff rows with waste, packs and order quantity.
+pub fn ElectricalTakeoff.material_takeoffs(t: ElectricalTakeoff) -> Vec<MaterialTakeoff> {
+    let out: Vec<MaterialTakeoff> = []
+    for row in t.rows {
+        let def = electrical_definition(row.key.clone())
+        let waste = match def { .Some(d) => d.waste, .None => 0.0 }
+        let pack_size: Option<f64> = match def { .Some(d) => d.pack_size, .None => .None }
+        let with_waste = row.qty * (1.0 + waste)
+        let packs: Option<u64> = match pack_size {
+            .Some(p) => if p > 0.0 {
+                let n = if with_waste <= 0.0 { 0.0 } else { ((with_waste - 0.000000001) / p).ceil() }
+                .Some(if n < 0.0 { 0 } else { n.to_u64() })
+            } else { .None },
+            .None => .None,
+        }
+        let order_qty = match pack_size {
+            .Some(p) => match packs { .Some(k) => k.to_f64() * p, .None => with_waste },
+            .None => with_waste,
+        }
+        out.push(MaterialTakeoff {
+            material: row.key.clone(), unit: row.unit.clone(), net_qty: row.qty, waste, with_waste,
+            pack_size, packs, order_qty, discipline: "electricity".clone(),
+        })
+    }
+    out
+}
+
+/// Alias of `material_takeoffs` for callers that convert a takeoff explicitly.
+pub fn ElectricalTakeoff.to_material_takeoffs(t: ElectricalTakeoff) -> Vec<MaterialTakeoff> {
+    t.material_takeoffs()
+}
+
+/// Material takeoff rows of the electrical installation, for `measure`.
+pub fn electrical_material_takeoffs(c: Compiled) -> Vec<MaterialTakeoff> {
+    match electrical_takeoff(c) {
+        .Some(t) => t.material_takeoffs(),
+        .None => [],
+    }
+}

@@ -257,7 +257,7 @@ pub fn color_u32(c: V3) -> u32 {
 }
 
 pub fn finding_is_mep(code: str) -> bool {
-    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || code.starts_with("heat_") || code.starts_with("clash_")
+    code.starts_with("elec_") || code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || code.starts_with("heat_") || code.starts_with("earth_") || code.starts_with("lightning_") || code.starts_with("clash_")
         || code == "mep_separation" || code == "fit_wall" || code == "fit_slab" || code == "chase_wall" || code == "plumb_embedded_register"
 }
 
@@ -267,7 +267,7 @@ pub fn finding_visible(d: Discipline, code: str) -> bool {
     match d {
         .House => true,
         .Plumbing => code.starts_with("plumb_") || code.starts_with("drain_") || code.starts_with("water_") || code.starts_with("sewer_") || code.starts_with("rain_") || code.starts_with("sewage_") || code.starts_with("septic_") || code.starts_with("soakaway_") || shared,
-        .Electricity => code.starts_with("elec_") || shared,
+        .Electricity => code.starts_with("elec_") || code.starts_with("earth_") || code.starts_with("lightning_") || shared,
         .Heating => code.starts_with("heat_") || shared,
         .Coordination => true,
     }
@@ -567,66 +567,6 @@ fn mep_arrow(mut l: Canvas, x: f64, y: f64, ux: f64, uy: f64, size: f64, c: V3) 
     l.line(bx + px * w, by + py * w, bx - px * w, by - py * w, g, c)
 }
 
-
-/// A wall face near a point: the face point and the unit normal pointing into the room.
-@derive(Copy)
-pub struct WallFace {
-    pub fx: f64
-    pub fy: f64
-    pub nx: f64
-    pub ny: f64
-}
-
-priv fn mep_wall_cell(n: BuiltLevel, ii: i64, jj: i64) -> bool {
-    if ii < 0 || jj < 0 || ii >= n.nx().to_i64() || jj >= n.ny().to_i64() { return true }
-    n.cells[jj.to_u64() * n.nx() + ii.to_u64()].kind is .Wall
-}
-
-priv fn wf_edge(x: f64, y: f64, qx: f64, qy: f64, nx: f64, ny: f64) -> Option<(f64, WallFace)> {
-    let dx = x - qx
-    let dy = y - qy
-    if dx * nx + dy * ny < -0.0001 { return .None }
-    let d = (dx * dx + dy * dy).sqrt()
-    if d > 0.40 { return .None }
-    .Some((d, WallFace { fx: qx, fy: qy, nx, ny }))
-}
-
-/// Finds the nearest wall face within 0.40 m of a point, returning the face point and the unit normal into the room.
-pub fn wall_face(c: Compiled, level: str, x: f64, y: f64) -> Option<WallFace> {
-    let .Some(li) = c.level(level) else { return .None }
-    let n = c.levels[li]
-    let nx = n.nx()
-    let ny = n.ny()
-    let best = 1.0e9
-    let found = false
-    let face = WallFace { fx: 0.0, fy: 0.0, nx: 0.0, ny: 0.0 }
-    for j in 0..ny {
-        for i in 0..nx {
-            let q = n.cells[j * nx + i]
-            if !(q.kind is .Wall) { continue }
-            let r = q.r
-            let ii = i.to_i64()
-            let jj = j.to_i64()
-            if !mep_wall_cell(n, ii - 1, jj) {
-                let cq = wf_edge(x, y, r.x0, y.max(r.y0).min(r.y1), -1.0, 0.0)
-                if cq is .Some(c) { if !found || c.0 < best { best = c.0; found = true; face = c.1 } }
-            }
-            if !mep_wall_cell(n, ii + 1, jj) {
-                let cq = wf_edge(x, y, r.x1, y.max(r.y0).min(r.y1), 1.0, 0.0)
-                if cq is .Some(c) { if !found || c.0 < best { best = c.0; found = true; face = c.1 } }
-            }
-            if !mep_wall_cell(n, ii, jj - 1) {
-                let cq = wf_edge(x, y, x.max(r.x0).min(r.x1), r.y0, 0.0, -1.0)
-                if cq is .Some(c) { if !found || c.0 < best { best = c.0; found = true; face = c.1 } }
-            }
-            if !mep_wall_cell(n, ii, jj + 1) {
-                let cq = wf_edge(x, y, x.max(r.x0).min(r.x1), r.y1, 0.0, 1.0)
-                if cq is .Some(c) { if !found || c.0 < best { best = c.0; found = true; face = c.1 } }
-            }
-        }
-    }
-    if found { .Some(face) } else { .None }
-}
 
 @derive(Copy)
 struct SymOrient { ox: f64, oy: f64, tx: f64, ty: f64, nx: f64, ny: f64 }
@@ -1635,6 +1575,59 @@ pub fn mep_plot_overlay(mut l: Canvas, e: Scale, c: Compiled, u: f64, ids: bool)
 // ---------------------------------------------------------------------------
 // 3D MEP geometry
 
+/// A room-facing wall face found near a point, with the face point and inward normal.
+@derive(Copy)
+pub struct WallFace {
+    pub fx: f64
+    pub fy: f64
+    pub nx: f64
+    pub ny: f64
+}
+
+priv fn wall_face_inside(lv: BuiltLevel, i: i64, j: i64) -> bool {
+    if i < 0 || j < 0 || i >= lv.nx().to_i64() || j >= lv.ny().to_i64() { return false }
+    match lv.cells[j.to_u64() * lv.nx() + i.to_u64()].kind {
+        .Inside(_) => true,
+        _ => false,
+    }
+}
+
+/// Nearest `CellKind.Wall` face within 0.40 m that faces a room.
+pub fn wall_face(c: Compiled, level: str, x: f64, y: f64) -> Option<WallFace> {
+    let best: Option<WallFace> = .None
+    let best_d2 = 0.4001 * 0.4001
+    for lv in c.levels {
+        if lv.n.id != level { continue }
+        let nx = lv.nx()
+        let ny = lv.ny()
+        for j in 0..ny {
+            for i in 0..nx {
+                let cell = lv.cells[j * nx + i]
+                if cell.kind != .Wall { continue }
+                let ii = i.to_i64()
+                let jj = j.to_i64()
+                for dir in 0..4u64 {
+                    let di: i64 = match dir { 0 => 1, 1 => -1, _ => 0 }
+                    let dj: i64 = match dir { 2 => 1, 3 => -1, _ => 0 }
+                    if !wall_face_inside(lv, ii + di, jj + dj) { continue }
+                    let fx = if di > 0 { cell.r.x1 } else if di < 0 { cell.r.x0 } else { x.max(cell.r.x0).min(cell.r.x1) }
+                    let fy = if dj > 0 { cell.r.y1 } else if dj < 0 { cell.r.y0 } else { y.max(cell.r.y0).min(cell.r.y1) }
+                    let dx = x - fx
+                    let dy = y - fy
+                    let d2 = dx * dx + dy * dy
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        let wnx = if di > 0 { 1.0 } else if di < 0 { -1.0 } else { 0.0 }
+                        let wny = if dj > 0 { 1.0 } else if dj < 0 { -1.0 } else { 0.0 }
+                        best = .Some(WallFace { fx, fy, nx: wnx, ny: wny })
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 priv fn palette_color(mut p: Palette, key: str, color: V3, opacity: f64, roughness: f64) -> u16 {
     for i in 0..p.ids.len() {
         if p.ids[i] == key { return (22 + i).to_u16() }
@@ -1668,6 +1661,109 @@ priv fn mep_box(mut tris: Vec<Tri>, x: f64, y: f64, z: f64, hx: f64, hy: f64, hz
     mep_quad(mut tris, v3(x1, y1, z0), v3(x0, y1, z0), v3(x0, y1, z1), v3(x1, y1, z1), slot, tag)
     mep_quad(mut tris, v3(x1, y0, z0), v3(x1, y1, z0), v3(x1, y1, z1), v3(x1, y0, z1), slot, tag)
     mep_quad(mut tris, v3(x0, y1, z0), v3(x0, y0, z0), v3(x0, y0, z1), v3(x0, y1, z1), slot, tag)
+}
+
+priv const MEP_CYLINDER_SIDES: u64 = 12u64
+
+/// A round capped cylinder from `a` to `b` in 12 segments.
+priv fn mep_cylinder(mut tris: Vec<Tri>, a: V3, b: V3, r: f64, slot: u16, tag: u32) {
+    let d = b.minus(a)
+    let len = d.dot(d).sqrt()
+    if len < 0.000001 || r <= 0.0 { return }
+    let dir = d.times(1.0 / len)
+    let (u, _v) = mep_basis(dir)
+    let ra = mep_ring(a, dir, u, r, MEP_CYLINDER_SIDES)
+    let rb = mep_ring(b, dir, u, r, MEP_CYLINDER_SIDES)
+    for j in 0..MEP_CYLINDER_SIDES {
+        let j2 = (j + 1) % MEP_CYLINDER_SIDES
+        mep_quad(mut tris, ra[j], ra[j2], rb[j2], rb[j], slot, tag)
+    }
+    for j in 0..MEP_CYLINDER_SIDES {
+        let j2 = (j + 1) % MEP_CYLINDER_SIDES
+        tris.push(tri_tagged(a, ra[j2], ra[j], .Accent, slot, tag, 0.0))
+        tris.push(tri_tagged(b, rb[j], rb[j2], .Accent, slot, tag, 0.0))
+    }
+}
+
+/// A box on a wall face: `w` across the wall, `h` tall, `d` out from the face.
+/// `dn` is the distance of its centre along the inward normal and `dt` across the wall.
+priv fn fit_wall_box(mut tris: Vec<Tri>, face: WallFace, dn: f64, dt: f64, z: f64, w: f64, h: f64, d: f64, slot: u16, tag: u32) {
+    let tx = -face.ny
+    let ty = face.nx
+    let cx = face.fx + face.nx * dn + tx * dt
+    let cy = face.fy + face.ny * dn + ty * dt
+    if face.nx.abs() > 0.5 {
+        mep_box(mut tris, cx, cy, z, d / 2.0, w / 2.0, h / 2.0, slot, tag)
+    } else {
+        mep_box(mut tris, cx, cy, z, w / 2.0, d / 2.0, h / 2.0, slot, tag)
+    }
+}
+
+/// A round fitting standing out from a wall face along its normal.
+priv fn fit_wall_cylinder(mut tris: Vec<Tri>, face: WallFace, dn: f64, dt: f64, z: f64, len: f64, r: f64, slot: u16, tag: u32) {
+    let tx = -face.ny
+    let ty = face.nx
+    let ax = face.fx + face.nx * dn + tx * dt
+    let ay = face.fy + face.ny * dn + ty * dt
+    let bx = face.fx + face.nx * (dn + len) + tx * dt
+    let by = face.fy + face.ny * (dn + len) + ty * dt
+    mep_cylinder(mut tris, v3(ax, ay, z), v3(bx, by, z), r, slot, tag)
+}
+
+priv fn fit_kind(kind: str) -> bool {
+    kind == "panel" || kind == "socket_16a" || kind == "socket_20a" || kind == "socket_25a"
+        || kind == "switch" || kind == "bell_push" || kind == "light"
+}
+
+/// Real electrical fittings in the house view: wall plates, the panel and ceiling lamps.
+pub fn elec_fittings(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette, mut tags: Vec<SurfaceTag>) {
+    let .Some(sys) = c.house.systems else { return }
+    let cap = if s.level is .Some(i) { c.levels[i].n.z + 0.01 } else { UNBOUNDED }
+    for n in sys.nodes {
+        if !fit_kind(n.kind.clone()) { continue }
+        if !node_in_cap(c, n.clone(), cap) { continue }
+        let p = node_pos(c, n.clone())
+        let tag = mep_tag(mut tags, n.level.clone(), n.id.clone(), "${n.kind} ${n.id}")
+        if n.kind == "light" {
+            let floor = level_z(c, n.level.clone())
+            let ceil = floor + level_h(c, n.level.clone())
+            let slot_plate = palette_color(mut palette, "fit_plate".clone(), v3(236.0, 232.0, 224.0), 1.0, 0.55)
+            let slot_diff = palette_color(mut palette, "fit_diffuser".clone(), v3(255.0, 246.0, 229.0), 0.9, 0.35)
+            mep_cylinder(mut tris, v3(p[0], p[1], ceil - 0.015), v3(p[0], p[1], ceil), 0.055, slot_plate, tag)
+            mep_cylinder(mut tris, v3(p[0], p[1], ceil - 0.040), v3(p[0], p[1], ceil - 0.015), 0.050, slot_diff, tag)
+            continue
+        }
+        let face = match wall_face(c, n.level, p[0], p[1]) {
+            .Some(w) => w,
+            .None => WallFace { fx: p[0], fy: p[1], nx: 0.0, ny: 1.0 },
+        }
+        let z = p[2]
+        match n.kind {
+            "panel" => {
+                let slot = palette_color(mut palette, "fit_panel".clone(), v3(230.0, 228.0, 223.0), 1.0, 0.5)
+                fit_wall_box(mut tris, face, 0.05, 0.0, z, 0.30, 0.34, 0.10, slot, tag)
+            },
+            "socket_16a" | "socket_20a" | "socket_25a" => {
+                let plate = palette_color(mut palette, "fit_plate".clone(), v3(236.0, 232.0, 224.0), 1.0, 0.55)
+                let dark = palette_color(mut palette, "fit_dark".clone(), v3(42.0, 45.0, 48.0), 1.0, 0.6)
+                fit_wall_box(mut tris, face, 0.006, 0.0, z, 0.080, 0.080, 0.012, plate, tag)
+                fit_wall_cylinder(mut tris, face, 0.012, -0.0095, z, 0.0015, 0.0025, dark, tag)
+                fit_wall_cylinder(mut tris, face, 0.012, 0.0095, z, 0.0015, 0.0025, dark, tag)
+            },
+            "switch" => {
+                let plate = palette_color(mut palette, "fit_plate".clone(), v3(236.0, 232.0, 224.0), 1.0, 0.55)
+                fit_wall_box(mut tris, face, 0.005, 0.0, z, 0.080, 0.080, 0.010, plate, tag)
+                fit_wall_box(mut tris, face, 0.014, 0.0, z, 0.035, 0.055, 0.008, plate, tag)
+            },
+            "bell_push" => {
+                let plate = palette_color(mut palette, "fit_plate".clone(), v3(236.0, 232.0, 224.0), 1.0, 0.55)
+                let dark = palette_color(mut palette, "fit_dark".clone(), v3(42.0, 45.0, 48.0), 1.0, 0.6)
+                fit_wall_box(mut tris, face, 0.005, 0.0, z, 0.080, 0.080, 0.010, plate, tag)
+                fit_wall_cylinder(mut tris, face, 0.010, 0.0, z, 0.006, 0.0125, dark, tag)
+            },
+            _ => {},
+        }
+    }
 }
 
 priv const MEP_PIPE_SIDES: u64 = 10u64

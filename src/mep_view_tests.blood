@@ -142,7 +142,14 @@ test "mep views: 2D discipline plans are non-empty and visibly different" {
 test "mep views: 3D discipline meshes ghost the shell, add MEP geometry and export GLB" {
     let t = mv_open()?
     let plain = tagged_mesh(t.c, Scene {})
-    for tri in plain.tris { assert tri.mat < 22u16 }
+    let (plain_g, plain_m, _) = mv_mep_tris(plain)
+    assert plain_g == 0 && plain_m > 0
+    // A house without systems keeps the ordinary built-in palette only.
+    let base = t.house.clone()
+    base.systems = .None
+    let c0 = compile(base)
+    let bare = tagged_mesh(c0, Scene {})
+    for tri in bare.tris { assert tri.mat < 22u16 }
 
     let (pg, pm, ph) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Plumbing }))
     let (eg, em, eh) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Electricity }))
@@ -948,4 +955,107 @@ test "mep views: close electrical labels do not overlap" {
         assert a.x0 >= 0.0 && a.y0 >= 0.0
         for j in (i + 1)..boxes.len() { assert a.overlap(boxes[j]) == 0.0 }
     }
+}
+
+test "mep views: house fittings are real tagged geometry below the ceiling" {
+    let t = mv_open()?
+    let tm = tagged_mesh(t.c, Scene {})
+    let custom: u64 = 0
+    let light_tris: u64 = 0
+    let max_z: f64 = -100.0
+    let has_socket_tag = false
+    let has_panel_tag = false
+    let has_switch_tag = false
+    let has_plate = false
+    let has_dark = false
+    let has_diffuser = false
+    let has_panel = false
+    for i in 0..tm.palette.ids.len() {
+        let id = tm.palette.ids[i]
+        if id == "fit_plate" { has_plate = true }
+        if id == "fit_dark" { has_dark = true }
+        if id == "fit_diffuser" { has_diffuser = true }
+        if id == "fit_panel" { has_panel = true }
+    }
+    assert has_plate && has_dark && has_diffuser && has_panel
+    for tri in tm.tris {
+        if tri.mat >= 22u16 {
+            custom += 1
+            let zmax = tri.a.z.max(tri.b.z).max(tri.c.z)
+            if zmax > max_z { max_z = zmax }
+        }
+        let idx = tri.tag.to_u64()
+        if idx < tm.tags.len() {
+            let name = tm.tags[idx].name
+            if name == "socket_16a s1" { has_socket_tag = true }
+            if name == "panel panel" { has_panel_tag = true }
+            if name == "switch sw1" { has_switch_tag = true }
+            if name == "light l1" { light_tris += 1 }
+        }
+    }
+    assert custom > 0 && light_tris > 0
+    assert max_z <= 2.5 + 0.001
+    assert has_socket_tag && has_panel_tag && has_switch_tag
+    // The light rose is flush under the ceiling and has no geometry above it.
+    let top: f64 = -100.0
+    let bottom: f64 = 100.0
+    for tri in tm.tris {
+        let idx = tri.tag.to_u64()
+        if idx >= tm.tags.len() { continue }
+        if tm.tags[idx].name != "light l1" { continue }
+        top = top.max(tri.a.z).max(tri.b.z).max(tri.c.z)
+        bottom = bottom.min(tri.a.z).min(tri.b.z).min(tri.c.z)
+    }
+    assert (top - 2.5).abs() < 0.0001
+    assert bottom < 2.5 - 0.03 && bottom > 2.5 - 0.06
+}
+
+test "mep views: wall_face and sockets snap to south and north walls" {
+    let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
+    let sys = match base.systems { .Some(s) => s.clone(), .None => Systems {} }
+    sys.nodes.push(SystemNode { id: "sn".clone(), system: "elec".clone(), kind: "socket_16a".clone(), level: "g".clone(), room: "r".clone(), at: [2.0f64, 3.5].to_vec() })
+    sys.nodes.push(SystemNode { id: "sfree".clone(), system: "elec".clone(), kind: "socket_16a".clone(), level: "g".clone(), room: "r".clone(), at: [3.0f64, 2.0].to_vec() })
+    let h = base.clone()
+    h.systems = .Some(sys)
+    let c = compile(h)
+    let .Some(sf) = wall_face(c, "g", 1.0, 0.5) else { assert false; return }
+    let .Some(nf) = wall_face(c, "g", 2.0, 3.5) else { assert false; return }
+    assert (sf.fy - 0.3).abs() < 0.0001 && sf.ny > 0.9 && sf.nx.abs() < 0.1
+    assert (nf.fy - 3.7).abs() < 0.0001 && nf.ny < -0.9 && nf.nx.abs() < 0.1
+    assert wall_face(c, "g", 3.0, 2.0) is .None
+
+    let tm = tagged_mesh(c, Scene {})
+    let s_min_y: f64 = 100.0
+    let s_max_y: f64 = -100.0
+    let n_min_y: f64 = 100.0
+    let n_max_y: f64 = -100.0
+    let f_min_y: f64 = 100.0
+    let f_max_y: f64 = -100.0
+    for tri in tm.tris {
+        let idx = tri.tag.to_u64()
+        if idx >= tm.tags.len() { continue }
+        let name = tm.tags[idx].name
+        let y0 = tri.a.y.min(tri.b.y).min(tri.c.y)
+        let y1 = tri.a.y.max(tri.b.y).max(tri.c.y)
+        if name == "socket_16a s1" {
+            if y0 < s_min_y { s_min_y = y0 }
+            if y1 > s_max_y { s_max_y = y1 }
+        }
+        if name == "socket_16a sn" {
+            if y0 < n_min_y { n_min_y = y0 }
+            if y1 > n_max_y { n_max_y = y1 }
+        }
+        if name == "socket_16a sfree" {
+            if y0 < f_min_y { f_min_y = y0 }
+            if y1 > f_max_y { f_max_y = y1 }
+        }
+    }
+    // South wall socket extends +y into the room; north wall socket extends -y.
+    assert (s_min_y - 0.3).abs() < 0.0005
+    assert s_max_y > 0.31 && s_max_y < 0.32
+    assert (n_max_y - 3.7).abs() < 0.0005
+    assert n_min_y < 3.69 && n_min_y > 3.68
+    // A node away from walls faces +y from its own position.
+    assert (f_min_y - 2.0).abs() < 0.0005
+    assert f_max_y > 2.01 && f_max_y < 2.02
 }

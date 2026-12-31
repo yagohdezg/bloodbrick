@@ -297,3 +297,46 @@ test "plot: the drawing keeps its proportions with streets and buildings around 
         }
     }
 }
+
+test "solar: panels on a roof show array cards, yearly balance and clear-sky assumptions after an edit" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = studio_window()?
+        s.resize(1400.0, 2400.0)
+        send(mut s, .Open(.Solar))
+        s.sync_solar()
+        let w = ui.Scene.open<Msg>(4096u64, 1400.0, 2400.0)
+        let sh = ui.Window.headless(.Dark)
+        let page = ui.key("page_stack").child("root").child("body").child("side").child("page")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, see)
+        assert w.rect_of(page.child("panels_h")) is .None
+        let changes = std.json.decode<Vec<bloodbrick.Change>>(r#"[
+          {"op":"set","type":"system_group","id":"elec_main","data":{"kind":"electricity","demand_kwh":4200}},
+          {"op":"set","type":"system_node","id":"pv_south","data":{"system":"elec_main","kind":"solar_panel","level":"house","at":[4,2],"roof":"south","count":10,"panel_wp":420}}
+        ]"#) catch { _ => { assert false; return } }
+        s.apply(changes, "Add solar panels")
+        s.sync_solar()
+        assert s.dirty && s.solar_rev == s.rev
+        let .Some(q) = s.solar_report.clone() else { assert false; return }
+        assert q.arrays.len() == 1 && q.arrays[0].count == 10
+        let .Some(b) = q.balance else { assert false; return }
+        assert b.demand_kwh == 4200.0
+        let clear = false
+        for line in b.assumptions { if line.contains("Clear-sky") { clear = true } }
+        assert clear
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, see)
+        assert w.rect_of(page.child("panels_h")) is .Some(_)
+        assert w.rect_of(page.child("panel_0")) is .Some(_)
+        assert w.rect_of(page.child("panel_0").child("power")) is .Some(_)
+        assert w.rect_of(page.child("balance")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("made")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("used")) is .Some(_)
+        if b.curtailed_kwh > 0.0 {
+            assert w.rect_of(page.child("balance").child("curtailed")) is .Some(_)
+        } else {
+            assert w.rect_of(page.child("balance").child("sold")) is .Some(_)
+        }
+        assert w.rect_of(page.child("balance").child("demand")) is .Some(_)
+        assert w.rect_of(page.child("balance").child("balance_assumption_0")) is .Some(_)
+    }
+}
