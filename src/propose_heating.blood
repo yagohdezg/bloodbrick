@@ -1,0 +1,774 @@
+/// Lays out underfloor heating from the house envelope, rooms and furniture.
+/// It returns a proposed Systems collection plus counts and notes; it changes nothing.
+namespace bloodbrick
+
+/// Maximum estimated length of one underfloor-heating loop, in meters.
+pub const HEATING_LOOP_LIMIT: f64 = 100.0
+/// Target length used when splitting a long room into loops, in meters.
+pub const HEATING_LOOP_TARGET: f64 = 95.0
+/// Pipe spacing for rooms with a specific heat load of 75 W/m² or more, in millimeters.
+pub const HEATING_PITCH_HIGH: f64 = 100.0
+/// Pipe spacing for rooms with a specific heat load of 45 W/m² or more, in millimeters.
+pub const HEATING_PITCH_MEDIUM: f64 = 150.0
+/// Pipe spacing for rooms with a lower specific heat load, in millimeters.
+pub const HEATING_PITCH_LOW: f64 = 200.0
+/// Supply and return feeder diameter from the heater to each manifold, in millimeters.
+pub const HEATING_FEEDER_DN: f64 = 25.0
+/// Underfloor-heating loop pipe diameter, in millimeters.
+pub const HEATING_LOOP_DN: f64 = 16.0
+
+@derive(std.Json)
+pub struct HeatingPlan {
+    pub systems: Systems
+    pub nodes: u64
+    pub runs: u64
+    pub loops: u64
+    pub manifolds: u64
+    pub total_kw: f64
+    pub notes: Vec<str>
+    pub changes: Vec<str>
+    pub applied: bool = false
+}
+
+priv struct HeatRoomInfo {
+    pub level: str,
+    pub room: str,
+    pub heated_rects: Vec<Rect>,
+    pub heated_area: f64,
+    pub pitch: f64,
+    pub loops: u64,
+    pub manifold_id: str,
+}
+
+priv struct HeatManifold {
+    pub level: str,
+    pub x: f64,
+    pub y: f64,
+    pub room: str,
+    pub id: str,
+    pub circuits: u64,
+}
+
+priv fn ht_room_by_id(lv: Level, id: str) -> Option<Room> {
+    for r in lv.rooms { if r.id == id { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn ht_room_at(lv: Level, x: f64, y: f64) -> str {
+    match room_at(lv, x, y) {
+        .Some(i) => lv.rooms[i].id.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv fn ht_node_at(nodes: [SystemNode], id: str) -> Option<SystemNode> {
+    for n in nodes { if n.id == id { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn ht_manual_nodes(now: Systems) -> Vec<SystemNode> {
+    let v: Vec<SystemNode> = []
+    for n in now.nodes {
+        if n.auto { continue }
+        if water_group_kind(now.clone(), n.system.clone()) == "heating" { v.push(n.clone()) }
+    }
+    v
+}
+
+priv fn ht_manual_runs(now: Systems) -> Vec<SystemRun> {
+    let v: Vec<SystemRun> = []
+    for r in now.runs {
+        if r.auto { continue }
+        if water_group_kind(now.clone(), r.system.clone()) == "heating" { v.push(r.clone()) }
+    }
+    v
+}
+
+priv fn ht_manual_heater(now: Systems) -> Option<SystemNode> {
+    for n in now.nodes {
+        if n.auto || n.kind != "heater" { continue }
+        if water_group_kind(now.clone(), n.system.clone()) == "heating" { return .Some(n.clone()) }
+    }
+    .None
+}
+
+/// Point of the room-side face of a piece of furniture.
+priv fn ht_face_point(m: Furniture, tangent: f64, out: f64) -> (f64, f64) {
+    let r = m.r()
+    match m.f {
+        "N" => {
+            let half = r.width() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.cx() + t, r.y1 + out)
+        },
+        "E" => {
+            let half = r.depth() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.x1 + out, r.cy() + t)
+        },
+        "W" => {
+            let half = r.depth() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.x0 - out, r.cy() + t)
+        },
+        _ => {
+            let half = r.width() / 2.0
+            let t = tangent.max(-half + 0.01).min(half - 0.01)
+            (r.cx() + t, r.y0 - out)
+        },
+    }
+}
+
+priv fn ht_to_centroid(rs: [Rect], x: f64, y: f64, dist: f64) -> (f64, f64) {
+    if rs.len() == 0 { return (x, y) }
+    let best = rs[0]
+    let ba = -1.0
+    let sx = 0.0
+    let sy = 0.0
+    let sa = 0.0
+    for q in rs {
+        let a = q.area()
+        sx += q.cx() * a
+        sy += q.cy() * a
+        sa += a
+        if a > ba { ba = a }
+    }
+    let cx = if sa > 0.0 { sx / sa } else { best.cx() }
+    let cy = if sa > 0.0 { sy / sa } else { best.cy() }
+    let dx = cx - x
+    let dy = cy - y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len > 0.001 {
+        let px = x + dx / len * dist
+        let py = y + dy / len * dist
+        if in_any(rs, px, py) { return (px, py) }
+    }
+    let px = x.max(best.x0 + 0.05).min(best.x1 - 0.05)
+    let py = y.max(best.y0 + 0.05).min(best.y1 - 0.05)
+    (px, py)
+}
+
+/// A point just inside a room near one of its openings, or in its largest rectangle.
+priv fn ht_room_anchor(lv: BuiltLevel, e: Room) -> (f64, f64) {
+    for pass in 0..2 {
+        for h in lv.openings {
+            if !is_passable(h.type) { continue }
+            if pass == 0 && opens_outside(lv.n.clone(), h.clone()) { continue }
+            if h.side0 != e.id && h.side1 != e.id { continue }
+            let p = ht_to_centroid(e.r.rs.view_of(), h.ex, h.ey, 0.55)
+            if in_any(e.r.rs.view_of(), p.0, p.1) { return p }
+        }
+    }
+    if e.r.rs.len() > 0 {
+        let best = e.r.rs[0]
+        let ba = -1.0
+        for q in e.r.rs { let a = q.area(); if a > ba { ba = a; best = q } }
+        let ix = (best.width() * 0.25).min(0.35).max(0.08)
+        let iy = (best.depth() * 0.25).min(0.35).max(0.08)
+        return (best.x0 + ix, best.y0 + iy)
+    }
+    (0.0, 0.0)
+}
+
+priv fn ht_room_center(e: Room) -> (f64, f64) {
+    if e.r.rs.len() == 0 { return (0.0, 0.0) }
+    let best = e.r.rs[0]
+    let ba = -1.0
+    for q in e.r.rs { let a = q.area(); if a > ba { ba = a; best = q } }
+    (best.cx(), best.cy())
+}
+
+/// A central accessible hallway or interior spot, with the room that contains it.
+priv fn ht_manifold_spot(c: Compiled, k: u64) -> (f64, f64, str) {
+    let lv = c.levels[k].n.clone()
+    let sx = 0.0
+    let sy = 0.0
+    let sa = 0.0
+    for r in lv.rooms {
+        if r.void { continue }
+        for q in r.r.rs {
+            let a = q.area()
+            sx += q.cx() * a
+            sy += q.cy() * a
+            sa += a
+        }
+    }
+    let cx = if sa > 0.0 { sx / sa } else { 0.0 }
+    let cy = if sa > 0.0 { sy / sa } else { 0.0 }
+
+    // Prefer the hallway nearest the centroid of the floor.
+    let hall: Option<Room> = .None
+    let hall_d = 1.0e30
+    let found_hall = false
+    for r in lv.rooms {
+        if r.void || r.use != "hallway" { continue }
+        let p = ht_room_center(r.clone())
+        let d = (p.0 - cx).abs() + (p.1 - cy).abs()
+        if !found_hall || d < hall_d - EPS { hall = .Some(r.clone()); hall_d = d }
+    }
+    if hall is .Some(r) {
+        let p = ht_room_center(r)
+        return (p.0, p.1, r.id.clone())
+    }
+
+    // Else the room at the entrance on this floor.
+    for h in c.levels[k].openings {
+        if h.type != "entrance" { continue }
+        for sid in [h.side0.clone(), h.side1.clone()] {
+            if ht_room_by_id(lv.clone(), sid.clone()) is .Some(r) {
+                if r.void { continue }
+                let p = ht_room_anchor(c.levels[k].clone(), r.clone())
+                return (p.0, p.1, r.id.clone())
+            }
+        }
+    }
+
+    // Else a utility room.
+    for r in lv.rooms {
+        if !r.void && r.use == "utility" {
+            let p = ht_room_center(r)
+            return (p.0, p.1, r.id.clone())
+        }
+    }
+
+    // Else the largest room on the floor.
+    let largest: Option<Room> = .None
+    let largest_a = -1.0
+    for r in lv.rooms {
+        if r.void { continue }
+        let a = ht_room_area(r.clone())
+        if largest is .None || a > largest_a { largest = .Some(r.clone()); largest_a = a }
+    }
+    if largest is .Some(r) {
+        let p = ht_room_center(r)
+        return (p.0, p.1, r.id.clone())
+    }
+    (0.0, 0.0, "".clone())
+}
+
+priv fn ht_room_area(r: Room) -> f64 {
+    let a = 0.0
+    for q in r.r.rs { a += q.area() }
+    a
+}
+
+/// A point at 1.50 m height on an interior wall of the room, or inside near a wall when it has none.
+priv fn ht_thermostat_spot(c: Compiled, k: u64, room: Room) -> (f64, f64) {
+    let lv = c.levels[k].n.clone()
+    let best_x = 0.0
+    let best_y = 0.0
+    let best_len = 0.0
+    let found = false
+    for q in room.r.rs {
+        let sides: [(f64, f64, f64, f64, f64); 4] = [
+            (q.x0 - 0.08, q.cy(), q.x0 + 0.12, q.cy(), q.depth()),
+            (q.x1 + 0.08, q.cy(), q.x1 - 0.12, q.cy(), q.depth()),
+            (q.cx(), q.y0 - 0.08, q.cx(), q.y0 + 0.12, q.width()),
+            (q.cx(), q.y1 + 0.08, q.cx(), q.y1 - 0.12, q.width()),
+        ]
+        for s in sides {
+            let inside_other = false
+            for r2 in lv.rooms {
+                if r2.id == room.id || r2.void { continue }
+                if in_any(r2.r.rs, s.0, s.1) { inside_other = true }
+            }
+            if !inside_other { continue }
+            if !in_any(room.r.rs.view_of(), s.2, s.3) { continue }
+            if !found || s.4 > best_len + EPS {
+                found = true
+                best_len = s.4
+                best_x = s.2
+                best_y = s.3
+            }
+        }
+    }
+    if found { return (best_x, best_y) }
+    // Fallback: inside the largest rectangle, next to one of its walls.
+    if room.r.rs.len() > 0 {
+        let best = room.r.rs[0]
+        let ba = -1.0
+        for q in room.r.rs { let a = q.area(); if a > ba { ba = a; best = q } }
+        return (best.cx(), best.y0 + 0.12)
+    }
+    (0.0, 0.0)
+}
+
+priv fn ht_fixed_furniture(t: str) -> bool {
+    match t {
+        "counter" | "island" | "tall_unit" | "wardrobe" | "shower" | "bathtub" => true,
+        _ => false,
+    }
+}
+
+priv fn ht_rects_overlap(rs: [Rect], r: Rect) -> f64 {
+    let a = 0.0
+    for q in rs { a += q.overlap(r) }
+    a
+}
+
+priv fn ht_place_heater(c: Compiled) -> (f64, f64, str, str, str) {
+    // Beside a heat pump first.
+    for k in 0..c.levels.len() {
+        let lv = c.levels[k].n.clone()
+        for m in lv.furniture {
+            if m.t != "heat_pump" { continue }
+            let p = ht_face_point(m.clone(), 0.0, 0.15)
+            let rid = ht_room_at(lv.clone(), p.0, p.1)
+            if !rid.is_empty() {
+                return (p.0, p.1, lv.id.clone(), rid, m.id.clone())
+            }
+            let cr = m.r()
+            let rid2 = ht_room_at(lv.clone(), cr.cx(), cr.cy())
+            return (p.0, p.1, lv.id.clone(), rid2, m.id.clone())
+        }
+    }
+    // Else a utility, hallway or entry spot on the ground floor.
+    let pick: Option<u64> = .None
+    let pick_z = 1.0e30
+    for k in 0..c.levels.len() {
+        if c.levels[k].n.rooms.len() == 0 { continue }
+        if c.levels[k].n.underground { continue }
+        let z = c.levels[k].n.z
+        if pick is .None || z < pick_z - EPS { pick = .Some(k); pick_z = z }
+    }
+    if pick is .None {
+        for k in 0..c.levels.len() {
+            if c.levels[k].n.rooms.len() == 0 { continue }
+            let z = c.levels[k].n.z
+            if pick is .None || z < pick_z - EPS { pick = .Some(k); pick_z = z }
+        }
+    }
+    let .Some(k) = pick else { return (0.0, 0.0, "".clone(), "".clone(), "".clone()) }
+    let lv = c.levels[k].n.clone()
+    let chosen: Option<Room> = .None
+    let priority = 100u64
+    let found_chosen = false
+    for r in lv.rooms {
+        if r.void { continue }
+        let at_entrance = false
+        for h in c.levels[k].openings {
+            if h.type == "entrance" && (h.side0 == r.id || h.side1 == r.id) { at_entrance = true }
+        }
+        let score = if r.use == "utility" { 0u64 }
+            else if r.use == "hallway" { 1u64 }
+            else if at_entrance { 2u64 }
+            else if r.use == "garage" || r.use == "porch" { 9u64 }
+            else { 5u64 }
+        if !found_chosen || score < priority {
+            found_chosen = true
+            chosen = .Some(r.clone())
+            priority = score
+        }
+    }
+    if chosen is .None {
+        for r in lv.rooms { if !r.void { chosen = .Some(r.clone()); break } }
+    }
+    let .Some(room) = chosen else { return (0.0, 0.0, lv.id.clone(), "".clone(), "".clone()) }
+    let p = ht_room_anchor(c.levels[k].clone(), room.clone())
+    (p.0, p.1, lv.id.clone(), room.id.clone(), "".clone())
+}
+
+/// A clean horizontal serpentine of 2D points inside the given rectangles.
+priv fn ht_snake(rs: [Rect], pitch_m: f64) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for r in rs {
+        if r.width() <= 0.02 || r.depth() <= 0.02 { continue }
+        let m = 0.05f64.min(r.width() * 0.2).min(r.depth() * 0.2)
+        let x0 = r.x0 + m
+        let x1 = r.x1 - m
+        let y0 = r.y0 + m
+        let y1 = r.y1 - m
+        if x1 <= x0 + 0.001 || y1 <= y0 + 0.001 { continue }
+        let inner_h = y1 - y0
+        let kk = (inner_h / pitch_m).round().to_u64()
+        let k = if kk < 1 { 1u64 } else { kk }
+        let local: Vec<Vec<f64>> = []
+        for j in 0..k {
+            let y = if k == 1 { (y0 + y1) / 2.0 } else { y0 + inner_h * j.to_f64() / (k - 1).to_f64() }
+            if j % 2 == 0 {
+                local.push([x0, y].to_vec())
+                local.push([x1, y].to_vec())
+            } else {
+                local.push([x1, y].to_vec())
+                local.push([x0, y].to_vec())
+            }
+        }
+        if local.len() == 0 { continue }
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            let first = local[0]
+            if (last[0] - first[0]).abs() > 0.001 && (last[1] - first[1]).abs() > 0.001 {
+                out.push([last[0], first[1]].to_vec())
+            }
+        }
+        for p in local {
+            if out.len() > 0 {
+                let last = out[out.len() - 1]
+                if (last[0] - p[0]).abs() < 0.001 && (last[1] - p[1]).abs() < 0.001 { continue }
+            }
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn ht_add_point(mut pts: Vec<Vec<f64>>, x: f64, y: f64, z: f64) {
+    if pts.len() > 0 {
+        let p = pts[pts.len() - 1]
+        if (p[0] - x).abs() < 0.0001 && (p[1] - y).abs() < 0.0001 && (p[2] - z).abs() < 0.0001 { return }
+    }
+    pts.push([x, y, z].to_vec())
+}
+
+priv fn ht_loop_path(mx: f64, my: f64, mz: f64, floor_z: f64, snake: [Vec<f64>]) -> Vec<Vec<f64>> {
+    let pts: Vec<Vec<f64>> = []
+    ht_add_point(mut pts, mx, my, mz)
+    if (mz - floor_z).abs() > 0.001 { ht_add_point(mut pts, mx, my, floor_z) }
+    if snake.len() == 0 {
+        ht_add_point(mut pts, mx, my, floor_z)
+    } else {
+        let sx = snake[0][0]
+        let sy = snake[0][1]
+        if (sx - mx).abs() > 0.001 { ht_add_point(mut pts, sx, my, floor_z) }
+        ht_add_point(mut pts, sx, sy, floor_z)
+        for p in snake { ht_add_point(mut pts, p[0], p[1], floor_z) }
+        let last = snake[snake.len() - 1]
+        let ex = last[0]
+        let ey = last[1]
+        if (ey - my).abs() > 0.001 { ht_add_point(mut pts, mx, ey, floor_z) }
+        ht_add_point(mut pts, mx, my, floor_z)
+    }
+    if (mz - floor_z).abs() > 0.001 { ht_add_point(mut pts, mx, my, mz) }
+    pts
+}
+
+priv fn ht_path_length(path: [Vec<f64>]) -> f64 {
+    let len = 0.0
+    for i in 1..path.len() {
+        let a = path[i - 1]
+        let b = path[i]
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        let dz = b[2] - a[2]
+        len += (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+    len
+}
+
+/// Lays out underfloor heating from the house and its current systems.
+/// Manual heating nodes and runs (`auto: false`) are kept; automatic heating parts are replaced.
+pub fn propose_heating(c: Compiled, now: Systems) -> HeatingPlan {
+    let notes: Vec<str> = []
+    let changes: Vec<str> = []
+
+    // Existing ids, skipping automatic heating parts that will be replaced.
+    let taken: Vec<str> = []
+    for g in now.groups { taken.push(g.id.clone()) }
+    for n in now.nodes {
+        if n.auto && water_group_kind(now.clone(), n.system.clone()) == "heating" { continue }
+        taken.push(n.id.clone())
+    }
+    for r in now.runs {
+        if r.auto && water_group_kind(now.clone(), r.system.clone()) == "heating" { continue }
+        taken.push(r.id.clone())
+    }
+
+    let gid = ht_existing_group_id(now.clone())
+    let groups: Vec<SystemGroup> = []
+    for g in now.groups { if g.kind == "heating" { groups.push(g.clone()) } }
+    let group_id = if gid.is_empty() {
+        let id = if !includes(taken, "ht".clone()) { "ht".clone() } else { clear(mut taken, "ht") }
+        taken.push(id.clone())
+        groups.push(SystemGroup {
+            id: id.clone(),
+            kind: "heating".clone(),
+            heat_source: "heat_pump".clone(),
+            supply_temp_c: .Some(35.0),
+            delta_t_k: .Some(5.0),
+            floor_buildup_mm: .Some(80.0),
+            material: "pex".clone(),
+        })
+        changes.push("Added heating group ${id}.".clone())
+        id
+    } else {
+        // Keep an existing group's fields; use its id for the proposed layout.
+        gid
+    }
+
+    let manual_nodes = ht_manual_nodes(now.clone())
+    let manual_runs = ht_manual_runs(now.clone())
+    let nodes: Vec<SystemNode> = []
+    for n in manual_nodes.clone() { nodes.push(n.clone()) }
+
+    let auto_nodes: u64 = 0
+    let auto_runs: u64 = 0
+    let loops_total: u64 = 0
+    let manifolds_total: u64 = 0
+
+    let report = heat_loads(c.clone(), .None, .None)
+    let total_kw = report.total_kw
+
+    // Heated rooms and their pipe-free fixed footprints.
+    let infos: Vec<HeatRoomInfo> = []
+    for rr in report.rooms {
+        if !rr.heated { continue }
+        if rr.use == "garage" || rr.use == "unfinished" { continue }
+        let .Some(k) = c.level(rr.level.clone()) else { continue }
+        let lv = c.levels[k].n.clone()
+        let .Some(room) = ht_room_by_id(lv.clone(), rr.room.clone()) else { continue }
+        let fixed: Vec<Rect> = []
+        for m in lv.furniture {
+            if !ht_fixed_furniture(m.t.clone()) { continue }
+            let mr = m.r()
+            if ht_rects_overlap(room.r.rs.view_of(), mr) > 0.001 { fixed.push(mr) }
+        }
+        let rem = subtract(room.r.rs.clone(), fixed)
+        let rects: Vec<Rect> = []
+        let area = 0.0
+        for q in rem {
+            if q.area() > 0.01 { rects.push(q); area += q.area() }
+        }
+        if area <= 0.01 {
+            notes.push("Room \"${room.id}\" has no open floor area for underfloor heating.".clone())
+            continue
+        }
+        let pitch = if rr.w_per_m2 >= 75.0 {
+            HEATING_PITCH_HIGH
+        } else if rr.w_per_m2 >= 45.0 {
+            HEATING_PITCH_MEDIUM
+        } else {
+            HEATING_PITCH_LOW
+        }
+        infos.push(HeatRoomInfo {
+            level: lv.id.clone(), room: room.id.clone(), heated_rects: rects,
+            heated_area: area, pitch, loops: 1, manifold_id: "".clone(),
+        })
+    }
+
+    // One manifold spot and loop count per heated floor.
+    let manifolds: Vec<HeatManifold> = []
+    for k in 0..c.levels.len() {
+        let lid = c.levels[k].n.id.clone()
+        let has = false
+        for info in infos { if info.level == lid { has = true } }
+        if !has { continue }
+        let spot = ht_manifold_spot(c, k)
+        let circuits = 0u64
+        for i in 0..infos.len() {
+            if infos[i].level != lid { continue }
+            let p = ht_rects_center(infos[i].heated_rects.view_of())
+            let dist = (spot.0 - p.0).abs() + (spot.1 - p.1).abs()
+            let est = infos[i].heated_area / (infos[i].pitch / 1000.0) + 2.0 * dist
+            let nn = (est / HEATING_LOOP_TARGET).ceil().to_u64()
+            let n = if est > HEATING_LOOP_LIMIT {
+                if nn < 1 { 1u64 } else { nn }
+            } else {
+                1
+            }
+            infos[i].loops = n
+            circuits += n
+            if n > 1 {
+                notes.push("Room \"${infos[i].room}\" needs $n loops of up to ${dec(est / n.to_f64())} m.".clone())
+            }
+        }
+        manifolds.push(HeatManifold { level: lid, x: spot.0, y: spot.1, room: spot.2, id: "".clone(), circuits })
+    }
+
+    // Heater: keep a manual one, else place one beside a heat pump or in the entry/utility/hall.
+    let heater_id = ""
+    let manual_heater = ht_manual_heater(now.clone())
+    if manual_heater is .Some(n) {
+        heater_id = n.id.clone()
+    } else {
+        let h = ht_place_heater(c)
+        if h.2.is_empty() || h.3.is_empty() {
+            notes.push("The house has no floor where the heating heater can be placed.".clone())
+        } else {
+            let id = clear(mut taken, "ht_heater")
+            nodes.push(SystemNode {
+                id: id.clone(), system: group_id.clone(), kind: "heater".clone(),
+                level: h.2.clone(), room: h.3.clone(), at: [cm(h.0), cm(h.1)].to_vec(),
+                fixture: h.4.clone(), auto: true,
+            })
+            heater_id = id
+            auto_nodes += 1
+            changes.push("Placed the heating heater in \"${h.3}\".".clone())
+        }
+    }
+
+    // Manifolds with their loop counts.
+    for m in mut manifolds {
+        let id = clear(mut taken, "ht_manifold")
+        m.id = id.clone()
+        nodes.push(SystemNode {
+            id: id.clone(), system: group_id.clone(), kind: "ufh_manifold".clone(),
+            level: m.level.clone(), room: m.room.clone(), at: [cm(m.x), cm(m.y)].to_vec(),
+            circuits: .Some(m.circuits), auto: true,
+        })
+        auto_nodes += 1
+        manifolds_total += 1
+    }
+    for i in 0..infos.len() {
+        for m in manifolds { if m.level == infos[i].level { infos[i].manifold_id = m.id.clone() } }
+    }
+
+    // Thermostat on an interior wall of every heated room.
+    for info in infos.clone() {
+        let .Some(k) = c.level(info.level.clone()) else { continue }
+        let lv = c.levels[k].n.clone()
+        let .Some(room) = ht_room_by_id(lv.clone(), info.room.clone()) else { continue }
+        let p = ht_thermostat_spot(c, k, room)
+        let id = clear(mut taken, "ht_thermostat")
+        nodes.push(SystemNode {
+            id: id.clone(), system: group_id.clone(), kind: "thermostat".clone(),
+            level: info.level.clone(), room: info.room.clone(), at: [cm(p.0), cm(p.1), 1.5].to_vec(),
+            auto: true,
+        })
+        auto_nodes += 1
+    }
+
+    // Runs: keep manual heating runs whose ends are still present.
+    let runs: Vec<SystemRun> = []
+    for r in manual_runs {
+        let .Some(_) = ht_node_at(nodes.view_of(), r.from.clone()) else { continue }
+        let .Some(_) = ht_node_at(nodes.view_of(), r.to.clone()) else { continue }
+        runs.push(r.clone())
+    }
+
+    // Routed supply and return feeders from the heater to every manifold.
+    if !heater_id.is_empty() {
+        let .Some(hn) = ht_node_at(nodes.view_of(), heater_id.clone()) else {
+            notes.push("No heater node is available to feed the manifolds.".clone())
+            return HeatingPlan { systems: Systems { groups: groups.clone(), nodes: nodes.clone(), runs: runs.clone() }, nodes: auto_nodes, runs: auto_runs, loops: loops_total, manifolds: manifolds_total, total_kw, notes, changes }
+        }
+        let pa = node_pos(c, hn.clone())
+        for m in manifolds.clone() {
+            let .Some(mn) = ht_node_at(nodes.view_of(), m.id.clone()) else { continue }
+            let pb = node_pos(c, mn.clone())
+            let opts1 = RouteOptions { floor_clearance: 0.05, ceiling_clearance: 0.10 }
+            let rc1 = route(c, hn.level.clone(), [pa[0], pa[1], pa[2]].to_vec(), mn.level.clone(), [pb[0], pb[1], pb[2]].to_vec(), opts1)
+            let opts2 = RouteOptions { floor_clearance: 0.10, ceiling_clearance: 0.10 }
+            let rc2 = route(c, hn.level.clone(), [pa[0], pa[1], pa[2]].to_vec(), mn.level.clone(), [pb[0], pb[1], pb[2]].to_vec(), opts2)
+            if !rc1.ok { notes.push("Could not route the heating supply feeder to ${m.id}: ${rc1.error}".clone()) }
+            if !rc2.ok { notes.push("Could not route the heating return feeder to ${m.id}: ${rc2.error}".clone()) }
+            let path1: Vec<Vec<f64>> = if rc1.ok { rc1.path.clone() } else { [] }
+            let path2: Vec<Vec<f64>> = if rc2.ok { rc2.path.clone() } else { path1.clone() }
+            let id1 = clear(mut taken, "ht_feed")
+            runs.push(SystemRun {
+                id: id1, system: group_id.clone(), from: heater_id.clone(), to: m.id.clone(),
+                path: path1, dn_mm: .Some(HEATING_FEEDER_DN), auto: true,
+            })
+            auto_runs += 1
+            let id2 = clear(mut taken, "ht_return")
+            runs.push(SystemRun {
+                id: id2, system: group_id.clone(), from: m.id.clone(), to: heater_id.clone(),
+                path: path2, dn_mm: .Some(HEATING_FEEDER_DN), auto: true,
+            })
+            auto_runs += 1
+        }
+    } else if manifolds.len() > 0 {
+        notes.push("The house has no heater to feed its heating manifolds.".clone())
+    }
+
+    // One or more balanced serpentine loops per heated room, connected to its floor manifold.
+    for info in infos.clone() {
+        if info.manifold_id.is_empty() { continue }
+        let .Some(mn) = ht_node_at(nodes.view_of(), info.manifold_id.clone()) else { continue }
+        let mp = node_pos(c, mn.clone())
+        let .Some(k) = c.level(info.level.clone()) else { continue }
+        let floor_z = c.levels[k].n.z + 0.02
+        let n = if info.loops < 1 { 1u64 } else { info.loops }
+        let area_each = info.heated_area / n.to_f64()
+        let min_area = area_each
+
+        // Sort heated rectangles and walk through them by horizontal slices of equal area.
+        let rects = info.heated_rects.clone()
+        rects.sort_by { a, b =>
+            if a.y0 < b.y0 - EPS { Ordering.Less }
+            else if a.y0 > b.y0 + EPS { Ordering.Greater }
+            else if a.x0 < b.x0 - EPS { Ordering.Less }
+            else if a.x0 > b.x0 + EPS { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        let ri: u64 = 0
+        let off: f64 = 0.0
+        let remaining = info.heated_area
+        let pitch_m = info.pitch / 1000.0
+        for li in 0..n {
+            let target = if li + 1 == n { remaining } else { min_area }
+            let need = target
+            let pieces: Vec<Rect> = []
+            while need > 0.0001 && ri < rects.len() {
+                let q = rects[ri]
+                let w = q.width()
+                if w <= 0.001 { ri += 1; off = 0.0; continue }
+                let avail_h = q.depth() - off
+                if avail_h <= 0.0001 { ri += 1; off = 0.0; continue }
+                let avail_a = w * avail_h
+                if avail_a <= need + 0.0001 {
+                    pieces.push(rect(q.x0, q.y0 + off, q.x1, q.y1))
+                    need -= avail_a
+                    ri += 1
+                    off = 0.0
+                } else {
+                    let take_h = need / w
+                    pieces.push(rect(q.x0, q.y0 + off, q.x1, q.y0 + off + take_h))
+                    off += take_h
+                    need = 0.0
+                }
+            }
+            let loop_area = if li + 1 == n { target } else { area_each }
+            if target > 0.0 { remaining = (remaining - target).max(0.0) }
+            let snake = ht_snake(pieces.view_of(), pitch_m)
+            let path = ht_loop_path(mp[0], mp[1], mp[2], floor_z, snake.view_of())
+            while snake.len() > 1 && ht_path_length(path.view_of()) > 99.0 {
+                let _ = snake.pop() catch { NotFound { .. } => break }
+                path = ht_loop_path(mp[0], mp[1], mp[2], floor_z, snake.view_of())
+            }
+            let id = clear(mut taken, "ht_loop")
+            runs.push(SystemRun {
+                id, system: group_id.clone(), from: info.manifold_id.clone(), to: info.manifold_id.clone(),
+                path, dn_mm: .Some(HEATING_LOOP_DN), auto: true, zone: info.room.clone(),
+                pitch_mm: .Some(info.pitch), heated_area_m2: .Some(loop_area),
+            })
+            auto_runs += 1
+            loops_total += 1
+        }
+    }
+
+    if loops_total == 0 {
+        notes.push("The house has no heated room for underfloor loops.".clone())
+    }
+    changes.push("Laid out ${manifolds_total} manifolds and ${loops_total} underfloor heating loops.".clone())
+    let systems = Systems { groups: groups.clone(), nodes: nodes.clone(), runs: runs.clone() }
+    HeatingPlan {
+        systems,
+        nodes: auto_nodes,
+        runs: auto_runs,
+        loops: loops_total,
+        manifolds: manifolds_total,
+        total_kw,
+        notes,
+        changes,
+    }
+}
+
+priv fn ht_existing_group_id(sys: Systems) -> str {
+    for g in sys.groups { if g.kind == "heating" { return g.id.clone() } }
+    "".clone()
+}
+
+priv fn ht_rects_center(rs: [Rect]) -> (f64, f64) {
+    if rs.len() == 0 { return (0.0, 0.0) }
+    let sx = 0.0
+    let sy = 0.0
+    let sa = 0.0
+    for q in rs {
+        let a = q.area()
+        sx += q.cx() * a
+        sy += q.cy() * a
+        sa += a
+    }
+    if sa > 0.0 { return (sx / sa, sy / sa) }
+    (rs[0].cx(), rs[0].cy())
+}
