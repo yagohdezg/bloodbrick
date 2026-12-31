@@ -450,3 +450,149 @@ test "mep views: filtered view differs and filtered export writes MEP triangles"
         for i in 0..expected.len() { assert actual[i] == expected[i] }
     }
 }
+
+priv const MEP_RISER_HOUSE: str = r#"{
+  "name": "MEP riser test",
+  "plot": { "outline": [[-5, -5], [20, -5], [20, 15], [-5, 15]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [
+    { "id": "g", "name": "Ground", "z": 0.0, "height": 2.7, "outline": [[0, 0, 10, 7]], "rooms": [{ "id": "rg", "use": "bathroom", "r": [0.3, 0.3, 9.7, 6.7] }], "furniture": [{ "id": "wc", "t": "wc", "x": 7.0, "y": 2.0, "f": "S" }] },
+    { "id": "f", "name": "First", "z": 2.9, "height": 2.7, "outline": [[0, 0, 10, 7]], "rooms": [{ "id": "rf", "use": "bathroom", "r": [0.3, 0.3, 9.7, 6.7] }], "furniture": [{ "id": "wc", "t": "wc", "x": 7.0, "y": 2.0, "f": "S" }] }
+  ],
+  "systems": {
+    "groups": [
+      { "id": "cw", "kind": "cold_water", "material": "copper" },
+      { "id": "hw", "kind": "hot_water", "material": "copper" },
+      { "id": "dr", "kind": "drainage", "material": "pvc" },
+      { "id": "vt", "kind": "vent", "material": "pvc" }
+    ],
+    "nodes": [
+      { "id": "man_cw", "system": "cw", "kind": "manifold", "level": "g", "at": [1.0, 5.0] },
+      { "id": "wc_cw", "system": "cw", "kind": "sink", "level": "g", "at": [2.0, 5.0], "dn_mm": 15.0 },
+      { "id": "man_hw", "system": "hw", "kind": "manifold", "level": "g", "at": [1.0, 4.0] },
+      { "id": "wc_hw", "system": "hw", "kind": "sink", "level": "g", "at": [2.0, 4.0], "dn_mm": 15.0 },
+      { "id": "s1", "system": "dr", "kind": "stack", "level": "g", "at": [8.0, 2.0], "dn_mm": 110.0 },
+      { "id": "s2", "system": "dr", "kind": "stack", "level": "g", "at": [4.0, 2.0], "dn_mm": 110.0 },
+      { "id": "wc1", "system": "dr", "kind": "fixture_out", "level": "g", "fixture": "wc", "at": [7.0, 2.0], "dn_mm": 100.0 },
+      { "id": "wc2", "system": "dr", "kind": "fixture_out", "level": "f", "fixture": "wc", "at": [7.0, 2.0], "dn_mm": 100.0 },
+      { "id": "vent1", "system": "vt", "kind": "vent_terminal", "level": "g", "at": [8.0, 3.0], "dn_mm": 40.0 }
+    ],
+    "runs": [
+      { "id": "r_cw", "system": "cw", "from": "man_cw", "to": "wc_cw", "dn_mm": 15.0 },
+      { "id": "r_hw", "system": "hw", "from": "man_hw", "to": "wc_hw", "dn_mm": 15.0 },
+      { "id": "r_wc1", "system": "dr", "from": "wc1", "to": "s1", "dn_mm": 100.0, "slope": 0.03 },
+      { "id": "r_wc2", "system": "dr", "from": "wc2", "to": "s1", "dn_mm": 100.0, "slope": 0.03 },
+      { "id": "r_conn", "system": "dr", "from": "s1", "to": "s2", "dn_mm": 110.0, "slope": 0.02 },
+      { "id": "r_vt", "system": "vt", "from": "vent1", "to": "s1", "dn_mm": 40.0 }
+    ]
+  }
+}"#
+
+priv fn mv_riser_open() -> Workspace fails { Invalid, std.json.Bad } {
+    Workspace.open(std.json.decode<House>(MEP_RISER_HOUSE)?)?
+}
+
+priv fn mv_dark_neutral_px(img: image.Image) -> u64 {
+    let n: u64 = 0
+    for i in 0..(img.w.to_u64() * img.h.to_u64()) {
+        let q = i * 4
+        let r = img.pixels[q].to_i64()
+        let g = img.pixels[q + 1].to_i64()
+        let b = img.pixels[q + 2].to_i64()
+        if (r - g).abs() < 14 && (g - b).abs() < 18 && r < 190 && r + g + b < 520 { n += 1 }
+    }
+    n
+}
+
+test "mep views: round 3D pipes follow DN, join joints and stay bounded" {
+    let cold = SystemGroup { id: "cw".clone(), kind: "cold_water".clone() }
+    let drain = SystemGroup { id: "dr".clone(), kind: "drainage".clone() }
+    let p20 = SystemRun { id: "a".clone(), system: "cw".clone(), from: "a".clone(), to: "b".clone(), dn_mm: .Some(20.0) }
+    let p160 = SystemRun { id: "a".clone(), system: "cw".clone(), from: "a".clone(), to: "b".clone(), dn_mm: .Some(160.0) }
+    let p200 = SystemRun { id: "a".clone(), system: "cw".clone(), from: "a".clone(), to: "b".clone(), dn_mm: .Some(200.0) }
+    let r20 = mep_pipe_radius(p20, cold.clone())
+    let r160 = mep_pipe_radius(p160, cold.clone())
+    let r200 = mep_pipe_radius(p200, cold.clone())
+    assert (r20 - 0.01).abs() < 0.0001
+    assert r160 > 0.06 && (r160 - 0.08).abs() < 0.0001
+    assert (r200 - 0.10).abs() < 0.0001 && r200 > r160 && r160 > r20
+    let dflt = SystemRun { id: "a".clone(), system: "dr".clone(), from: "a".clone(), to: "b".clone() }
+    assert (mep_pipe_radius(dflt, drain) - 0.025).abs() < 0.0001
+
+    let t = mv_sheet_open()?
+    let tm = tagged_mesh(t.c, Scene { discipline: .Plumbing })
+    let (_, mt, _) = mv_mep_tris(tm)
+    assert mt > 0 && mt < 12000
+    // The tee where the vent meets the stack has fitting geometry near the joint, not butt-jointed boxes.
+    let .Some(sys) = t.house.systems else { assert false; return }
+    let .Some(stack) = find_node(sys, "stack".clone()) else { assert false; return }
+    let sp = node_pos(t.c, stack)
+    let near = 0u64
+    for tri in tm.tris {
+        if tri.mat < 22u16 { continue }
+        let a = tri.a.minus(v3(sp[0], sp[1], sp[2])).dot(tri.a.minus(v3(sp[0], sp[1], sp[2])))
+        let b = tri.b.minus(v3(sp[0], sp[1], sp[2])).dot(tri.b.minus(v3(sp[0], sp[1], sp[2])))
+        let c = tri.c.minus(v3(sp[0], sp[1], sp[2])).dot(tri.c.minus(v3(sp[0], sp[1], sp[2])))
+        if a < 0.04 && b < 0.04 && c < 0.04 { near += 1 }
+    }
+    assert near > 4
+    // A layer mask hides only the chosen systems in the 3D mesh too.
+    let (_, all_m, _) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Plumbing }))
+    let (_, no_dr, _) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Plumbing, mask: MepMask { drainage: false } }))
+    let (_, only_dr, _) = mv_mep_tris(tagged_mesh(t.c, Scene { discipline: .Plumbing, mask: MepMask { cold_water: false, hot_water: false, vent: false } }))
+    assert all_m >= no_dr && no_dr > 0 && only_dr > 0
+}
+
+test "mep views: riser sheet has every system, stacks per level, and follows the mask" {
+    let t = mv_riser_open()?
+    let f: [Finding] = []
+    let img = riser_sheet(t.c, f, MepMask {}, 900, 600)
+    assert img.w == 900 && img.h == 600 && img.pixels.len() == 900u64 * 600u64 * 4u64
+    assert mv_cold_px(img) > 40 && mv_hot_px(img) > 40 && mv_drain_px(img) > 80 && mv_vent_px(img) > 30
+    assert mv_dark_neutral_px(img) > 500
+    // Two stacks produce two solid brown vertical columns.
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    let bin = 12u64
+    let bins: Vec<u64> = Vec.filled((iw / bin + 1u64), 0u64)
+    for y in 0..ih {
+        for x in 0..iw {
+            let q = (y * iw + x) * 4
+            let r = img.pixels[q].to_i64(); let g = img.pixels[q + 1].to_i64(); let b = img.pixels[q + 2].to_i64()
+            if r > g + 18 && g > b + 12 && r < 205 && b < 175 { bins[x / bin] += 1 }
+        }
+    }
+    let cols = 0u64
+    let in_col = false
+    for c in 0..bins.len() {
+        if bins[c] > 300u64 {
+            if !in_col { cols += 1; in_col = true }
+        } else { in_col = false }
+    }
+    assert cols >= 2
+    // The mask hides only drainage: cold, hot and vent survive.
+    let no_dr = riser_sheet(t.c, f, MepMask { drainage: false }, 900, 600)
+    assert mv_diff(img, no_dr)
+    assert mv_cold_px(no_dr) > 40 && mv_hot_px(no_dr) > 40 && mv_vent_px(no_dr) > 30
+    assert mv_drain_px(no_dr) < mv_drain_px(img) / 3
+    let only_cold = riser_sheet(t.c, f, MepMask { hot_water: false, drainage: false, vent: false }, 900, 600)
+    assert mv_cold_px(only_cold) > 40 && mv_hot_px(only_cold) == 0 && mv_drain_px(only_cold) == 0 && mv_vent_px(only_cold) == 0
+    let none = riser_sheet(t.c, f, MepMask { cold_water: false, hot_water: false, drainage: false, vent: false }, 900, 600)
+    assert mv_cold_px(none) == 0 && mv_hot_px(none) == 0 && mv_drain_px(none) == 0 && mv_vent_px(none) == 0
+    // The single-level sheet still shows all four systems and a legend.
+    let s = mv_sheet_open()?
+    let sf: [Finding] = []
+    let one = riser_sheet(s.c, sf, MepMask {}, 900, 600)
+    assert mv_cold_px(one) > 40 && mv_hot_px(one) > 40 && mv_drain_px(one) > 80 && mv_vent_px(one) > 20
+}
+
+test "mep views: riser view works through the view entry point" {
+    provide { std.sys.MemFs } {
+        let t = mv_riser_open()?
+        let img = view(t, ViewArgs { view: "riser".clone(), width: 600, height: 400 })?
+        assert img.w == 600 && img.h == 400
+        let none = view(t, ViewArgs { view: "riser".clone(), system: "drainage".clone(), width: 600, height: 400 })?
+        assert mv_diff(img, none)
+        assert mv_drain_px(none) > 20 && mv_cold_px(none) == 0
+    }
+}

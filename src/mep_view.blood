@@ -952,34 +952,120 @@ priv fn mep_box(mut tris: Vec<Tri>, x: f64, y: f64, z: f64, hx: f64, hy: f64, hz
     mep_quad(mut tris, v3(x0, y1, z0), v3(x0, y0, z0), v3(x0, y0, z1), v3(x0, y1, z1), slot, tag)
 }
 
-priv fn mep_segment(mut tris: Vec<Tri>, a: V3, b: V3, r: f64, slot: u16, tag: u32) {
-    let d = b.minus(a)
-    let l = d.dot(d).sqrt()
-    if l < 0.001 { return }
-    let dir = d.times(1.0 / l)
+priv const MEP_PIPE_SIDES: u64 = 10u64
+
+priv fn mep_basis(dir: V3) -> (V3, V3) {
     let up = if dir.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
     let u = dir.cross(up).unit()
     let v = dir.cross(u).unit()
-    let c0 = u.plus(v).times(r)
-    let c1 = v.minus(u).times(r)
-    let c2 = u.plus(v).times(-r)
-    let c3 = u.minus(v).times(r)
-    let cs: [V3; 4] = [c0, c1, c2, c3]
-    let bs: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
-    let es: [V3; 4] = [v3(0.0, 0.0, 0.0); 4]
-    for i in 0..4 {
-        bs[i] = a.plus(cs[i])
-        es[i] = b.plus(cs[i])
-    }
-    for i in 0..4 {
-        let j = (i + 1) % 4
-        mep_quad(mut tris, bs[i], bs[j], es[j], es[i], slot, tag)
-    }
-    mep_quad(mut tris, bs[3], bs[2], bs[1], bs[0], slot, tag)
-    mep_quad(mut tris, es[0], es[1], es[2], es[3], slot, tag)
+    (u, v)
 }
 
-priv fn mep_radius_pipe(run: SystemRun, g: SystemGroup) -> f64 {
+priv fn mep_ring(center: V3, tangent: V3, u: V3, r: f64, sides: u64) -> Vec<V3> {
+    let v = tangent.cross(u).unit()
+    let pts: Vec<V3> = []
+    for j in 0..sides {
+        let a = j.to_f64() / sides.to_f64() * 2.0 * std.f64.PI
+        pts.push(center.plus(u.times(a.cos() * r)).plus(v.times(a.sin() * r)))
+    }
+    pts
+}
+
+/// A round tube through a polyline, sharing one ring at each bend. Caps close true dead ends only.
+priv fn mep_tube(mut tris: Vec<Tri>, pts: Vec<V3>, r: f64, slot: u16, tag: u32, cap_a: bool, cap_b: bool) {
+    let n = pts.len()
+    if n < 2 || r <= 0.0 { return }
+    let tangents: Vec<V3> = []
+    for i in 0..n {
+        let din = if i > 0 { pts[i].minus(pts[i - 1]) } else { pts[1].minus(pts[0]) }
+        let dout = if i + 1 < n { pts[i + 1].minus(pts[i]) } else { din }
+        let t = din.unit().plus(dout.unit())
+        if t.dot(t) < 0.0001 { t = if din.dot(din) > 0.000001 { din.unit() } else { dout.unit() } } else { t = t.unit() }
+        tangents.push(t)
+    }
+    let sides = MEP_PIPE_SIDES
+    let rings: Vec<Vec<V3>> = []
+    let (u0, _v0) = mep_basis(tangents[0])
+    let u_cur = u0
+    for i in 0..n {
+        let ti = tangents[i]
+        let u = u_cur.minus(ti.times(u_cur.dot(ti)))
+        let ul = u.dot(u).sqrt()
+        if ul < 0.001 {
+            let (a, _b) = mep_basis(ti)
+            u = a
+        } else {
+            u = u.times(1.0 / ul)
+        }
+        u_cur = u
+        rings.push(mep_ring(pts[i], ti, u, r, sides))
+    }
+    for i in 1..n {
+        let a = rings[i - 1]
+        let b = rings[i]
+        for j in 0..sides {
+            let j2 = (j + 1) % sides
+            mep_quad(mut tris, a[j], a[j2], b[j2], b[j], slot, tag)
+        }
+    }
+    if cap_a {
+        let a = rings[0]
+        let c = pts[0]
+        for j in 0..sides {
+            let j2 = (j + 1) % sides
+            tris.push(tri_tagged(c, a[j2], a[j], .Accent, slot, tag, 0.0))
+        }
+    }
+    if cap_b {
+        let b = rings[n - 1]
+        let c = pts[n - 1]
+        for j in 0..sides {
+            let j2 = (j + 1) % sides
+            tris.push(tri_tagged(c, b[j], b[j2], .Accent, slot, tag, 0.0))
+        }
+    }
+}
+
+/// A low-poly ball fitting that closes elbows, tees and branches at shared nodes.
+priv fn mep_joint_ball(mut tris: Vec<Tri>, center: V3, r: f64, slot: u16, tag: u32) {
+    if r <= 0.0 { return }
+    let lon: u64 = 8u64
+    let bands: u64 = 4u64
+    let rings: Vec<Vec<V3>> = []
+    for k in 1..bands {
+        let lat = -std.f64.PI / 2.0 + std.f64.PI * k.to_f64() / bands.to_f64()
+        let cz = lat.sin() * r
+        let cr = lat.cos() * r
+        let ring: Vec<V3> = []
+        for j in 0..lon {
+            let a = j.to_f64() / lon.to_f64() * 2.0 * std.f64.PI
+            ring.push(v3(center.x + cr * a.cos(), center.y + cr * a.sin(), center.z + cz))
+        }
+        rings.push(ring)
+    }
+    let top = v3(center.x, center.y, center.z + r)
+    let bot = v3(center.x, center.y, center.z - r)
+    let first = rings[0]
+    for j in 0..lon {
+        let j2 = (j + 1) % lon
+        tris.push(tri_tagged(top, first[j2], first[j], .Accent, slot, tag, 0.0))
+    }
+    for k in 0..(rings.len() - 1) {
+        let a = rings[k]
+        let b = rings[k + 1]
+        for j in 0..lon {
+            let j2 = (j + 1) % lon
+            mep_quad(mut tris, a[j], a[j2], b[j2], b[j], slot, tag)
+        }
+    }
+    let last = rings[rings.len() - 1]
+    for j in 0..lon {
+        let j2 = (j + 1) % lon
+        tris.push(tri_tagged(bot, last[j], last[j2], .Accent, slot, tag, 0.0))
+    }
+}
+
+pub fn mep_pipe_radius(run: SystemRun, g: SystemGroup) -> f64 {
     let dn = match run.dn_mm {
         .Some(x) => x,
         .None => match g.default_dn_mm {
@@ -987,8 +1073,10 @@ priv fn mep_radius_pipe(run: SystemRun, g: SystemGroup) -> f64 {
             .None => if g.kind == "drainage" { 50.0 } else { 20.0 },
         },
     }
-    (dn / 1000.0 * 0.9).max(0.02).min(0.06)
+    (dn / 2000.0).max(0.006)
 }
+
+priv fn mep_radius_pipe(run: SystemRun, g: SystemGroup) -> f64 { mep_pipe_radius(run, g) }
 
 priv fn mep_radius_cable(run: SystemRun, g: SystemGroup) -> f64 {
     let sec = match run.section_mm2 {
@@ -1022,21 +1110,57 @@ fn node_in_cap(c: Compiled, n: SystemNode, cap: f64) -> bool {
     level_z(c, n.level) <= cap + 0.001
 }
 
+priv struct MepRunGeom {
+    pts: Vec<V3>,
+    radius: f64,
+    slot: u16,
+    tag: u32,
+    group_id: str,
+}
+
+priv struct MepJoint {
+    key: str,
+    at: V3,
+    count: u64,
+    radius: f64,
+    slot: u16,
+    tag: u32,
+}
+
+priv fn mep_joint_key(group_id: str, p: V3) -> str {
+    let xq = (p.x * 1000.0).round().to_i64()
+    let yq = (p.y * 1000.0).round().to_i64()
+    let zq = (p.z * 1000.0).round().to_i64()
+    "${group_id}|${xq}|${yq}|${zq}"
+}
+
+priv fn mep_joint_slot(mut joints: Vec<MepJoint>, key: str, p: V3, r: f64, slot: u16, tag: u32) {
+    for i in 0..joints.len() {
+        if joints[i].key == key {
+            joints[i].count += 1
+            if r > joints[i].radius { joints[i].radius = r }
+            return
+        }
+    }
+    joints.push(MepJoint { key: key.clone(), at: p, count: 1u64, radius: r, slot, tag })
+}
+
 /// Adds 3D MEP runs and node markers to a ghosted shell mesh.
 pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette, mut tags: Vec<SurfaceTag>) {
     let .Some(sys) = c.house.systems else { return }
     let cap = if s.level is .Some(i) { c.levels[i].n.z + 0.01 } else { UNBOUNDED }
-    // Runs.
+    // Runs, collected first so their ends can be joined into elbows and tees.
+    let runs_geom: Vec<MepRunGeom> = []
     for r in sys.runs {
-        let .Some(g) = find_group(sys, r.system) else { continue }
+        let .Some(g) = find_group(sys, r.system.clone()) else { continue }
         if !group_shown(s.discipline, g.clone(), s.mask) { continue }
         let from_ok = if find_node(sys, r.from) is .Some(n) { node_in_cap(c, n, cap) } else { false }
         let to_ok = if find_node(sys, r.to) is .Some(n) { node_in_cap(c, n, cap) } else { false }
         if s.level is .Some(_) && !from_ok && !to_ok { continue }
-        let col = run_color(sys, r, g)
-        let ct = if g.kind == "electricity" { run_circuit_type(sys, r, g) } else { "".clone() }
+        let col = run_color(sys, r.clone(), g.clone())
+        let ct = if g.kind == "electricity" { run_circuit_type(sys, r.clone(), g.clone()) } else { "".clone() }
         let slot = palette_color(mut palette, mep_key(g.kind, ct), col, 1.0, 0.55)
-        let radius = if g.kind == "electricity" { mep_radius_cable(r, g) } else { mep_radius_pipe(r, g) }
+        let radius = if g.kind == "electricity" { mep_radius_cable(r.clone(), g.clone()) } else { mep_radius_pipe(r.clone(), g.clone()) }
         let tag = mep_tag(mut tags, if find_node(sys, r.from) is .Some(n) { n.level.clone() } else { "".clone() }, r.id.clone(), "mep run ${r.id}")
         let pts: Vec<V3> = []
         if r.path.len() >= 2 {
@@ -1054,9 +1178,40 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
             pts.push(mid1)
             pts.push(p3)
         }
-        for i in 1..pts.len() {
-            mep_segment(mut tris, pts[i - 1], pts[i], radius, slot, tag)
+        let clean: Vec<V3> = []
+        for p in pts {
+            if clean.len() == 0 {
+                clean.push(p)
+            } else {
+                let d = p.minus(clean[clean.len() - 1])
+                if d.dot(d) > 0.000001 { clean.push(p) }
+            }
         }
+        if clean.len() < 2 { continue }
+        runs_geom.push(MepRunGeom { pts: clean, radius, slot, tag, group_id: g.id.clone() })
+    }
+    let joints: Vec<MepJoint> = []
+    for rg in runs_geom {
+        if rg.pts.len() < 2 { continue }
+        mep_joint_slot(mut joints, mep_joint_key(rg.group_id.clone(), rg.pts[0]), rg.pts[0], rg.radius, rg.slot, rg.tag)
+        let last = rg.pts.len() - 1
+        mep_joint_slot(mut joints, mep_joint_key(rg.group_id.clone(), rg.pts[last]), rg.pts[last], rg.radius, rg.slot, rg.tag)
+    }
+    for rg in runs_geom {
+        let a = rg.pts[0]
+        let b = rg.pts[rg.pts.len() - 1]
+        let ka = mep_joint_key(rg.group_id.clone(), a)
+        let kb = mep_joint_key(rg.group_id.clone(), b)
+        let ca = true
+        let cb = true
+        for q in joints {
+            if q.key == ka && q.count > 1u64 { ca = false }
+            if q.key == kb && q.count > 1u64 { cb = false }
+        }
+        mep_tube(mut tris, rg.pts, rg.radius, rg.slot, rg.tag, ca, cb)
+    }
+    for q in joints {
+        if q.count > 1u64 { mep_joint_ball(mut tris, q.at, q.radius, q.slot, q.tag) }
     }
     // Nodes.
     for n in sys.nodes {
@@ -1078,8 +1233,9 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
                 let h = level_h(c, n.level)
                 let top = floor + h.min(2.8)
                 let dn = match n.dn_mm { .Some(x) => x, .None => 110.0 }
-                let r = (dn / 1000.0 * 0.55).max(0.03).min(0.08)
-                mep_segment(mut tris, v3(x, y, floor), v3(x, y, top), r, slot, tag)
+                let r = (dn / 2000.0).max(0.015)
+                let sp: Vec<V3> = [v3(x, y, floor), v3(x, y, top)]
+                mep_tube(mut tris, sp, r, slot, tag, true, true)
             },
             "panel" => mep_box(mut tris, x, y, z, 0.30, 0.10, 0.34, slot, tag),
             "socket_16a" | "socket_20a" | "socket_25a" | "switch" | "bell_push" => mep_box(mut tris, x, y, z, 0.075, 0.075, 0.075, slot, tag),

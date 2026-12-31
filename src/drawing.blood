@@ -1206,6 +1206,532 @@ priv fn draw_legend_block(mut l: Canvas, items: [LegendItem], title: str, u: f64
     }
 }
 
+struct RiserColumn {
+    key: str
+    x: f64
+    group_id: str
+    kind: str
+    stack_id: str
+}
+
+priv fn riser_node_index(sys: Systems, id: str) -> Option<u64> {
+    for i in 0..sys.nodes.len() { if sys.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn riser_level_index(c: Compiled, id: str) -> Option<u64> {
+    for i in 0..c.levels.len() { if c.levels[i].n.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn riser_stack_for(sys: Systems, start_id: str) -> Option<str> {
+    let seen: Vec<str> = [start_id.clone()]
+    let queue: Vec<str> = [start_id.clone()]
+    let head: u64 = 0
+    while head < queue.len() {
+        let id = queue[head].clone()
+        head += 1
+        if find_node(sys, id.clone()) is .Some(n) { if n.kind == "stack" { return .Some(n.id.clone()) } }
+        for r in sys.runs {
+            let next = if r.from == id { r.to.clone() } else if r.to == id { r.from.clone() } else { continue }
+            let has = false
+            for q in seen { if q == next { has = true } }
+            if !has {
+                seen.push(next.clone())
+                queue.push(next)
+            }
+        }
+    }
+    .None
+}
+
+priv fn riser_node_label(c: Compiled, n: SystemNode) -> str {
+    let t = fixture_label(c, n.clone())
+    if t.is_empty() { return n.kind.replace("_", " ") }
+    t.replace("_", " ")
+}
+
+priv fn riser_node_dn(n: SystemNode, g: SystemGroup) -> Option<f64> {
+    match n.dn_mm {
+        .Some(x) => .Some(x),
+        .None => match g.default_dn_mm {
+            .Some(x) => .Some(x),
+            .None => if g.kind == "drainage" { .Some(50.0) } else { .None },
+        },
+    }
+}
+
+priv fn riser_tag(mut l: Canvas, x: f64, y: f64, p: f64, s: str, col: V3) {
+    let tw = text_width(s, p)
+    l.fill_rect(x - p * 1.5, y - p * 4.8, x + tw + p * 1.5, y + p * 4.8, PAPER, 0.88)
+    l.text(x, y - p * 3.5, p, s, col)
+}
+
+priv fn riser_arrow(mut l: Canvas, x: f64, y: f64, dx: f64, dy: f64, size: f64, col: V3) {
+    let bx = x - dx * size
+    let by = y - dy * size
+    let px = -dy
+    let py = dx
+    let w = size * 0.55
+    let g = (size * 0.30).max(0.8)
+    l.line(x, y, bx + px * w, by + py * w, g, col)
+    l.line(x, y, bx - px * w, by - py * w, g, col)
+}
+
+priv fn riser_elbow(mut l: Canvas, x: f64, y: f64, g: f64, col: V3, u: f64) {
+    mep_circle(mut l, x, y, u * 3.2, g, col)
+}
+
+priv fn riser_valve(mut l: Canvas, x: f64, y: f64, col: V3, u: f64) {
+    draw_legend_symbol(mut l, .Valve, x, y, u * 5.0, col)
+}
+
+priv fn riser_tee(mut l: Canvas, x: f64, y: f64, col: V3, u: f64) {
+    l.disc(x, y, u * 4.2, PAPER)
+    l.disc(x, y, u * 2.5, col)
+}
+
+/// A plumbing riser schematic made from the systems graph alone: stacks as columns,
+/// one labelled floor line per level, system branches and the shared legend.
+pub fn riser_sheet(c: Compiled, findings: [Finding], mask: MepMask, width: u64, height: u64) -> image.Image {
+    let _ = findings
+    let w0 = std.num.max(width, 320u64)
+    let h0 = if height > 0u64 { height } else { w0 * 5u64 / 8u64 }
+    let ss: u64 = 2u64
+    let W = w0 * ss
+    let H = h0 * ss
+    let l = Canvas.new(W, H, PAPER)
+    let u = (W.to_f64() / 800.0).max(1.0)
+    let pad = u * 10.0
+    let title = "Plumbing - Riser"
+    let p_title = u * 1.25
+    l.text(pad, pad, p_title, title.clone(), INK)
+    let p_note = u * 0.9
+    l.text(pad, H.to_f64() - pad - p_note * 7.0, p_note, "Not to scale", SOFT)
+
+    let items: Vec<LegendItem> = match c.house.systems {
+        .Some(sys) => mep_legend(sys, .Plumbing, mask),
+        .None => [],
+    }
+    let leg_title = "LEGEND"
+    let (lw, lh, ldot) = legend_metrics(items, leg_title.clone(), u, W.to_f64() * 0.27, H.to_f64() * 0.42)
+    let leg_box = if lw > 0.0 && lh > 0.0 {
+        rect(W.to_f64() - pad - lw, H.to_f64() - pad - lh, W.to_f64() - pad, H.to_f64() - pad)
+    } else { rect(0.0, 0.0, 0.0, 0.0) }
+    if lw > 0.0 && lh > 0.0 { draw_legend_block(mut l, items, leg_title, u, leg_box, ldot) }
+
+    let .Some(sys) = c.house.systems else { return shrink(l, ss) }
+    if sys.nodes.len() == 0 && sys.runs.len() == 0 { return shrink(l, ss) }
+
+    // Columns: stack nodes first, then a supply riser for every group that does not reach a stack.
+    let cols: Vec<RiserColumn> = []
+    for n in sys.nodes {
+        if n.kind != "stack" { continue }
+        let .Some(g) = node_group(sys, n.clone()) else { continue }
+        let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+        cols.push(RiserColumn { key: "stack:${n.id}", x, group_id: g.id.clone(), kind: g.kind.clone(), stack_id: n.id.clone() })
+    }
+    for g in sys.groups {
+        if !group_visible(.Plumbing, g.clone()) { continue }
+        let has_stack = false
+        for n in sys.nodes { if n.system == g.id && n.kind == "stack" { has_stack = true } }
+        if has_stack { continue }
+        let any_node = false
+        let reaches = false
+        let sx = 0.0
+        let count: u64 = 0
+        for n in sys.nodes {
+            if n.system != g.id { continue }
+            any_node = true
+            if n.at.len() > 0 { sx += n.at[0] }
+            count += 1
+            if riser_stack_for(sys, n.id.clone()) is .Some(_) { reaches = true }
+        }
+        if !any_node || reaches { continue }
+        let ax = if count > 0u64 { sx / count.to_f64() } else { 0.0 }
+        cols.push(RiserColumn { key: "group:${g.id}", x: ax, group_id: g.id.clone(), kind: g.kind.clone(), stack_id: "" })
+    }
+    for i in 1..cols.len() {
+        let cur = cols[i].clone()
+        let jj = i
+        while jj > 0u64 && cols[jj - 1u64].x > cur.x {
+            cols[jj] = cols[jj - 1u64].clone()
+            jj -= 1u64
+        }
+        cols[jj] = cur
+    }
+
+    // Levels in bottom-to-top order by floor height, and their paper rows.
+    let lv_order: Vec<u64> = []
+    for i in 0..c.levels.len() { lv_order.push(i) }
+    for i in 1..lv_order.len() {
+        let k = lv_order[i]
+        let z = c.levels[k].n.z
+        let j = i
+        while j > 0u64 && c.levels[lv_order[j - 1u64]].n.z > z {
+            lv_order[j] = lv_order[j - 1u64]
+            j -= 1u64
+        }
+        lv_order[j] = k
+    }
+    let floor_y: Vec<f64> = Vec.filled(c.levels.len(), 0.0)
+    let y_top_floor = pad + p_title * 9.0 + u * 14.0
+    let y_bot = H.to_f64() - pad - p_note * 10.0 - u * 10.0
+    let y_top_col = y_top_floor - u * 6.0
+    let y_bot_col = y_bot + u * 6.0
+    if lv_order.len() == 1 {
+        floor_y[lv_order[0]] = y_bot - (y_bot - y_top_floor) * 0.28
+    } else if lv_order.len() > 1 {
+        let zmin = c.levels[lv_order[0]].n.z
+        let zmax = c.levels[lv_order[lv_order.len() - 1]].n.z
+        for rank in 0..lv_order.len() {
+            let k = lv_order[rank]
+            if (zmax - zmin).abs() < 0.001 {
+                let f = rank.to_f64() / (lv_order.len() - 1u64).to_f64()
+                floor_y[k] = y_bot - f * (y_bot - y_top_floor)
+            } else {
+                let f = (c.levels[k].n.z - zmin) / (zmax - zmin)
+                floor_y[k] = y_bot - f * (y_bot - y_top_floor)
+            }
+        }
+    }
+
+    // Assign each node to a column.
+    let node_col: Vec<u64> = Vec.filled(sys.nodes.len(), 0u64)
+    for i in 0..sys.nodes.len() {
+        let n = sys.nodes[i]
+        let ci = 0u64
+        let found = false
+        if n.kind == "stack" {
+            for j in 0..cols.len() { if !found && cols[j].stack_id == n.id { ci = j; found = true } }
+        }
+        if !found {
+            if riser_stack_for(sys, n.id.clone()) is .Some(sid) {
+                for j in 0..cols.len() { if !found && cols[j].stack_id == sid { ci = j; found = true } }
+            }
+        }
+        if !found {
+            for j in 0..cols.len() { if !found && cols[j].group_id == n.system { ci = j; found = true } }
+        }
+        if !found {
+            let nx = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+            let best = 1.0e30
+            for j in 0..cols.len() {
+                let d = (cols[j].x - nx).abs()
+                if d < best { best = d; ci = j; found = true }
+            }
+        }
+        node_col[i] = ci
+    }
+
+    // Connected components of non-stack nodes and their distance from a stack or group riser.
+    let comp: Vec<u64> = Vec.filled(sys.nodes.len(), 999999u64)
+    for i in 0..sys.nodes.len() {
+        if sys.nodes[i].kind == "stack" || comp[i] != 999999u64 { continue }
+        let queue: Vec<u64> = [i]
+        comp[i] = i
+        let head = 0u64
+        while head < queue.len() {
+            let a = queue[head]
+            head += 1u64
+            let id = sys.nodes[a].id.clone()
+            for r in sys.runs {
+                let other = if r.from == id { r.to.clone() } else if r.to == id { r.from.clone() } else { continue }
+                if riser_node_index(sys, other.clone()) is .Some(b) {
+                    if sys.nodes[b].kind != "stack" && comp[b] == 999999u64 {
+                        comp[b] = i
+                        queue.push(b)
+                    }
+                }
+            }
+        }
+    }
+    let dist: Vec<u64> = Vec.filled(sys.nodes.len(), 9999u64)
+    for i in 0..sys.nodes.len() { if sys.nodes[i].kind == "stack" { dist[i] = 0u64 } }
+    for pass in 0..sys.nodes.len() {
+        let _ = pass
+        for r in sys.runs {
+            let a = riser_node_index(sys, r.from.clone())
+            let b = riser_node_index(sys, r.to.clone())
+            if a is .Some(ai) && b is .Some(bi) {
+                if dist[ai] < 9000u64 && dist[ai] + 1u64 < dist[bi] { dist[bi] = dist[ai] + 1u64 }
+                if dist[bi] < 9000u64 && dist[bi] + 1u64 < dist[ai] { dist[ai] = dist[bi] + 1u64 }
+            }
+        }
+    }
+    for i in 0..sys.nodes.len() {
+        if sys.nodes[i].kind == "stack" || dist[i] < 9000u64 { continue }
+        if comp[i] == i {
+            dist[i] = 1u64
+            for pass in 0..sys.nodes.len() {
+                let _ = pass
+                for r in sys.runs {
+                    let a = riser_node_index(sys, r.from.clone())
+                    let b = riser_node_index(sys, r.to.clone())
+                    if a is .Some(ai) && b is .Some(bi) {
+                        if comp[ai] == i && comp[bi] == i {
+                            if dist[ai] < 9000u64 && dist[ai] + 1u64 < dist[bi] { dist[bi] = dist[ai] + 1u64 }
+                            if dist[bi] < 9000u64 && dist[bi] + 1u64 < dist[ai] { dist[ai] = dist[bi] + 1u64 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..sys.nodes.len() {
+        if sys.nodes[i].kind != "stack" && dist[i] >= 9000u64 { dist[i] = 1u64 }
+    }
+
+    // One row per (column, level, component), numbered within each level.
+    let row_keys: Vec<str> = []
+    let node_row: Vec<u64> = Vec.filled(sys.nodes.len(), 0u64)
+    for i in 0..sys.nodes.len() {
+        let n = sys.nodes[i]
+        if n.kind == "stack" { continue }
+        let li = riser_level_index(c, n.level.clone()) ?? 0u64
+        let key = "${node_col[i]}|${li}|${comp[i]}"
+        let found = false
+        let idx = 0u64
+        for j in 0..row_keys.len() {
+            if !found && row_keys[j] == key { idx = j; found = true }
+        }
+        if !found {
+            idx = row_keys.len()
+            row_keys.push(key)
+        }
+        node_row[i] = idx
+    }
+    let level_rows: Vec<u64> = Vec.filled(c.levels.len(), 0u64)
+    let row_rank: Vec<u64> = Vec.filled(row_keys.len(), 0u64)
+    for j in 0..row_keys.len() {
+        let parts = std.text.split(row_keys[j].clone(), "|")
+        let li = if parts.len() > 1 { std.num.parse_u64(parts[1].clone()) ?? 0u64 } else { 0u64 }
+        row_rank[j] = level_rows[li]
+        level_rows[li] += 1u64
+    }
+
+    // Node paper points.
+    let node_x: Vec<f64> = Vec.filled(sys.nodes.len(), 0.0)
+    let node_y: Vec<f64> = Vec.filled(sys.nodes.len(), 0.0)
+    let max_level_label: f64 = u * 70.0
+    let diag_left = pad + max_level_label + u * 8.0
+    let diag_right = if lw > 0.0 && lh > 0.0 { leg_box.x0 - u * 10.0 } else { W.to_f64() - pad }
+    let branch_reserve = u * 245.0
+    let col_x0 = diag_left + u * 24.0
+    let col_x1 = (diag_right - branch_reserve).max(col_x0 + u * 20.0)
+    let col_paper: Vec<f64> = []
+    for j in 0..cols.len() {
+        if cols.len() == 1 {
+            col_paper.push(col_x0 + (col_x1 - col_x0) * 0.18)
+        } else {
+            col_paper.push(col_x0 + (col_x1 - col_x0) * j.to_f64() / (cols.len() - 1u64).to_f64())
+        }
+    }
+    for i in 0..sys.nodes.len() {
+        let n = sys.nodes[i]
+        let li = riser_level_index(c, n.level.clone()) ?? 0u64
+        let ci = node_col[i]
+        let cx = if ci < col_paper.len() { col_paper[ci] } else { col_x0 }
+        if n.kind == "stack" {
+            node_x[i] = cx
+            node_y[i] = floor_y[li]
+            continue
+        }
+        let rk = node_row[i]
+        let rank = if rk < row_rank.len() { row_rank[rk] } else { 0u64 }
+        let rows = if li < level_rows.len() { std.num.max(level_rows[li], 1u64) } else { 1u64 }
+        let fy = floor_y[li]
+        // The band above this floor, up to the next higher floor or the top of the stack.
+        let above = if lv_order.len() > 1 {
+            let next_y = y_top_col + u * 8.0
+            let found_above = false
+            for k in lv_order {
+                if !found_above && c.levels[k].n.z > c.levels[li].n.z + 0.001 {
+                    next_y = floor_y[k]
+                    found_above = true
+                }
+            }
+            next_y
+        } else { y_top_col }
+        let lo = above + u * 10.0
+        let hi = fy - u * 14.0
+        let band = (hi - lo).max(u * 16.0)
+        let spacing = (band / rows.to_f64()).min(u * 26.0)
+        let start = hi - spacing * 0.5
+        node_y[i] = (start - rank.to_f64() * spacing).max(lo)
+        let comp_root = comp[i]
+        let same: Vec<u64> = []
+        for q in 0..sys.nodes.len() {
+            let qli = riser_level_index(c, sys.nodes[q].level.clone()) ?? 0u64
+            if comp[q] == comp_root && sys.nodes[q].kind != "stack" && node_col[q] == ci && qli == li { same.push(q) }
+        }
+        for a in 1..same.len() {
+            let cur = same[a]
+            let da = dist[cur]
+            let ia = cur
+            let b = a
+            while b > 0u64 {
+                let prev = same[b - 1u64]
+                if dist[prev] > da || (dist[prev] == da && prev > ia) {
+                    same[b] = prev
+                    b -= 1u64
+                } else { break }
+            }
+            same[b] = cur
+        }
+        let rank_x = 0u64
+        for q in 0..same.len() { if same[q] == i { rank_x = q } }
+        let step = if same.len() > 2 { u * 54.0 } else { u * 68.0 }
+        node_x[i] = cx + u * 46.0 + rank_x.to_f64() * step
+    }
+
+    // Floor lines, then their labels on the left.
+    for k in lv_order {
+        let y = floor_y[k]
+        l.line(diag_left, y, diag_right, y, u * 0.85, v3(132.0, 139.0, 148.0))
+        let name = if c.levels[k].n.name.is_empty() { c.levels[k].n.id.clone() } else { c.levels[k].n.name.clone() }
+        let p = u * 0.95
+        l.text(pad, y - p * 3.5, p, name, INK)
+    }
+
+    // Vertical stack and supply riser columns.
+    for j in 0..cols.len() {
+        let col = cols[j].clone()
+        let .Some(g) = find_group(sys, col.group_id.clone()) else { continue }
+        if !group_shown(.Plumbing, g.clone(), mask) { continue }
+        let st = group_style(g.clone())
+        let cx = col_paper[j]
+        let lw_stroke = u * st.width
+        mep_stroke(mut l, cx, y_bot_col, cx, y_top_col, lw_stroke, st.color, st.pattern, u)
+        if !col.stack_id.is_empty() { draw_legend_symbol(mut l, .Stack, cx, y_top_col - u * 7.0, u * 5.5, st.color) }
+    }
+
+    // Runs as vertical and horizontal legs, with drain slope and arrows toward the stack.
+    for r in sys.runs {
+        let .Some(g) = find_group(sys, r.system.clone()) else { continue }
+        if !group_shown(.Plumbing, g.clone(), mask) { continue }
+        let .Some(ai) = riser_node_index(sys, r.from.clone()) else { continue }
+        let .Some(bi) = riser_node_index(sys, r.to.clone()) else { continue }
+        let na = sys.nodes[ai]
+        let nb = sys.nodes[bi]
+        let st = group_style(g.clone())
+        let colr = run_color(sys, r.clone(), g.clone())
+        let pat = run_line_pattern(r.clone(), st.clone())
+        let lw_stroke = u * st.width
+        let ax = node_x[ai]
+        let ay = node_y[ai]
+        let bx = node_x[bi]
+        let by = node_y[bi]
+        let stack_a = na.kind == "stack"
+        let stack_b = nb.kind == "stack"
+        if stack_a && stack_b {
+            if (ax - bx).abs() > 0.5 { mep_stroke(mut l, ax, ay, bx, by, lw_stroke, colr, pat, u) }
+            continue
+        }
+        let drain = g.kind == "drainage"
+        if stack_a || stack_b {
+            let sx = if stack_a { ax } else { bx }
+            let ny = if stack_a { by } else { ay }
+            let nx = if stack_a { bx } else { ax }
+            let ty = ny + if drain {
+                let sl = r.slope ?? g.min_slope ?? 0.02
+                ((nx - sx).abs() * sl * 1.8).max(u * 3.0)
+            } else { 0.0 }
+            mep_stroke(mut l, nx, ny, sx, ty, lw_stroke, colr, pat, u)
+            let midx = (nx + sx) / 2.0
+            let midy = (ny + ty) / 2.0
+            if drain {
+                let dx = sx - nx
+                let dy = ty - ny
+                let dl = (dx * dx + dy * dy).sqrt().max(0.001)
+                riser_arrow(mut l, midx, midy, dx / dl, dy / dl, u * 5.0, colr)
+            }
+            riser_tee(mut l, sx, ty, colr, u)
+            if drain {
+                if r.slope is .Some(sl) {
+                    let s = "slope ${std.text.fmt_f64_fixed(sl * 100.0, 1)}%"
+                    riser_tag(mut l, midx, midy - u * 7.0, u * 0.68, s, colr)
+                }
+            }
+        } else if (ax - bx).abs() < 0.5 || (ay - by).abs() < 0.5 {
+            mep_stroke(mut l, ax, ay, bx, by, lw_stroke, colr, pat, u)
+        } else if (ax - bx).abs() > 0.5 && (ay - by).abs() > 0.5 {
+            // Elbow: one vertical leg and one horizontal leg.
+            mep_stroke(mut l, ax, ay, ax, by, lw_stroke, colr, pat, u)
+            mep_stroke(mut l, ax, by, bx, by, lw_stroke, colr, pat, u)
+            riser_elbow(mut l, ax, by, u * 1.1, colr, u)
+        }
+        // A supply component that has no run to a stack gets a branch from its riser column.
+    }
+    for i in 0..sys.nodes.len() {
+        let n = sys.nodes[i]
+        if n.kind == "stack" { continue }
+        let ci = node_col[i]
+        let cx = if ci < col_paper.len() { col_paper[ci] } else { col_x0 }
+        let connects = false
+        for r in sys.runs {
+            if r.from == n.id || r.to == n.id {
+                if r.to == n.id {
+                    if riser_node_index(sys, r.from.clone()) is .Some(ai) { if sys.nodes[ai].kind == "stack" { connects = true } }
+                }
+                if r.from == n.id {
+                    if riser_node_index(sys, r.to.clone()) is .Some(bi) { if sys.nodes[bi].kind == "stack" { connects = true } }
+                }
+            }
+        }
+        if connects { continue }
+        // Innermost node of the component on this level gets the radial branch from the column.
+        let li = riser_level_index(c, n.level.clone()) ?? 0u64
+        let comp_root = comp[i]
+        let root_on_row = true
+        for q in 0..sys.nodes.len() {
+            if q == i || comp[q] != comp_root || sys.nodes[q].kind == "stack" { continue }
+            if (riser_level_index(c, sys.nodes[q].level.clone()) ?? 0u64) != li { continue }
+            if node_row[q] == node_row[i] && dist[q] < dist[i] { root_on_row = false }
+        }
+        if !root_on_row { continue }
+        let .Some(g) = node_group(sys, n.clone()) else { continue }
+        if !group_shown(.Plumbing, g.clone(), mask) { continue }
+        let st = group_style(g.clone())
+        let colr = run_color(sys, SystemRun { from: n.id.clone(), to: n.id.clone(), system: g.id.clone() }, g.clone())
+        let nx = node_x[i]
+        if (nx - cx).abs() > 0.5 {
+            mep_stroke(mut l, cx, node_y[i], nx, node_y[i], u * st.width, colr, st.pattern, u)
+            riser_tee(mut l, cx, node_y[i], colr, u)
+        }
+    }
+
+    // Node symbols and branch labels with DN and served fixture.
+    for i in 0..sys.nodes.len() {
+        let n = sys.nodes[i]
+        if n.kind == "stack" { continue }
+        if !node_shown(.Plumbing, sys, n.clone(), mask) { continue }
+        let .Some(g) = node_group(sys, n.clone()) else { continue }
+        let colr = run_color(sys, SystemRun { from: n.id.clone(), to: n.id.clone(), system: g.id.clone() }, g.clone())
+        let x = node_x[i]
+        let y = node_y[i]
+        if n.kind == "valve" || n.kind == "shutoff" {
+            riser_valve(mut l, x, y, colr, u)
+        } else {
+            l.disc(x, y, u * 3.8, PAPER)
+            l.disc(x, y, u * 2.1, colr)
+        }
+        let lab = riser_node_label(c, n.clone())
+        let dn = riser_node_dn(n.clone(), g.clone())
+        if dn is .Some(d) {
+            let dtx = "DN ${std.text.fmt_f64_fixed(d, 0)}"
+            lab = "$dtx ${lab}"
+        }
+        if !lab.is_empty() {
+            let rk = node_row[i]
+            let rank = if rk < row_rank.len() { row_rank[rk] } else { 0u64 }
+            let label_y = if rank % 2u64 == 0u64 { y - u * 10.0 } else { y + u * 17.0 }
+            riser_tag(mut l, x + u * 4.0, label_y, u * 0.82, lab, colr)
+        }
+    }
+    shrink(l, ss)
+}
+
 priv fn draw_discipline_sheet_extras(mut l: Canvas, e: Scale, c: Compiled, k: u64, n: BuiltLevel, d: Discipline, mask: MepMask, u: f64, w: f64, h: f64) {
     let _ = k
     let hb = house_bounds(n)
