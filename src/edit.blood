@@ -384,6 +384,75 @@ priv fn copy_systems(mut house: House, c: Change) fails { Invalid } {
     house.systems = .Some(s)
 }
 
+priv fn site_frame(s: Site) -> Frame {
+    let g = s.rotation * std.f64.PI / 180.0
+    Frame { x: s.x, y: s.y, c: g.cos(), s: g.sin() }
+}
+
+priv fn plot_node_house_xy(f: Frame, n: SystemNode) -> (f64, f64) {
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    let p = f.to_house(x, y)
+    (p.x, p.y)
+}
+
+priv fn path_repoint(p: Vec<f64>, x: f64, y: f64) -> Vec<f64> {
+    let q = p.clone()
+    if q.len() >= 2 {
+        q[0] = x
+        q[1] = y
+        return q
+    }
+    [x, y, 0.0].to_vec()
+}
+
+priv fn path_reframe(p: Vec<f64>, oldf: Frame, newf: Frame) -> Vec<f64> {
+    let x = if p.len() > 0 { p[0] } else { 0.0 }
+    let y = if p.len() > 1 { p[1] } else { 0.0 }
+    let pp = oldf.to_plot(x, y)
+    let q = newf.to_house(pp.x, pp.y)
+    let out = p.clone()
+    if out.len() >= 2 {
+        out[0] = q.x
+        out[1] = q.y
+    }
+    out
+}
+
+/// Keeps routed runs connected to plot nodes when the house moves or turns on the plot.
+/// Plot nodes stay in plot axes; the plot-connected path end and the first bend from the plot follow.
+priv fn update_plot_run_paths(mut house: House, old_site: Site) {
+    let src = match house.systems { .Some(s) => s.clone(), .None => return }
+    let oldf = site_frame(old_site)
+    let newf = site_frame(house.site)
+    let q = src.clone()
+    for r in mut q.runs {
+        if r.path.len() < 2 { continue }
+        let fp = match find_node(src, r.from.clone()) { .Some(n) => node_uses_plot(house, n), .None => false }
+        let tp = match find_node(src, r.to.clone()) { .Some(n) => node_uses_plot(house, n), .None => false }
+        if !fp && !tp { continue }
+        let n = r.path.len()
+        if fp {
+            if find_node(src, r.from.clone()) is .Some(nd) {
+                let (nx, ny) = plot_node_house_xy(newf, nd)
+                r.path[0] = path_repoint(r.path[0], nx, ny)
+            }
+            if n >= 3 { r.path[1] = path_reframe(r.path[1], oldf, newf) }
+        }
+        if tp {
+            if find_node(src, r.to.clone()) is .Some(nd) {
+                let (nx, ny) = plot_node_house_xy(newf, nd)
+                r.path[n - 1] = path_repoint(r.path[n - 1], nx, ny)
+            }
+            if n >= 3 {
+                let k = n - 2
+                if !(fp && k == 1) { r.path[k] = path_reframe(r.path[k], oldf, newf) }
+            }
+        }
+    }
+    house.systems = .Some(q)
+}
+
 priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
     if c.type == "plant" && c.op == "move" {
         let found = false
@@ -412,7 +481,12 @@ priv fn apply_one(mut house: House, c: Change) fails { Invalid } {
     match c.type {
         "house" => {
             if c.op != "set" { fail Invalid { message: "the house only accepts `set`" } }
+            let old_site = house.site.clone()
             house = merged<House>(.Some(std.json.encode(house)), "", c.data)?
+            let ns = house.site.clone()
+            if old_site.x != ns.x || old_site.y != ns.y || old_site.rotation != ns.rotation {
+                update_plot_run_paths(mut house, old_site)
+            }
         }
         "level" => {
             let op = c.op.clone()
