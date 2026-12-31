@@ -667,3 +667,265 @@ test "HS 5 3.3.1.2: toilet and shower slopes" {
     let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_sh","data":{"slope":0.11}}]"#)?
     assert mep_has_sev(r.introduced, "drain_slope_diameter", "error")
 }
+
+priv const MEP_TWO: str = r#"{"name":"Two levels","plot":{"outline":[[0,0],[24,0],[24,18],[0,18]]},"site":{"x":4,"y":4},"start":[1,1],
+"levels":[
+  {"id":"ground","name":"Ground","z":0,"height":2.6,"outline":[[0,0,10,8]],"rooms":[{"id":"groom","r":[0.3,0.3,4.3,7.7],"use":"living"}],"furniture":[{"id":"gsofa","t":"sofa","x":0.5,"y":0.5,"f":"S"}]},
+  {"id":"first","name":"First","z":2.95,"height":2.6,"outline":[[0,0,10,8]],"rooms":[{"id":"froom","r":[0.3,0.3,9.7,7.7],"use":"double"}]}
+],
+"systems":{
+  "groups":[{"id":"cw","kind":"cold_water"},{"id":"dr","kind":"drainage"},{"id":"elec","kind":"electricity"}],
+  "nodes":[
+    {"id":"n1","system":"cw","kind":"manifold","level":"ground","room":"groom","at":[1,1,0.5],"auto":true},
+    {"id":"n2","system":"cw","kind":"shutoff","level":"ground","fixture":"gsofa","at":[2,1,0.4]},
+    {"id":"n3","system":"cw","kind":"pump","level":"ground","at":[3,1]},
+    {"id":"n4","system":"dr","kind":"trap","level":"ground","at":[2,2]},
+    {"id":"n5","system":"dr","kind":"stack","level":"ground","at":[3,2]},
+    {"id":"f0","system":"elec","kind":"panel","level":"first","at":[1,1]}
+  ],
+  "runs":[
+    {"id":"r1","system":"cw","from":"n1","to":"n2"},
+    {"id":"r2","system":"cw","from":"n2","to":"n3"},
+    {"id":"r3","system":"dr","from":"n4","to":"n5"},
+    {"id":"r4","system":"cw","from":"n3","to":"f0"}
+  ]
+}}"#
+
+test "MEP new kinds round-trip and validate with defaults" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let sys = Systems {
+        groups: [
+            SystemGroup { id: "cw".clone(), kind: "cold_water".clone() },
+            SystemGroup { id: "hw".clone(), kind: "hot_water".clone() },
+            SystemGroup { id: "dr".clone(), kind: "drainage".clone() },
+            SystemGroup { id: "vent".clone(), kind: "vent".clone() },
+            SystemGroup { id: "elec".clone(), kind: "electricity".clone() },
+        ],
+        nodes: [
+            SystemNode { id: "wm".clone(), system: "cw".clone(), kind: "water_meter".clone(), level: "house".clone(), at: [1.0, 1.0] },
+            SystemNode { id: "v".clone(), system: "cw".clone(), kind: "valve".clone(), level: "house".clone(), at: [2.0, 1.0] },
+            SystemNode { id: "p".clone(), system: "cw".clone(), kind: "pump".clone(), level: "house".clone(), at: [3.0, 1.0] },
+            SystemNode { id: "rp".clone(), system: "hw".clone(), kind: "recirculation_pump".clone(), level: "house".clone(), at: [1.0, 2.0] },
+            SystemNode { id: "wt".clone(), system: "cw".clone(), kind: "water_tank".clone(), level: "house".clone(), at: [4.0, 1.0], capacity_l: .Some(200.0) },
+            SystemNode { id: "tp".clone(), system: "dr".clone(), kind: "trap".clone(), level: "house".clone(), at: [1.0, 3.0] },
+            SystemNode { id: "cl".clone(), system: "dr".clone(), kind: "cleanout".clone(), level: "house".clone(), at: [2.0, 3.0] },
+            SystemNode { id: "vt".clone(), system: "vent".clone(), kind: "vent_terminal".clone(), level: "house".clone(), at: [3.0, 3.0] },
+            SystemNode { id: "tap".clone(), system: "cw".clone(), kind: "washer_tap".clone(), level: "house".clone(), at: [4.0, 2.0] },
+            SystemNode { id: "pdr".clone(), system: "dr".clone(), kind: "pump".clone(), level: "house".clone(), at: [5.0, 1.0] },
+            SystemNode { id: "pel".clone(), system: "elec".clone(), kind: "pump".clone(), level: "house".clone(), at: [6.0, 1.0] },
+        ],
+        runs: [],
+    }
+    let h = base.clone()
+    h.systems = .Some(sys.clone())
+    assert validate(h).len() == 0
+    let t = mep_open(MEP_CLEAN)?
+    let hh = t.house.clone()
+    hh.systems = .Some(sys)
+    let t2 = Workspace.open(hh)?
+    let a = std.json.encode(t2.house)
+    assert std.json.encode(std.json.decode<House>(a)?) == a
+    let .Some(s) = t2.house.systems else { assert false; return }
+    let lh = t2.house.levels[0].height
+    let .Some(nwm) = find_node(s, "wm") else { assert false; return }
+    let .Some(nv) = find_node(s, "v") else { assert false; return }
+    let .Some(np) = find_node(s, "p") else { assert false; return }
+    let .Some(nrp) = find_node(s, "rp") else { assert false; return }
+    let .Some(nwt) = find_node(s, "wt") else { assert false; return }
+    let .Some(ntp) = find_node(s, "tp") else { assert false; return }
+    let .Some(ncl) = find_node(s, "cl") else { assert false; return }
+    let .Some(nvt) = find_node(s, "vt") else { assert false; return }
+    let .Some(ntap) = find_node(s, "tap") else { assert false; return }
+    assert node_height(nwm, lh) == 1.0
+    assert node_height(nv, lh) == 0.3
+    assert node_height(np, lh) == 0.3
+    assert node_height(nrp, lh) == 0.3
+    assert node_height(nwt, lh) == 0.0
+    assert node_height(ntp, lh) == 0.3
+    assert node_height(ncl, lh) == 0.0
+    assert node_height(nvt, lh) == lh
+    assert node_height(ntap, lh) == 1.1
+    assert (nwt.capacity_l ?? 0.0) == 200.0
+    assert is_fixture_node(t.c, ntp)
+    assert !is_fixture_node(t.c, ntap)
+    assert node_ud(t.c, ntap) == 0.0
+    assert node_kind_allowed("cold_water", "water_meter")
+    assert node_kind_allowed("drainage", "pump") && node_kind_allowed("electricity", "pump")
+    assert !node_kind_allowed("drainage", "water_meter")
+}
+
+test "MEP capacity_l must be positive" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    s.nodes.push(SystemNode { id: "tank".clone(), system: "cw".clone(), kind: "water_tank".clone(), level: "house".clone(), at: [1.0, 1.0], capacity_l: .Some(0.0) })
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    s.nodes.push(SystemNode { id: "tank".clone(), system: "cw".clone(), kind: "water_tank".clone(), level: "house".clone(), at: [1.0, 1.0], capacity_l: .Some(-5.0) })
+    assert mep_v(base, s).len() > 0
+    let s = mep_systems(base)
+    s.nodes.push(SystemNode { id: "tank".clone(), system: "cw".clone(), kind: "water_tank".clone(), level: "house".clone(), at: [1.0, 1.0], capacity_l: .Some(50.0) })
+    assert mep_v(base, s).len() == 0
+}
+
+test "MEP auto is omitted when false, round-trips true, and manual edits clear it" {
+    let t = mep_open(MEP_CLEAN)?
+    assert !std.json.encode(t.house).contains("\"auto\"")
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"panel","data":{"auto":true}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(n) = find_node(s, "panel") else { assert false; return }
+    assert n.auto
+    let enc = std.json.encode(t.house)
+    assert enc.contains("\"auto\":true")
+    assert !enc.contains("\"auto\":false")
+    assert std.json.encode(std.json.decode<House>(enc)?) == enc
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"panel","data":{"at":[7.5,4.4,1.7]}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(n) = find_node(s, "panel") else { assert false; return }
+    assert !n.auto
+    assert !std.json.encode(t.house).contains("\"auto\"")
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"panel","data":{"at":[7.5,4.4,1.6],"auto":true}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(n) = find_node(s, "panel") else { assert false; return }
+    assert n.auto
+    let _ = mep_edit(mut t, r#"[{"op":"move","type":"system_node","id":"panel","dx":0.1,"dy":0.0}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(n) = find_node(s, "panel") else { assert false; return }
+    assert !n.auto
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_c2","data":{"auto":true}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(r) = find_run(s, "run_c2") else { assert false; return }
+    assert r.auto
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"run_c2","data":{"section_mm2":2.5}}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(r) = find_run(s, "run_c2") else { assert false; return }
+    assert !r.auto
+    assert !std.json.encode(t.house).contains("\"auto\"")
+}
+
+test "MEP valid-kinds-per-group mismatch is a finding, not a validation error" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let s = mep_systems(base)
+    for n in mut s.nodes { if n.id == "man_cold" { n.kind = "stack".clone() } }
+    let h = base.clone()
+    h.systems = .Some(s)
+    assert validate(h).len() == 0
+    let t = Workspace.open(h)?
+    let v = mep_findings(t.c, t.measures)
+    assert mep_has(v, "mep_kind_group")
+    let .Some(f) = mep_find(v, "mep_kind_group") else { assert false; return }
+    assert f.message.contains("man_cold")
+}
+
+test "MEP moving furniture and room moves their nodes keeping height" {
+    let t = mep_open(MEP_TWO)?
+    let _ = mep_edit(mut t, r#"[{"op":"move","type":"furniture","level":"ground","id":"gsofa","dx":0.5,"dy":-0.25}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(n2) = find_node(s, "n2") else { assert false; return }
+    assert (n2.at[0] - 2.5).abs() < 0.0001 && (n2.at[1] - 0.75).abs() < 0.0001 && (n2.at[2] - 0.4).abs() < 0.0001
+    let .Some(n1) = find_node(s, "n1") else { assert false; return }
+    assert (n1.at[0] - 1.0).abs() < 0.0001
+    let _ = mep_edit(mut t, r#"[{"op":"move","type":"room","level":"ground","id":"groom","dx":1.0,"dy":0.5}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(n1) = find_node(s, "n1") else { assert false; return }
+    assert (n1.at[0] - 2.0).abs() < 0.0001 && (n1.at[1] - 1.5).abs() < 0.0001 && (n1.at[2] - 0.5).abs() < 0.0001
+    let .Some(n2) = find_node(s, "n2") else { assert false; return }
+    assert (n2.at[0] - 2.5).abs() < 0.0001 && (n2.at[1] - 0.75).abs() < 0.0001
+    let .Some(n4) = find_node(s, "n4") else { assert false; return }
+    assert (n4.at[0] - 2.0).abs() < 0.0001 && (n4.at[1] - 2.0).abs() < 0.0001
+}
+
+test "MEP removing furniture removes its fixture node and runs" {
+    let t = mep_open(MEP_TWO)?
+    let _ = mep_edit(mut t, r#"[{"op":"remove","type":"furniture","level":"ground","id":"gsofa"}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    assert find_node(s, "n2") is .None
+    assert find_run(s, "r1") is .None && find_run(s, "r2") is .None
+    assert find_node(s, "n1") is .Some(_) && find_node(s, "n3") is .Some(_)
+    assert find_run(s, "r3") is .Some(_) && find_run(s, "r4") is .Some(_)
+}
+
+test "MEP removing a room clears room on its nodes" {
+    let t = mep_open(MEP_TWO)?
+    let _ = mep_edit(mut t, r#"[{"op":"remove","type":"room","level":"ground","id":"groom"}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(n1) = find_node(s, "n1") else { assert false; return }
+    assert n1.room.is_empty()
+    assert (n1.at[0] - 1.0).abs() < 0.0001 && (n1.at[1] - 1.0).abs() < 0.0001 && (n1.at[2] - 0.5).abs() < 0.0001
+}
+
+test "MEP removing a node removes its runs" {
+    let t = mep_open(MEP_TWO)?
+    let _ = mep_edit(mut t, r#"[{"op":"remove","type":"system_node","id":"n2"}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    assert find_node(s, "n2") is .None
+    assert find_run(s, "r1") is .None && find_run(s, "r2") is .None
+    assert find_run(s, "r3") is .Some(_) && find_run(s, "r4") is .Some(_)
+}
+
+test "MEP removing a level removes its nodes and runs" {
+    let t = mep_open(MEP_TWO)?
+    let _ = mep_edit(mut t, r#"[{"op":"remove","type":"level","id":"first"}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    assert find_node(s, "f0") is .None
+    assert find_run(s, "r4") is .None
+    assert find_node(s, "n1") is .Some(_) && find_node(s, "n5") is .Some(_)
+    assert find_run(s, "r1") is .Some(_) && find_run(s, "r3") is .Some(_)
+}
+
+test "MEP copy systems duplicates nodes and runs with fresh ids and undo restores" {
+    let t = mep_open(MEP_TWO)?
+    let before = std.json.encode(t.house)
+    let _ = mep_edit(mut t, r#"[{"op":"copy","type":"systems","level":"ground","to_level":"first","dx":10.0,"dy":2.0}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let old_ids: Vec<str> = ["n1".clone(), "n2".clone(), "n3".clone(), "n4".clone(), "n5".clone(), "f0".clone()]
+    let first_nodes: Vec<SystemNode> = []
+    let ground_nodes: Vec<SystemNode> = []
+    for n in s.nodes {
+        if n.level == "first" { first_nodes.push(n.clone()) }
+        if n.level == "ground" { ground_nodes.push(n.clone()) }
+    }
+    assert first_nodes.len() == 6 && ground_nodes.len() == 5
+    assert s.runs.len() == 7
+    let new_ids: Vec<str> = []
+    for n in first_nodes {
+        if n.id == "f0" { continue }
+        assert !includes(old_ids, n.id.clone())
+        assert !includes(new_ids, n.id.clone())
+        new_ids.push(n.id.clone())
+        assert n.room.is_empty() && n.fixture.is_empty()
+    }
+    assert new_ids.len() == 5
+    let .Some(cn1) = find_node(s, new_ids[0].clone()) else { assert false; return }
+    assert cn1.kind == "manifold" && cn1.system == "cw"
+    assert (cn1.at[0] - 11.0).abs() < 0.0001 && (cn1.at[1] - 3.0).abs() < 0.0001 && (cn1.at[2] - 0.5).abs() < 0.0001
+    let .Some(src1) = find_node(s, "n1") else { assert false; return }
+    assert src1.room == "groom" && (src1.at[0] - 1.0).abs() < 0.0001 && (src1.at[1] - 1.0).abs() < 0.0001
+    let .Some(src2) = find_node(s, "n2") else { assert false; return }
+    assert src2.fixture == "gsofa"
+    let new_runs: Vec<SystemRun> = []
+    for r in s.runs {
+        if includes(["r1".clone(), "r2".clone(), "r3".clone(), "r4".clone()], r.id.clone()) { continue }
+        assert includes(new_ids, r.from.clone()) && includes(new_ids, r.to.clone())
+        new_runs.push(r.clone())
+    }
+    assert new_runs.len() == 3
+    let .Some(old_r4) = find_run(s, "r4") else { assert false; return }
+    assert old_r4.from == "n3" && old_r4.to == "f0"
+    let _ = t.undo()?
+    assert std.json.encode(t.house) == before
+}
+
+test "MEP copy systems clears the copied fixture and room on repeated copy" {
+    let t = mep_open(MEP_TWO)?
+    let _ = mep_edit(mut t, r#"[{"op":"copy","type":"systems","level":"ground","to_level":"first","dx":0.0,"dy":0.0}]"#)?
+    let .Some(s) = t.house.systems else { assert false; return }
+    let .Some(src2) = find_node(s, "n2") else { assert false; return }
+    // The copy keeps the old fields on the source and clears them on the new node.
+    assert src2.fixture == "gsofa"
+    let copied: Vec<SystemNode> = []
+    for n in s.nodes {
+        if n.level == "first" && n.id != "f0" { copied.push(n.clone()) }
+    }
+    assert copied.len() == 5
+    for n in copied { assert n.room.is_empty() && n.fixture.is_empty() }
+}
