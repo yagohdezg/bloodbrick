@@ -19,13 +19,14 @@ pub fn system_discipline(kind: str) -> str {
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 44] = [
+pub const SYSTEM_NODE_KINDS: [str; 47] = [
     "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
     "septic_tank", "treatment_unit", "rainwater_tank", "soakaway", "well", "garden_tap",
     "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator",
+    "sensor", "tv", "data",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -104,6 +105,21 @@ pub struct SystemGroup {
     /// Insulation, pipe and screed height of the heated floor in millimetres.
     @std.Json(omit_empty)
     pub floor_buildup_mm: Option<f64> = .None
+    /// Supply phases of an electrical board: 1 or 3. Absent means 1.
+    @std.Json(omit_empty)
+    pub phases: Option<u64> = .None
+    /// Supply voltage of an electrical board: 230 V single-phase, 400 V three-phase line to line. Absent means that default.
+    @std.Json(omit_empty)
+    pub voltage: Option<f64> = .None
+    /// Contracted power of an electrical board in kW, greater than zero.
+    @std.Json(omit_empty)
+    pub contracted_kw: Option<f64> = .None
+    /// Earthing system of an electrical board: TT, TN, IT or empty when unknown.
+    @std.Json(omit_empty)
+    pub earthing: str = ""
+    /// Names of the board RCDs; when empty and rcds > 0, the names are rcd1..rcdN.
+    @std.Json(omit_empty)
+    pub rcd_ids: Vec<str> = []
 }
 
 /// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
@@ -134,6 +150,14 @@ pub struct SystemNode {
     pub auto: bool = false
     /// Number of loops or ports on an underfloor-heating manifold.
     pub circuits: Option<u64> = .None
+    /// Sockets in one box; more than 1 is a multi-socket box and still one point.
+    pub outlets: Option<u64> = .None
+    /// True for a dimmer switch; stays a switch for room counts.
+    pub dimmer: bool = false
+    /// Appliance load in watts for this point.
+    pub power_w: Option<f64> = .None
+    /// Two-digit IP rating from 0 to 69.
+    pub ip: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -170,17 +194,27 @@ priv struct SystemNodeJson {
     pub auto: Option<bool> = .None
     @std.Json(omit_empty)
     pub circuits: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub outlets: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub dimmer: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub power_w: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub ip: Option<u64> = .None
 }
 
 impl std.Json for SystemNode {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         let auto: Option<bool> = if x.auto { .Some(true) } else { .None }
         let piped: Option<bool> = if x.piped_15m { .Some(true) } else { .None }
+        let dimmer: Option<bool> = if x.dimmer { .Some(true) } else { .None }
         std.Json.to_json(SystemNodeJson {
             id: x.id.clone(), system: x.system.clone(), kind: x.kind.clone(), level: x.level.clone(),
             room: x.room.clone(), at: x.at.clone(), fixture: x.fixture.clone(), circuit: x.circuit.clone(),
             dn_mm: x.dn_mm, controls: x.controls.clone(), ud: x.ud, capacity_l: x.capacity_l, size_cm: x.size_cm,
             size_m3: x.size_m3, piped_15m: piped, flow_l_s: x.flow_l_s, auto, circuits: x.circuits,
+            outlets: x.outlets, dimmer, power_w: x.power_w, ip: x.ip,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemNode fails { std.json.Bad } {
@@ -193,6 +227,7 @@ impl std.Json for SystemNode {
             fixture: j.fixture, circuit: j.circuit, dn_mm: j.dn_mm, controls: j.controls, ud: j.ud,
             capacity_l: j.capacity_l, size_cm: j.size_cm, size_m3: j.size_m3, piped_15m: j.piped_15m ?? false,
             flow_l_s: j.flow_l_s, auto: j.auto ?? false, circuits: j.circuits,
+            outlets: j.outlets, dimmer: j.dimmer ?? false, power_w: j.power_w, ip: j.ip,
         }
     }
     fn absent() -> SystemNode fails { std.json.Bad } {
@@ -309,6 +344,8 @@ pub struct CircuitSummary {
     @std.Json(omit_empty)
     pub rcd_id: str = ""
     pub dedicated_rcd: bool = false
+    /// Sum of `power_w` on this circuit, in watts.
+    pub load_w: f64 = 0.0
 }
 
 /// Voltage drop along the worst path from the panel to a point of a circuit.
@@ -437,6 +474,62 @@ pub fn find_run(sys: Systems, id: str) -> Option<SystemRun> {
     .None
 }
 
+/// The electrical board of a group: itself when it is a board, or the parent board of a circuit or sub-panel.
+pub fn board_for_group(sys: Systems, g: SystemGroup) -> Option<SystemGroup> {
+    if g.kind != "electricity" { return .None }
+    let cur = g.clone()
+    for _ in 0..sys.groups.len() + 2 {
+        if cur.kind != "electricity" { return .None }
+        if cur.circuit_type.is_empty() { return .Some(cur.clone()) }
+        if cur.parent.is_empty() { return .None }
+        let .Some(p) = find_group(sys, cur.parent.clone()) else { return .None }
+        cur = p
+    }
+    .None
+}
+
+/// Effective RCD names of the board of a group: explicit `rcd_ids`, or rcd1..rcdN from `rcds`.
+pub fn board_rcd_names(sys: Systems, g: SystemGroup) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(b) = board_for_group(sys, g) else { return out }
+    if b.rcd_ids.len() > 0 {
+        for x in b.rcd_ids { out.push(x.clone()) }
+        return out
+    }
+    let n = b.rcds ?? 0
+    for i in 1..n + 1 { out.push("rcd$i") }
+    out
+}
+
+/// Supply phases of the board of a group, inherited from a parent board when absent; default 1.
+pub fn board_phases(sys: Systems, g: SystemGroup) -> u64 {
+    let .Some(b) = board_for_group(sys, g) else { return 1 }
+    let cur = b
+    for _ in 0..sys.groups.len() + 2 {
+        if cur.phases is .Some(p) { return p }
+        if cur.parent.is_empty() { break }
+        let .Some(p) = find_group(sys, cur.parent.clone()) else { break }
+        if p.kind != "electricity" || !p.circuit_type.is_empty() { break }
+        cur = p
+    }
+    1
+}
+
+/// Supply voltage of the board of a group, inherited from a parent board when absent;
+/// default 230 V single-phase or 400 V three-phase.
+pub fn board_voltage(sys: Systems, g: SystemGroup) -> f64 {
+    let .Some(b) = board_for_group(sys, g.clone()) else { return 230.0 }
+    let cur = b
+    for _ in 0..sys.groups.len() + 2 {
+        if cur.voltage is .Some(v) { return v }
+        if cur.parent.is_empty() { break }
+        let .Some(p) = find_group(sys, cur.parent.clone()) else { break }
+        if p.kind != "electricity" || !p.circuit_type.is_empty() { break }
+        cur = p
+    }
+    if board_phases(sys, g) == 3 { 400.0 } else { 230.0 }
+}
+
 /// Number of runs joined at a node: 0 at an end, 2 past an elbow and 3 or more at a tee.
 pub fn node_degree(sys: Systems, id: str) -> u64 {
     let n: u64 = 0
@@ -458,6 +551,8 @@ pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
     match n.kind {
         "socket_16a" | "socket_25a" | "socket_20a" => 0.30,
         "switch" | "washer_tap" => 1.10,
+        "sensor" => 2.20,
+        "tv" | "data" => 0.30,
         "panel" => 1.60,
         "water_meter" => 1.00,
         "light" | "vent_terminal" => level_height,
@@ -492,6 +587,7 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
             "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
+            "sensor", "tv", "data",
         ]),
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
@@ -505,6 +601,15 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
 
 pub fn node_kind_allowed(group_kind: str, node_kind: str) -> bool {
     includes(valid_node_kinds(group_kind), node_kind)
+}
+
+/// Group kinds that accept a node kind, from the same compatibility table as `valid_node_kinds`.
+pub fn groups_for_node_kind(node_kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for gk in SYSTEM_GROUP_KINDS {
+        if node_kind_allowed(gk, node_kind) { out.push(gk.clone()) }
+    }
+    out
 }
 
 priv fn kind_list(xs: [str]) -> Vec<str> {
@@ -654,21 +759,45 @@ pub fn is_fixture_node(c: Compiled, n: SystemNode) -> bool {
     !node_fixture_type(c, n).is_empty()
 }
 
+/// Circuit group named by a node: by circuit group id, or by an unambiguous circuit_type on its board.
+pub fn node_circuit_group(sys: Systems, n: SystemNode) -> Option<SystemGroup> {
+    if n.circuit.is_empty() { return .None }
+    for g in sys.groups {
+        if g.kind == "electricity" && !g.circuit_type.is_empty() && g.id == n.circuit {
+            return .Some(g.clone())
+        }
+    }
+    let board_id = "".clone()
+    if find_group(sys, n.system.clone()) is .Some(sg) {
+        if board_for_group(sys, sg) is .Some(b) { board_id = b.id.clone() }
+    }
+    let found: Option<SystemGroup> = .None
+    let count: u64 = 0
+    for g in sys.groups {
+        if g.kind != "electricity" || g.circuit_type.is_empty() || g.circuit_type != n.circuit { continue }
+        if !board_id.is_empty() {
+            let same = false
+            if board_for_group(sys, g.clone()) is .Some(b) { same = b.id == board_id }
+            if !same { continue }
+        }
+        count += 1
+        if found is .None { found = .Some(g.clone()) }
+    }
+    if count == 1 { return found }
+    .None
+}
+
 /// Type of the electrical circuit a node belongs to, resolved through circuit groups or its kind.
 pub fn node_circuit_type(sys: Systems, n: SystemNode) -> str {
     if !n.circuit.is_empty() {
-        for g in sys.groups {
-            if g.kind == "electricity" && (g.id == n.circuit || (!g.circuit_type.is_empty() && g.circuit_type == n.circuit)) {
-                return g.circuit_type.clone()
-            }
-        }
-        for ct in CIRCUIT_TYPES { if ct == n.circuit { return n.circuit.clone() } }
+        if node_circuit_group(sys, n) is .Some(g) { return g.circuit_type.clone() }
+        return "".clone()
     }
     for g in sys.groups {
         if g.kind == "electricity" && g.id == n.system && !g.circuit_type.is_empty() { return g.circuit_type.clone() }
     }
     match n.kind {
-        "light" | "switch" | "bell_push" => "C1".clone(),
+        "light" | "switch" | "bell_push" | "sensor" => "C1".clone(),
         "socket_16a" => "C2".clone(),
         "socket_25a" => "C3".clone(),
         "socket_20a" => "C4".clone(),
@@ -679,13 +808,8 @@ pub fn node_circuit_type(sys: Systems, n: SystemNode) -> str {
 
 pub fn node_in_circuit(sys: Systems, n: SystemNode, g: SystemGroup) -> bool {
     if !n.circuit.is_empty() {
-        if n.circuit == g.id { return true }
-        if !g.circuit_type.is_empty() && n.circuit == g.circuit_type {
-            for x in sys.groups {
-                if x.kind == "electricity" && x.circuit_type == n.circuit { return x.id == g.id }
-            }
-        }
-        return false
+        let .Some(cg) = node_circuit_group(sys, n) else { return false }
+        return cg.id == g.id
     }
     if n.system == g.id { return true }
     for x in sys.groups {
@@ -706,6 +830,17 @@ pub fn circuit_points(sys: Systems, g: SystemGroup) -> u64 {
         if node_in_circuit(sys, n, g) { k += 1 }
     }
     k
+}
+
+/// Sum of `power_w` over the nodes of a circuit, in watts.
+pub fn circuit_load_w(sys: Systems, g: SystemGroup) -> f64 {
+    let s: f64 = 0.0
+    for n in sys.nodes {
+        if n.power_w is .Some(p) {
+            if node_in_circuit(sys, n, g) { s += p }
+        }
+    }
+    s
 }
 
 /// Copper conductivity at 70 °C (PVC-insulated cable, REBT conservative value 48 m/(Ω·mm²);
@@ -736,12 +871,27 @@ pub fn circuit_limits(ct: str) -> Option<(f64, f64, f64, f64)> {
 }
 
 pub fn voltage_drop_segment_pct(length: f64, breaker_a: f64, section_mm2: f64) -> f64 {
-    if breaker_a <= 0.0 || section_mm2 <= 0.0 { return 0.0 }
-    (2.0 * length * breaker_a) / (GAMMA_COPPER_70C * section_mm2) / 230.0 * 100.0
+    voltage_drop_segment_pct_at(length, breaker_a, section_mm2, 1, 230.0)
+}
+
+/// Voltage drop percent for a segment: 2·L·I/(γ·S)/V single-phase, √3·L·I/(γ·S)/V three-phase.
+pub fn voltage_drop_segment_pct_at(length: f64, breaker_a: f64, section_mm2: f64, phases: u64, voltage: f64) -> f64 {
+    if breaker_a <= 0.0 || section_mm2 <= 0.0 || voltage <= 0.0 { return 0.0 }
+    let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 2.0f64 }
+    factor * length * breaker_a / (GAMMA_COPPER_70C * section_mm2) / voltage * 100.0
 }
 
 pub fn voltage_drop_pct(c: Compiled, sys: Systems, run: SystemRun, breaker_a: f64, section_mm2: f64) -> f64 {
-    voltage_drop_segment_pct(run_length(c, sys, run), breaker_a, section_mm2)
+    let phases: u64 = 1
+    let voltage: f64 = 230.0
+    if circuit_for_run(sys, run.clone()) is .Some(g) {
+        phases = board_phases(sys, g.clone())
+        voltage = board_voltage(sys, g)
+    } else if find_group(sys, run.system.clone()) is .Some(rg) {
+        phases = board_phases(sys, rg.clone())
+        voltage = board_voltage(sys, rg)
+    }
+    voltage_drop_segment_pct_at(run_length(c, sys, run), breaker_a, section_mm2, phases, voltage)
 }
 
 /// Circuit a run belongs to: its own circuit group, an endpoint's `circuit`, or (on the
@@ -755,9 +905,7 @@ pub fn circuit_for_run(sys: Systems, r: SystemRun) -> Option<SystemGroup> {
         let id = ends[i].clone()
         let .Some(n) = find_node(sys, id) else { continue }
         if !n.circuit.is_empty() {
-            for g in sys.groups {
-                if g.kind == "electricity" && !g.circuit_type.is_empty() && (g.id == n.circuit || g.circuit_type == n.circuit) { return .Some(g.clone()) }
-            }
+            if node_circuit_group(sys, n.clone()) is .Some(cg) { return .Some(cg) }
         }
     }
     let .Some(rg) = find_group(sys, r.system) else { return .None }
@@ -793,6 +941,8 @@ pub fn circuit_path(c: Compiled, sys: Systems, g: SystemGroup) -> CircuitPath {
         .Some(b) => b,
         .None => match circuit_limits(g.circuit_type) { .Some(lim) => lim.0, .None => 0.0 },
     }
+    let phases = board_phases(sys, g.clone())
+    let voltage = board_voltage(sys, g.clone())
     let ids: Vec<str> = []
     for n in sys.nodes {
         if n.kind == "panel" && !includes(ids, n.id.clone()) { ids.push(n.id.clone()) }
@@ -826,7 +976,7 @@ pub fn circuit_path(c: Compiled, sys: Systems, g: SystemGroup) -> CircuitPath {
             let l = run_length(c, sys, r.clone())
             let s = r.section_mm2 ?? g.section_mm2 ?? 0.0
             total_len[b] = total_len[a] + l
-            total_drop[b] = total_drop[a] + voltage_drop_segment_pct(l, breaker, s)
+            total_drop[b] = total_drop[a] + voltage_drop_segment_pct_at(l, breaker, s, phases, voltage)
             all_routed[b] = all_routed[a] && r.path.len() >= 2
             seen[b] = true
             queue.push(b)
@@ -1112,6 +1262,7 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
             id: g.id.clone(), circuit_type: g.circuit_type.clone(), breaker_a: g.breaker_a, section_mm2: g.section_mm2,
             points, max_length: round2(max_len), path_length: round2(path.length), worst_node: path.worst_node.clone(),
             voltage_drop_pct: round2(path.drop_pct), rcd_id: g.rcd_id.clone(), dedicated_rcd: g.dedicated_rcd,
+            load_w: round2(circuit_load_w(sys, g.clone())),
         })
     }
     let plumbing: Vec<PipeSummary> = []

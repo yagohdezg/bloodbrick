@@ -12,6 +12,7 @@ pub fn mep_findings_with(c: Compiled, m: Measures, frame: Option<Skeleton>) -> V
     let v: Vec<Finding> = []
     let .Some(sys) = c.house.systems else { return v }
     check_node_groups(c, sys, mut v)
+    check_system_data(c, sys, mut v)
     if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
     if has_plumbing(sys) { check_plumbing(c, m, sys, mut v) }
     if has_plumbing(sys) { check_street_connections(c, sys, mut v) }
@@ -40,6 +41,65 @@ priv fn check_node_groups(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     }
 }
 
+/// Soft data checks that keep saved houses opening: dangling circuits, unusual heights,
+/// points outside their room, control links and loads without a circuit.
+priv fn check_system_data(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for n in sys.nodes {
+        let (x, y) = node_xy(c, n)
+        if !n.circuit.is_empty() && node_circuit_group(sys, n.clone()) is .None {
+            let h = mep_finding("mep_node_circuit", "error", n.level.clone(), [n.id.clone(), n.circuit.clone()], "Node ${n.id} names circuit \"${n.circuit}\", which is not a circuit on its board.", "Use a circuit group id or a unique circuit_type on the same board, or remove `circuit` to take the kind default.")
+            v.push(set_at(h, x, y))
+        }
+        if n.power_w is .Some(_) && n.circuit.is_empty() {
+            let h = mep_finding("mep_node_power", "error", n.level.clone(), [n.id.clone(), "power_w".clone()], "Node ${n.id} has `power_w` without a `circuit`.", "Set `circuit` to the circuit that feeds this load.")
+            v.push(set_at(h, x, y))
+        }
+        if n.at.len() >= 3 && n.kind != "vent_terminal" && n.level != "plot" {
+            if c.level(n.level) is .Some(li) {
+                let height = c.levels[li].n.height
+                let z = n.at[2]
+                if z < -EPS || z > height + EPS {
+                    let h = mep_finding("mep_node_height", "warning", n.level.clone(), [n.id.clone(), "at".clone()], "Node ${n.id} is at ${dec(z)} m, outside the level height 0-${dec(height)} m.", "Set the z of `at` between 0 and the level height, or omit it to use the default height.")
+                    v.push(set_at(set_ml(move h, z, height), x, y))
+                }
+            }
+        }
+        if !n.room.is_empty() && n.level != "plot" {
+            if c.level(n.level) is .Some(li) {
+                let k = c.levels[li]
+                let found = false
+                let dist = 0.0
+                for room in k.n.rooms {
+                    if room.id != n.room { continue }
+                    for r in room.r.rs {
+                        let d = r.distance(x, y)
+                        if !found || d < dist { dist = d }
+                    }
+                    found = true
+                }
+                if found && dist > 0.15 + EPS {
+                    let h = mep_finding("mep_node_room", "warning", n.level.clone(), [n.id.clone(), n.room.clone()], "Node ${n.id} is ${dec(dist)} m outside room ${n.room} (limit 0.15 m).", "Move it inside ${n.room} or clear `room`.")
+                    v.push(set_at(set_ml(move h, dist, 0.15), x, y))
+                }
+            }
+        }
+    }
+    for n in sys.nodes {
+        if n.controls.len() == 0 { continue }
+        for tid in n.controls {
+            let .Some(t) = find_node(sys, tid.clone()) else { continue }
+            let why: Vec<str> = []
+            if t.level != n.level { why.push("it is on another level".clone()) }
+            if t.kind != "light" && t.kind != "switch" { why.push("it is not a light or switch".clone()) }
+            if node_circuit_type(sys, n.clone()) != node_circuit_type(sys, t.clone()) { why.push("it is on another circuit".clone()) }
+            if why.len() > 0 {
+                let h = mep_finding("mep_controls", "error", n.level.clone(), [n.id.clone(), tid.clone()], "Controls of ${n.id} to ${tid}: ${std.text.join(why, ", ")}.", "Point `controls` at a light or switch on the same level and circuit.")
+                v.push(h)
+            }
+        }
+    }
+}
+
 priv fn mep_finding(code: str, severity: str, level: str, move ids: Vec<str>, move message: str, move fix: str) -> Finding {
     Finding { code: code.clone(), severity: severity.clone(), level: level.clone(), ids, message, fix }
 }
@@ -63,7 +123,7 @@ priv fn group_kind(sys: Systems, id: str) -> str {
 priv fn has_electrical(sys: Systems) -> bool {
     for g in sys.groups { if g.kind == "electricity" { return true } }
     for n in sys.nodes {
-        if group_kind(sys, n.system) == "" && (n.kind == "panel" || n.kind == "socket_16a" || n.kind == "socket_25a" || n.kind == "socket_20a" || n.kind == "light" || n.kind == "switch" || n.kind == "ev_charger" || n.kind == "ac") { return true }
+        if group_kind(sys, n.system) == "" && (n.kind == "panel" || n.kind == "socket_16a" || n.kind == "socket_25a" || n.kind == "socket_20a" || n.kind == "light" || n.kind == "switch" || n.kind == "ev_charger" || n.kind == "ac" || n.kind == "sensor" || n.kind == "tv" || n.kind == "data") { return true }
     }
     false
 }
@@ -221,16 +281,21 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         }
     }
 
-    // 3. Number of 30 mA RCDs, ITC-BT-25 2.1 and 2.3.2.
-    let main_id = main_electrical(sys)
-    let n_circuits: u64 = 0
-    for g in sys.groups { if g.kind == "electricity" && !g.circuit_type.is_empty() { n_circuits += 1 } }
-    let required = (n_circuits + 4) / 5
-    let rcds: u64 = 0
-    for g in sys.groups { if g.id == main_id { rcds = g.rcds ?? 0 } }
-    if rcds < required {
-        let h = mep_finding("elec_rcd_count", "error", "", [main_id.clone()], "The main electrical system has $rcds RCD(s) and needs at least $required for $n_circuits circuits.", "Add one 30 mA RCD for every 5 circuits to the main electrical group.")
-        v.push(set_ml(move h, rcds.to_f64(), required.to_f64()))
+    // 3. Number of 30 mA RCDs per board, ITC-BT-25 2.1 and 2.3.2.
+    for b in sys.groups {
+        if b.kind != "electricity" || !b.circuit_type.is_empty() { continue }
+        let n_circuits: u64 = 0
+        for g in sys.groups {
+            if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+            let same_board = match board_for_group(sys, g.clone()) { .Some(bd) => bd.id == b.id, .None => false }
+            if same_board { n_circuits += 1 }
+        }
+        let required = (n_circuits + 4) / 5
+        let rcds = b.rcds ?? 0
+        if rcds < required {
+            let h = mep_finding("elec_rcd_count", "error", "", [b.id.clone()], "Electrical board ${b.id} has $rcds RCD(s) and needs at least $required for $n_circuits circuits.", "Add one 30 mA RCD for every 5 circuits to board ${b.id}.")
+            v.push(set_ml(move h, rcds.to_f64(), required.to_f64()))
+        }
     }
 
     // 4. Circuit breaker, section, conduit and point limits, ITC-BT-25 Table 1.
@@ -257,6 +322,23 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         if max_points > 0.0 && pts.to_f64() > max_points + 0.0001 {
             let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "points".clone()], "Circuit ${g.id} (${g.circuit_type}) has $pts points; the maximum is ${dec(max_points)}.", "Split the points over another circuit.")
             v.push(set_ml(move h, pts.to_f64(), max_points))
+        }
+        let load = circuit_load_w(sys, g.clone())
+        if load > 0.0 {
+            let phases = board_phases(sys, g.clone())
+            let voltage = board_voltage(sys, g.clone())
+            let breaker = match g.breaker_a {
+                .Some(b) => b,
+                .None => match circuit_limits(g.circuit_type) { .Some(lim) => lim.0, .None => 0.0 },
+            }
+            if breaker > 0.0 {
+                let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0f64 }
+                let capacity = breaker * voltage * factor
+                if load > capacity + 0.0001 {
+                    let h = mep_finding("elec_circuit_load", "error", "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) carries ${dec(load)} W; its ${dec(breaker)} A breaker at ${dec(voltage)} V allows ${dec(capacity)} W.", "Reduce the loads on ${g.id} or split them over another circuit.")
+                    v.push(set_ml(move h, load, capacity))
+                }
+            }
         }
     }
 
