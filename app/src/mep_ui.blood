@@ -1,0 +1,760 @@
+/// MEP plan editor: palette, selected point and pipe cards, change builders, delete cascade and
+/// the start-plumbing batch. It keeps no drawing here; the window draws these pieces.
+namespace bloodbrick_app
+
+/// Common diameter sizes in millimetres, from small plumbing to main runs.
+pub const MEP_DN_SIZES: [f64; 14] = [
+    12.0, 15.0, 16.0, 20.0, 25.0, 32.0, 40.0, 50.0, 63.0, 75.0, 90.0, 110.0, 125.0, 160.0,
+]
+
+/// Pointer distances in screen points for picking points, pipes and their handles.
+pub const MEP_PICK_NODE_PTS: f64 = 12.0
+pub const MEP_PICK_RUN_PTS: f64 = 8.0
+pub const MEP_HANDLE_PTS: f64 = 8.0
+
+/// Editing state of the MEP plan: armed placement, chosen system, armed join and chosen handle.
+pub struct MepUi {
+    /// Node kind armed for placement, or empty.
+    pub placing: str = ""
+    /// Chosen system group id of the palette.
+    pub system: str = ""
+    /// A point has been chosen and the next point clicked joins to it.
+    pub joining: bool = false
+    pub join_from: str = ""
+    /// Handle of the selected run chosen for Delete.
+    pub handle: Option<u64> = .None
+}
+
+/// Whether the MEP plan is in an editable discipline and mode.
+pub fn mep_editable(s: State) -> bool {
+    s.mode == .Plan && (s.discipline == .Plumbing || s.discipline == .Electricity)
+}
+
+/// Whether a discipline has an editable plan in this version.
+pub fn mep_discipline_editable(d: bloodbrick.Discipline) -> bool {
+    d == .Plumbing || d == .Electricity
+}
+
+/// The system groups shown in a discipline, in their order in the house.
+pub fn mep_visible_groups(s: State) -> Vec<bloodbrick.SystemGroup> {
+    let out: Vec<bloodbrick.SystemGroup> = []
+    if s.ws.house.systems is .Some(sys) {
+        for g in sys.groups {
+            if bloodbrick.group_visible(s.discipline, g) { out.push(g.clone()) }
+        }
+    }
+    out
+}
+
+/// Kind of one system group in words.
+pub fn mep_group_name(g: bloodbrick.SystemGroup) -> str {
+    match g.kind {
+        "cold_water" => "Cold water".clone(),
+        "hot_water" => "Hot water".clone(),
+        "drainage" => "Drainage".clone(),
+        "vent" => "Ventilation".clone(),
+        "electricity" => if g.circuit_type.is_empty() { "Electricity".clone() } else { g.circuit_type.clone() },
+        "heating" => "Heating".clone(),
+        "ventilation" => "Ventilation".clone(),
+        _ => g.kind.replace("_", " "),
+    }
+}
+
+/// A point kind in words: underscores are spaces.
+pub fn mep_kind_words(kind: str) -> str { kind.replace("_", " ") }
+
+/// Point kinds offered for a system group kind.
+pub fn mep_kinds_for_group(group_kind: str) -> Vec<str> {
+    bloodbrick.valid_node_kinds(group_kind)
+}
+
+/// The chosen visible group, or the first one when none is chosen or it is no longer visible.
+pub fn mep_current_group(s: State) -> Option<bloodbrick.SystemGroup> {
+    let groups = mep_visible_groups(s)
+    if groups.len() == 0 { return .None }
+    if !s.mep.system.is_empty() {
+        for g in groups { if g.id == s.mep.system { return .Some(g.clone()) } }
+    }
+    .Some(groups[0].clone())
+}
+
+/// Arms placing one point kind in the chosen system.
+pub fn mep_arm_place(mut s: State, kind: str) {
+    if !mep_editable(s) { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(g) = mep_current_group(s) else { return }
+    if !bloodbrick.node_kind_allowed(g.kind.clone(), kind.clone()) {
+        s.say("That point is not valid in ${mep_group_name(g)}.", true)
+        return
+    }
+    s.mep.placing = kind.clone()
+    s.mep.system = g.id.clone()
+    s.mep.joining = false
+    s.mep.join_from = "".clone()
+    s.mep.handle = .None
+    s.note = "".clone()
+    s.bad = false
+    let _ = sys
+}
+
+/// Chooses the system group of the palette.
+pub fn mep_set_group(mut s: State, id: str) {
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(g) = bloodbrick.find_group(sys, id.clone()) else { return }
+    if !bloodbrick.group_visible(s.discipline, g) { return }
+    s.mep.system = g.id.clone()
+    s.mep.placing = "".clone()
+    s.menu = "".clone()
+}
+
+/// Disarms placement, join and handle editing.
+pub fn mep_clear_arms(mut s: State) {
+    s.mep.placing = "".clone()
+    s.mep.joining = false
+    s.mep.join_from = "".clone()
+    s.mep.handle = .None
+}
+
+/// Footer hint while a point kind is armed, or none.
+pub fn mep_placing_hint(s: State) -> Option<str> {
+    if s.mep.placing.is_empty() { return .None }
+    .Some("Click the plan to place a ${mep_kind_words(s.mep.placing.clone())}")
+}
+
+/// Height above the floor of the level a node is on, using the default for its kind if needed.
+priv fn node_level_height(c: bloodbrick.Compiled, level_id: str) -> f64 {
+    for k in c.levels { if k.n.id == level_id { return k.n.height } }
+    2.6
+}
+
+/// The height shown for a point: its override or the default of its kind.
+pub fn mep_point_height(s: State, n: bloodbrick.SystemNode) -> f64 {
+    let lh = node_level_height(s.ws.c, n.level.clone())
+    bloodbrick.node_height(n, lh)
+}
+
+/// Height of a run in the plan: the first path point, or the start node.
+priv fn mep_run_height(s: State, sys: bloodbrick.Systems, r: bloodbrick.SystemRun) -> f64 {
+    if r.path.len() > 0 {
+        let p = r.path[0]
+        if p.len() > 2 { return p[2] }
+    }
+    if bloodbrick.find_node(sys, r.from.clone()) is .Some(n) {
+        return bloodbrick.node_pos(s.ws.c, n)[2]
+    }
+    0.0
+}
+
+/// Base path of a run for bending: its path, or its schematic ends flattened at run height.
+pub fn mep_run_path(s: State, sys: bloodbrick.Systems, r: bloodbrick.SystemRun) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    if r.path.len() >= 2 {
+        for p in r.path { out.push(p.clone()) }
+        return out
+    }
+    let z = mep_run_height(s, sys, r.clone())
+    for q in bloodbrick.run_plan_points(s.ws.c, sys, r.clone()) {
+        out.push([q.0, q.1, z].to_vec())
+    }
+    out
+}
+
+/// Index of the path handle of the selected run nearest to a house point, when close enough.
+pub fn mep_handle_at(s: State, run_id: str, hx: f64, hy: f64) -> Option<u64> {
+    let .Some(sys) = s.ws.house.systems else { return .None }
+    let .Some(r) = bloodbrick.find_run(sys, run_id.clone()) else { return .None }
+    if r.path.len() < 2 { return .None }
+    let f = s.fit()
+    let (px, py) = f.point(hx, hy)
+    let best: Option<u64> = .None
+    let near = MEP_HANDLE_PTS
+    for i in 0..r.path.len() {
+        let p = r.path[i]
+        let x = if p.len() > 0 { p[0] } else { 0.0 }
+        let y = if p.len() > 1 { p[1] } else { 0.0 }
+        let (qx, qy) = f.point(x, y)
+        let d = ((px - qx) * (px - qx) + (py - qy) * (py - qy)).sqrt()
+        if d <= near { best = .Some(i); near = d }
+    }
+    best
+}
+
+/// Inserts a bend at the pointer projected onto the nearest segment of a run.
+/// The run starts from its flattened schematic ends when it has no path yet.
+pub fn mep_insert_bend(mut s: State, run_id: str, hx: f64, hy: f64) -> Option<u64> {
+    if !mep_editable(s) { return .None }
+    let .Some(sys) = s.ws.house.systems else { return .None }
+    let .Some(r) = bloodbrick.find_run(sys, run_id.clone()) else { return .None }
+    let base = mep_run_path(s, sys, r.clone())
+    if base.len() < 2 { return .None }
+    let fallback_z = mep_run_height(s, sys, r.clone())
+    let best_i: u64 = 0
+    let best_d = 1.0e300
+    let bx = 0.0
+    let by = 0.0
+    let bz = fallback_z
+    for i in 1..base.len() {
+        let a = base[i - 1]
+        let b = base[i]
+        let ax = if a.len() > 0 { a[0] } else { 0.0 }
+        let ay = if a.len() > 1 { a[1] } else { 0.0 }
+        let bx0 = if b.len() > 0 { b[0] } else { 0.0 }
+        let by0 = if b.len() > 1 { b[1] } else { 0.0 }
+        let dx = bx0 - ax
+        let dy = by0 - ay
+        let l2 = dx * dx + dy * dy
+        let t = if l2 > 0.0000001 { (((hx - ax) * dx + (hy - ay) * dy) / l2).max(0.0).min(1.0) } else { 0.0 }
+        let qx = ax + dx * t
+        let qy = ay + dy * t
+        let d = (hx - qx) * (hx - qx) + (hy - qy) * (hy - qy)
+        if d < best_d {
+            best_d = d
+            best_i = i
+            bx = qx
+            by = qy
+            let az = if a.len() > 2 { a[2] } else { fallback_z }
+            let bz0 = if b.len() > 2 { b[2] } else { fallback_z }
+            bz = az + (bz0 - az) * t
+        }
+    }
+    if best_i == 0 { return .None }
+    let next: Vec<Vec<f64>> = []
+    for i in 0..base.len() {
+        if i == best_i { next.push([bx, by, bz].to_vec()) }
+        next.push(base[i].clone())
+    }
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_run".clone(),
+        id: r.id.clone(),
+        data: "{\"path\":${std.json.encode(next)}}",
+    }], "Bent pipe ${r.id}")
+    if s.rev > before {
+        s.mep.handle = .Some(best_i)
+        .Some(best_i)
+    } else { .None }
+}
+
+/// Moves one path handle by a snapped delta in house meters.
+pub fn mep_move_handle(mut s: State, index: u64, dx: f64, dy: f64) {
+    if dx == 0.0 && dy == 0.0 { return }
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Run { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(r) = bloodbrick.find_run(sys, p.id.clone()) else { return }
+    let path = mep_run_path(s, sys, r.clone())
+    if index >= path.len() { return }
+    path[index][0] = path[index][0] + dx
+    path[index][1] = path[index][1] + dy
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_run".clone(),
+        id: r.id.clone(),
+        data: "{\"path\":${std.json.encode(path)}}",
+    }], "Moved a bend of ${r.id}")
+    s.mep.handle = .Some(index)
+}
+
+/// Removes the chosen path handle of the selected run.
+pub fn mep_delete_handle(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Run { return }
+    let .Some(i) = s.mep.handle else { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(r) = bloodbrick.find_run(sys, p.id.clone()) else { return }
+    if r.path.len() < 2 || i >= r.path.len() { return }
+    let next: Vec<Vec<f64>> = []
+    for j in 0..r.path.len() {
+        if j != i { next.push(r.path[j].clone()) }
+    }
+    let data = if next.len() >= 2 { "{\"path\":${std.json.encode(next)}}" } else { "{\"path\":[]}".clone() }
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_run".clone(),
+        id: r.id.clone(),
+        data,
+    }], "Removed a bend from ${r.id}")
+    s.mep.handle = .None
+}
+
+/// Arms joining the selected point to the next point clicked.
+pub fn mep_join_arm(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { s.say("Select a point first.", false); return }
+    if p.kind != .Point { s.say("Select a point first.", false); return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+    s.mep.placing = "".clone()
+    s.mep.handle = .None
+    s.mep.join_from = n.id.clone()
+    s.mep.joining = true
+    s.note = "".clone()
+    s.bad = false
+}
+
+/// Joins the armed first point to `target_id`, selecting an existing run instead of duplicating it.
+pub fn mep_join_to(mut s: State, target_id: str) {
+    if !mep_editable(s) { return }
+    let from_id = if !s.mep.join_from.is_empty() {
+        s.mep.join_from.clone()
+    } else if s.pick is .Some(p) && p.kind == .Point {
+        p.id.clone()
+    } else { return }
+    s.mep.joining = false
+    s.mep.join_from = "".clone()
+    if from_id == target_id { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(from) = bloodbrick.find_node(sys, from_id.clone()) else { return }
+    let .Some(to) = bloodbrick.find_node(sys, target_id.clone()) else { return }
+    let _ = to
+    for r in sys.runs {
+        if r.system == from.system && ((r.from == from_id && r.to == target_id) || (r.from == target_id && r.to == from_id)) {
+            s.pick = .Some(Pick { kind: .Run, id: r.id.clone() })
+            s.mep.handle = .None
+            s.say("That run already exists", false)
+            return
+        }
+    }
+    let used: Vec<str> = []
+    for g in sys.groups { used.push(g.id.clone()) }
+    for n in sys.nodes { used.push(n.id.clone()) }
+    for r in sys.runs { used.push(r.id.clone()) }
+    let rid = bloodbrick.clear(mut used, "r")
+    let data = "{\"system\":${std.json.encode(from.system)},\"from\":${std.json.encode(from_id)},\"to\":${std.json.encode(target_id)}}"
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_run".clone(),
+        id: rid.clone(),
+        data,
+    }], "Joined ${from_id} to $target_id")
+    if s.rev > before {
+        s.pick = .Some(Pick { kind: .Run, id: rid.clone() })
+        s.mep.handle = .None
+    }
+}
+
+/// Places one point of the armed kind at a screen point of the plan.
+pub fn mep_place_click(mut s: State, sx: f64, sy: f64) {
+    if !mep_editable(s) { return }
+    if s.mep.placing.is_empty() { return }
+    let kind = s.mep.placing.clone()
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(g) = mep_current_group(s) else { return }
+    if !bloodbrick.node_kind_allowed(g.kind.clone(), kind.clone()) { return }
+    if s.ws.house.levels.len() == 0 { return }
+    let (hx, hy) = s.fit().house(sx, sy)
+    let x = snap(hx)
+    let y = snap(hy)
+    let lev = s.ws.house.levels[s.level].clone()
+    let room = match bloodbrick.room_at(lev.clone(), x, y) {
+        .Some(i) => lev.rooms[i].id.clone(),
+        .None => "".clone(),
+    }
+    let used: Vec<str> = []
+    for gr in sys.groups { used.push(gr.id.clone()) }
+    for n in sys.nodes { used.push(n.id.clone()) }
+    for r in sys.runs { used.push(r.id.clone()) }
+    let id = bloodbrick.clear(mut used, "n")
+    let at: Vec<f64> = [x, y].to_vec()
+    let data = "{\"system\":${std.json.encode(g.id)},\"kind\":${std.json.encode(kind.clone())},\"level\":${std.json.encode(lev.id)},\"room\":${std.json.encode(room)},\"at\":${std.json.encode(at)}}"
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: id.clone(),
+        data,
+    }], "Placed ${mep_kind_words(kind)}")
+    if s.rev > before {
+        s.pick = .Some(Pick { kind: .Point, id: id.clone() })
+        s.mep.handle = .None
+    }
+}
+
+/// Changes the kind of the selected point, clearing its drainage and diameter overrides.
+pub fn mep_set_kind(mut s: State, kind: str) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+    let .Some(g) = bloodbrick.find_group(sys, n.system.clone()) else { return }
+    if !bloodbrick.node_kind_allowed(g.kind.clone(), kind.clone()) {
+        s.say("That point is not valid in ${mep_group_name(g)}.", true)
+        return
+    }
+    let data = "{\"kind\":${std.json.encode(kind.clone())},\"ud\":null,\"dn_mm\":null}"
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: n.id.clone(),
+        data,
+    }], "Changed ${n.id} to ${mep_kind_words(kind)}")
+}
+
+/// Parses a positive finite number, or none.
+priv fn parse_positive(text: str) -> Option<f64> {
+    let .Some(x) = parse_amount(text) else { return .None }
+    if !std.f64.is_finite(x) || x <= 0.0 { return .None }
+    .Some(x)
+}
+
+/// Applies the typed diameter of the selected run. Empty clears the override, invalid text stays as a draft.
+pub fn mep_set_diameter(mut s: State, value: str) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Run { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(r) = bloodbrick.find_run(sys, p.id.clone()) else { return }
+    let id = r.id.clone()
+    let text = value.trim().clone()
+    if text.is_empty() {
+        let before = s.rev
+        s.apply([bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_run".clone(),
+            id: id.clone(),
+            data: "{\"dn_mm\":null}".clone(),
+        }], "Cleared the diameter of $id")
+        if s.rev > before { drop_draft(mut s, id, "dn_mm".clone()) }
+        return
+    }
+    let .Some(x) = parse_positive(text) else {
+        put_draft(mut s, id, "dn_mm".clone(), value)
+        return
+    }
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_run".clone(),
+        id: id.clone(),
+        data: "{\"dn_mm\":${x}}",
+    }], "Changed the diameter of $id")
+    if s.rev > before { drop_draft(mut s, id, "dn_mm".clone()) }
+    else { put_draft(mut s, id, "dn_mm".clone(), value) }
+}
+
+/// Step of the diameter of the selected run through the common sizes.
+pub fn mep_dn_step(mut s: State, dir: i64) {
+    if dir == 0 { return }
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Run { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(r) = bloodbrick.find_run(sys, p.id.clone()) else { return }
+    let .Some(g) = bloodbrick.find_group(sys, r.system.clone()) else { return }
+    let cur = match r.dn_mm {
+        .Some(x) => x,
+        .None => match g.default_dn_mm { .Some(x) => x, .None => 20.0 },
+    }
+    let next: Option<f64> = if dir > 0 {
+        let found: Option<f64> = .None
+        for x in MEP_DN_SIZES {
+            if found is .None && x > cur + 0.0001 { found = .Some(x) }
+        }
+        found
+    } else {
+        let found: Option<f64> = .None
+        for x in MEP_DN_SIZES {
+            if x < cur - 0.0001 { found = .Some(x) }
+        }
+        found
+    }
+    let .Some(x) = next else { return }
+    let id = r.id.clone()
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_run".clone(),
+        id: id.clone(),
+        data: "{\"dn_mm\":${x}}",
+    }], "Changed the diameter of $id")
+    if s.rev > before { drop_draft(mut s, id, "dn_mm".clone()) }
+}
+
+/// Applies the typed height of the selected point. Empty clears the override, invalid text stays as a draft.
+pub fn mep_set_height(mut s: State, value: str) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+    let id = n.id.clone()
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    let text = value.trim().clone()
+    if text.is_empty() {
+        let at: Vec<f64> = [x, y].to_vec()
+        let before = s.rev
+        s.apply([bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_node".clone(),
+            id: id.clone(),
+            data: "{\"at\":${std.json.encode(at)}}",
+        }], "Cleared the height of $id")
+        if s.rev > before { drop_draft(mut s, id, "height".clone()) }
+        return
+    }
+    let .Some(z) = parse_positive(text) else {
+        put_draft(mut s, id, "height".clone(), value)
+        return
+    }
+    let at: Vec<f64> = [x, y, z].to_vec()
+    let before = s.rev
+    s.apply([bloodbrick.Change {
+        op: "set".clone(),
+        type: "system_node".clone(),
+        id: id.clone(),
+        data: "{\"at\":${std.json.encode(at)}}",
+    }], "Changed the height of $id")
+    if s.rev > before { drop_draft(mut s, id, "height".clone()) }
+    else { put_draft(mut s, id, "height".clone(), value) }
+}
+
+/// Removes the selected point with all its runs in one undo step, or the selected run alone.
+pub fn mep_delete_selected(mut s: State) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    if p.kind == .Point {
+        let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+        let runs: Vec<str> = []
+        for r in sys.runs {
+            if r.from == n.id || r.to == n.id { runs.push(r.id.clone()) }
+        }
+        let changes: Vec<bloodbrick.Change> = []
+        for rid in runs.clone() {
+            changes.push(bloodbrick.Change { op: "remove".clone(), type: "system_run".clone(), id: rid.clone() })
+        }
+        changes.push(bloodbrick.Change { op: "remove".clone(), type: "system_node".clone(), id: n.id.clone() })
+        let name = mep_kind_words(n.kind.clone())
+        let what = if runs.len() == 0 {
+            "Removed $name".clone()
+        } else {
+            "Removed $name · ${runs.len()} ${if runs.len() == 1 { "pipe".clone() } else { "pipes".clone() }}"
+        }
+        s.apply(changes, what)
+        s.mep.handle = .None
+        drop_drafts(mut s, n.id.clone())
+        for rid in runs { drop_drafts(mut s, rid) }
+    } else if p.kind == .Run {
+        let .Some(r) = bloodbrick.find_run(sys, p.id.clone()) else { return }
+        let noun = match bloodbrick.find_group(sys, r.system.clone()) {
+            .Some(g) => if g.kind == "electricity" { "cable".clone() } else { "pipe".clone() },
+            .None => "pipe".clone(),
+        }
+        s.apply([bloodbrick.Change {
+            op: "remove".clone(),
+            type: "system_run".clone(),
+            id: r.id.clone(),
+        }], "Removed $noun ${r.id}")
+        s.mep.handle = .None
+        drop_drafts(mut s, r.id.clone())
+    }
+}
+
+/// Creates the three plumbing groups when the house has no systems yet, in one undo step.
+pub fn mep_start_plumbing(mut s: State) {
+    if s.ws.house.systems is .Some(_) {
+        s.say("This house already has systems.", false)
+        return
+    }
+    let ids: [str; 3] = ["cw", "hw", "dr"]
+    let kinds: [str; 3] = ["cold_water", "hot_water", "drainage"]
+    let changes: Vec<bloodbrick.Change> = []
+    for i in 0..3 {
+        let data = "{\"kind\":${std.json.encode(kinds[i])},\"material\":\"\"}"
+        changes.push(bloodbrick.Change {
+            op: "set".clone(),
+            type: "system_group".clone(),
+            id: ids[i].clone(),
+            data,
+        })
+    }
+    s.apply(changes, "Started plumbing")
+    s.mep.system = "cw".clone()
+    s.mep.placing = "".clone()
+    s.mep.joining = false
+    s.mep.join_from = "".clone()
+    s.mep.handle = .None
+}
+
+/// Style of one MEP field, red when its draft is not valid.
+priv fn mep_field_style(mut v: ui.View<Msg>, empty: bool, bad: bool) -> ui.StyleId {
+    if !bad { return field_st(mut v, empty) }
+    v.style(ui.Style {
+        font: ui.Font.sized(PT_BODY, FACE_TEXT)
+        pad: ui.Insets.xy(SP_8, SP_4)
+        radius: R_CONTROL
+        bg: .Some(c(BG_RAIL))
+        border_w: LINE
+        border: .Some(c(DANGER_EDGE))
+        color: .Some(c(INK))
+        caret_ink: .Some(c(INK))
+    })
+}
+
+/// One labelled text field of a selected card, with its invalid draft marked red.
+priv fn mep_small_field(mut v: ui.View<Msg>, key: str, label: str, value: str, bad: bool, k: Look, send: |move str| -> Msg) {
+    let st = mep_field_style(mut v, value.is_empty(), bad)
+    let label_st = if bad {
+        v.style(ui.Style { color: .Some(c(DANGER)), font: ui.Font.sized(PT_SMALL, FACE_TEXT) })
+    } else { k.small }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+        v.text("l", label, label_st)
+        v.field("f", label, value, ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: st }, send)
+    }
+}
+
+/// The top card of the MEP panel: point kinds of the visible systems, armed for placement.
+pub fn mep_palette_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    if !mep_editable(s) { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    let _ = sys
+    let groups = mep_visible_groups(s)
+    if groups.len() == 0 { return }
+    let .Some(g) = mep_current_group(s) else { return }
+    let st = card(mut v)
+    v.col("mep_palette", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: st }) { mut v =>
+        v.text("cap", "ADD POINT", k.eyebrow)
+        if groups.len() > 1 {
+            let labels: Vec<str> = []
+            let ids: Vec<str> = []
+            let chosen: u64 = 0u64
+            for i in 0..groups.len() {
+                labels.push(mep_group_name(groups[i]))
+                ids.push(groups[i].id.clone())
+                if groups[i].id == g.id { chosen = i }
+            }
+            if groups.len() <= 4 {
+                pills_h(mut v, "systems", labels, chosen, CARD_INNER, H_CONTROL_SM, |i| .MepGroup(ids[i].clone()))
+            } else {
+                let sel: Option<u64> = .None
+                for i in 0..groups.len() { if groups[i].id == g.id { sel = .Some(i) } }
+                let pick_ids = ids.clone()
+                ui.kit.select(mut v, "system", "System", labels, sel, s.menu == "mep_system", T, .Menu("mep_system".clone())) { i => .MepGroup(pick_ids[i].clone()) }
+            }
+        } else {
+            v.text_box("system_one", "${mep_group_name(g)} · ${g.id}", .Fill, .Hug, k.small)
+        }
+        let kinds = mep_kinds_for_group(g.kind.clone())
+        if kinds.len() == 0 {
+            v.text_box("no_kinds", "No point kinds for this system.", .Fill, .Hug, k.small)
+        } else {
+            v.grid("mep_kinds", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }, [
+                ui.GridTrack.Fr { n: 1.0 },
+                ui.GridTrack.Fr { n: 1.0 },
+            ]) { mut v =>
+                let cell: u64 = 0
+                for kind in kinds {
+                    let ci = cell
+                    let kk = kind.clone()
+                    let label = mep_kind_words(kind.clone())
+                    let armed = s.mep.placing == kind
+                    v.row_ix(ci, ui.Box { w: .Fill, h: .Fixed { pt: H_CONTROL_SM }, align: .Center }, |mut v| {
+                        mk_button(mut v, "b", label, if armed { .Primary } else { .Secondary }, false, .Fill, .Sm, .MepPlace(kk.clone()))
+                    })
+                    cell += 1
+                }
+            }
+        }
+    }
+}
+
+/// Selected point or pipe card with its edits and Remove button.
+pub fn mep_selected_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    if !mep_editable(s) { return }
+    let .Some(p) = s.pick.clone() else { return }
+    if p.kind != .Point && p.kind != .Run { return }
+    let .Some(sys) = s.ws.house.systems else { return }
+    if p.kind == .Point {
+        let .Some(n) = bloodbrick.find_node(sys, p.id.clone()) else { return }
+        let .Some(g) = bloodbrick.find_group(sys, n.system.clone()) else { return }
+        let st = card(mut v)
+        v.col("mep_point_card", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: st }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                v.col("title", ui.Box { w: .Fill, h: .Hug, gap: SP_2 }) { mut v =>
+                    v.text("cap", "POINT", k.eyebrow)
+                    v.text_box("id", n.id.clone(), .Fill, .Hug, k.strong)
+                }
+            }
+            v.text_box("sys", "${mep_group_name(g)} · ${mep_kind_words(n.kind)}", .Fill, .Hug, k.small)
+            let opts = mep_kinds_for_group(g.kind.clone())
+            let labels: Vec<str> = []
+            for q in opts { labels.push(mep_kind_words(q)) }
+            let sel: Option<u64> = .None
+            for j in 0..opts.len() { if opts[j] == n.kind { sel = .Some(j) } }
+            let ids = opts.clone()
+            let menu_key = "mep_kind_${n.id}".clone()
+            ui.kit.select(mut v, "kind", "Kind", labels, sel, s.menu == menu_key, T, .Menu(menu_key.clone())) { j => .MepKind(ids[j].clone()) }
+            let h = mep_point_height(s, n.clone())
+            let draft = s.draft_of(n.id.clone(), "height".clone())
+            let bad = draft is .Some(_)
+            let shown = match draft.clone() {
+                .Some(t) => t,
+                .None => num_text(h, 2),
+            }
+            mep_small_field(mut v, "height", "Height (m)", shown, bad, k, |move t| .MepHeight(move t))
+            v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+                small_button(mut v, "join", "Join to…", if s.mep.joining { .Primary } else { .Secondary }, false, .MepJoin)
+                small_button(mut v, "remove", "Remove", .Danger, false, .Delete)
+            }
+            if s.mep.joining {
+                v.text_box("join_hint", "Click another point to join it.", .Fill, .Hug, k.small)
+            }
+        }
+    } else {
+        let .Some(r) = bloodbrick.find_run(sys, p.id.clone()) else { return }
+        let gopt = bloodbrick.find_group(sys, r.system.clone())
+        let st = card(mut v)
+        v.col("mep_run_card", ui.Box { w: .Fill, h: .Hug, gap: SP_8, style: st }) { mut v =>
+            v.col("title", ui.Box { w: .Fill, h: .Hug, gap: SP_2 }) { mut v =>
+                v.text("cap", "PIPE", k.eyebrow)
+                v.text_box("id", r.id.clone(), .Fill, .Hug, k.strong)
+            }
+            v.text_box("ends", "${r.from} → ${r.to}", .Fill, .Hug, k.small)
+            let draft = s.draft_of(r.id.clone(), "dn_mm".clone())
+            let bad = draft is .Some(_)
+            let shown = match draft.clone() {
+                .Some(t) => t,
+                .None => match r.dn_mm { .Some(x) => num_text(x, 2), .None => "".clone() },
+            }
+            let empty = shown.is_empty()
+            let fst = mep_field_style(mut v, empty, bad)
+            let label_st = if bad {
+                v.style(ui.Style { color: .Some(c(DANGER)), font: ui.Font.sized(PT_SMALL, FACE_TEXT) })
+            } else { k.small }
+            v.col("dia", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }) { mut v =>
+                v.text("l", "Diameter (mm)", label_st)
+                v.row("r", ui.Box { w: .Fill, h: .Hug, gap: SP_4, align: .Center }) { mut v =>
+                    sign_button(mut v, "minus", .Minus, "Smaller diameter", .Secondary, false, .MepDnStep(-1))
+                    v.col("fld", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.field("dn", "Diameter (mm)", shown, ui.FieldSpec { h: .Fixed { pt: H_CONTROL_SM }, font: .Some(ui.Font.sized(PT_BODY, FACE_TEXT)), style: fst }, |move t| .MepDiameter(move t))
+                    }
+                    sign_button(mut v, "plus", .Plus, "Larger diameter", .Secondary, false, .MepDnStep(1))
+                }
+                if r.dn_mm is .None {
+                    if gopt is .Some(g) && g.default_dn_mm is .Some(def) {
+                        v.text_box("default", "Group default: ${num_text(def, 2)} mm", .Fill, .Hug, k.faint)
+                    }
+                }
+            }
+            wide_button(mut v, "remove", "Remove", .Danger, false, .Delete)
+        }
+    }
+}
+
+/// Card shown when the house has no systems yet, offering to start plumbing.
+pub fn mep_start_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    let st = card(mut v)
+    v.col("none_card", ui.Box { style: st, gap: SP_8 }) { mut v =>
+        v.text("none_h", "No MEP systems yet", k.strong)
+        v.text_box("none", "Start plumbing to place cold and hot water points, drainage and pipes on the plan.", .Fill, .Hug, k.soft)
+        if s.discipline != .Coordination {
+            wide_button(mut v, "start_plumbing", "Start plumbing", .Primary, false, .MepStart)
+        }
+    }
+}
