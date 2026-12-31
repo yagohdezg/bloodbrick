@@ -107,7 +107,12 @@ try {
   r = await use('prices', { action: 'import_csv', csv: priceCsv, apply: true }); assert.ok(!r.isError); assert.ok(r.structuredContent.difference < 0)
   r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 1)
   r = await use('prices', { action: 'export_csv' }); assert.match(r.content[0].text, /^material,label,unit,price,covers/)
+  r = await use('prices', { action: 'shopping_csv' }); assert.ok(!r.isError); assert.match(r.content[0].text, /^item,label,unit,net_qty,waste,with_waste,pack_size,packs,order_qty,supplier/)
+  r = await use('prices', { action: 'shopping_csv', file: 'shopping.csv' }); assert.ok(!r.isError, r.content?.[0]?.text); assert.match(r.content[0].text, /shopping items to shopping\.csv/); assert.ok(readFileSync(join(dir, 'shopping.csv'), 'utf8').startsWith('item,label,unit,net_qty,waste,with_waste,pack_size,packs,order_qty,supplier'))
+  rmSync(join(dir, 'shopping.csv'))
   await use('undo')
+  const pricesSchema = tools.find(t => t.name === 'prices').inputSchema
+  assert.ok(pricesSchema.properties.action.enum.includes('shopping_csv'))
   r = await use('prices', { action: 'list' }); assert.equal(r.structuredContent.entries.length, 0)
   // Materials, prices and systems go in the same batch, and each discipline can be seen.
   r = await use('edit', { changes: [

@@ -1,0 +1,101 @@
+namespace bloodbrick
+
+priv const SHOP_TILE: str = r##"{
+  "name": "tile box",
+  "plot": { "outline": [[-5,-5],[15,-5],[15,15],[-5,15]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.0, "height": 2.5, "outline": [[0, 0, 4.2, 4.6]],
+    "rooms": [{ "id": "r", "use": "utility", "r": [0.3, 0.3, 3.9, 4.3], "floor": "porcelain_tile" }]
+  }]
+}"##
+
+priv fn sh_open(text: str) -> Workspace fails { Invalid, std.json.Bad } { Workspace.open(std.json.decode<House>(text)?)? }
+
+priv fn sh_batch(mut t: Workspace, changes: str) -> Summary fails { Invalid, std.json.Bad } {
+    t.edit(std.json.decode<Vec<Change>>(changes)?)?
+}
+
+priv fn sh_item(items: [ShoppingItem], id: str) -> ShoppingItem fails { Invalid } {
+    for it in items { if it.item == id { return it.clone() } }
+    fail Invalid { message: "no shopping item $id" }
+}
+
+priv fn sh_has(items: [ShoppingItem], id: str) -> bool {
+    for it in items { if it.item == id { return true } }
+    false
+}
+
+test "shopping: takeoffs give packs and items without packs order with_waste" {
+    let t = sh_open(SHOP_TILE)?
+    let items = shopping_list(t.c)
+    let tile = sh_item(items, "porcelain_tile")?
+    assert tile.unit == "m²" && tile.label == "Porcelain floor tile 60x60"
+    assert (tile.net_qty - 14.4).abs() < 0.001 && (tile.waste - 0.10).abs() < 0.0001
+    assert (tile.with_waste - 15.84).abs() < 0.001 && tile.pack_size is .Some(p) && (p - 1.44).abs() < 0.0001
+    assert tile.packs is .Some(11) && (tile.order_qty - 15.84).abs() < 0.001 && tile.supplier.is_empty()
+
+    let smooth = sh_open(SHOP_TILE)?
+    let _ = sh_batch(mut smooth, r##"[{"op":"set","type":"room","id":"r","data":{"floor":"microcement"}}]"##)?
+    let micro = sh_item(shopping_list(smooth.c), "microcement")?
+    assert micro.pack_size is .None && micro.packs is .None
+    assert (micro.with_waste - 15.12).abs() < 0.001
+    assert (micro.order_qty - micro.with_waste).abs() < 0.0001
+}
+
+test "shopping: active material price gives supplier, overrides waste and pack, and CSV escapes" {
+    let t = sh_open(SHOP_TILE)?
+    let _ = sh_batch(mut t, r##"[{"op":"set","type":"material","id":"special_tile","data":{"name":"Tile, \"A\" special","category":"floor","unit":"m²","waste":0.1,"pack_size":1.44}},{"op":"set","type":"room","id":"r","data":{"floor":"special_tile"}},{"op":"set","type":"price","data":{"material":"special_tile","label":"Shop tile","unit":"m²","price":12.0,"covers":"material","waste":0.2,"pack_size":2.0,"supplier":"Shop, \"North\"","vat_rate":0.21,"source":"ours"}}]"##)?
+    let items = shopping_list(t.c)
+    let it = sh_item(items, "special_tile")?
+    assert it.label == "Tile, \"A\" special" && it.supplier == "Shop, \"North\""
+    assert (it.waste - 0.2).abs() < 0.0001 && it.pack_size is .Some(p) && (p - 2.0).abs() < 0.0001
+    assert it.packs is .Some(9) && (it.order_qty - 18.0).abs() < 0.0001
+    let csv = shopping_list_csv(t.c)
+    assert csv.starts_with(SHOPPING_CSV_HEADER)
+    assert csv.contains("\"Tile, \"\"A\"\" special\"")
+    assert csv.contains("\"Shop, \"\"North\"\"\"")
+    let back = parse_shopping_csv(csv)
+    assert back.len() == items.len()
+    let b = sh_item(back, "special_tile")?
+    assert b.label == it.label && b.supplier == it.supplier && b.unit == it.unit
+    assert (b.net_qty - it.net_qty).abs() < 0.0001 && (b.order_qty - it.order_qty).abs() < 0.0001
+    assert b.packs is .Some(9) && b.pack_size is .Some(p) && (p - 2.0).abs() < 0.0001
+}
+
+test "shopping: installed work is left out unless a material price exists" {
+    let t = sh_open(SHOP_TILE)?
+    let _ = sh_batch(mut t, r##"[{"op":"set","type":"price","data":{"material":"porcelain_tile","unit":"m²","price":40.0,"covers":"installed"}}]"##)?
+    assert shopping_list(t.c).len() == 0
+    let u = sh_open(SHOP_TILE)?
+    let _ = sh_batch(mut u, r##"[{"op":"set","type":"price","data":{"material":"porcelain_tile","unit":"m²","price":12.0,"covers":"material","supplier":"Tile Shop","vat_rate":0.21,"source":"ours"}}]"##)?
+    let items = shopping_list(u.c)
+    assert sh_item(items, "porcelain_tile")?.supplier == "Tile Shop"
+}
+
+test "shopping: system pipe and cable lines appear only with systems and carry supplier" {
+    let plain = sh_open(SHOP_TILE)?
+    assert !sh_has(shopping_list(plain.c), "pex_20")
+    let t = sh_open(SHOP_TILE)?
+    let _ = sh_batch(mut t, r##"[
+      {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water","material":"pex_20"}},
+      {"op":"set","type":"system_group","id":"c1","data":{"kind":"electricity","circuit_type":"C1","section_mm2":1.5,"conduit_mm":16}},
+      {"op":"set","type":"system_node","id":"n1","data":{"system":"cw","kind":"manifold","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"n2","data":{"system":"cw","kind":"shutoff","level":"g","at":[10,0]}},
+      {"op":"set","type":"system_node","id":"p1","data":{"system":"c1","kind":"panel","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"l1","data":{"system":"c1","kind":"light","level":"g","at":[20,0]}},
+      {"op":"set","type":"system_run","id":"r_cw","data":{"system":"cw","from":"n1","to":"n2","path":[[0,0,0],[10,0,0]],"material":"pex_20"}},
+      {"op":"set","type":"system_run","id":"r_c1","data":{"system":"c1","from":"p1","to":"l1","path":[[20,0,0],[0,0,0]],"material":"cu_2_5"}},
+      {"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":10.0,"covers":"material","supplier":"Plumb Co","vat_rate":0.21,"source":"ours"}}
+    ]"##)?
+    let items = shopping_list(t.c)
+    let pipe = sh_item(items, "pex_20")?
+    let cable = sh_item(items, "cu_2_5")?
+    assert (pipe.net_qty - 10.0).abs() < 0.001 && pipe.packs is .Some(1) && (pipe.order_qty - 50.0).abs() < 0.001
+    assert pipe.supplier == "Plumb Co" && cable.supplier.is_empty()
+    assert (cable.net_qty - 20.0).abs() < 0.001 && cable.packs is .Some(1) && (cable.order_qty - 100.0).abs() < 0.001
+    let csv = shopping_list_csv(t.c)
+    let back = parse_shopping_csv(csv)
+    assert sh_item(back, "pex_20")?.supplier == "Plumb Co"
+    assert sh_item(back, "cu_2_5")?.order_qty == cable.order_qty
+}

@@ -38,6 +38,9 @@ pub struct MaterialTakeoff {
     @std.Json(omit_empty)
     pub packs: Option<u64> = .None,
     pub order_qty: f64,
+    /// Services discipline when the takeoff comes from MEP systems; empty for surface materials.
+    @std.Json(omit_empty)
+    pub discipline: str = "",
 }
 
 @derive(std.Json)
@@ -86,6 +89,7 @@ pub fn Measures.rounded(m: Measures) -> Measures {
         takeoffs.push(MaterialTakeoff {
             material: t.material.clone(), unit: t.unit.clone(), net_qty: c2(t.net_qty), waste: c4(t.waste),
             with_waste: c2(t.with_waste), pack_size: t.pack_size, packs: t.packs, order_qty: c2(t.order_qty),
+            discipline: t.discipline.clone(),
         })
     }
     Measures {
@@ -334,30 +338,76 @@ priv fn add_surface(mut acc: Vec<QtyAccum>, house: House, id: str, gross: f64, n
     }
 }
 
+priv fn finish_one(house: House, material: str, qty: f64, discipline: str) -> Option<MaterialTakeoff> {
+    let .Some(spec) = find_material(house, material) else { return .None }
+    let waste = spec.waste.max(0.0)
+    let with_waste = qty * (1.0 + waste)
+    let pack_size: Option<f64> = spec.pack_size
+    let packs: Option<u64> = match pack_size {
+        .Some(p) => {
+            if p <= 0.0 { .None } else {
+                let n = if with_waste <= 0.0 { 0.0 } else { ((with_waste - 0.000000001) / p).ceil() }
+                .Some(if n < 0.0 { 0 } else { n.to_u64() })
+            }
+        },
+        .None => .None,
+    }
+    let order_qty = match pack_size {
+        .Some(p) => match packs { .Some(k) => k.to_f64() * p, .None => with_waste },
+        .None => with_waste,
+    }
+    .Some(MaterialTakeoff {
+        material: material.clone(), unit: spec.unit.clone(), net_qty: qty, waste, with_waste,
+        pack_size, packs, order_qty, discipline: discipline.clone(),
+    })
+}
+
 priv fn finish_takeoffs(house: House, acc: [QtyAccum]) -> Vec<MaterialTakeoff> {
     let out: Vec<MaterialTakeoff> = []
     for a in acc {
-        let .Some(spec) = find_material(house, a.material) else { continue }
-        let waste = spec.waste.max(0.0)
-        let with_waste = a.qty * (1.0 + waste)
-        let pack_size: Option<f64> = spec.pack_size
-        let packs: Option<u64> = match pack_size {
-            .Some(p) => {
-                if p <= 0.0 { .None } else {
-                    let n = if with_waste <= 0.0 { 0.0 } else { ((with_waste - 0.000000001) / p).ceil() }
-                    .Some(if n < 0.0 { 0 } else { n.to_u64() })
-                }
-            },
-            .None => .None,
+        match finish_one(house, a.material, a.qty, "") {
+            .Some(t) => out.push(t),
+            .None => (),
         }
-        let order_qty = match pack_size {
-            .Some(p) => match packs { .Some(k) => k.to_f64() * p, .None => with_waste },
-            .None => with_waste,
+    }
+    out
+}
+
+priv struct SysAccum { material: str, discipline: str, qty: f64 }
+
+priv fn add_sys_qty(mut acc: Vec<SysAccum>, material: str, discipline: str, qty: f64) {
+    if qty <= 0.0 { return }
+    for i in 0..acc.len() {
+        if acc[i].material == material && acc[i].discipline == discipline {
+            acc[i].qty += qty
+            return
         }
-        out.push(MaterialTakeoff {
-            material: a.material.clone(), unit: spec.unit.clone(), net_qty: a.qty, waste, with_waste,
-            pack_size, packs, order_qty,
-        })
+    }
+    acc.push(SysAccum { material: material.clone(), discipline: discipline.clone(), qty })
+}
+
+/// Pipe and cable lengths measured from the MEP systems, by material and discipline.
+priv fn system_takeoffs(c: Compiled) -> Vec<MaterialTakeoff> {
+    let out: Vec<MaterialTakeoff> = []
+    let .Some(sys) = c.house.systems else { return out }
+    let acc: Vec<SysAccum> = []
+    for g in sys.groups {
+        let disc = system_discipline(g.kind)
+        if disc.is_empty() { continue }
+        for r in sys.runs {
+            if r.system != g.id { continue }
+            let mat = effective_material(g, r)
+            if mat.is_empty() { continue }
+            let .Some(spec) = find_material(c.house, mat) else { continue }
+            if spec.unit != "m" { continue }
+            add_sys_qty(mut acc, mat, disc.clone(), run_length(c, sys, r))
+        }
+    }
+    for a in acc {
+        match finish_one(c.house, a.material, a.qty, a.discipline) {
+            .Some(t) => out.push(t),
+            .None => (),
+        }
     }
     out
 }
@@ -561,6 +611,7 @@ pub fn measure(c: Compiled) -> Measures {
         }
         takeoffs_out = finish_takeoffs(c.house, acc)
     }
+    for t in system_takeoffs(c) { takeoffs_out.push(t.clone()) }
 
     Measures {
         built: above + below, above_ground: above, below_ground: below, usable: usable_total, footprint: area_union(visible),

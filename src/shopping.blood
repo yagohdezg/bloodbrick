@@ -1,0 +1,167 @@
+/// Shopping list of the materials and systems to order, from the measured takeoffs.
+namespace bloodbrick
+
+pub const SHOPPING_CSV_HEADER: str = "item,label,unit,net_qty,waste,with_waste,pack_size,packs,order_qty,supplier"
+
+@derive(std.Json)
+pub struct ShoppingItem {
+    pub item: str
+    pub label: str
+    pub unit: str
+    pub net_qty: f64
+    pub waste: f64
+    pub with_waste: f64
+    @std.Json(omit_empty)
+    pub pack_size: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub packs: Option<u64> = .None
+    pub order_qty: f64
+    pub supplier: str = ""
+}
+
+priv struct ShopAccum {
+    item: str,
+    label: str,
+    unit: str,
+    net_qty: f64,
+    waste: f64,
+    pack_size: Option<f64>,
+    supplier: str,
+}
+
+priv fn active_material_price(table: [PriceEntry], item: str) -> Option<PriceEntry> {
+    for e in table {
+        if e.active && e.material == item && e.covers == "material" { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn installed_covers(house: House, table: [PriceEntry], t: MaterialTakeoff) -> bool {
+    for e in table {
+        if !e.active || e.covers != "installed" { continue }
+        if e.material == t.material { return true }
+        if price_parent_conflict(house, e.material, t.material) { return true }
+        if e.material == "services" && !t.discipline.is_empty() { return true }
+    }
+    false
+}
+
+/// One order line per measured item. Installed work is not a shop purchase and is skipped unless
+/// a material price exists. An active material price supplies waste, packs and supplier.
+pub fn shopping_list(c: Compiled) -> Vec<ShoppingItem> {
+    let m = measure(c)
+    let table = c.house.budget.price_table.clone()
+    let acc: Vec<ShopAccum> = []
+    for t in m.takeoffs {
+        if t.net_qty <= 0.0 { continue }
+        let price = active_material_price(table, t.material)
+        if price is .None && installed_covers(c.house, table, t) { continue }
+        let spec = find_material(c.house, t.material)
+        let label = if spec is .Some(s) && !s.name.is_empty() { s.name.clone() }
+            else if price is .Some(pe) && !pe.label.is_empty() { pe.label.clone() }
+            else { t.material.clone() }
+        let waste = match price { .Some(pe) => match pe.waste { .Some(w) => w, .None => t.waste }, .None => t.waste }
+        let pack_size = match price { .Some(pe) => match pe.pack_size { .Some(p) => Option.Some(p), .None => t.pack_size }, .None => t.pack_size }
+        let supplier = match price { .Some(pe) => pe.supplier.clone(), .None => "" }
+        let found = false
+        for i in 0..acc.len() {
+            if acc[i].item == t.material {
+                acc[i].net_qty += t.net_qty
+                acc[i].waste = waste
+                acc[i].pack_size = pack_size
+                acc[i].supplier = supplier.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            acc.push(ShopAccum {
+                item: t.material.clone(), label, unit: t.unit.clone(), net_qty: t.net_qty,
+                waste, pack_size, supplier,
+            })
+        }
+    }
+    let out: Vec<ShoppingItem> = []
+    for a in acc {
+        let w = a.waste.max(0.0)
+        let with_waste = a.net_qty * (1.0 + w)
+        let packs: Option<u64> = match a.pack_size {
+            .Some(p) => if p > 0.0 {
+                let n = if with_waste <= 0.0 { 0.0 } else { ((with_waste - 0.000000001) / p).ceil() }
+                .Some(if n < 0.0 { 0 } else { n.to_u64() })
+            } else { .None },
+            .None => .None,
+        }
+        let order_qty = match a.pack_size {
+            .Some(p) => match packs { .Some(k) => k.to_f64() * p, .None => with_waste },
+            .None => with_waste,
+        }
+        out.push(ShoppingItem {
+            item: a.item.clone(), label: a.label.clone(), unit: a.unit.clone(),
+            net_qty: a.net_qty, waste: w, with_waste, pack_size: a.pack_size, packs,
+            order_qty, supplier: a.supplier.clone(),
+        })
+    }
+    out
+}
+
+priv fn fmt_opt_num(x: Option<f64>) -> str {
+    match x { .Some(v) => fmt_num(v), .None => "".clone() }
+}
+
+priv fn fmt_opt_u64(x: Option<u64>) -> str {
+    match x { .Some(v) => "${v}", .None => "".clone() }
+}
+
+/// RFC 4180 CSV of shopping list lines, with the same quoting as the price CSV.
+pub fn shopping_items_csv(items: [ShoppingItem]) -> str {
+    let out = SHOPPING_CSV_HEADER.clone()
+    for it in items {
+        let cells: [str; 10] = [
+            csv_cell(it.item), csv_cell(it.label), csv_cell(it.unit),
+            fmt_num(it.net_qty), fmt_num(it.waste), fmt_num(it.with_waste),
+            fmt_opt_num(it.pack_size), fmt_opt_u64(it.packs), fmt_num(it.order_qty),
+            csv_cell(it.supplier),
+        ]
+        out.push("\n")
+        for i in 0..10 {
+            if i > 0 { out.push(",") }
+            out.push(cells[i].clone())
+        }
+    }
+    out
+}
+
+/// Shopping list of the house as canonical CSV.
+pub fn shopping_list_csv(c: Compiled) -> str {
+    shopping_items_csv(shopping_list(c))
+}
+
+priv fn parse_num_field(s: str) -> f64 {
+    if s.is_empty() { return 0.0 }
+    try { std.num.parse_f64(s)? } catch { _ => 0.0 }
+}
+
+/// Reads back the canonical shopping CSV.
+pub fn parse_shopping_csv(text: str) -> Vec<ShoppingItem> {
+    let rows = csv_rows(text)
+    let out: Vec<ShoppingItem> = []
+    if rows.len() < 2 { return out }
+    for i in 1..rows.len() {
+        let f = rows[i]
+        if f.len() < 10 { continue }
+        let pack_size: Option<f64> = if f[6].is_empty() { .None } else { .Some(parse_num_field(f[6])) }
+        let packs: Option<u64> = if f[7].is_empty() { .None } else {
+            if pack_size is .Some(_) {
+                try { .Some(std.num.parse_u64(f[7])?) } catch { _ => .None }
+            } else { .None }
+        }
+        out.push(ShoppingItem {
+            item: f[0].clone(), label: f[1].clone(), unit: f[2].clone(),
+            net_qty: parse_num_field(f[3]), waste: parse_num_field(f[4]),
+            with_waste: parse_num_field(f[5]), pack_size, packs,
+            order_qty: parse_num_field(f[8]), supplier: f[9].clone(),
+        })
+    }
+    out
+}
