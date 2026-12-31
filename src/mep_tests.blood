@@ -39,6 +39,17 @@ priv fn mep_v(base: House, s: Systems) -> Vec<str> {
     validate(h)
 }
 
+priv fn mep_circuit(t: Workspace, id: str) -> Option<CircuitSummary> {
+    let .Some(m) = t.report.mep else { return .None }
+    for q in m.circuits { if q.id == id { return .Some(q.clone()) } }
+    .None
+}
+
+priv fn mep_find(v: [Finding], code: str) -> Option<Finding> {
+    for f in v { if f.code == code { return .Some(f.clone()) } }
+    .None
+}
+
 priv fn mep_clean_codes(t: Workspace) -> u64 {
     let k: u64 = 0
     for f in t.report.findings {
@@ -280,13 +291,84 @@ test "REBT 6: wet zones around bathroom fixtures and kitchen sink" {
     assert mep_has_sev(r.introduced, "elec_wet_zone", "error")
 }
 
-test "REBT 7: voltage drop is a warning when schematic and an error when routed" {
+test "REBT 7: C1 voltage drop to the farthest point is clean at 20 m and fails at 26 m" {
     let t = mep_open(MEP_CLEAN)?
-    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"rv","data":{"system":"c1","from":"l_liv1","to":"l_b3_1","path":[[0,0,0],[20,0,0],[20,10,0]]}}]"#)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"vd1","data":{"system":"elec_main","kind":"light","level":"house","room":"hall","at":[2,2],"circuit":"c1"}},
+        {"op":"set","type":"system_run","id":"rv","data":{"system":"c1","from":"panel","to":"vd1","path":[[0,0,0],[20,0,0]]}}]"#)?
+    assert !mep_has(r.introduced, "elec_voltage_drop")
+    let .Some(c1) = mep_circuit(t, "c1") else { assert false; return }
+    assert c1.worst_node == "vd1" && (c1.path_length - 20.0).abs() < 0.01 && (c1.voltage_drop_pct - 2.42).abs() < 0.01
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"rv","data":{"path":[[0,0,0],[26,0,0]]}}]"#)?
     assert mep_has_sev(r.introduced, "elec_voltage_drop", "error")
+    let .Some(f) = mep_find(r.introduced, "elec_voltage_drop") else { assert false; return }
+    assert f.message.contains("vd1") && f.message.contains("26.00") && f.message.contains("3.14") && f.message.contains("3.00")
+    let .Some(c1) = mep_circuit(t, "c1") else { assert false; return }
+    assert (c1.path_length - 26.0).abs() < 0.01 && (c1.voltage_drop_pct - 3.14).abs() < 0.01
+}
+
+test "REBT 7: C2 voltage drop to the farthest point is clean at 20 m and fails at 30 m" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"vd2","data":{"system":"elec_main","kind":"socket_16a","level":"house","room":"hall","at":[2,2],"circuit":"c2"}},
+        {"op":"set","type":"system_run","id":"rv2","data":{"system":"c2","from":"panel","to":"vd2","path":[[0,0,0],[20,0,0]]}}]"#)?
+    assert !mep_has(r.introduced, "elec_voltage_drop")
+    let .Some(c2) = mep_circuit(t, "c2") else { assert false; return }
+    assert c2.worst_node == "vd2" && (c2.path_length - 20.0).abs() < 0.01 && (c2.voltage_drop_pct - 2.32).abs() < 0.01
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"rv2","data":{"path":[[0,0,0],[30,0,0]]}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_voltage_drop", "error")
+    let .Some(c2) = mep_circuit(t, "c2") else { assert false; return }
+    assert (c2.path_length - 30.0).abs() < 0.01 && (c2.voltage_drop_pct - 3.48).abs() < 0.01
+}
+
+test "REBT 7: split paths sum their drops to the farthest point" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"vd1","data":{"system":"elec_main","kind":"light","level":"house","room":"hall","at":[9,4],"circuit":"c1"}},
+        {"op":"set","type":"system_node","id":"vd2","data":{"system":"elec_main","kind":"light","level":"house","room":"hall","at":[24,4],"circuit":"c1"}},
+        {"op":"set","type":"system_run","id":"rv1","data":{"system":"c1","from":"panel","to":"vd1","path":[[0,0,0],[15,0,0]]}},
+        {"op":"set","type":"system_run","id":"rv2","data":{"system":"c1","from":"vd1","to":"vd2","path":[[0,0,0],[15,0,0]]}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_voltage_drop", "error")
+    let .Some(c1) = mep_circuit(t, "c1") else { assert false; return }
+    assert c1.worst_node == "vd2" && (c1.path_length - 30.0).abs() < 0.01 && (c1.voltage_drop_pct - 3.63).abs() < 0.01
+}
+
+test "REBT 7: C13 allows 5% and unrouted or partial paths warn" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"elec_main","data":{"rcds":2}},
+        {"op":"set","type":"system_group","id":"c13","data":{"kind":"electricity","parent":"elec_main","circuit_type":"C13","breaker_a":16,"section_mm2":2.5,"conduit_mm":20,"dedicated_rcd":true}},
+        {"op":"set","type":"system_node","id":"ev1","data":{"system":"elec_main","kind":"ev_charger","level":"house","room":"hall","at":[8.5,4.2],"circuit":"c13"}},
+        {"op":"set","type":"system_run","id":"rv13","data":{"system":"c13","from":"panel","to":"ev1","path":[[0,0,0],[34.5,0,0]]}}]"#)?
+    assert !mep_has(r.introduced, "elec_voltage_drop")
+    let .Some(c13) = mep_circuit(t, "c13") else { assert false; return }
+    assert c13.worst_node == "ev1" && (c13.voltage_drop_pct - 4.0).abs() < 0.01
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"rv13","data":{"path":[[0,0,0],[45,0,0]]}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_voltage_drop", "error")
+    let .Some(f) = mep_find(r.introduced, "elec_voltage_drop") else { assert false; return }
+    assert f.message.contains("5.00") && (f.limit ?? 0.0) == 5.0
+}
+
+test "REBT 7: partial or unrouted path warns, fully routed path errors" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"vd1","data":{"system":"elec_main","kind":"light","level":"house","room":"hall","at":[9,4],"circuit":"c1"}},
+        {"op":"set","type":"system_node","id":"vd2","data":{"system":"elec_main","kind":"light","level":"house","room":"hall","at":[24,4],"circuit":"c1"}},
+        {"op":"set","type":"system_run","id":"rv1","data":{"system":"c1","from":"panel","to":"vd1","path":[[0,0,0],[15,0,0]]}},
+        {"op":"set","type":"system_run","id":"rv2","data":{"system":"c1","from":"vd1","to":"vd2"}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_voltage_drop", "warning") && !mep_has_sev(r.introduced, "elec_voltage_drop", "error")
+    let _ = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"rv2","data":{"path":[[0,0,0],[15,0,0]]}}]"#)?
+    assert mep_has_sev(t.report.findings, "elec_voltage_drop", "error") && !mep_has_sev(t.report.findings, "elec_voltage_drop", "warning")
     let _ = t.undo()?
-    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"rv","data":{"system":"c1","from":"l_liv1","to":"l_b3_1","section_mm2":0.5}}]"#)?
-    assert mep_has_sev(r.introduced, "elec_voltage_drop", "warning")
+    let _ = mep_edit(mut t, r#"[{"op":"remove","type":"system_run","id":"rv1"},
+        {"op":"set","type":"system_node","id":"vd2","data":{"at":[33,4]}},
+        {"op":"set","type":"system_run","id":"rv2","data":{"from":"panel","to":"vd2"}}]"#)?
+    assert mep_has_sev(t.report.findings, "elec_voltage_drop", "warning") && !mep_has_sev(t.report.findings, "elec_voltage_drop", "error")
+}
+
+test "REBT 7: panel run on the main group matches a node without circuit, and breaker falls back to nominal" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"c1","data":{"breaker_a":null}},
+        {"op":"set","type":"system_node","id":"vdx","data":{"system":"elec_main","kind":"light","level":"house","room":"hall","at":[2,2]}},
+        {"op":"set","type":"system_run","id":"rvx","data":{"system":"elec_main","from":"panel","to":"vdx","path":[[0,0,0],[26,0,0]]}}]"#)?
+    assert mep_has_sev(r.introduced, "elec_voltage_drop", "error")
+    let .Some(c1) = mep_circuit(t, "c1") else { assert false; return }
+    assert c1.worst_node == "vdx" && (c1.path_length - 26.0).abs() < 0.01 && (c1.voltage_drop_pct - 3.14).abs() < 0.01
 }
 
 test "HS 4 8: independent cold and hot shutoffs in every wet room" {
