@@ -18,6 +18,15 @@ priv fn has_finding(s: State, code: str) -> bool {
     false
 }
 
+/// A deep, wet house near the plot edge, with footings, so that every kind of step appears.
+priv fn wet_ground_state() -> State needs { std.sys.Fs } fails { bloodbrick.Invalid, std.json.Bad } {
+    let house = std.json.decode<bloodbrick.House>("{\"plot\":{\"outline\":[[0,0],[30,0],[30,30],[0,30]]},\"site\":{\"x\":1,\"y\":12},\"start\":[1,1],\"ground\":{\"boreholes\":[{\"id\":\"a\",\"layers\":[{\"soil\":\"very_firm_clay\"}],\"water\":2}]},\"levels\":[{\"id\":\"house\",\"z\":-2.55,\"height\":2.6,\"underground\":true,\"outline\":[[0,0,10,6]],\"rooms\":[]}]}")?
+    let s = State { ws: bloodbrick.Workspace.open(house)?, mode: .Ground, area: Spot { x: 900.0, y: 640.0 } }
+    send(mut s, .Propose(2))
+    send(mut s, .Show(.Ground))
+    s
+}
+
 priv fn send(mut s: State, move msg: Msg) needs { std.sys.Fs } { let _ = on(mut s, move msg, ui.Cmds.new<Msg>()) }
 
 priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -452,6 +461,122 @@ test "a plot without a house can be opened" {
         assert s.mode == .Ground && !s.note.is_empty()
         send(mut s, .Show(.Plot))
         assert s.mode == .Plot
+    }
+}
+
+test "ground steps show one open at a time, keep dangers closed, and close by click or Escape" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = wet_ground_state()?
+        let e = s.ws.earth()
+        let water_i: Option<u64> = .None
+        let dig_i: Option<u64> = .None
+        let holes_i: Option<u64> = .None
+        let bottom_i: Option<u64> = .None
+        for i in 0..e.steps.len() {
+            if e.steps[i].title == "Keep the water out" { water_i = .Some(i) }
+            if e.steps[i].title.starts_with("Dig for ") { dig_i = .Some(i) }
+            if e.steps[i].title == "Open the footing holes" { holes_i = .Some(i) }
+            if e.steps[i].title == "Check the bottom" { bottom_i = .Some(i) }
+        }
+        let .Some(wi) = water_i else { assert false; return }
+        let .Some(di) = dig_i else { assert false; return }
+        let .Some(hi) = holes_i else { assert false; return }
+        let .Some(bi) = bottom_i else { assert false; return }
+        assert s.ground_step is .None
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let page = side.child("page")
+        let list = page.child("steps_list")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        // The steps come before the soil card, and the closed rows show their warnings without their details.
+        let .Some(steps_rect) = w.rect_of(list) else { assert false; return }
+        let .Some(soil_rect) = w.rect_of(page.child("soil_card")) else { assert false; return }
+        assert steps_rect.y + steps_rect.h <= soil_rect.y + 0.5
+        let water_care = list.child("step_$wi").child("head").child("say").child("c")
+        assert w.rect_of(water_care) is .Some(_)
+        assert w.a11y.speak(water_care).contains(" m under water: pump until the concrete sets")
+        assert w.rect_of(list.child("step_$wi").child("detail")) is .None
+        assert w.rect_of(list.child("step_$di").child("detail")) is .None
+        assert w.rect_of(list.child("step_$di").child("rule")) is .None
+        assert w.rect_of(list.child("step_$bi").child("head").child("say").child("c")) is .Some(_)
+
+        // Clicking a row opens the advice and the drawing button; it does not change the drawing by itself.
+        click_app(mut s, mut w, mut sh, list.child("step_0").child("head"))
+        assert s.ground_step == .Some(0) && s.chart == .Natural
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(list.child("step_0").child("detail")) is .Some(_)
+        let show_zero = list.child("step_0").child("acts").child("show")
+        assert w.rect_of(show_zero) is .Some(_)
+        assert w.a11y.speak(show_zero).contains("Show the dig")
+        // The drawing button changes the drawing without closing the step.
+        click_app(mut s, mut w, mut sh, show_zero)
+        assert s.chart == .Dig && s.ground_step == .Some(0)
+        // Clicking the same row again closes it.
+        click_app(mut s, mut w, mut sh, list.child("step_0").child("head"))
+        assert s.ground_step is .None
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(list.child("step_0").child("detail")) is .None
+
+        // One open at a time, and the closed details are gone.
+        send(mut s, .GroundStep(wi))
+        assert s.ground_step == .Some(wi)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(list.child("step_$wi").child("detail")) is .Some(_)
+        assert w.rect_of(list.child("step_$wi").child("rule")) is .Some(_)
+        let show_water = list.child("step_$wi").child("acts").child("show")
+        assert w.a11y.speak(show_water).contains("Show the dig")
+        send(mut s, .GroundStep(hi))
+        assert s.ground_step == .Some(hi)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(list.child("step_$wi").child("detail")) is .None
+        assert w.rect_of(list.child("step_$hi").child("detail")) is .Some(_)
+        let show_holes = list.child("step_$hi").child("acts").child("show")
+        assert w.rect_of(show_holes) is .Some(_)
+        assert w.a11y.speak(show_holes).contains("Show the pads")
+        send(mut s, .GroundStep(bi))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert s.ground_step == .Some(bi) && w.rect_of(list.child("step_$bi").child("detail")) is .Some(_)
+        assert w.rect_of(list.child("step_$hi").child("detail")) is .None
+
+        // Escape closes an open step.
+        send(mut s, .GroundStep(di))
+        assert s.ground_step == .Some(di)
+        let esc = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 27, b: 0, t_ns: 0u64 }
+        let _ = sh.route_event_with(esc, mut w, mut s, app_see, on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert s.ground_step is .None
+    }
+}
+
+test "an edit that leaves fewer ground steps does not break the panel" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = wet_ground_state()?
+        let before = s.ws.earth().steps.len()
+        send(mut s, .GroundStep(before - 1))
+        assert s.ground_step == .Some(before - 1)
+        s.apply([bloodbrick.Change { op: "set", type: "level", id: "house", data: "{\"z\":0.1}" }], "Raised the house")
+        let after = s.ws.earth().steps.len()
+        assert after < before && s.ground_step is .None
+        // Even a stale index left in the state finds no row and draws the rest.
+        s.ground_step = .Some(before - 1)
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(8192u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let page = side.child("page")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(page.child("steps_list").child("step_${before - 1}")) is .None
+        assert w.rect_of(page.child("soil_card")) is .Some(_)
+        // A fresh step still opens after the edit.
+        click_app(mut s, mut w, mut sh, page.child("steps_list").child("step_0").child("head"))
+        assert s.ground_step == .Some(0)
     }
 }
 
