@@ -578,6 +578,8 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
         }
     }
 
+    check_water_sizing(c, sys, mut v)
+
     // 10. Hot-water return loop for long runs, HS 4 3.2.2.1.
     for g in sys.groups {
         if g.kind != "hot_water" || g.has_return_loop { continue }
@@ -595,47 +597,47 @@ priv fn check_plumbing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
     check_drain_slopes_and_diameters(c, sys, mut v)
 }
 
-priv fn fixture_min_dn(c: Compiled, n: SystemNode) -> f64 {
-    if !is_fixture_node(c, n) { return 0.0 }
-    let t = node_fixture_type(c, n)
-    if t == "wc" { return 12.0 }
-    if t == "bathtub" || t == "washer" { return 20.0 }
-    if t == "washbasin" || t == "shower" || t == "sink" || t == "dishwasher" || t == "bidet" { return 12.0 }
-    if t == "" { return 12.0 }
-    0.0
-}
-
-priv fn plumbing_min_dn(c: Compiled, sys: Systems, r: SystemRun) -> f64 {
-    let from: Option<SystemNode> = find_node(sys, r.from)
-    let to: Option<SystemNode> = find_node(sys, r.to)
-    let from_fix = match from { .Some(n) => is_fixture_node(c, n), .None => false }
-    let to_fix = match to { .Some(n) => is_fixture_node(c, n), .None => false }
-    if from_fix || to_fix {
-        let need: f64 = 0.0
-        if from is .Some(n) && is_fixture_node(c, n) { need = need.max(node_min_dn(c, n)) }
-        if to is .Some(n) && is_fixture_node(c, n) { need = need.max(node_min_dn(c, n)) }
-        return if need > 0.0 { need } else { 12.0 }
+priv fn check_water_sizing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let wr = water_size(c, sys)
+    for i in 0..wr.runs.len() {
+        let wc = wr.runs[i].clone()
+        let r = wc.run.clone()
+        if r.q_ls <= 0.0 { continue }
+        let level = "".clone()
+        let at_x = 0.0
+        let at_y = 0.0
+        for n in sys.nodes {
+            if n.id == wc.from {
+                level = n.level.clone()
+                let (px, py) = node_xy(n)
+                at_x = px
+                at_y = py
+            }
+        }
+        if r.velocity > wc.max_velocity + 0.0001 {
+            let severity = if wc.explicit { "error".clone() } else { "warning".clone() }
+            let h = mep_finding("plumb_velocity", severity, level.clone(), [r.id.clone(), "velocity".clone()], "Run ${r.id} has velocity ${dec(r.velocity)} m/s with DN ${dec(r.dn)} (${dec(r.q_ls)} l/s); the limit is ${dec(wc.max_velocity)} m/s.", "Use DN ${dec(wc.suggested_dn)} mm or larger on run ${r.id}.")
+            v.push(set_at(set_ml(move h, r.velocity, wc.max_velocity), at_x, at_y))
+        } else if r.velocity < wc.min_velocity - 0.0001 {
+            let h = mep_finding("plumb_velocity", "warning", level, [r.id.clone(), "velocity".clone()], "Run ${r.id} has velocity ${dec(r.velocity)} m/s with DN ${dec(r.dn)} (${dec(r.q_ls)} l/s), below the minimum ${dec(wc.min_velocity)} m/s.", "Use a smaller diameter on run ${r.id} or shorten the branch.")
+            v.push(set_at(set_ml(move h, r.velocity, wc.min_velocity), at_x, at_y))
+        }
     }
-    let from_kind = match from { .Some(n) => n.kind.clone(), .None => "".clone() }
-    let to_kind = match to { .Some(n) => n.kind.clone(), .None => "".clone() }
-    let shutoff = from_kind == "shutoff" || to_kind == "shutoff"
-    if !shutoff { return 25.0 }
-    20.0
-}
-
-priv fn node_min_dn(c: Compiled, n: SystemNode) -> f64 {
-    let t = node_fixture_type(c, n)
-    if t == "bathtub" || t == "washer" { return 20.0 }
-    if t == "washbasin" || t == "shower" || t == "wc" || t == "sink" || t == "dishwasher" || t == "bidet" { return 12.0 }
-    12.0
-}
-
-priv fn effective_dn(sys: Systems, r: SystemRun) -> Option<f64> {
-    if r.dn_mm is .Some(x) { return .Some(x) }
-    for g in sys.groups { if g.id == r.system && g.default_dn_mm is .Some(x) { return .Some(x) } }
-    if find_node(sys, r.to) is .Some(n) && n.dn_mm is .Some(x) { return .Some(x) }
-    if find_node(sys, r.from) is .Some(n) && n.dn_mm is .Some(x) { return .Some(x) }
-    .None
+    for i in 0..wr.pressures.len() {
+        let tp = wr.pressures[i].clone()
+        if tp.pressure_kpa < tp.min_kpa - 0.01 {
+            let h = mep_finding("plumb_pressure_low", "error", tp.level.clone(), [tp.id.clone(), "pressure".clone()], "${tp.id} has ${dec(tp.pressure_kpa)} kPa at the outlet; the minimum is ${dec(tp.min_kpa)} kPa.", "Raise `inlet_pressure_kpa` on the cold-water group or use larger pipes on the path to ${tp.id}.")
+            v.push(set_at(set_ml(move h, tp.pressure_kpa, tp.min_kpa), tp.at_x, tp.at_y))
+        }
+        if tp.pressure_kpa > tp.max_kpa + 0.01 {
+            let h = mep_finding("plumb_pressure_high", "error", tp.level.clone(), [tp.id.clone(), "pressure".clone()], "${tp.id} has ${dec(tp.pressure_kpa)} kPa at the outlet; the maximum is ${dec(tp.max_kpa)} kPa.", "Add a pressure reducing valve or lower `inlet_pressure_kpa` on the cold-water group.")
+            v.push(set_at(set_ml(move h, tp.pressure_kpa, tp.max_kpa), tp.at_x, tp.at_y))
+        }
+    }
+    if wr.pressure_assumed && wr.pressures.len() > 0 {
+        let h = mep_finding("plumb_pressure_assumed", "warning", "", [wr.inlet_group.clone(), "inlet_pressure".clone()], "The street water pressure is not given: 300 kPa is assumed at the cold-water inlet.", "Ask the water company for the pressure and set `inlet_pressure_kpa` on the cold-water group.")
+        v.push(h)
+    }
 }
 
 priv fn longest_hot_path(c: Compiled, sys: Systems, group_id: str) -> f64 {

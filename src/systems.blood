@@ -50,6 +50,11 @@ pub struct SystemGroup {
     @std.Json(omit_empty)
     pub material: str = ""
     pub has_return_loop: bool = false
+    /// Street pressure at the cold-water inlet in kPa. When missing, 300 kPa is assumed and warned.
+    @std.Json(omit_empty)
+    pub inlet_pressure_kpa: Option<f64> = .None
+    /// Height of the cold-water inlet in house axes, metres.
+    pub inlet_z: f64 = 0.0
 }
 
 /// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
@@ -68,6 +73,8 @@ pub struct SystemNode {
     pub ud: Option<f64> = .None
     /// Water tank capacity in litres, when it is a tank.
     pub capacity_l: Option<f64> = .None
+    /// Flow override in l/s for a water fixture, for example a fluxor.
+    pub flow_l_s: Option<f64> = .None
     /// True when the point was placed automatically; a manual change clears it.
     pub auto: bool = false
 }
@@ -95,6 +102,8 @@ priv struct SystemNodeJson {
     @std.Json(omit_empty)
     pub capacity_l: Option<f64> = .None
     @std.Json(omit_empty)
+    pub flow_l_s: Option<f64> = .None
+    @std.Json(omit_empty)
     pub auto: Option<bool> = .None
 }
 
@@ -104,7 +113,8 @@ impl std.Json for SystemNode {
         std.Json.to_json(SystemNodeJson {
             id: x.id.clone(), system: x.system.clone(), kind: x.kind.clone(), level: x.level.clone(),
             room: x.room.clone(), at: x.at.clone(), fixture: x.fixture.clone(), circuit: x.circuit.clone(),
-            dn_mm: x.dn_mm, controls: x.controls.clone(), ud: x.ud, capacity_l: x.capacity_l, auto,
+            dn_mm: x.dn_mm, controls: x.controls.clone(), ud: x.ud, capacity_l: x.capacity_l,
+            flow_l_s: x.flow_l_s, auto,
         }, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> SystemNode fails { std.json.Bad } {
@@ -115,7 +125,7 @@ impl std.Json for SystemNode {
         SystemNode {
             id: j.id, system: j.system, kind: j.kind, level: j.level, room: j.room, at: j.at,
             fixture: j.fixture, circuit: j.circuit, dn_mm: j.dn_mm, controls: j.controls, ud: j.ud,
-            capacity_l: j.capacity_l, auto: j.auto ?? false,
+            capacity_l: j.capacity_l, flow_l_s: j.flow_l_s, auto: j.auto ?? false,
         }
     }
     fn absent() -> SystemNode fails { std.json.Bad } {
@@ -245,6 +255,20 @@ pub struct DrainSummary {
     pub ud: f64
 }
 
+/// Sizing, velocity, friction and ending pressure of one cold or hot water run.
+@derive(std.Json)
+pub struct WaterRun {
+    pub id: str
+    pub q_installed: f64
+    pub n: u64
+    pub k: f64
+    pub q_ls: f64
+    pub dn: f64
+    pub velocity: f64
+    pub loss_m: f64
+    pub pressure_end_kpa: f64
+}
+
 @derive(std.Json)
 pub struct MepSummary {
     pub groups: u64 = 0
@@ -256,6 +280,14 @@ pub struct MepSummary {
     pub plumbing: Vec<PipeSummary> = []
     @std.Json(omit_empty)
     pub drainage: Vec<DrainSummary> = []
+    @std.Json(omit_empty)
+    pub water_runs: Vec<WaterRun> = []
+    @std.Json(omit_empty)
+    pub worst_fixture: str = ""
+    pub worst_pressure_kpa: f64 = 0.0
+    pub min_kpa: f64 = 0.0
+    @std.Json(omit_empty)
+    pub assumed: Vec<str> = []
 }
 
 pub fn find_group(sys: Systems, id: str) -> Option<SystemGroup> {
@@ -699,7 +731,19 @@ pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
             }
         }
     }
-    .Some(MepSummary { groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage })
+    let wr = water_size(c, sys.clone())
+    let water_runs: Vec<WaterRun> = []
+    for i in 0..wr.runs.len() {
+        let w = wr.runs[i].run.clone()
+        water_runs.push(w)
+    }
+    let assumed: Vec<str> = []
+    for t in wr.assumed { assumed.push(t.clone()) }
+    .Some(MepSummary {
+        groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage,
+        water_runs, worst_fixture: wr.worst_fixture.clone(), worst_pressure_kpa: wr.worst_pressure_kpa,
+        min_kpa: wr.min_kpa, assumed,
+    })
 }
 
 pub fn effective_material(g: SystemGroup, r: SystemRun) -> str {
@@ -720,4 +764,446 @@ pub fn run_bends(c: Compiled, sys: Systems, r: SystemRun) -> u64 {
     let dz = (p[2] - q[2]).abs() > 0.001
     let turns: u64 = (if dx { 1u64 } else { 0u64 }) + (if dy { 1u64 } else { 0u64 }) + (if dz { 1u64 } else { 0u64 })
     if turns > 1 { turns - 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Water pipe sizing (CTE DB-HS 4): flow, velocity, friction and pressure.
+
+/// Table diameters in millimetres used for water sizing and suggestions.
+pub const WATER_DN_SIZES: [f64; 7] = [12.0, 15.0, 20.0, 25.0, 32.0, 40.0, 50.0]
+priv const WATER_ID_COPPER: [f64; 7] = [10.0, 13.0, 18.0, 22.0, 29.0, 36.0, 46.0]
+priv const WATER_ID_PLASTIC: [f64; 7] = [9.0, 12.0, 16.0, 20.0, 26.0, 32.0, 40.0]
+pub const WATER_GRAVITY: f64 = 9.80665
+pub const WATER_ASSUMED_INLET_KPA: f64 = 300.0
+pub const WATER_MIN_PRESSURE_KPA: f64 = 100.0
+pub const WATER_MIN_PRESSURE_SERVED_KPA: f64 = 150.0
+pub const WATER_MAX_PRESSURE_KPA: f64 = 500.0
+pub const WATER_LOCAL_LOSS_FACTOR: f64 = 1.25
+pub const WATER_NU_COLD: f64 = 1.004e-6
+pub const WATER_NU_HOT: f64 = 0.658e-6
+pub const WATER_EPS_COPPER_MM: f64 = 0.0015
+pub const WATER_EPS_PLASTIC_MM: f64 = 0.007
+pub const WATER_MIN_VELOCITY_METAL: f64 = 0.50
+pub const WATER_MAX_VELOCITY_METAL: f64 = 2.00
+pub const WATER_MIN_VELOCITY_PLASTIC: f64 = 0.50
+pub const WATER_MAX_VELOCITY_PLASTIC: f64 = 3.50
+
+pub fn water_group_kind(sys: Systems, group_id: str) -> str {
+    for g in sys.groups { if g.id == group_id { return g.kind.clone() } }
+    "".clone()
+}
+
+/// Thermoplastic or multilayer pipe; copper, steel and unknown materials are metal.
+pub fn is_plastic_pipe_material(material: str) -> bool {
+    let m = ascii_lower(material.trim())
+    if m.is_empty() { return false }
+    m.contains("pvc") || m.contains("pex") || m.contains("multilayer") || m.contains("polietileno") || m.contains("polipropileno") || m.contains("plastic") || m.contains("ppr") || m.contains("cpvc") || m.contains("abs") || m.contains("pert")
+}
+
+priv fn water_material_known(material: str) -> bool {
+    let m = ascii_lower(material.trim())
+    if m.is_empty() { return false }
+    if is_plastic_pipe_material(material) { return true }
+    m.contains("copper") || m.contains("cobre") || m.contains("steel") || m.contains("acero") || m.contains("iron") || m.contains("hierro") || m.contains("brass") || m.contains("laton") || m.contains("galvan") || m.contains("metal") || m == "cu"
+}
+
+/// Internal diameter in millimetres for a table DN and material; unknown assumes copper.
+pub fn water_internal_mm(dn: f64, material: str) -> f64 {
+    let plastic = is_plastic_pipe_material(material)
+    let best: u64 = 0
+    let best_d = 1000000.0
+    for i in 0..WATER_DN_SIZES.len() {
+        let d = (WATER_DN_SIZES[i] - dn).abs()
+        if d < best_d - 0.000001 { best_d = d; best = i }
+    }
+    if plastic { WATER_ID_PLASTIC[best] } else { WATER_ID_COPPER[best] }
+}
+
+pub fn water_velocity_max(material: str) -> f64 {
+    if is_plastic_pipe_material(material) { WATER_MAX_VELOCITY_PLASTIC } else { WATER_MAX_VELOCITY_METAL }
+}
+
+pub fn water_velocity_min(material: str) -> f64 {
+    if is_plastic_pipe_material(material) { WATER_MIN_VELOCITY_PLASTIC } else { WATER_MIN_VELOCITY_METAL }
+}
+
+pub fn water_viscosity(group_kind: str) -> f64 {
+    if group_kind == "hot_water" { WATER_NU_HOT } else { WATER_NU_COLD }
+}
+
+pub fn water_roughness_mm(material: str) -> f64 {
+    if is_plastic_pipe_material(material) { WATER_EPS_PLASTIC_MM } else { WATER_EPS_COPPER_MM }
+}
+
+/// Mean velocity in m/s: v = 4Q / (pi * D_i^2).
+pub fn water_velocity(material: str, dn: f64, q_ls: f64) -> f64 {
+    if q_ls <= 0.0 { return 0.0 }
+    let d = water_internal_mm(dn, material) / 1000.0
+    if d <= 0.0 { return 0.0 }
+    let q = q_ls / 1000.0
+    4.0 * q / (std.f64.PI * d * d)
+}
+
+pub fn water_reynolds(group_kind: str, material: str, dn: f64, q_ls: f64) -> f64 {
+    let v = water_velocity(material, dn, q_ls)
+    let d = water_internal_mm(dn, material) / 1000.0
+    if v <= 0.0 || d <= 0.0 { return 0.0 }
+    v * d / water_viscosity(group_kind)
+}
+
+/// Darcy friction factor: 64/Re from laminar, Swamee-Jain from turbulent.
+pub fn water_friction_factor(re: f64, material: str, dn: f64) -> f64 {
+    if re <= 0.0 { return 0.0 }
+    if re < 2300.0 { return 64.0 / re }
+    let d_mm = water_internal_mm(dn, material)
+    let rel = water_roughness_mm(material) / (3.7 * d_mm)
+    let x = rel + 5.74 / std.f64.pow(re, 0.9)
+    let lg = std.f64.log10(x)
+    if lg.abs() < 0.0000000001 { return 0.0 }
+    0.25 / (lg * lg)
+}
+
+/// Straight-pipe friction head loss in metres (Darcy-Weisbach).
+pub fn water_head_loss_m(group_kind: str, material: str, dn: f64, q_ls: f64, length_m: f64) -> f64 {
+    let v = water_velocity(material, dn, q_ls)
+    let d = water_internal_mm(dn, material) / 1000.0
+    if v <= 0.0 || d <= 0.0 || length_m <= 0.0 { return 0.0 }
+    let re = water_reynolds(group_kind, material, dn, q_ls)
+    let f = water_friction_factor(re, material, dn)
+    f * (length_m / d) * v * v / (2.0 * WATER_GRAVITY)
+}
+
+/// Smallest table DN meeting the table minimum and the velocity limit.
+pub fn water_suggest_dn(min_dn: f64, material: str, q_ls: f64) -> f64 {
+    let vmax = water_velocity_max(material)
+    let pick = WATER_DN_SIZES[WATER_DN_SIZES.len() - 1]
+    let found = false
+    for dn in WATER_DN_SIZES {
+        if found || dn < min_dn - 0.000001 { continue }
+        let v = water_velocity(material, dn, q_ls)
+        if q_ls <= 0.0 || v <= vmax + 0.000001 {
+            pick = dn
+            found = true
+        }
+    }
+    pick
+}
+
+priv fn water_tap_type(c: Compiled, n: SystemNode) -> str {
+    let t = node_fixture_type(c, n)
+    if t.is_empty() && n.kind == "washer_tap" { return "washer".clone() }
+    t
+}
+
+pub fn is_water_tap(c: Compiled, n: SystemNode) -> bool {
+    if n.flow_l_s is .Some(_) { return true }
+    let t = water_tap_type(c, n)
+    match t {
+        "washbasin" | "shower" | "bathtub" | "bidet" | "wc" | "sink" | "dishwasher" | "washer" => true,
+        _ => false,
+    }
+}
+
+priv fn bathtub_width(c: Compiled, n: SystemNode) -> f64 {
+    let .Some(li) = c.level(n.level) else { return 1.7 }
+    if !n.fixture.is_empty() {
+        for m in c.levels[li].n.furniture {
+            if m.id == n.fixture {
+                if m.w is .Some(w) { return w }
+                if catalog(m.t) is .Some(sp) { return sp.w }
+                return 1.7
+            }
+        }
+    }
+    if catalog("bathtub") is .Some(sp) { return sp.w }
+    1.7
+}
+
+/// Installed flow of one fixture in l/s; cold or ACS column of CTE DB-HS 4 Table 2.1.
+pub fn water_fixture_flow(c: Compiled, n: SystemNode, hot: bool) -> f64 {
+    if n.flow_l_s is .Some(f) { if f > 0.0 { return f } }
+    let t = water_tap_type(c, n)
+    match t {
+        "washbasin" => if hot { 0.065 } else { 0.10 },
+        "shower" => if hot { 0.10 } else { 0.20 },
+        "bathtub" => {
+            let wide = bathtub_width(c, n) >= 1.40 - 0.0001
+            if hot { if wide { 0.20 } else { 0.15 } } else if wide { 0.30 } else { 0.20 }
+        },
+        "bidet" => if hot { 0.065 } else { 0.10 },
+        "wc" => if hot { 0.0 } else { 0.10 },
+        "sink" => if hot { 0.10 } else { 0.20 },
+        "dishwasher" => if hot { 0.10 } else { 0.15 },
+        "washer" => if hot { 0.15 } else { 0.20 },
+        _ => 0.0,
+    }
+}
+
+priv struct WaterDemand { q_installed: f64, n: u64 }
+
+/// Sum of every water fixture reachable downstream of a node, using its cold or ACS column.
+priv fn water_downstream(c: Compiled, sys: Systems, start_id: str) -> WaterDemand {
+    let visited: Vec<str> = []
+    let queue: Vec<str> = [start_id.clone()]
+    let head: u64 = 0
+    let q = 0.0
+    let n: u64 = 0
+    while head < queue.len() {
+        let id = queue[head].clone()
+        head += 1
+        if includes(visited, id.clone()) { continue }
+        visited.push(id.clone())
+        if find_node(sys, id.clone()) is .Some(nd) {
+            if is_water_tap(c, nd) {
+                let gk = water_group_kind(sys, nd.system.clone())
+                let hot = gk == "hot_water"
+                let f = water_fixture_flow(c, nd, hot)
+                if f > 0.0 {
+                    q += f
+                    n += 1
+                }
+            }
+        }
+        for r in sys.runs {
+            if r.from != id { continue }
+            let gk = water_group_kind(sys, r.system.clone())
+            if gk != "cold_water" && gk != "hot_water" { continue }
+            if !includes(visited, r.to.clone()) { queue.push(r.to.clone()) }
+        }
+    }
+    WaterDemand { q_installed: q, n }
+}
+
+/// Detailed result of one water run, used by the checks and the report.
+pub struct WaterRunCheck {
+    pub run: WaterRun
+    pub from: str
+    pub to: str
+    pub explicit: bool,
+    pub suggested_dn: f64,
+    pub min_dn: f64,
+    pub min_velocity: f64,
+    pub max_velocity: f64,
+    pub material: str,
+    pub length_m: f64,
+    pub internal_mm: f64,
+    pub hot: bool,
+}
+
+pub struct WaterTapPressure {
+    pub id: str,
+    pub level: str,
+    pub at_x: f64,
+    pub at_y: f64,
+    pub pressure_kpa: f64,
+    pub min_kpa: f64,
+    pub max_kpa: f64,
+}
+
+pub struct WaterResult {
+    pub runs: Vec<WaterRunCheck>
+    pub pressures: Vec<WaterTapPressure>
+    pub worst_fixture: str
+    pub worst_pressure_kpa: f64
+    pub min_kpa: f64
+    pub assumed: Vec<str>
+    pub pressure_assumed: bool
+    pub inlet_group: str
+    pub inlet_pressure_kpa: f64
+}
+
+pub fn fixture_min_dn(c: Compiled, n: SystemNode) -> f64 {
+    if !is_fixture_node(c, n) { return 0.0 }
+    let t = node_fixture_type(c, n)
+    if t == "wc" { return 12.0 }
+    if t == "bathtub" || t == "washer" { return 20.0 }
+    if t == "washbasin" || t == "shower" || t == "sink" || t == "dishwasher" || t == "bidet" { return 12.0 }
+    if t == "" { return 12.0 }
+    0.0
+}
+
+pub fn node_min_dn(c: Compiled, n: SystemNode) -> f64 {
+    let t = node_fixture_type(c, n)
+    if t == "bathtub" || t == "washer" { return 20.0 }
+    if t == "washbasin" || t == "shower" || t == "wc" || t == "sink" || t == "dishwasher" || t == "bidet" { return 12.0 }
+    12.0
+}
+
+/// Minimum diameter for a branch, feeder or main distributor, CTE DB-HS 4 Tables 4.2 and 4.3.
+pub fn plumbing_min_dn(c: Compiled, sys: Systems, r: SystemRun) -> f64 {
+    let from: Option<SystemNode> = find_node(sys, r.from.clone())
+    let to: Option<SystemNode> = find_node(sys, r.to.clone())
+    let from_fix = match from { .Some(n) => is_fixture_node(c, n), .None => false }
+    let to_fix = match to { .Some(n) => is_fixture_node(c, n), .None => false }
+    if from_fix || to_fix {
+        let need: f64 = 0.0
+        if from is .Some(n) && is_fixture_node(c, n) { need = need.max(node_min_dn(c, n)) }
+        if to is .Some(n) && is_fixture_node(c, n) { need = need.max(node_min_dn(c, n)) }
+        return if need > 0.0 { need } else { 12.0 }
+    }
+    let from_kind = match from { .Some(n) => n.kind.clone(), .None => "".clone() }
+    let to_kind = match to { .Some(n) => n.kind.clone(), .None => "".clone() }
+    let shutoff = from_kind == "shutoff" || to_kind == "shutoff"
+    if !shutoff { return 25.0 }
+    20.0
+}
+
+pub fn effective_dn(sys: Systems, r: SystemRun) -> Option<f64> {
+    if r.dn_mm is .Some(x) { return .Some(x) }
+    for g in sys.groups { if g.id == r.system && g.default_dn_mm is .Some(x) { return .Some(x) } }
+    if find_node(sys, r.to) is .Some(n) && n.dn_mm is .Some(x) { return .Some(x) }
+    if find_node(sys, r.from) is .Some(n) && n.dn_mm is .Some(x) { return .Some(x) }
+    .None
+}
+
+/// Sizes every cold and hot water run and computes pressure at every reachable tap.
+pub fn water_size(c: Compiled, sys: Systems) -> WaterResult {
+    let runs: Vec<WaterRunCheck> = []
+    for r in sys.runs {
+        let gk = water_group_kind(sys, r.system.clone())
+        if gk != "cold_water" && gk != "hot_water" { continue }
+        let dem = water_downstream(c, sys, r.to.clone())
+        let k = if dem.n <= 2 { 1.0 } else { 1.0 / ((dem.n - 1).to_f64()).sqrt() }
+        let q_ls = k * dem.q_installed
+        let material = r.material.clone()
+        for g in sys.groups {
+            if g.id == r.system && material.is_empty() { material = g.material.clone() }
+        }
+        let explicit = r.dn_mm is .Some(_)
+        let min_dn = plumbing_min_dn(c, sys, r.clone())
+        let suggested = water_suggest_dn(min_dn, material.clone(), q_ls)
+        let used = effective_dn(sys, r.clone()) ?? suggested
+        let length = run_length(c, sys, r.clone())
+        let v = water_velocity(material.clone(), used, q_ls)
+        let hf = water_head_loss_m(gk.clone(), material.clone(), used, q_ls, length)
+        let loss = hf * WATER_LOCAL_LOSS_FACTOR
+        let di = water_internal_mm(used, material.clone())
+        let hot = gk == "hot_water"
+        let wr = WaterRun {
+            id: r.id.clone(),
+            q_installed: dem.q_installed, n: dem.n, k, q_ls,
+            dn: used, velocity: v, loss_m: loss, pressure_end_kpa: 0.0,
+        }
+        runs.push(WaterRunCheck {
+            run: wr, from: r.from.clone(), to: r.to.clone(), explicit, suggested_dn: suggested,
+            min_dn, min_velocity: water_velocity_min(material.clone()),
+            max_velocity: water_velocity_max(material.clone()), material: material.clone(),
+            length_m: length, internal_mm: di, hot,
+        })
+    }
+
+    let inlet_g: Option<SystemGroup> = .None
+    for g in sys.groups { if inlet_g is .None && g.kind == "cold_water" { inlet_g = .Some(g.clone()) } }
+    if inlet_g is .None {
+        for g in sys.groups { if inlet_g is .None && g.kind == "hot_water" { inlet_g = .Some(g.clone()) } }
+    }
+    let inlet_pressure = WATER_ASSUMED_INLET_KPA
+    let inlet_z = 0.0
+    let pressure_assumed = false
+    let inlet_group = "".clone()
+    if inlet_g is .Some(g) {
+        inlet_group = g.id.clone()
+        inlet_z = g.inlet_z
+        if g.inlet_pressure_kpa is .Some(p) { inlet_pressure = p } else { pressure_assumed = true }
+    }
+
+    // Cumulative loss along the worst directed path from any water root.
+    let ids: Vec<str> = []
+    for n in sys.nodes { if !includes(ids, n.id.clone()) { ids.push(n.id.clone()) } }
+    for r in sys.runs {
+        let gk = water_group_kind(sys, r.system.clone())
+        if gk != "cold_water" && gk != "hot_water" { continue }
+        if !includes(ids, r.from.clone()) { ids.push(r.from.clone()) }
+        if !includes(ids, r.to.clone()) { ids.push(r.to.clone()) }
+    }
+    let n_ids = ids.len()
+    let incoming: Vec<u64> = Vec.filled(n_ids, 0)
+    let involved: Vec<bool> = Vec.filled(n_ids, false)
+    for i in 0..runs.len() {
+        if system_index_of(ids, runs[i].from.clone()) is .Some(a) {
+            involved[a] = true
+            if system_index_of(ids, runs[i].to.clone()) is .Some(b) {
+                involved[b] = true
+                incoming[b] += 1
+            }
+        }
+    }
+    let loss_at: Vec<f64> = Vec.filled(n_ids, -1.0)
+    let roots: u64 = 0
+    for i in 0..n_ids {
+        if involved[i] && incoming[i] == 0 { loss_at[i] = 0.0; roots += 1 }
+    }
+    if roots == 0 {
+        for i in 0..n_ids { if involved[i] { loss_at[i] = 0.0 } }
+    }
+    let max_rounds = if n_ids > 0 { n_ids } else { 1 }
+    for _ in 0..max_rounds {
+        let changed = false
+        for j in 0..runs.len() {
+            let .Some(a) = system_index_of(ids, runs[j].from.clone()) else { continue }
+            let .Some(b) = system_index_of(ids, runs[j].to.clone()) else { continue }
+            if loss_at[a] < 0.0 { continue }
+            let cand = loss_at[a] + runs[j].run.loss_m
+            if cand > loss_at[b] + 0.000000001 {
+                loss_at[b] = cand
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+
+    for j in 0..runs.len() {
+        let to_id = runs[j].to.clone()
+        let loss = runs[j].run.loss_m
+        if system_index_of(ids, to_id.clone()) is .Some(b) {
+            if loss_at[b] >= 0.0 { loss = loss_at[b] }
+        }
+        let z = match find_node(sys, to_id) { .Some(nd) => node_pos(c, nd)[2], .None => 0.0 }
+        let p = inlet_pressure - WATER_GRAVITY * (z - inlet_z) - WATER_GRAVITY * loss
+        runs[j].run.pressure_end_kpa = p
+    }
+
+    let pressures: Vec<WaterTapPressure> = []
+    let worst_fixture = "".clone()
+    let worst_p = 0.0
+    let min_kpa = 0.0
+    let have_worst = false
+    for n in sys.nodes {
+        let check_tap = is_water_tap(c, n) || n.kind == "heater" || n.flow_l_s is .Some(_)
+        if !check_tap { continue }
+        let .Some(i) = system_index_of(ids, n.id.clone()) else { continue }
+        if loss_at[i] < 0.0 { continue }
+        let z = node_pos(c, n.clone())[2]
+        let p = inlet_pressure - WATER_GRAVITY * (z - inlet_z) - WATER_GRAVITY * loss_at[i]
+        let served = n.kind == "heater" || n.flow_l_s is .Some(_)
+        let min_req = if served { WATER_MIN_PRESSURE_SERVED_KPA } else { WATER_MIN_PRESSURE_KPA }
+        let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+        let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+        pressures.push(WaterTapPressure {
+            id: n.id.clone(), level: n.level.clone(), at_x: x, at_y: y,
+            pressure_kpa: p, min_kpa: min_req, max_kpa: WATER_MAX_PRESSURE_KPA,
+        })
+        if !have_worst || p < worst_p {
+            have_worst = true
+            worst_fixture = n.id.clone()
+            worst_p = p
+            min_kpa = min_req
+        }
+    }
+
+    let assumed: Vec<str> = []
+    if runs.len() > 0 {
+        assumed.push("The simultaneity factor K is assumed: 1 up to two fixtures, 1/sqrt(n - 1) above (CTE DB-HS 4 4.2.1).".clone())
+        assumed.push("Local pressure losses are assumed as 25% of straight friction (CTE DB-HS 4 4.2.2 allows 20% to 30%).".clone())
+        let unknown = false
+        for i in 0..runs.len() { if !water_material_known(runs[i].material.clone()) { unknown = true } }
+        if unknown { assumed.push("Unknown pipe material is taken as copper: copper internal diameters and roughness are used.".clone()) }
+    }
+    if pressure_assumed && pressures.len() > 0 {
+        assumed.push("Street water pressure is assumed at 300 kPa; ask the water company and set `inlet_pressure_kpa` on the cold-water group.".clone())
+    }
+    WaterResult {
+        runs, pressures, worst_fixture, worst_pressure_kpa: worst_p, min_kpa,
+        assumed, pressure_assumed, inlet_group, inlet_pressure_kpa: inlet_pressure,
+    }
 }
