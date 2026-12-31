@@ -44,6 +44,16 @@ priv fn b_sum_rows(est: Estimate) -> f64 {
     s
 }
 
+priv fn b_plumbing_detail(est: Estimate) -> f64 {
+    let s: f64 = 0.0
+    for r in est.rows {
+        if r.material.is_empty() { continue }
+        if r.material == "services_plumbing" || r.material == "services_electricity" || r.material == "services_ventilation" || r.material == "services" { continue }
+        if plumbing_definition(r.material.clone()) is .Some(_) { s += r.amount }
+    }
+    s
+}
+
 priv fn b_vat_line(lines: [VatLine], rate: f64) -> Option<VatLine> {
     for l in lines { if (l.rate - rate).abs() < 0.000001 { return .Some(l.clone()) } }
     .None
@@ -353,10 +363,17 @@ test "budget services: with systems the services row splits into assumed allowan
     let el = b_row(q, "services_electricity")?
     let ve = b_row(q, "services_ventilation")?
     assert pl.source == "assumed" && el.source == "assumed" && ve.source == "assumed"
-    assert (pl.amount - (base * 0.5).round()).abs() < 0.0001
+    let detail = b_plumbing_detail(q)
+    assert detail > 0.0
+    assert (pl.amount - ((base * 0.5).round() - detail)).abs() < 0.0001
     assert (el.amount - (base * 0.4).round()).abs() < 0.0001
     assert (ve.amount - (base * 0.1).round()).abs() < 0.0001
     assert pl.text.contains("not designed yet")
+    // Detailed plumbing rows appear with assumed defaults, kept even under €50.
+    let manifold_row = b_row(q, "manifold")?
+    assert manifold_row.source == "assumed" && manifold_row.amount > 0.0
+    let valve_row = b_row(q, "valve_20")?
+    assert valve_row.source == "assumed" && valve_row.amount > 0.0 && valve_row.amount < 50.0
     let noted = false
     for n in q.notes { if n.contains("assumed") && n.contains("plumbing") { noted = true } }
     assert noted
@@ -395,7 +412,9 @@ test "budget services: custom split, complete disciplines and priced pipe/cable 
     let pl = b_row(e, "services_plumbing")?
     let el2 = b_row(e, "services_electricity")?
     let ve2 = b_row(e, "services_ventilation")?
-    assert (pl.amount - ((base * 0.5).round() - pipe.amount)).abs() < 0.0001
+    let detail = b_plumbing_detail(e)
+    assert detail >= pipe.amount
+    assert (pl.amount - ((base * 0.5).round() - detail)).abs() < 0.0001
     assert (el2.amount - ((base * 0.4).round() - cable.amount)).abs() < 0.0001
     assert (ve2.amount - (base * 0.1).round()).abs() < 0.0001
     assert pl.amount > 0.0 && el2.amount > 0.0
@@ -418,4 +437,144 @@ test "budget services: installed services price wins over the split and detailed
     assert (s.amount - (qty * 90.0).round()).abs() < 0.0001 && s.covers == "installed"
     assert !b_has_row(q, "services_plumbing") && !b_has_row(q, "services_electricity") && !b_has_row(q, "services_ventilation")
     assert !b_has_row(q, "pex_20")
+}
+
+test "budget services: plumbing-only design leaves electricity and ventilation allowances" {
+    let t = b_with_systems()?
+    let q = t.report.estimate
+    let qty: f64 = 19.32
+    let base: f64 = qty * 122.0
+    let pl = b_row(q, "services_plumbing")?
+    let el = b_row(q, "services_electricity")?
+    let ve = b_row(q, "services_ventilation")?
+    let detail = b_plumbing_detail(q)
+    assert detail > 0.0 && detail < (base * 0.5).round()
+    assert (pl.amount - ((base * 0.5).round() - detail)).abs() < 0.0001
+    assert (el.amount - (base * 0.4).round()).abs() < 0.0001
+    assert (ve.amount - (base * 0.1).round()).abs() < 0.0001
+}
+
+test "budget services: cold water only leaves part of the plumbing allowance" {
+    let t = b_open(B_TILE)?
+    let _ = b_batch(mut t, r##"[
+      {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water","material":"pex_20"}},
+      {"op":"set","type":"system_node","id":"n1","data":{"system":"cw","kind":"manifold","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"n2","data":{"system":"cw","kind":"shutoff","level":"g","at":[4,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"cw","from":"n1","to":"n2","path":[[0,0,0],[4,0,0]]}}
+    ]"##)?
+    let q = t.report.estimate
+    let qty: f64 = 19.32
+    let base: f64 = qty * 122.0
+    let pl = b_row(q, "services_plumbing")?
+    let detail = b_plumbing_detail(q)
+    assert detail > 0.0 && detail < (base * 0.5).round()
+    assert pl.amount > 0.0
+    assert (pl.amount - ((base * 0.5).round() - detail)).abs() < 0.0001
+    assert (b_row(q, "services_electricity")?.amount - (base * 0.4).round()).abs() < 0.0001
+    assert (b_row(q, "services_ventilation")?.amount - (base * 0.1).round()).abs() < 0.0001
+}
+
+test "budget services: detailed plumbing above the allowance removes only the plumbing reserve" {
+    let t = b_open(B_TILE)?
+    let changes = r##"[
+      {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water","material":"pex_20"}},
+      {"op":"set","type":"system_node","id":"n1","data":{"system":"cw","kind":"manifold","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"n2","data":{"system":"cw","kind":"shutoff","level":"g","at":[10,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"cw","from":"n1","to":"n2","path":[[0,0,0],[10,0,0]]}},
+      {"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":200.0,"covers":"installed","vat_rate":0.21,"source":"ours"}}
+    ]"##
+    let _ = b_batch(mut t, changes)?
+    let q = t.report.estimate
+    let qty: f64 = 19.32
+    let base: f64 = qty * 122.0
+    assert !b_has_row(q, "services_plumbing")
+    let pex = b_row(q, "pex_20")?
+    assert pex.amount == 2000.0 && pex.covers == "installed"
+    assert (b_row(q, "services_electricity")?.amount - (base * 0.4).round()).abs() < 0.0001
+    assert (b_row(q, "services_ventilation")?.amount - (base * 0.1).round()).abs() < 0.0001
+}
+
+test "budget services: plumbing material price adds packs, reference labor and mixed VAT; installed replaces it" {
+    let t = b_open(B_TILE)?
+    let changes = r##"[
+      {"op":"set","type":"system_group","id":"dr","data":{"kind":"drainage","material":"pvc"}},
+      {"op":"set","type":"system_node","id":"st","data":{"system":"dr","kind":"stack","level":"g","at":[0,0],"dn_mm":50}},
+      {"op":"set","type":"system_node","id":"mh","data":{"system":"dr","kind":"manhole","level":"g","at":[1,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"dr","from":"st","to":"mh","dn_mm":50,"path":[[0,0,0],[1,0,0]]}},
+      {"op":"set","type":"price","data":{"material":"pipe_pvc_50","unit":"m","price":2.0,"covers":"material","vat_rate":0.21,"source":"ours"}}
+    ]"##
+    let _ = b_batch(mut t, changes)?
+    let q = t.report.estimate
+    let row = b_row(q, "pipe_pvc_50")?
+    assert row.quantity is .Some(x) && (x - 1.0).abs() < 0.001
+    assert row.waste is .Some(w) && (w - 0.08).abs() < 0.001
+    assert row.packs is .Some(k) && k == 1 && row.labor_amount is .Some(l) && (l - 6.0).abs() < 0.001
+    assert row.amount == 12.0 && row.source == "mixed" && row.covers == "material"
+    assert row.amount < 50.0
+    assert b_vat_line(q.vat_breakdown, 0.21) is .Some(_) && b_vat_line(q.vat_breakdown, 0.10) is .Some(_)
+
+    let u = b_open(B_TILE)?
+    let installed = r##"[
+      {"op":"set","type":"system_group","id":"dr","data":{"kind":"drainage","material":"pvc"}},
+      {"op":"set","type":"system_node","id":"st","data":{"system":"dr","kind":"stack","level":"g","at":[0,0],"dn_mm":50}},
+      {"op":"set","type":"system_node","id":"mh","data":{"system":"dr","kind":"manhole","level":"g","at":[1,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"dr","from":"st","to":"mh","dn_mm":50,"path":[[0,0,0],[1,0,0]]}},
+      {"op":"set","type":"price","data":{"material":"pipe_pvc_50","unit":"m","price":30.0,"covers":"installed","vat_rate":0.21,"source":"ours"}}
+    ]"##
+    let _ = b_batch(mut u, installed)?
+    let qu = u.report.estimate
+    let irow = b_row(qu, "pipe_pvc_50")?
+    assert irow.covers == "installed" && irow.amount == 30.0 && irow.packs is .None && irow.labor_amount is .None
+    assert irow.source == "ours"
+}
+
+test "budget services: assumed plumbing prices are noted and active prices override the count" {
+    let t = b_open(B_TILE)?
+    let _ = b_batch(mut t, r##"[
+      {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water","material":"pex_20"}},
+      {"op":"set","type":"system_node","id":"n1","data":{"system":"cw","kind":"manifold","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"n2","data":{"system":"cw","kind":"shutoff","level":"g","at":[1,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"cw","from":"n1","to":"n2","path":[[0,0,0],[1,0,0]]}}
+    ]"##)?
+    let q = t.report.estimate
+    let noted = false
+    for n in q.notes { if n.contains("plumbing prices are assumed") { noted = true } }
+    assert noted
+    let pex = b_row(q, "pex_20")?
+    assert pex.source == "assumed"
+
+    let u = b_open(B_TILE)?
+    let _ = b_batch(mut u, r##"[
+      {"op":"set","type":"system_group","id":"cw","data":{"kind":"cold_water","material":"pex_20"}},
+      {"op":"set","type":"system_node","id":"n1","data":{"system":"cw","kind":"manifold","level":"g","at":[0,0]}},
+      {"op":"set","type":"system_node","id":"n2","data":{"system":"cw","kind":"shutoff","level":"g","at":[1,0]}},
+      {"op":"set","type":"system_run","id":"r1","data":{"system":"cw","from":"n1","to":"n2","path":[[0,0,0],[1,0,0]]}},
+      {"op":"set","type":"price","data":{"material":"pex_20","unit":"m","price":10.0,"covers":"installed","vat_rate":0.21,"source":"ours"}}
+    ]"##)?
+    let qu = u.report.estimate
+    let row = b_row(qu, "pex_20")?
+    assert row.source == "ours" && row.covers == "installed"
+    let count: u64 = 0
+    for n in qu.notes { if n.contains("plumbing prices are assumed") { count += 1 } }
+    // Still notes the remaining assumed rows (manifold and valve), but not pex_20.
+    assert count == 1
+}
+
+test "budget prices: plumbing key CSV round trip and unit/labor lookup" {
+    let house = std.json.decode<House>(EXAMPLE)?
+    let csv = "material,label,unit,price,covers,vat_rate,includes_vat,supplier,date,source,waste,pack_size,active\npipe_pvc_50,PVC 50 pipe,m,9.5,material,0.21,false,Plumb Co,2026-01-01,ours,,\n"
+    let parsed = parse_prices_csv(csv)
+    assert parsed.errors.len() == 0 && parsed.entries.len() == 1
+    let e = parsed.entries[0]
+    assert e.material == "pipe_pvc_50" && e.unit == "m" && (e.price - 9.5).abs() < 0.000001
+    assert expected_price_unit(house, "pipe_pvc_50") is .Some("m")
+    let labor = price_reference_labor(house, "pipe_pvc_50")
+    assert labor is .Some(x) && x > 0.0
+    let exported = export_prices_csv(parsed.entries)
+    let back = parse_prices_csv(exported)
+    assert back.errors.len() == 0 && back.entries.len() == 1
+    let b = back.entries[0]
+    assert b.material == "pipe_pvc_50" && b.unit == "m" && (b.price - 9.5).abs() < 0.000001 && b.source == "ours"
+    let applied = apply_prices_csv(house, exported, true)
+    assert validate(applied).len() == 0
 }

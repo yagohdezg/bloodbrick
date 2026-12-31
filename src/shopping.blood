@@ -30,8 +30,9 @@ priv struct ShopAccum {
 }
 
 priv fn active_material_price(table: [PriceEntry], item: str) -> Option<PriceEntry> {
+    let key = budget_key_for(item)
     for e in table {
-        if e.active && e.material == item && e.covers == "material" { return .Some(e.clone()) }
+        if e.active && e.covers == "material" && (e.material == item || budget_key_for(e.material) == key) { return .Some(e.clone()) }
     }
     .None
 }
@@ -44,6 +45,29 @@ priv fn installed_covers(house: House, table: [PriceEntry], t: MaterialTakeoff) 
         if e.material == "services" && !t.discipline.is_empty() { return true }
     }
     false
+}
+
+priv fn plumbing_installed_covers(house: House, table: [PriceEntry], key: str, bucket: str) -> bool {
+    for e in table {
+        if !e.active || e.covers != "installed" { continue }
+        if budget_key_for(e.material) == budget_key_for(key) { return true }
+        if e.material == "services" && !bucket.is_empty() { return true }
+        if price_parent_conflict(house, e.material, key) { return true }
+    }
+    false
+}
+
+priv fn add_shop_item(mut acc: Vec<ShopAccum>, item: str, label: str, unit: str, net_qty: f64, waste: f64, pack_size: Option<f64>, supplier: str) {
+    for i in 0..acc.len() {
+        if acc[i].item == item {
+            acc[i].net_qty += net_qty
+            acc[i].waste = waste
+            acc[i].pack_size = pack_size
+            acc[i].supplier = supplier.clone()
+            return
+        }
+    }
+    acc.push(ShopAccum { item: item.clone(), label: label.clone(), unit: unit.clone(), net_qty, waste, pack_size, supplier: supplier.clone() })
 }
 
 /// One order line per measured item. Installed work is not a shop purchase and is skipped unless
@@ -63,23 +87,24 @@ pub fn shopping_list(c: Compiled) -> Vec<ShoppingItem> {
         let waste = match price { .Some(pe) => match pe.waste { .Some(w) => w, .None => t.waste }, .None => t.waste }
         let pack_size = match price { .Some(pe) => match pe.pack_size { .Some(p) => Option.Some(p), .None => t.pack_size }, .None => t.pack_size }
         let supplier = match price { .Some(pe) => pe.supplier.clone(), .None => "" }
-        let found = false
-        for i in 0..acc.len() {
-            if acc[i].item == t.material {
-                acc[i].net_qty += t.net_qty
-                acc[i].waste = waste
-                acc[i].pack_size = pack_size
-                acc[i].supplier = supplier.clone()
-                found = true
-                break
-            }
-        }
-        if !found {
-            acc.push(ShopAccum {
-                item: t.material.clone(), label, unit: t.unit.clone(), net_qty: t.net_qty,
-                waste, pack_size, supplier,
-            })
-        }
+        add_shop_item(mut acc, t.material.clone(), label, t.unit.clone(), t.net_qty, waste, pack_size, supplier)
+    }
+    for row in plumbing_takeoff(c) {
+        if row.qty <= 0.0 { continue }
+        let price = active_material_price(table, row.key.clone())
+        if price is .None && plumbing_installed_covers(c.house, table, row.key.clone(), row.bucket.clone()) { continue }
+        let spec = find_material(c.house, row.key.clone())
+        let def = plumbing_definition(row.key.clone())
+        let label = if spec is .Some(s) && !s.name.is_empty() { s.name.clone() }
+            else if def is .Some(d) && !d.label.is_empty() { d.label.clone() }
+            else if price is .Some(pe) && !pe.label.is_empty() { pe.label.clone() }
+            else { row.label.clone() }
+        let def_waste = match def { .Some(d) => d.waste, .None => 0.0 }
+        let def_pack: Option<f64> = match def { .Some(d) => d.pack_size, .None => .None }
+        let waste = match price { .Some(pe) => match pe.waste { .Some(w) => w, .None => def_waste }, .None => def_waste }
+        let pack_size = match price { .Some(pe) => match pe.pack_size { .Some(p) => Option.Some(p), .None => def_pack }, .None => def_pack }
+        let supplier = match price { .Some(pe) => pe.supplier.clone(), .None => "" }
+        add_shop_item(mut acc, row.key.clone(), label, row.unit.clone(), row.qty, waste, pack_size, supplier)
     }
     let out: Vec<ShoppingItem> = []
     for a in acc {

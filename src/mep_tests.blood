@@ -929,3 +929,80 @@ test "MEP copy systems clears the copied fixture and room on repeated copy" {
     assert copied.len() == 5
     for n in copied { assert n.room.is_empty() && n.fixture.is_empty() }
 }
+
+priv fn mep_pl_qty(rows: [PlumbingRow], key: str) -> Option<f64> {
+    for r in rows { if r.key == key { return .Some(r.qty) } }
+    .None
+}
+
+priv fn mep_pl_has(rows: [PlumbingRow], key: str) -> bool {
+    for r in rows { if r.key == key { return true } }
+    false
+}
+
+test "plumbing takeoff: pipes, elbows, tees, traps and heaters per DN" {
+    let t = mep_open(MEP_CLEAN)?
+    let _ = mep_edit(mut t, r##"[
+      {"op":"set","type":"system_node","id":"j","data":{"system":"cw","kind":"valve","level":"house","at":[4,7,0]}},
+      {"op":"set","type":"system_run","id":"r_j1","data":{"system":"cw","from":"man_cold","to":"j","dn_mm":20,"path":[[2,7,0],[4,7,0]]}},
+      {"op":"set","type":"system_run","id":"r_j2","data":{"system":"cw","from":"sh_cold_bath","to":"j","dn_mm":20,"path":[[7,7,0],[4,7,0]]}},
+      {"op":"set","type":"system_run","id":"r_j3","data":{"system":"cw","from":"sh_cold_liv","to":"j","dn_mm":20,"path":[[2.5,7,0],[4,7,0]]}},
+      {"op":"set","type":"system_node","id":"heat","data":{"system":"cw","kind":"heater","level":"house","at":[3,6]}},
+      {"op":"set","type":"system_node","id":"f_wash","data":{"system":"dr","kind":"fixture_out","level":"house","room":"bath","fixture":"washbasin","at":[7.5,6.6],"dn_mm":40}},
+      {"op":"set","type":"system_run","id":"r_fw","data":{"system":"dr","from":"f_wash","to":"stack","dn_mm":40,"path":[[7.5,6.6,0],[7.8,6.6,0]]}}
+    ]"##)?
+    let rows = plumbing_takeoff(t.c)
+    assert mep_pl_qty(rows, "pipe_copper_20") is .Some(q) && (q - 18.9).abs() < 0.001
+    assert mep_pl_qty(rows, "pipe_copper_25") is .Some(q) && (q - 0.5).abs() < 0.001
+    assert mep_pl_qty(rows, "pipe_pvc_40") is .Some(q) && (q - 3.3).abs() < 0.001
+    assert mep_pl_qty(rows, "pipe_pvc_50") is .Some(q) && (q - 0.9).abs() < 0.001
+    assert mep_pl_qty(rows, "pipe_pvc_100") is .Some(q) && (q - 0.8).abs() < 0.001
+    assert mep_pl_qty(rows, "elbow_copper_20") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "elbow_pvc_40") is .Some(q) && (q - 2.0).abs() < 0.001
+    assert mep_pl_qty(rows, "elbow_pvc_50") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "elbow_pvc_100") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "tee_copper_20") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "valve_20") is .Some(q) && (q - 3.0).abs() < 0.001
+    assert mep_pl_qty(rows, "valve_25") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "manifold") is .Some(q) && (q - 2.0).abs() < 0.001
+    assert mep_pl_qty(rows, "stack_110") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "siphon_box") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "trap_40") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "insulation_20") is .Some(q) && (q - 7.4).abs() < 0.001
+    assert mep_pl_qty(rows, "heater") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "fixture_connection_wc") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "fixture_connection_shower") is .Some(q) && (q - 1.0).abs() < 0.001
+    assert mep_pl_qty(rows, "fixture_connection_washbasin") is .Some(q) && (q - 2.0).abs() < 0.001
+    assert mep_pl_qty(rows, "fixture_connection_sink") is .Some(q) && (q - 1.0).abs() < 0.001
+    for r in rows { assert r.bucket == "plumbing" }
+}
+
+test "plumbing takeoff: run DN fallback assumes 20 mm water and 50 mm drainage or vent, and unknown pipe has no default price" {
+    let water = std.json.decode<Systems>(r#"{"groups":[{"id":"cw","kind":"cold_water","material":"pex_al_pex"}],"nodes":[{"id":"a","system":"cw","kind":"manifold","level":"house","at":[0,0]},{"id":"b","system":"cw","kind":"shutoff","level":"house","at":[1,0]}],"runs":[{"id":"r","system":"cw","from":"a","to":"b"}]}"#)?
+    let .Some(rw) = find_run(water, "r") else { assert false; return }
+    let dw = run_dn(water, rw)
+    assert dw.dn_mm == 20.0 && dw.assumed
+    let drain = std.json.decode<Systems>(r#"{"groups":[{"id":"dr","kind":"drainage","material":"pvc"}],"nodes":[{"id":"a","system":"dr","kind":"stack","level":"house","at":[0,0],"dn_mm":110},{"id":"b","system":"dr","kind":"manhole","level":"house","at":[1,0]}],"runs":[{"id":"r","system":"dr","from":"a","to":"b"}]}"#)?
+    let .Some(rd) = find_run(drain, "r") else { assert false; return }
+    let dd = run_dn(drain, rd)
+    assert dd.dn_mm == 110.0 && !dd.assumed
+    // An unknown material family stays pipe_<family>_<dn> and has no default price.
+    let unknown = std.json.decode<Systems>(r#"{"groups":[{"id":"cw","kind":"cold_water","material":"pb"}],"nodes":[{"id":"a","system":"cw","kind":"manifold","level":"house","at":[0,0]},{"id":"b","system":"cw","kind":"shutoff","level":"house","at":[1,0]}],"runs":[{"id":"r","system":"cw","from":"a","to":"b","dn_mm":75,"path":[[0,0,0],[1,0,0]]}]}"#)?
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    h.systems = .Some(unknown)
+    let tu = Workspace.open(h)?
+    let rows = plumbing_takeoff(tu.c)
+    assert mep_pl_qty(rows, "pipe_pb_75") is .Some(q) && (q - 1.0).abs() < 0.001
+    let .Some(def) = plumbing_definition("pipe_pb_75") else { assert false; return }
+    assert def.unit == "m" && def.default_price is .None && def.source == "assumed"
+}
+
+test "plumbing takeoff: a heater tied to a heat pump stays out of the plumbing heater row" {
+    let t = mep_open(MEP_CLEAN)?
+    let _ = mep_edit(mut t, r##"[
+      {"op":"set","type":"furniture","id":"hpump","data":{"t":"heat_pump","x":1.0,"y":6.5,"f":"S"}},
+      {"op":"set","type":"system_node","id":"hp_heat","data":{"system":"cw","kind":"heater","level":"house","fixture":"hpump","at":[2.0,6.5]}}
+    ]"##)?
+    let rows = plumbing_takeoff(t.c)
+    assert !mep_pl_has(rows, "heater")
+}

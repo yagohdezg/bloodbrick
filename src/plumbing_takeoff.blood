@@ -1,0 +1,271 @@
+/// Orderable plumbing quantities measured from the MEP systems graph.
+namespace bloodbrick
+
+/// One orderable plumbing item: pipe, fitting, valve, insulation, heater or fixture connection.
+@derive(std.Json)
+pub struct PlumbingRow {
+    pub key: str,
+    pub label: str,
+    pub unit: str,
+    pub qty: f64,
+    pub bucket: str,
+}
+
+pub fn plumbing_dn_text(dn: f64) -> str {
+    if (dn - dn.round()).abs() < 0.0001 {
+        "${dn.round().to_i64()}"
+    } else {
+        std.text.fmt_f64_fixed(dn, 1)
+    }
+}
+
+priv fn pl_add(mut acc: Vec<PlumbingRow>, key: str, label: str, unit: str, qty: f64) {
+    if qty <= 0.0 { return }
+    for i in 0..acc.len() {
+        if acc[i].key == key {
+            acc[i].qty += qty
+            return
+        }
+    }
+    acc.push(PlumbingRow { key: key.clone(), label: label.clone(), unit: unit.clone(), qty, bucket: "plumbing".clone() })
+}
+
+pub fn plumbing_family(material: str) -> str {
+    let s = ascii_lower(material.trim())
+    if s.contains("pex") { return "pex".clone() }
+    if s.contains("pvc") { return "pvc".clone() }
+    if s.contains("ppr") { return "ppr".clone() }
+    if s.contains("copper") || s == "cu" || s.starts_with("cu_") { return "copper".clone() }
+    s
+}
+
+priv fn family_title(family: str) -> str {
+    match family {
+        "pex" => "PEX-Al-PEX".clone(),
+        "pvc" => "PVC".clone(),
+        "ppr" => "PPR".clone(),
+        "copper" => "Copper".clone(),
+        _ => family.clone(),
+    }
+}
+
+pub fn plumbing_pipe_key(family: str, dn: f64) -> str {
+    let d = plumbing_dn_text(dn)
+    if family == "pex" && (dn - 20.0).abs() < 0.0001 { return "pex_20".clone() }
+    if family == "pvc" && (dn - 110.0).abs() < 0.0001 { return "pvc_110".clone() }
+    "pipe_${family}_${d}".clone()
+}
+
+priv fn plumbing_family_key(family: str, dn: f64) -> str {
+    "pipe_${family}_${plumbing_dn_text(dn)}".clone()
+}
+
+priv fn plumbing_pipe_label(family: str, dn: f64, assumed: bool) -> str {
+    let base = "${family_title(family)} pipe Ø${plumbing_dn_text(dn)} mm"
+    if assumed { return "${base} (assumed DN)" }
+    base
+}
+
+priv fn plumbing_group_kind(sys: Systems, id: str) -> str {
+    for g in sys.groups { if g.id == id { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn is_plumbing_kind(kind: str) -> bool {
+    kind == "cold_water" || kind == "hot_water" || kind == "drainage" || kind == "vent"
+}
+
+priv fn is_drain_kind(kind: str) -> bool { kind == "drainage" || kind == "vent" }
+
+/// Diameter of a node, from its own field, its group default, an attached run or the kind fallback.
+priv fn plumbing_node_dn(sys: Systems, n: SystemNode) -> f64 {
+    if n.dn_mm is .Some(x) { return x }
+    let gk = plumbing_group_kind(sys, n.system.clone())
+    for g in sys.groups {
+        if g.id == n.system && g.default_dn_mm is .Some(x) { return x }
+    }
+    for r in sys.runs {
+        if r.from == n.id || r.to == n.id {
+            if plumbing_group_kind(sys, r.system.clone()) == gk {
+                let rd = run_dn(sys, r.clone())
+                return rd.dn_mm
+            }
+        }
+    }
+    if n.kind == "stack" { 110.0 } else if is_drain_kind(gk) { 50.0 } else if is_plumbing_kind(gk) { 20.0 } else { 20.0 }
+}
+
+priv fn plumbing_fixture_dn(sys: Systems, n: SystemNode) -> f64 {
+    if n.dn_mm is .Some(x) { return x }
+    for r in sys.runs {
+        if is_drain_kind(plumbing_group_kind(sys, r.system.clone())) && (r.from == n.id || r.to == n.id) {
+            let rd = run_dn(sys, r.clone())
+            return rd.dn_mm
+        }
+    }
+    50.0
+}
+
+/// True when a drainage fixture reaches a stack without passing through a siphon box first.
+priv fn reaches_stack_before_siphon(sys: Systems, start: str) -> bool {
+    let visited: Vec<str> = [start.clone()]
+    let queue: Vec<str> = [start.clone()]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        for r in sys.runs {
+            if !is_drain_kind(plumbing_group_kind(sys, r.system.clone())) { continue }
+            let next = "".clone()
+            if r.from == cur { next = r.to.clone() }
+            else if r.to == cur { next = r.from.clone() }
+            else { continue }
+            let .Some(nn) = find_node(sys, next.clone()) else { continue }
+            if nn.kind == "siphon_box" { continue }
+            if includes(visited, next.clone()) { continue }
+            visited.push(next.clone())
+            if nn.kind == "stack" { return true }
+            queue.push(next)
+        }
+    }
+    false
+}
+
+priv fn plumbing_fixture_is_heat_pump(c: Compiled, n: SystemNode) -> bool {
+    if node_fixture_type(c, n.clone()) == "heat_pump" { return true }
+    !n.fixture.is_empty() && furniture_type(c, n.level.clone(), n.fixture.clone()) == "heat_pump"
+}
+
+/// Quantities of plumbing work from the MEP systems, grouped per orderable item.
+pub fn plumbing_takeoff(c: Compiled) -> Vec<PlumbingRow> {
+    let out: Vec<PlumbingRow> = []
+    let .Some(sys) = c.house.systems else { return out }
+
+    // Pipes, elbows and hot-water insulation per material family and DN.
+    for g in sys.groups {
+        if !is_plumbing_kind(g.kind.clone()) { continue }
+        for r in sys.runs {
+            if r.system != g.id { continue }
+            let rd = run_dn(sys, r.clone())
+            let dnt = plumbing_dn_text(rd.dn_mm)
+            let total = run_length(c, sys, r.clone())
+            if g.kind == "hot_water" {
+                let ikey = "insulation_${dnt}".clone()
+                let ilabel = "Pipe insulation Ø${dnt} mm"
+                pl_add(mut out, ikey, ilabel, "m", total)
+            }
+            let mat = effective_material(g, r.clone())
+            if mat.is_empty() { continue }
+            let fam = plumbing_family(mat)
+            if fam.is_empty() { continue }
+            let key = plumbing_pipe_key(fam.clone(), rd.dn_mm)
+            pl_add(mut out, key, plumbing_pipe_label(fam.clone(), rd.dn_mm, rd.assumed), "m", total)
+            let bends = run_bends(c, sys, r.clone())
+            if bends > 0 {
+                let ekey = "elbow_${fam}_${dnt}".clone()
+                let elabel = "${family_title(fam.clone())} elbow Ø${dnt} mm"
+                pl_add(mut out, ekey, elabel, "pcs", bends.to_f64())
+            }
+        }
+    }
+
+    // Tees: nodes joining three or more runs of the same material family and DN.
+    let end_nodes: Vec<str> = []
+    let end_fams: Vec<str> = []
+    let end_dns: Vec<f64> = []
+    for g in sys.groups {
+        if !is_plumbing_kind(g.kind.clone()) { continue }
+        for r in sys.runs {
+            if r.system != g.id { continue }
+            let mat = effective_material(g, r.clone())
+            if mat.is_empty() { continue }
+            let fam = plumbing_family(mat)
+            if fam.is_empty() { continue }
+            let rd = run_dn(sys, r.clone())
+            end_nodes.push(r.from.clone())
+            end_fams.push(fam.clone())
+            end_dns.push(rd.dn_mm)
+            if r.to != r.from {
+                end_nodes.push(r.to.clone())
+                end_fams.push(fam.clone())
+                end_dns.push(rd.dn_mm)
+            }
+        }
+    }
+    let tee_seen: Vec<str> = []
+    for i in 0..end_nodes.len() {
+        let node = end_nodes[i].clone()
+        let fam = end_fams[i].clone()
+        let dn = end_dns[i]
+        let tag = "${node}|${fam}|${plumbing_dn_text(dn)}"
+        if includes(tee_seen, tag.clone()) { continue }
+        tee_seen.push(tag)
+        let deg: u64 = 0
+        for j in 0..end_nodes.len() {
+            if end_nodes[j] == node && end_fams[j] == fam && (end_dns[j] - dn).abs() < 0.0001 { deg += 1 }
+        }
+        if deg >= 3 {
+            let dnt = plumbing_dn_text(dn)
+            let key = "tee_${fam}_${dnt}".clone()
+            let label = "${family_title(fam)} tee Ø${dnt} mm"
+            pl_add(mut out, key, label, "pcs", 1.0)
+        }
+    }
+
+    // Valves, manifolds, stacks, manholes and siphon boxes.
+    for n in sys.nodes {
+        let gk = plumbing_group_kind(sys, n.system.clone())
+        if !is_plumbing_kind(gk) { continue }
+        match n.kind {
+            "shutoff" => {
+                let d = plumbing_dn_text(plumbing_node_dn(sys, n.clone()))
+                pl_add(mut out, "valve_${d}".clone(), "Shutoff valve Ø${d} mm", "pcs", 1.0)
+            },
+            "manifold" => pl_add(mut out, "manifold".clone(), "Water manifold", "pcs", 1.0),
+            "stack" => {
+                let d = plumbing_dn_text(plumbing_node_dn(sys, n.clone()))
+                pl_add(mut out, "stack_${d}".clone(), "Stack Ø${d} mm", "pcs", 1.0)
+            },
+            "manhole" => pl_add(mut out, "manhole".clone(), "Manhole", "pcs", 1.0),
+            "siphon_box" => pl_add(mut out, "siphon_box".clone(), "Siphon box", "pcs", 1.0),
+            _ => (),
+        }
+    }
+
+    // Individual traps for drainage fixtures that reach a stack without a siphon box (WC excluded).
+    for n in sys.nodes {
+        let gk = plumbing_group_kind(sys, n.system.clone())
+        if !is_drain_kind(gk) { continue }
+        if n.kind == "trap" || !is_fixture_node(c, n.clone()) { continue }
+        let ft = node_fixture_type(c, n.clone())
+        if ft == "wc" { continue }
+        if reaches_stack_before_siphon(sys, n.id.clone()) {
+            let d = plumbing_dn_text(plumbing_fixture_dn(sys, n.clone()))
+            pl_add(mut out, "trap_${d}".clone(), "Individual trap Ø${d} mm", "pcs", 1.0)
+        }
+    }
+
+    // Heaters that are not the heat pump already priced in the heating row.
+    for n in sys.nodes {
+        if n.kind != "heater" { continue }
+        if plumbing_fixture_is_heat_pump(c, n.clone()) { continue }
+        pl_add(mut out, "heater".clone(), "Water heater", "pcs", 1.0)
+    }
+
+    // Fixture connections: one per distinct fixture node. Ceramic bodies stay in bathroom and kitchen.
+    for n in sys.nodes {
+        if n.kind == "trap" { continue }
+        let gk = plumbing_group_kind(sys, n.system.clone())
+        if !is_plumbing_kind(gk) { continue }
+        if !is_fixture_node(c, n.clone()) { continue }
+        let ft = node_fixture_type(c, n.clone())
+        if ft.is_empty() {
+            if n.kind == "fixture_in" || n.kind == "fixture_out" { ft = "fixture".clone() }
+            else { ft = n.kind.clone() }
+        }
+        if ft == "heat_pump" || ft == "heater" || ft.is_empty() { continue }
+        pl_add(mut out, "fixture_connection_${ft}".clone(), "Connection for ${ft}", "pcs", 1.0)
+    }
+
+    out
+}
