@@ -218,6 +218,8 @@ pub enum Msg {
     MepHeight(str)
     MepDnStep(i64)
     MepStart
+    ApplyProposal
+    CancelProposal
     /// Photo mode: take a picture, run or pause it, choose quality, save or leave.
     Photo
     PhotoRun(bool)
@@ -238,6 +240,16 @@ pub struct CsvPreviewModal {
     pub text: str
     pub replace: bool
     pub preview: bloodbrick.PriceCsvPreview
+}
+
+/// A proposed installations layout shown over the plan before the person accepts it.
+pub struct MepProposal {
+    pub title: str
+    pub apply_label: str
+    pub systems: bloodbrick.Systems
+    pub nodes: u64
+    pub runs: u64
+    pub notes: Vec<str> = []
 }
 
 /// What changing the origin of the loads would move, before the person accepts it.
@@ -370,6 +382,8 @@ pub struct State {
     pub sim_req: Option<SimRequest> = .None
     /// Proposed change between flat and material loads, shown before it is accepted.
     pub load_offer: Option<LoadOffer> = .None
+    /// Proposed installations layout, shown over the plan before it is accepted.
+    pub proposal: Option<MepProposal> = .None
     /// Grows with every test, to draw it again.
     pub tests: u64 = 0
     /// Grows with every change to the house.
@@ -639,6 +653,40 @@ priv fn State.accept_loads(mut s: State) {
     house.structure = .Some(next)
     let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
     if r is .Some(q) { s.changed(q, if target == "materials" { "Loads now come from the materials" } else { "Loads now use the flat numbers" }) }
+}
+
+/// Builds the merged proposal without changing the house, and shows it over the plan.
+pub fn State.preview_proposal(mut s: State, title: str, apply_label: str, proposed: bloodbrick.Systems, notes: Vec<str>) {
+    let house = s.ws.house.clone()
+    let base = match house.systems { .Some(x) => x.clone(), .None => bloodbrick.Systems {} }
+    let merged = bloodbrick.apply_proposal(base, proposed)
+    let preview_house = house.clone()
+    preview_house.systems = .Some(merged.clone())
+    let other: Option<bloodbrick.Workspace> = try { .Some(bloodbrick.Workspace.open_on(preview_house, s.today)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    let .Some(_) = other else { return }
+    let auto_nodes: u64 = 0
+    let auto_runs: u64 = 0
+    for n in merged.nodes { if n.auto { auto_nodes += 1 } }
+    for r in merged.runs { if r.auto { auto_runs += 1 } }
+    s.proposal = .Some(MepProposal { title: title.clone(), apply_label: apply_label.clone(), systems: merged, nodes: auto_nodes, runs: auto_runs, notes: notes.clone() })
+    s.note = "".clone()
+    s.bad = false
+}
+
+priv fn State.apply_mep_proposal(mut s: State) {
+    let .Some(p) = s.proposal.clone() else { return }
+    let house = s.ws.house.clone()
+    house.systems = .Some(p.systems.clone())
+    s.ws.today = s.today
+    let r: Option<bloodbrick.Summary> = try { .Some(s.ws.adopt(house)?) } catch { bloodbrick.Invalid { message } => { s.say(message, true); .None } }
+    if r is .Some(q) {
+        s.proposal = .None
+        s.changed(q, p.apply_label.clone())
+    }
+}
+
+priv fn State.cancel_mep_proposal(mut s: State) {
+    s.proposal = .None
 }
 
 priv fn State.run_test(mut s: State) {
@@ -1248,6 +1296,7 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     s.footing = .None
     s.ground_step = .None
     s.load_offer = .None
+    s.proposal = .None
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.pick is .Some(p) && !pick_valid(s, p) { s.pick = .None }
     s.sync_section()
@@ -1587,6 +1636,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.footing = .None
     s.ground_step = .None
     s.load_offer = .None
+    s.proposal = .None
     s.csv_preview = .None
     s.drafts = []
     s.menu = ""
@@ -2814,7 +2864,9 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Clear => {
             if !s.note_escape() {
-                if !s.mep.placing.is_empty() || s.mep.joining || s.mep.handle is .Some(_) {
+                if s.proposal is .Some(_) {
+                    s.proposal = .None
+                } else if !s.mep.placing.is_empty() || s.mep.joining || s.mep.handle is .Some(_) {
                     mep_clear_arms(mut s)
                 } else {
                 s.pick = .None
@@ -2978,6 +3030,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MepKind(kind) => { s.menu = ""; mep_set_kind(mut s, kind) }
         .MepDnStep(dir) => mep_dn_step(mut s, dir)
         .MepStart => mep_start_plumbing(mut s)
+        .ApplyProposal => s.apply_mep_proposal()
+        .CancelProposal => s.cancel_mep_proposal()
         .SunLive(on) => s.sun_active = on
         .Look(l) => if s.render_look != l {
             s.render_look = l
