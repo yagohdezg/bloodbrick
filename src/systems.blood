@@ -19,13 +19,13 @@ pub fn system_discipline(kind: str) -> str {
 }
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 44] = [
+pub const SYSTEM_NODE_KINDS: [str; 45] = [
     "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "sewer_out", "pump", "recirculation_pump", "water_tank",
     "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
     "septic_tank", "treatment_unit", "rainwater_tank", "soakaway", "well", "garden_tap",
-    "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator",
+    "check_valve", "thermostat", "ufh_manifold", "buffer_tank", "radiator", "bonding",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -104,6 +104,18 @@ pub struct SystemGroup {
     /// Insulation, pipe and screed height of the heated floor in millimetres.
     @std.Json(omit_empty)
     pub floor_buildup_mm: Option<f64> = .None
+    /// Buried bare copper earthing ring section in mm² (default 35 mm²; minimum 25 mm² unprotected).
+    @std.Json(omit_empty)
+    pub earth_ring_mm2: Option<f64> = .None
+    /// Number of vertical earthing rods; none by default.
+    @std.Json(omit_empty)
+    pub earth_rods: Option<u64> = .None
+    /// Length of each earthing rod in metres; 2.0 m by default.
+    @std.Json(omit_empty)
+    pub rod_length_m: Option<f64> = .None
+    /// Soil resistivity override in ohm·metres; otherwise estimated from the house `ground` boreholes.
+    @std.Json(omit_empty)
+    pub earth_soil_rho: Option<f64> = .None
 }
 
 /// A point of an MEP system: a panel, socket, light, manifold, stack or fixture connection.
@@ -418,6 +430,12 @@ pub struct MepSummary {
     /// Room heating loads, estimated when a `heating` group exists.
     @std.Json(omit_empty)
     pub heat_load: Option<HeatLoadReport> = .None
+    /// Earthing estimate when an electricity group exists.
+    @std.Json(omit_empty)
+    pub earth: Option<EarthingSummary> = .None
+    /// Lightning risk from CTE DB-SUA 8, only when the house has a `location`.
+    @std.Json(omit_empty)
+    pub lightning: Option<LightningSummary> = .None
     @std.Json(omit_empty)
     pub assumed: Vec<str> = []
 }
@@ -456,7 +474,7 @@ pub fn is_wet_use(use: str) -> bool { use == "bathroom" || use == "toilet" || us
 pub fn node_height(n: SystemNode, level_height: f64) -> f64 {
     if n.at.len() >= 3 { return n.at[2] }
     match n.kind {
-        "socket_16a" | "socket_25a" | "socket_20a" => 0.30,
+        "socket_16a" | "socket_25a" | "socket_20a" | "bonding" => 0.30,
         "switch" | "washer_tap" => 1.10,
         "panel" => 1.60,
         "water_meter" => 1.00,
@@ -491,7 +509,7 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
         "rainwater" => kind_list(["gutter", "downpipe", "roof_drain", "manhole", "rainwater_tank", "soakaway"]),
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
-            "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
+            "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop", "bonding",
         ]),
         "heating" => kind_list([
             "manifold", "shutoff", "valve", "pump", "recirculation_pump", "water_tank", "heater",
@@ -1180,11 +1198,13 @@ pub fn mep_summary(c: Compiled, m: Measures) -> Option<MepSummary> {
             break
         }
     }
+    let earth = earthing_summary(c, sys)
+    let lightning = lightning_risk(c)
     .Some(MepSummary {
         groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage,
         rain, rainwater_tank_m3,
         water_runs, worst_fixture: wr.worst_fixture.clone(), worst_pressure_kpa: wr.worst_pressure_kpa,
-        min_kpa: wr.min_kpa, dhw, heat_load, assumed,
+        min_kpa: wr.min_kpa, dhw, heat_load, earth, lightning, assumed,
     })
 }
 

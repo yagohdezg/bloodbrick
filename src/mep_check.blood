@@ -12,7 +12,12 @@ pub fn mep_findings_with(c: Compiled, m: Measures, frame: Option<Skeleton>) -> V
     let v: Vec<Finding> = []
     let .Some(sys) = c.house.systems else { return v }
     check_node_groups(c, sys, mut v)
-    if has_electrical(sys) { check_electrical(c, m, sys, mut v) }
+    if has_electrical(sys) {
+        check_electrical(c, m, sys, mut v)
+        check_bath_bonding(c, sys, mut v)
+        check_earthing(c, sys, mut v)
+    }
+    check_lightning(c, mut v)
     if has_plumbing(sys) { check_plumbing(c, m, sys, mut v) }
     if has_plumbing(sys) { check_street_connections(c, sys, mut v) }
     if has_rainwater(sys) { check_rainwater(c, sys, mut v) }
@@ -537,6 +542,88 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             v.push(set_at(set_ml(move h, best, 0.50), x, y))
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Earthing, bathroom supplementary bonding and lightning (ITC-BT-18, 27, CTE DB-SUA 8)
+
+priv fn check_bath_bonding(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    for i in 0..c.levels.len() {
+        let k = c.levels[i]
+        for r in k.n.rooms {
+            if r.use != "bathroom" { continue }
+            let has_fixture = false
+            for m in k.n.furniture {
+                if m.t != "shower" && m.t != "bathtub" { continue }
+                let q = m.r()
+                if in_any(r.r.rs, q.cx(), q.cy()) { has_fixture = true }
+            }
+            if !has_fixture {
+                for n in sys.nodes {
+                    if n.level != k.n.id { continue }
+                    let t = node_fixture_type(c, n)
+                    if t != "shower" && t != "bathtub" { continue }
+                    if in_room(c, sys, n, k.n.id, r.id) { has_fixture = true }
+                }
+            }
+            if !has_fixture { continue }
+            let bonded = false
+            for n in sys.nodes {
+                if n.kind == "bonding" && in_room(c, sys, n, k.n.id, r.id) { bonded = true }
+            }
+            if bonded { continue }
+            let (x, y) = room_center(r)
+            let h = mep_finding("elec_bath_bonding", "error", k.n.id.clone(), [r.id.clone(), "bonding".clone()],
+                "Bathroom ${r.id} has a shower or bathtub but no supplementary bonding node.",
+                "Add a `bonding` node in ${r.id} on the electricity group, joining PE to metal supply pipes, metal structure and class I equipment in volumes 1-3 (ITC-BT-27 2.2).")
+            v.push(set_at(h, x, y))
+        }
+    }
+}
+
+priv fn check_earthing(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let .Some(main) = main_electrical_group(sys) else { return }
+    let .Some(sum) = earthing_summary(c, sys) else { return }
+    if sum.ring_mm2 < EARTH_MIN_RING_MM2 - EPS {
+        let h = mep_finding("earth_ring_section", "error", "", [main.id.clone(), "earth_ring_mm2".clone()],
+            "Earthing ring is ${dec(sum.ring_mm2)} mm² Cu; a buried bare copper ring needs at least 25 mm² unprotected (ITC-BT-18 3.2).",
+            "Increase `earth_ring_mm2` to at least 25 mm² Cu, or use a protected conductor with the applicable minimum.")
+        v.push(set_ml(move h, sum.ring_mm2, EARTH_MIN_RING_MM2))
+    }
+    if earth_ring_length(c) <= 0.001 {
+        let h = mep_finding("earth_no_footings", "warning", "", [main.id.clone(), "earth_no_footings".clone()],
+            "The house has no structure with ground-bearing footings, so the buried earthing ring cannot follow their perimeter; only rods (if any) are counted. The resistance is an estimate and must be measured on site.",
+            "Design the structure with footings, or set `earth_rods` on the main electricity group; measure the earthing resistance on site.")
+        v.push(move h)
+    }
+    let rcd = (main.rcds ?? 0) > 0
+    if !rcd {
+        let msg = match sum.resistance_ohm {
+            .Some(r) => "Main electrical group ${main.id} has no declared 30 mA RCD on the main board. Earthing resistance is estimated at ${dec(r)} ohm from soil and geometry; it is an estimate only and must be measured on site (ITC-BT-18 1.1, ITC-BT-24).",
+            .None => "Main electrical group ${main.id} has no declared 30 mA RCD on the main board. Earthing resistance cannot be estimated without a ring or rods; it is an estimate only and must be measured on site (ITC-BT-18 1.1, ITC-BT-24).",
+        }
+        let h = mep_finding("earth_resistance", "error", "", [main.id.clone(), "earth_resistance".clone()], msg,
+            "Add at least one 30 mA RCD to the main electrical group, provide an earthing installation, and measure the resistance on site.")
+        if sum.resistance_ohm is .Some(r) { v.push(set_ml(move h, r, EARTH_RCD_LIMIT_OHM)) } else { v.push(move h) }
+        return
+    }
+    if sum.resistance_ohm is .Some(r) && r > EARTH_RCD_LIMIT_OHM + EPS {
+        let h = mep_finding("earth_resistance", "warning", "", [main.id.clone(), "earth_resistance".clone()],
+            "Earthing resistance is estimated at ${dec(r)} ohm from soil and geometry, above 50 V / 30 mA (1667 ohm; ITC-BT-18 1.1, ITC-BT-24). It is an estimate only and must be measured on site.",
+            "Add earthing rods or extend the ring, improve the soil, and measure the earthing resistance on site.")
+        v.push(set_ml(move h, r, EARTH_RCD_LIMIT_OHM))
+    }
+}
+
+priv fn check_lightning(c: Compiled, mut v: Vec<Finding>) {
+    let .Some(l) = lightning_risk(c) else { return }
+    if !l.protection_needed { return }
+    let note = if l.note.is_empty() { "" } else { " ${l.note}" }
+    let msg = "Lightning risk for the house: Ne ${dec(l.ne)} > Na ${dec(l.na)} and E ${dec(l.efficiency * 100.0)}%; CTE DB-SUA 8 requires protection level ${l.level}.${note}"
+    let h = mep_finding("lightning_protection", "warning", "", ["lightning".clone()], msg,
+        "Add a lightning protection installation of level ${l.level} per CTE DB-SUA 8, or have the risk assessed on site.")
+    v.push(move h)
 }
 
 // ---------------------------------------------------------------------------
