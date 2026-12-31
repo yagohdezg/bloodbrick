@@ -241,6 +241,9 @@ pub struct LoadOffer {
 /// A point in the area, in points of the screen.
 @derive(Copy) pub struct Spot { pub x: f64 = 0.0, pub y: f64 = 0.0 }
 
+/// Zoom and pan of a flat view: Plan in house meters and Plot in plot meters.
+@derive(Copy, Eq) pub struct View2D { pub zoom: f64 = 1.0, pub pan_x: f64 = 0.0, pub pan_y: f64 = 0.0, pub panning: bool = false }
+
 /// The progressive photo of the house shown over the stage.
 pub struct PhotoUi {
     pub active: bool = false
@@ -312,12 +315,9 @@ pub struct State {
     pub rotation: f64 = -35.0
     pub elevation: f64 = 32.0
     pub zoom: f64 = 1.0
-    /// Plan view: zoom around the center (1..8) and pan in house meters.
-    pub plan_zoom: f64 = 1.0
-    pub plan_pan_x: f64 = 0.0
-    pub plan_pan_y: f64 = 0.0
-    pub plan_panning: bool = false
-    pub plan_pan_start: Spot = Spot {}
+    /// Plan and Plot have their own zoom and pan, each in its own axes.
+    pub plan_view: View2D = View2D {}
+    pub plot_view: View2D = View2D {}
     pub pick: Option<Pick> = .None
     pub grab: Grab = .None
     pub from: Spot = Spot {}
@@ -476,18 +476,6 @@ pub fn State.sync_solar(mut s: State) {
     if s.solar_report is .Some(_) && s.solar_rev == s.rev { return }
     s.solar_report = .Some(bloodbrick.solar_report(s.ws.c))
     s.solar_rev = s.rev
-}
-
-/// What the drawing of the plot covers, as `site_plan` in src/site_plan.blood.
-pub fn site_bounds(h: bloodbrick.House) -> bloodbrick.Rect {
-    let g = bloodbrick.plot_bounds(h.plot).grow(1.6)
-    let .Some(q) = h.context else { return g }
-    for e in q.streets {
-        let reach = e.width / 2.0 + e.sidewalk
-        for p in e.path { if p.len() >= 2 { g = bloodbrick.rect(g.x0.min(p[0] - reach), g.y0.min(p[1] - reach), g.x1.max(p[0] + reach), g.y1.max(p[1] + reach)) } }
-    }
-    for nb in q.neighbors { for p in bloodbrick.neighbor_outline(nb) { g = bloodbrick.rect(g.x0.min(p[0]), g.y0.min(p[1]), g.x1.max(p[0]), g.y1.max(p[1])) } }
-    g
 }
 
 /// Recomputes findings when the state's date differs from the one the workspace was opened with.
@@ -930,43 +918,49 @@ pub fn State.fit(s: State) -> Fit {
     // The maps of the ground are centered in the whole area when they are drawn.
     if s.mode == .Ground { return Fit { x: 0.0, y: 0.0, w: s.area.x, h: s.area.y, s: bloodbrick.Scale { x: 0.0, y: 0.0, k: 1.0 } } }
     if s.mode == .Plot {
-        let g = site_bounds(s.ws.house)
-        // `site_plan` never makes it taller than 1.4 times its width.
-        let tall = (g.depth() / g.width()).min(1.4)
-        let w = s.area.x.min(s.area.y / tall).max(50.0).floor()
-        let k = (w / g.width()).min(w * 1.4 / g.depth())
-        let h = (g.depth() * k).ceil()
-        return Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h) / 2.0).max(0.0).floor(), w, h, s: bloodbrick.Scale { x: g.x0 - (w / k - g.width()) / 2.0, y: g.y1, k } }
+        let g = bloodbrick.sheet_bounds(bloodbrick.site_bounds(s.ws.house), s.area.x, s.area.y)
+        // `site_plan_view` never makes it taller than 1.4 times its width.
+        let w = s.area.x.max(50.0).floor()
+        let (e0, h) = bloodbrick.site_scale(g, w.to_u64())
+        let e = bloodbrick.view_scale(e0, w.to_u64(), h, s.plot_view.zoom, s.plot_view.pan_x, s.plot_view.pan_y)
+        return Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e }
     }
     let g = bloodbrick.plan_bounds(s.ws.c, s.level, s.ws.report.findings)
     // The sheet of the plan takes the whole area, so that nothing is cut in the middle of it when it is zoomed.
     if s.mode == .Plan { g = bloodbrick.sheet_bounds(g, s.area.x, s.area.y) }
     let w = (if s.mode == .Plan { s.area.x } else { s.area.x.min(s.area.y * g.width() / g.depth()) }).max(50.0).floor()
     let (e0, h) = bloodbrick.plan_scale(g, w.to_u64())
-    let e = if s.mode == .Plan { bloodbrick.plan_view_scale(g, w.to_u64(), h, s.plan_zoom, s.plan_pan_x, s.plan_pan_y) } else { e0 }
+    let e = if s.mode == .Plan { bloodbrick.view_scale(e0, w.to_u64(), h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y) } else { e0 }
     Fit { x: ((s.area.x - w) / 2.0).floor(), y: ((s.area.y - h.to_f64()) / 2.0).max(0.0).floor(), w, h: h.to_f64(), s: e }
 }
 
-/// Zooms the plan around a point of the area, keeping the house point under it fixed.
+/// Zooms the current flat view around a point of the area, keeping the drawn point under it fixed.
 pub fn State.plan_zoom_at(mut s: State, x: f64, y: f64, dy: f64) {
-    if s.mode != .Plan || dy == 0.0 { return }
-    let old = s.plan_zoom
+    if (s.mode != .Plan && s.mode != .Plot) || dy == 0.0 { return }
+    let v = if s.mode == .Plot { s.plot_view } else { s.plan_view }
+    let old = v.zoom
     let f = (1.0 + dy * 0.0025).clamp(0.5, 2.0)
     let next = (old * f).clamp(1.0, 8.0)
     if next == old { return }
     let fit = s.fit()
     let k = fit.s.k
+    let keep = old / next
+    let px = v.pan_x
+    let py = v.pan_y
     if k > 0.0 {
         let cx = fit.x + fit.w / 2.0
         let cy = fit.y + fit.h / 2.0
         let rx = (x - cx) / k
         let ry = -(y - cy) / k
-        let keep = old / next
-        s.plan_pan_x += rx * (1.0 - keep)
-        s.plan_pan_y += ry * (1.0 - keep)
+        px += rx * (1.0 - keep)
+        py += ry * (1.0 - keep)
     }
-    s.plan_zoom = next
+    let next_view = View2D { zoom: next, pan_x: px, pan_y: py, panning: v.panning }
+    if s.mode == .Plot { s.plot_view = next_view } else { s.plan_view = next_view }
 }
+
+/// True while a flat view is being dragged.
+pub fn State.flat_panning(s: State) -> bool { s.plan_view.panning || s.plot_view.panning }
 
 /// From a point of the area to meters in the house.
 pub fn Fit.house(f: Fit, x: f64, y: f64) -> (f64, f64) { (f.s.x + (x - f.x) / f.s.k, f.s.y - (y - f.y) / f.s.k) }
@@ -1383,11 +1377,8 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.disk_mtime_ns = .None
     s.disk_len = 0u64
     s.level = 0
-    s.plan_zoom = 1.0
-    s.plan_pan_x = 0.0
-    s.plan_pan_y = 0.0
-    s.plan_panning = false
-    s.plan_pan_start = Spot {}
+    s.plan_view = View2D {}
+    s.plot_view = View2D {}
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
@@ -2363,7 +2354,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.mat_walk_open = false
             s.mode = m
             s.menu = ""
-            if m != .Plan { s.plan_panning = false }
+            if m != .Plan { s.plan_view.panning = false }
+            if m != .Plot { s.plot_view.panning = false }
             if m == .Prices { s.csv_files = csvs_in(s.folder) }
             if m == .Frame { s.sync_breakdown() }
             } else { s.say("There is only a plot so far. Ask your agent for a house on it.", false) }
@@ -2441,7 +2433,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Press { x, y } => {
             s.from = Spot { x: x.to_f64(), y: y.to_f64() }
             s.to = s.from
-            s.plan_panning = false
+            s.plan_view.panning = false
+            s.plot_view.panning = false
             if s.mode == .Plan {
                 let (hx, hy) = s.fit().house(s.from.x, s.from.y)
                 if wall_at(s, hx, hy) is .Some(k) { s.grab = .Wall(k) } else {
@@ -2453,40 +2446,43 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         } else {
                             // Clicking a room selects it; dragging on its floor pans the plan smoothly.
                             s.grab = .Pan
-                            s.plan_panning = true
-                            s.plan_pan_start = s.from
+                            s.plan_view.panning = true
                         }
                     } else {
                         s.grab = .Pan
-                        s.plan_panning = true
-                        s.plan_pan_start = s.from
+                        s.plan_view.panning = true
                     }
                 }
+            } else if s.mode == .Plot {
+                // Nothing can be picked on the plot: either button drags the drawing.
+                s.grab = .Pan
+                s.plot_view.panning = true
             } else if !s.is_flat() { s.grab = .Orbit }
         }
-        .PlanPan { x, y } => if s.mode == .Plan {
+        .PlanPan { x, y } => if s.mode == .Plan || s.mode == .Plot {
             let p = Spot { x: x.to_f64(), y: y.to_f64() }
             s.from = p
             s.to = p
-            s.plan_pan_start = p
-            s.plan_panning = true
+            if s.mode == .Plot { s.plot_view.panning = true } else { s.plan_view.panning = true }
             s.grab = .Pan
         }
         .PlanWheel { x, y, dy } => s.plan_zoom_at(x.to_f64(), y.to_f64(), dy.to_f64())
         .ResetPlanView => {
-            s.plan_zoom = 1.0
-            s.plan_pan_x = 0.0
-            s.plan_pan_y = 0.0
-            s.plan_panning = false
-            s.plan_pan_start = Spot {}
+            if s.mode == .Plot { s.plot_view = View2D {} } else { s.plan_view = View2D {} }
         }
         .Drag { x, y } => {
             let p = Spot { x: x.to_f64(), y: y.to_f64() }
-            if s.plan_panning && s.mode == .Plan {
+            if s.mode == .Plan && s.plan_view.panning {
                 let k = s.fit().s.k
                 if k > 0.0 {
-                    s.plan_pan_x -= (p.x - s.to.x) / k
-                    s.plan_pan_y += (p.y - s.to.y) / k
+                    s.plan_view.pan_x -= (p.x - s.to.x) / k
+                    s.plan_view.pan_y += (p.y - s.to.y) / k
+                }
+            } else if s.mode == .Plot && s.plot_view.panning {
+                let k = s.fit().s.k
+                if k > 0.0 {
+                    s.plot_view.pan_x -= (p.x - s.to.x) / k
+                    s.plot_view.pan_y += (p.y - s.to.y) / k
                 }
             }
             if s.grab == .Orbit {
@@ -2499,8 +2495,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             let d = s.dragged()
             let g = s.grab
             s.grab = .None
-            s.plan_panning = false
-            s.plan_pan_start = Spot {}
+            s.plan_view.panning = false
+            s.plot_view.panning = false
             match g {
                 .Move => s.move_by(d.0, d.1),
                 .Wall(k) => s.stretch(side(k), match k { 0 => d.1, 1 => -d.1, 2 => d.0, _ => -d.0 }),
@@ -2509,9 +2505,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Cancel => {
             s.grab = .None
-            s.plan_panning = false
+            s.plan_view.panning = false
+            s.plot_view.panning = false
         }
-        .Zoom(k) => if s.mode == .Plan {
+        .Zoom(k) => if s.mode == .Plan || s.mode == .Plot {
             let f = s.fit()
             s.plan_zoom_at(f.x + f.w / 2.0, f.y + f.h / 2.0, k.to_f64())
         } else {

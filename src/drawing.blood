@@ -144,13 +144,15 @@ pub fn plan_bounds(c: Compiled, k: u64, findings: [Finding]) -> Rect {
     g.grow(1.3)
 }
 
-/// Meters to pixels in the image `plan` returns for that width, and its height.
-pub fn plan_scale(g: Rect, width: u64) -> (Scale, u64) {
+/// Meters to pixels for a drawing of `g` at `width` pixels, keeping it at most `max_ratio` times as tall as wide.
+pub fn rect_scale(g: Rect, width: u64, max_ratio: f64) -> (Scale, u64) {
     let w = width.to_f64()
-    // A very tall plan is shrunk so that it does not exceed a 1:1.6 ratio.
-    let k = (w / g.width()).min(w * 1.6 / g.depth())
-    (Scale { x: g.x0 - (w / k - g.width()) / 2.0, y: g.y1, k }, (g.depth() * k).ceil().to_u64())
+    let k = (w / g.width()).min(w * max_ratio / g.depth()).max(0.0001)
+    (Scale { x: g.x0 - (w / k - g.width()) / 2.0, y: g.y1, k }, (g.depth() * k).ceil().max(1.0).to_u64())
 }
+
+/// Meters to pixels in the image `plan` returns for that width, and its height.
+pub fn plan_scale(g: Rect, width: u64) -> (Scale, u64) { rect_scale(g, width, 1.6) }
 
 /// The plan of level `k` with its structure on top.
 pub fn frame_plan(c: Compiled, k: u64, findings: [Finding], members: [Member], width: u64) -> image.Image { paint_plan(c, k, findings, false, width, members, true, .House) }
@@ -199,9 +201,8 @@ pub fn plan_scale_view(c: Compiled, k: u64, w: u64, h: u64, zoom: f64, pan_x: f6
     plan_view_scale(plan_bounds(c, k, []), w, h, zoom, pan_x, pan_y)
 }
 
-/// The view scale of a plan of bounds `g` at a given zoom and pan.
-pub fn plan_view_scale(g: Rect, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
-    let (e0, _) = plan_scale(g, w)
+/// Zooms and pans a base view scale `e0` of a `w`×`h` sheet, around the middle of the sheet.
+pub fn view_scale(e0: Scale, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
     if e0.k <= 0.0 { return e0 }
     let z = zoom.clamp(1.0, 8.0)
     if z == 1.0 && pan_x == 0.0 && pan_y == 0.0 { return e0 }
@@ -211,16 +212,26 @@ pub fn plan_view_scale(g: Rect, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f6
     Scale { x: cx + pan_x - (w.to_f64() / 2.0) / k, y: cy + pan_y + (h.to_f64() / 2.0) / k, k }
 }
 
+/// The view scale of a plan of bounds `g` at a given zoom and pan.
+pub fn plan_view_scale(g: Rect, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
+    let (e0, _) = plan_scale(g, w)
+    view_scale(e0, w, h, zoom, pan_x, pan_y)
+}
+
+/// The bounds-to-pixel mapping of an image of `g` drawn into a `width`×`height` sheet, with `ss` pixels per output
+/// pixel and a height limit of `max_ratio` times its width.
+pub fn rect_view_pixel_scale(g: Rect, width: u64, height: u64, ss: u64, max_ratio: f64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
+    let sheet = sheet_bounds(g, width.to_f64(), height.to_f64())
+    let w = width * ss
+    let (e0, hbase) = rect_scale(sheet, w, max_ratio)
+    let e = view_scale(e0, w, hbase, zoom, pan_x, pan_y)
+    Scale { x: e.x, y: e.y, k: e.k / ss.to_f64() }
+}
+
 /// The house-to-pixel mapping of the image `plan_view` returns, in that image's output pixels.
 pub fn plan_view_pixel_scale(c: Compiled, k: u64, findings: [Finding], width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> Scale {
     let tight = plan_bounds(c, k, findings)
-    let g = sheet_bounds(tight, width.to_f64(), height.to_f64())
-    let ss: u64 = 2
-    let w = width * ss
-    let (e0, hbase) = plan_scale(g, w)
-    let z = zoom.clamp(1.0, 8.0)
-    let e = if z == 1.0 && pan_x == 0.0 && pan_y == 0.0 { e0 } else { plan_view_scale(g, w, hbase, z, pan_x, pan_y) }
-    Scale { x: e.x, y: e.y, k: e.k / ss.to_f64() }
+    rect_view_pixel_scale(tight, width, height, 2u64, 1.6, zoom, pan_x, pan_y)
 }
 
 priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, members: [Member], frame: bool, d: Discipline) -> image.Image {
