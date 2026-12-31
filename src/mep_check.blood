@@ -349,6 +349,9 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         }
     }
 
+    // 3b. Panel plan: main switch / feed, RCD grouping, SPD, enclosure and topology.
+    check_electrical_panels(sys, mut v)
+
     // 4. Circuit breaker, section, conduit, point limits and load, ITC-BT-25 Table 1.
     for g in sys.groups {
         if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
@@ -459,6 +462,83 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             }
             let h = mep_finding("elec_voltage_drop", severity, level, [path.worst_node.clone(), g.id.clone()], "Circuit ${g.id} (${g.circuit_type}) to ${path.worst_node} has ${dec(path.drop_pct)}% voltage drop over ${dec(path.length)} m (limit ${dec(limit)}%).", "Use a larger `section_mm2`, shorten the route, or split the circuit.")
             v.push(set_at(set_ml(move h, path.drop_pct, limit), at_x, at_y))
+        }
+    }
+}
+
+priv fn check_electrical_panels(sys: Systems, mut v: Vec<Finding>) {
+    for plan in all_panel_plans(sys.clone()) {
+        // Main breaker on the main board, feed on a sub-panel, ITC-BT-25 2.1.
+        if plan.is_main {
+            match plan.iga_a {
+                .None => {
+                    let h = mep_finding("elec_panel_main", "error", "", [plan.board_id.clone(), "iga".clone()], "Main board ${plan.board_id} has no `iga_a`; ITC-BT-25 2.1 requires a main switch (IGA) of at least 25 A.", "Set `iga_a` on ${plan.board_id} to 25 A or more.")
+                    v.push(move h)
+                }
+                .Some(iga) => if iga < 25.0 - EPS {
+                    let h = mep_finding("elec_panel_main", "error", "", [plan.board_id.clone(), "iga".clone()], "Main board ${plan.board_id} has a ${dec(iga)} A IGA; ITC-BT-25 2.1 requires at least 25.00 A.", "Set `iga_a` on ${plan.board_id} to 25 A or more.")
+                    v.push(set_ml(move h, iga, 25.0))
+                }
+            }
+        } else {
+            let parent_ok = false
+            for g in sys.groups {
+                if g.id == plan.parent && g.kind == "electricity" && g.circuit_type.is_empty() { parent_ok = true }
+            }
+            if !parent_ok {
+                let h = mep_finding("elec_panel_main", "error", "", [plan.board_id.clone(), "parent".clone()], "Sub-panel ${plan.board_id} points to parent \"${plan.parent}\", which is not an existing electrical board.", "Point `parent` at an electrical board without `circuit_type`.")
+                v.push(move h)
+            }
+            if plan.feed_breaker_a is .None || plan.feed_section_mm2 is .None {
+                let missing = if plan.feed_breaker_a is .None && plan.feed_section_mm2 is .None { "breaker_a and section_mm2".clone() }
+                    else if plan.feed_breaker_a is .None { "breaker_a".clone() }
+                    else { "section_mm2".clone() }
+                let h = mep_finding("elec_panel_main", "error", "", [plan.board_id.clone(), "feed".clone()], "Sub-panel ${plan.board_id} is missing its feed $missing.", "Set the feed `breaker_a` and `section_mm2` on sub-panel ${plan.board_id}.")
+                v.push(move h)
+            }
+        }
+
+        // RCD grouping: one 30 mA RCD per 5 circuits (ITC-BT-25 2.3.2), C13 exclusive (ITC-BT-52).
+        for grp in plan.rcds.clone() {
+            if grp.circuits.len() > 5 {
+                let n = grp.circuits.len()
+                let h = mep_finding("elec_rcd_grouping", "error", "", [plan.board_id.clone(), grp.id.clone()], "RCD ${grp.id} on board ${plan.board_id} protects $n circuits; one 30 mA RCD may protect at most 5 circuits (ITC-BT-25 2.3.2).", "Split the circuits over another 30 mA RCD so each protects at most 5 circuits.")
+                v.push(set_ml(move h, n.to_f64(), 5.0))
+            }
+        }
+        if plan.rcd_distinct_short {
+            let h = mep_finding("elec_rcd_grouping", "error", "", [plan.board_id.clone(), "rcd".clone()], "Board ${plan.board_id} has ${plan.rcd_groups} distinct RCD(s) for ${plan.circuits} circuits; ITC-BT-25 2.3.2 needs at least ${plan.required_rcds} (one per 5 circuits).", "Add another 30 mA RCD and split the circuits so each protects at most 5.")
+            v.push(set_ml(move h, plan.rcd_groups.to_f64(), plan.required_rcds.to_f64()))
+        }
+        if plan.rcds_declared_low {
+            let h = mep_finding("elec_rcd_grouping", "error", "", [plan.board_id.clone(), "rcds".clone()], "Board ${plan.board_id} declares ${plan.rcds_declared} RCD(s) for ${plan.circuits} circuits; at least ${plan.required_rcds} are needed (one per 5 circuits).", "Set `rcds` to at least ${plan.required_rcds} and assign the circuits to those RCDs.")
+            v.push(set_ml(move h, plan.rcds_declared.to_f64(), plan.required_rcds.to_f64()))
+        }
+        if plan.c13_shared {
+            let h = mep_finding("elec_rcd_grouping", "error", "", [plan.c13_circuit.clone(), plan.board_id.clone()], "Circuit C13 (${plan.c13_circuit}) shares its RCD with another circuit; C13 needs its own exclusive 30 mA RCD (ITC-BT-52).", "Give C13 its own RCD with a distinct `rcd_id` and set `dedicated_rcd: true`.")
+            v.push(move h)
+        }
+        if plan.c13_not_dedicated {
+            let h = mep_finding("elec_rcd_grouping", "error", "", [plan.c13_circuit.clone(), "C13_rcd".clone()], "Circuit C13 (${plan.c13_circuit}) lacks `dedicated_rcd: true` for its exclusive 30 mA RCD.", "Set `dedicated_rcd: true` and give C13 its own exclusive RCD (ITC-BT-52).")
+            v.push(move h)
+        }
+
+        // SPD by supply line type, ITC-BT-23 3.1-3.2. Unknown supply emits no finding.
+        if plan.spd_required && !plan.spd {
+            let h = mep_finding("elec_panel_spd", "error", "", [plan.board_id.clone(), "spd".clone()], "Board ${plan.board_id} has an overhead supply (controlled situation, ITC-BT-23 3.2) and no surge protective device.", "Add an SPD between the IGA and the RCDs, or set `spd: true` on ${plan.board_id}.")
+            v.push(move h)
+        }
+
+        // Enclosure size only checked when `box_modules` is set explicitly.
+        // The 25% spare rule and DIN 43880 2-module widths are design choices, not REBT requirements.
+        if plan.box_explicit {
+            if plan.box_overflow {
+                let h = mep_finding("elec_panel_box", "error", "", [plan.board_id.clone(), "box".clone()], "Board ${plan.board_id} uses ${plan.used_modules} modules but `box_modules` is ${plan.box_modules}; the enclosure cannot hold its devices. The DIN 43880 2-module device widths and the 25% spare rule are design choices, not REBT requirements.", "Use a box of at least ${plan.used_modules} modules (${plan.used_modules + plan.required_spare_modules} recommended for 25% spare).")
+                v.push(set_ml(move h, plan.box_modules.to_f64(), plan.used_modules.to_f64()))
+            } else if plan.box_spare_short {
+                let h = mep_finding("elec_panel_box", "warning", "", [plan.board_id.clone(), "box".clone()], "Board ${plan.board_id} uses ${plan.used_modules} modules and leaves ${plan.spare_modules} spare in a ${plan.box_modules}-module box; the 25% spare design choice asks for ${plan.required_spare_modules} spare. The 25% spare rule is a design choice, not a REBT requirement.", "Use at least ${plan.used_modules + plan.required_spare_modules} modules if you want the recommended spare space.")
+                v.push(set_ml(move h, plan.spare_modules.to_f64(), plan.required_spare_modules.to_f64()))
+            }
         }
     }
 }
