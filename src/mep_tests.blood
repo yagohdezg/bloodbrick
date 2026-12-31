@@ -2878,3 +2878,199 @@ test "Lightning 164: risk only with location, high Ng gives protection level" {
     let .Some(l2) = m2.lightning else { assert false; return }
     assert l2.ng_assumed && (l2.ng - 4.0).abs() < 0.001 && l2.note.contains("assumed")
 }
+
+// ---------------------------------------------------------------------------
+// Electrical point proposer (#158)
+
+priv fn pp_base_stripped() -> House fails { std.json.Bad } {
+    let h = std.json.decode<House>(MEP_CLEAN)?
+    let .Some(s) = h.systems else { return h }
+    let kept_nodes: Vec<SystemNode> = []
+    let kept_ids: Vec<str> = []
+    for n in s.nodes {
+        if group_kind_of(s.clone(), n.system.clone()) == "electricity" { continue }
+        kept_ids.push(n.id.clone())
+        kept_nodes.push(n.clone())
+    }
+    let kept_runs: Vec<SystemRun> = []
+    for r in s.runs {
+        if includes(kept_ids, r.from.clone()) && includes(kept_ids, r.to.clone()) { kept_runs.push(r.clone()) }
+    }
+    let next = Systems { groups: s.groups.clone(), nodes: kept_nodes, runs: kept_runs }
+    h.systems = .Some(next)
+    h
+}
+
+priv fn group_kind_of(s: Systems, gid: str) -> str {
+    for g in s.groups { if g.id == gid { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn pp_merged_house(base: House, plan: ProposePointsResult) -> House {
+    let h = base.clone()
+    let prev = match h.systems { .Some(s) => s.clone(), .None => Systems {} }
+    h.systems = .Some(apply_proposal(prev, plan.systems))
+    h
+}
+
+priv fn pp_controls_count(plan: ProposePointsResult, level: str, room: str) -> u64 {
+    let k: u64 = 0
+    for n in plan.systems.nodes {
+        if n.kind == "switch" && n.level == level && n.room == room && n.controls.len() > 0 { k += 1 }
+    }
+    k
+}
+
+test "points proposal: MEP_CLEAN stripped of electrical points yields a clean layout" {
+    let h0 = pp_base_stripped()?
+    let base = h0.systems ?? Systems {}
+    let plan = propose_points(compile(h0.clone()), .Some(base.clone()), false)
+    assert plan.nodes > 0 && plan.lights > 0 && plan.switches > 0 && plan.sockets > 0
+    assert plan.panels == 1 && plan.bonding == 1
+    // Deterministic: the same input gives identical JSON.
+    let plan2 = propose_points(compile(h0.clone()), .Some(base.clone()), false)
+    assert std.json.encode(plan.systems) == std.json.encode(plan2.systems)
+    // Apply and check the electrical rules.
+    let merged = pp_merged_house(h0.clone(), plan.clone())
+    let t = Workspace.open(merged.clone())?
+    assert validate(t.house).len() == 0
+    let fs = mep_findings(t.c, t.measures)
+    for f in fs {
+        assert f.severity != "error"
+        assert f.code != "elec_room_minimums" && f.code != "elec_wet_zone"
+    }
+    // Panel is on an allowed wall within 1.5 m of the entrance.
+    let .Some(sys) = merged.systems else { assert false; return }
+    let panels = 0u64
+    for n in sys.nodes {
+        if n.kind == "panel" && n.auto {
+            panels += 1
+            let ex = 5.3
+            let ey = 0.15
+            let d = ((n.at[0] - ex) * (n.at[0] - ex) + (n.at[1] - ey) * (n.at[1] - ey)).sqrt()
+            assert d <= 1.55 && n.room == "living" || n.room == "hall"
+        }
+    }
+    assert panels == 1
+    // Kitchen C5 is above the worktop and clear of sink/cooktop; bathroom is outside wet zone.
+    for n in sys.nodes {
+        if n.kind == "socket_16a" && node_circuit_type(sys.clone(), n.clone()) == "C5" && n.room == "living" {
+            assert n.at.len() == 3 && (n.at[2] - 1.10).abs() < 0.001
+        }
+        if n.kind == "socket_16a" && n.room == "bath" {
+            let dx = n.at[0] - 6.8
+            let dy = n.at[1] - 7.8
+            assert (dx * dx + dy * dy).sqrt() > 0.60
+        }
+    }
+    // Bedrooms get two-way switches at the door and bed head; all share the room lights.
+    assert pp_controls_count(plan.clone(), "house", "bed1") >= 2
+    assert pp_controls_count(plan.clone(), "house", "bed2") >= 2
+    assert pp_controls_count(plan.clone(), "house", "bed3") >= 2
+    assert pp_controls_count(plan.clone(), "house", "hall") >= 5
+    // Re-running on the result gives the same system, with no duplicates.
+    let again = propose_points(t.c.clone(), .Some(sys.clone()), false)
+    let merged2 = pp_merged_house(merged.clone(), again)
+    assert std.json.encode(merged2.systems) == std.json.encode(merged.systems)
+}
+
+test "points proposal: removed auto point stays dismissed until reset" {
+    let h0 = pp_base_stripped()?
+    let base = h0.systems ?? Systems {}
+    let plan = propose_points(compile(h0.clone()), .Some(base.clone()), false)
+    let merged = pp_merged_house(h0.clone(), plan)
+    let t0 = Workspace.open(merged.clone())?
+    let .Some(sys0) = t0.house.systems else { assert false; return }
+    let victim = "".clone()
+    for n in sys0.nodes {
+        if n.auto && n.kind == "socket_16a" && n.room == "bed1" { victim = n.id.clone(); break }
+    }
+    assert !victim.is_empty()
+    let t = t0.clone()
+    let _ = t.edit([Change { op: "remove".clone(), type: "system_node".clone(), id: victim.clone() }])?
+    let .Some(after_remove) = t.house.systems else { assert false; return }
+    assert includes(after_remove.dismissed_auto, victim.clone())
+    // Re-propose does not bring the removed id back.
+    let p2 = propose_points(t.c.clone(), .Some(after_remove.clone()), false)
+    let merged2 = pp_merged_house(t.house.clone(), p2)
+    let .Some(sys2) = merged2.systems else { assert false; return }
+    assert find_node(sys2.clone(), victim.clone()) is .None
+    // Reset clears dismissals and brings it back.
+    let p3 = propose_points(t.c.clone(), .Some(after_remove.clone()), true)
+    assert p3.systems.dismissed_auto.len() == 0
+    let merged3 = pp_merged_house(t.house.clone(), p3)
+    let .Some(sys3) = merged3.systems else { assert false; return }
+    assert find_node(sys3, victim.clone()) is .Some(_)
+}
+
+test "points proposal: manual move survives and a fixed socket reduces generated points" {
+    let h0 = pp_base_stripped()?
+    let base = h0.systems ?? Systems {}
+    let plan0 = propose_points(compile(h0.clone()), .Some(base.clone()), false)
+    let merged0 = pp_merged_house(h0.clone(), plan0)
+    let t0 = Workspace.open(merged0.clone())?
+    let .Some(sys0) = t0.house.systems else { assert false; return }
+    let victim = "".clone()
+    for n in sys0.nodes {
+        if n.auto && n.kind == "socket_16a" && n.room == "living" && n.fixture.is_empty() && node_circuit_type(sys0.clone(), n.clone()) == "C2" { victim = n.id.clone(); break }
+    }
+    assert !victim.is_empty()
+    let auto_before = 0u64
+    for n in sys0.nodes { if n.auto && n.kind == "socket_16a" { auto_before += 1 } }
+    let t = t0.clone()
+    let _ = t.edit([Change { op: "move".clone(), type: "system_node".clone(), id: victim.clone(), dx: 0.25, dy: 0.0 }])?
+    let .Some(after_move) = t.house.systems else { assert false; return }
+    let .Some(moved) = find_node(after_move.clone(), victim.clone()) else { assert false; return }
+    assert !moved.auto
+    let moved_x = moved.at[0]
+    let p2 = propose_points(t.c.clone(), .Some(after_move.clone()), false)
+    let auto_after = 0u64
+    for n in p2.systems.nodes { if n.auto && n.kind == "socket_16a" { auto_after += 1 } }
+    assert auto_after < auto_before
+    let merged2 = pp_merged_house(t.house.clone(), p2)
+    let .Some(sys2) = merged2.systems else { assert false; return }
+    let .Some(kept) = find_node(sys2, victim.clone()) else { assert false; return }
+    assert !kept.auto && (kept.at[0] - moved_x).abs() < 0.001
+}
+
+test "points proposal: bare house creates a main group and keeps room minimums clean" {
+    let h0 = pp_base_stripped()?
+    h0.systems = .Some(Systems {})
+    let plan = propose_points(compile(h0.clone()), .None, false)
+    assert find_group(plan.systems.clone(), "elec_main".clone()) is .Some(_)
+    assert plan.nodes > 0 && plan.panels == 1 && plan.bonding == 1
+    let has_c5 = false
+    for n in plan.systems.nodes {
+        if n.circuit == "C5" { has_c5 = true }
+    }
+    assert has_c5
+    let merged = h0.clone()
+    merged.systems = .Some(plan.systems)
+    let t = Workspace.open(merged)?
+    let fs = mep_findings(t.c, t.measures)
+    for f in fs {
+        assert f.code != "elec_room_minimums" && f.code != "elec_wet_zone" && f.code != "mep_node_circuit"
+    }
+}
+
+test "points proposal: island C5 sockets fall back to the nearest free wall" {
+    let h0 = pp_base_stripped()?
+    let base = h0.systems ?? Systems {}
+    let t0 = Workspace.open(h0.clone())?
+    let t = t0.clone()
+    let _ = t.edit([Change { op: "set".clone(), type: "furniture".clone(), level: "house".clone(), id: "counter".clone(), data: "{\"t\":\"island\",\"x\":2.0,\"y\":4.5,\"f\":\"S\",\"w\":3.8,\"d\":0.9}".clone() }])?
+    let .Some(sys) = t.house.systems else { assert false; return }
+    let plan = propose_points(t.c.clone(), .Some(sys.clone()), false)
+    let merged = pp_merged_house(t.house.clone(), plan.clone())
+    let .Some(ms) = merged.systems else { assert false; return }
+    let c5 = 0u64
+    let near_east = 0u64
+    for n in ms.nodes {
+        if n.kind == "socket_16a" && node_circuit_type(ms.clone(), n.clone()) == "C5" && n.room == "living" {
+            c5 += 1
+            assert n.at.len() == 3 && (n.at[2] - 1.10).abs() < 0.001
+            if n.at[0] > 5.9 { near_east += 1 }
+        }
+    }
+    assert c5 >= 3 && near_east >= 3
+}
