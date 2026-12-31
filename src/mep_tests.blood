@@ -1023,3 +1023,141 @@ test "MEP size_cm must be positive" {
     s.nodes.push(SystemNode { id: "mh".clone(), system: "dr".clone(), kind: "manhole".clone(), level: "house".clone(), at: [1.0, 1.0], size_cm: .Some(50.0) })
     assert mep_v(base, s).len() == 0
 }
+
+test "Rainwater CTE DB-HS 5 Tables 4.6-4.9 and B.1 helpers" {
+    assert rain_intensity("A", 10.0) == 30.0 && rain_intensity("A", 50.0) == 155.0 && rain_intensity("A", 120.0) == 365.0
+    assert rain_intensity("B", 50.0) == 110.0 && rain_intensity("B", 120.0) == 265.0
+    assert default_rain().zone == "A" && default_rain().isohyet == 30.0 && rain_intensity("A", 30.0) == 90.0
+    assert flat_roof_drains_required(59.0) == 2
+    assert flat_roof_drains_required(100.0) == 3 && flat_roof_drains_required(102.0) == 3
+    assert flat_roof_drains_required(200.0) == 4 && flat_roof_drains_required(500.0) == 4
+    assert flat_roof_drains_required(601.0) == 5
+    assert downpipe_required_dn(65.0) == 50.0 && downpipe_required_dn(59.52) == 50.0
+    assert downpipe_required_dn(65.472) == 63.0 && downpipe_required_dn(113.0) == 63.0 && downpipe_required_dn(113.1) == 75.0
+    assert gutter_required_dn(35.0, 0.005) == 100.0 && gutter_required_dn(45.0, 0.01) == 100.0
+    assert gutter_required_dn(59.52, 0.02) == 100.0 && gutter_required_dn(65.472, 0.01) == 125.0
+    assert gutter_required_dn(65.008, 0.02) == 125.0 && gutter_required_dn(930.0, 0.04) == 250.0
+    assert rain_collector_required_dn(125.0, 0.01) == 90.0 && rain_collector_required_dn(125.1, 0.01) == 110.0
+    assert rain_collector_required_dn(211.2, 0.01) == 110.0 && rain_collector_required_dn(229.1, 0.01) == 125.0
+    assert rain_collector_required_dn(211.2, 0.02) == 110.0 && rain_collector_required_dn(178.1, 0.02) == 110.0
+    assert (mixed_collector_area(10.0, 1.1, 112.2) - 211.2).abs() < 0.001
+    assert (mixed_collector_area(300.0, 1.1, 0.0) - 118.8).abs() < 0.001
+}
+
+test "Rain parameters validate and default to Madrid as assumed" {
+    let base = std.json.decode<House>(MEP_CLEAN)?
+    let h = base.clone()
+    h.rain = .Some(Rain { zone: "C".clone(), isohyet: 50.0 })
+    assert validate(h).len() > 0
+    let h = base.clone()
+    h.rain = .Some(Rain { zone: "B".clone(), isohyet: 5.0 })
+    assert validate(h).len() > 0
+    let h = base.clone()
+    h.rain = .Some(Rain { zone: "B".clone(), isohyet: 50.0 })
+    assert validate(h).len() == 0
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"rw","data":{"kind":"rainwater"}}]"#)?
+    assert mep_has(r.introduced, "rain_roof_uncollected")
+    let .Some(m) = t.report.mep else { assert false; return }
+    let .Some(q) = m.rain else { assert false; return }
+    assert q.zone == "A" && q.isohyet == 30.0 && q.intensity == 90.0 && (q.factor - 0.9).abs() < 0.0001
+    assert q.assumed.contains("Madrid") && (q.roof_area - 119.04).abs() < 0.01
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"rain":{"zone":"B","isohyet":50}}}]"#)?
+    assert !mep_has(r.introduced, "rain_roof_uncollected")
+    let .Some(m) = t.report.mep else { assert false; return }
+    let .Some(q) = m.rain else { assert false; return }
+    assert q.zone == "B" && q.isohyet == 50.0 && q.intensity == 110.0 && (q.factor - 1.1).abs() < 0.0001 && q.assumed.is_empty()
+}
+
+test "Rainwater downpipes and gutters size from the compiled roof planes" {
+    let t = mep_open(MEP_CLEAN)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"rain":{"zone":"B","isohyet":50}}},
+        {"op":"set","type":"system_group","id":"rw","data":{"kind":"rainwater"}},
+        {"op":"set","type":"system_node","id":"dp_s","data":{"system":"rw","kind":"downpipe","level":"house","at":[6.0,2.0],"dn_mm":50}},
+        {"op":"set","type":"system_node","id":"dp_n","data":{"system":"rw","kind":"downpipe","level":"house","at":[6.0,6.5],"dn_mm":63}}]"#)?
+    // South plane 12.8 x 4.65 = 59.52 m², f = 1.1, A_e = 65.47: 50 mm only reaches 65, 63 mm is needed.
+    assert mep_has_id_sev(r.introduced, "rain_sizing", "error", "dp_s")
+    assert !mep_has_id_sev(r.introduced, "rain_sizing", "error", "dp_n")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"dp_s","data":{"dn_mm":63}}]"#)?
+    assert !mep_has_id_sev(r.introduced, "rain_sizing", "error", "dp_s") && r.errors == 0
+    // A gutter at 1% with A_e = 65.47 needs 125 mm; at 2% a 100 mm gutter reaches 65 (passes at i=100 or less).
+    let r = mep_edit(mut t, r#"[{"op":"remove","type":"system_node","id":"dp_s"},
+        {"op":"set","type":"system_node","id":"g_s","data":{"system":"rw","kind":"gutter","level":"house","at":[4.0,2.0],"dn_mm":100}},
+        {"op":"set","type":"system_group","id":"rw","data":{"min_slope":0.01}}]"#)?
+    assert mep_has_id_sev(r.introduced, "rain_sizing", "error", "g_s")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"g_s","data":{"dn_mm":125}}]"#)?
+    assert !mep_has_id_sev(r.introduced, "rain_sizing", "error", "g_s") && r.errors == 0
+    // With factor 1 (59.52 m²), 100 mm passes at 2%.
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"house","data":{"rain":{"zone":"B","isohyet":10}}},
+        {"op":"set","type":"system_node","id":"g_s","data":{"dn_mm":100}},
+        {"op":"set","type":"system_group","id":"rw","data":{"min_slope":0.02}}]"#)?
+    // Zone B isohyet 10 has i = 30 (f = 0.3), which is far below 65 m².
+    assert !mep_has_id_sev(r.introduced, "rain_sizing", "error", "g_s")
+}
+
+test "Rainwater flat roof drains follow Table 4.6 and downpipes Table 4.8" {
+    let h0 = std.json.decode<House>(MEP_CLEAN)?
+    h0.levels[0].roof_planes = []
+    h0.rain = .Some(Rain { zone: "B".clone(), isohyet: 50.0 })
+    let t = Workspace.open(h0)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"rw","data":{"kind":"rainwater"}},
+        {"op":"set","type":"system_node","id":"rd1","data":{"system":"rw","kind":"roof_drain","level":"house","at":[4.0,4.0]}},
+        {"op":"set","type":"system_node","id":"dp","data":{"system":"rw","kind":"downpipe","level":"house","at":[6.0,4.0],"dn_mm":50}},
+        {"op":"set","type":"system_run","id":"r_rd","data":{"system":"rw","from":"rd1","to":"dp","dn_mm":90,"slope":0.01}}]"#)?
+    // Flat roof 12 x 8.5 = 102 m²: Table 4.6 requires 3 roof drains and A_e = 112.2 needs a 63 mm downpipe.
+    assert mep_has_id_sev(r.introduced, "rain_sizing", "error", "house")
+    assert mep_has_id_sev(r.introduced, "rain_sizing", "error", "dp")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_node","id":"rd2","data":{"system":"rw","kind":"roof_drain","level":"house","at":[6.0,4.0]}},
+        {"op":"set","type":"system_node","id":"rd3","data":{"system":"rw","kind":"roof_drain","level":"house","at":[8.0,4.0]}},
+        {"op":"set","type":"system_run","id":"r_rd2","data":{"system":"rw","from":"rd2","to":"dp","dn_mm":90,"slope":0.01}},
+        {"op":"set","type":"system_run","id":"r_rd3","data":{"system":"rw","from":"rd3","to":"dp","dn_mm":90,"slope":0.01}},
+        {"op":"set","type":"system_node","id":"dp","data":{"dn_mm":63}}]"#)?
+    assert !mep_has(r.introduced, "rain_sizing") && r.errors == 0
+}
+
+test "Rainwater mixed collector adds residual UDs and sizes by Table 4.9" {
+    let h0 = std.json.decode<House>(MEP_CLEAN)?
+    h0.levels[0].roof_planes = []
+    h0.rain = .Some(Rain { zone: "B".clone(), isohyet: 50.0 })
+    let t = Workspace.open(h0)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"rw","data":{"kind":"rainwater"}},
+        {"op":"set","type":"system_node","id":"rd1","data":{"system":"rw","kind":"roof_drain","level":"house","at":[4.0,4.0]}},
+        {"op":"set","type":"system_node","id":"rd2","data":{"system":"rw","kind":"roof_drain","level":"house","at":[6.0,4.0]}},
+        {"op":"set","type":"system_node","id":"rd3","data":{"system":"rw","kind":"roof_drain","level":"house","at":[8.0,4.0]}},
+        {"op":"set","type":"system_node","id":"mh","data":{"system":"dr","kind":"manhole","level":"house","at":[6.0,5.0],"ud":10,"size_cm":50}},
+        {"op":"set","type":"system_node","id":"co","data":{"system":"dr","kind":"cleanout","level":"house","at":[9.0,5.0]}},
+        {"op":"set","type":"system_run","id":"r_r1","data":{"system":"rw","from":"rd1","to":"mh","dn_mm":90,"slope":0.01}},
+        {"op":"set","type":"system_run","id":"r_r2","data":{"system":"rw","from":"rd2","to":"mh","dn_mm":90,"slope":0.01}},
+        {"op":"set","type":"system_run","id":"r_r3","data":{"system":"rw","from":"rd3","to":"mh","dn_mm":90,"slope":0.01}},
+        {"op":"set","type":"system_run","id":"r_mix","data":{"system":"dr","from":"mh","to":"co","dn_mm":90,"slope":0.01}}]"#)?
+    // 10 UD -> 90 m², x f 1.1 = 99 m²; rainwater 102 x 1.1 = 112.2 m²; 211.2 m² at 1% needs 110 mm.
+    assert mep_has_id_sev(r.introduced, "rain_sizing", "error", "r_mix")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"r_mix","data":{"dn_mm":110}}]"#)?
+    assert !mep_has_id_sev(r.introduced, "rain_sizing", "error", "r_mix") && r.errors == 0
+}
+
+test "Rainwater roof plane without catchment errors and MEP_CLEAN stays clean" {
+    let t = mep_open(MEP_CLEAN)?
+    assert t.report.findings.len() == 0 && t.report.errors() == 0
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"rw","data":{"kind":"rainwater"}}]"#)?
+    assert mep_has_sev(r.introduced, "rain_roof_uncollected", "error")
+}
+
+test "Rainwater manholes use Table 4.13 and 15 m spacing" {
+    let h0 = std.json.decode<House>(MEP_CLEAN)?
+    h0.rain = .Some(Rain { zone: "B".clone(), isohyet: 50.0 })
+    let t = Workspace.open(h0)?
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_group","id":"rw","data":{"kind":"rainwater"}},
+        {"op":"set","type":"system_node","id":"dp_s","data":{"system":"rw","kind":"downpipe","level":"house","at":[6.0,2.0],"dn_mm":63}},
+        {"op":"set","type":"system_node","id":"dp_n","data":{"system":"rw","kind":"downpipe","level":"house","at":[6.0,6.5],"dn_mm":63}},
+        {"op":"set","type":"system_node","id":"mh","data":{"system":"rw","kind":"manhole","level":"house","at":[9.0,2.0],"size_cm":40}},
+        {"op":"set","type":"system_run","id":"r_dp_mh","data":{"system":"rw","from":"dp_s","to":"mh","dn_mm":63,"slope":0.01}},
+        {"op":"set","type":"system_node","id":"mh2","data":{"system":"rw","kind":"manhole","level":"house","at":[25.0,2.0],"size_cm":50}},
+        {"op":"set","type":"system_run","id":"r_long","data":{"system":"rw","from":"mh","to":"mh2","dn_mm":63,"slope":0.01}}]"#)?
+    // A 63 mm outlet needs at least 40 cm; the 16 m run needs a manhole every 15 m.
+    assert !mep_has_id_sev(r.introduced, "rain_manhole", "error", "mh")
+    assert mep_has_id_sev(r.introduced, "rain_manhole", "error", "r_long")
+    let r = mep_edit(mut t, r#"[{"op":"set","type":"system_run","id":"r_long","data":{"path":[[9.0,2.0,0.0],[12.0,2.0,0.0]]}},
+        {"op":"set","type":"system_node","id":"mh","data":{"size_cm":30}}]"#)?
+    assert mep_has_id_sev(r.introduced, "rain_manhole", "error", "mh")
+}

@@ -3,16 +3,16 @@
 namespace bloodbrick
 
 /// Kinds of system group. The first five are checked; heating, ventilation and structure are reserved.
-pub const SYSTEM_GROUP_KINDS: [str; 8] = [
-    "cold_water", "hot_water", "drainage", "vent", "electricity", "heating", "ventilation", "structure",
+pub const SYSTEM_GROUP_KINDS: [str; 9] = [
+    "cold_water", "hot_water", "drainage", "vent", "electricity", "rainwater", "heating", "ventilation", "structure",
 ]
 
 /// Kinds of MEP node.
-pub const SYSTEM_NODE_KINDS: [str; 29] = [
+pub const SYSTEM_NODE_KINDS: [str; 32] = [
     "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push", "junction_box",
     "manifold", "shutoff", "stack", "siphon_box", "manhole", "fixture_in", "fixture_out", "sink", "cooktop",
     "ev_charger", "heater", "ac", "valve", "water_meter", "pump", "recirculation_pump", "water_tank",
-    "trap", "cleanout", "vent_terminal", "washer_tap",
+    "trap", "cleanout", "vent_terminal", "washer_tap", "gutter", "downpipe", "roof_drain",
 ]
 
 /// REBT ITC-BT-25 basic and additional circuits.
@@ -249,6 +249,22 @@ pub struct DrainSummary {
     pub ud: f64
 }
 
+/// Rainwater collection summary: roof area, intensity factor and run lengths.
+@derive(std.Json)
+pub struct RainSummary {
+    pub zone: str = ""
+    pub isohyet: f64 = 0.0
+    pub intensity: f64 = 0.0
+    pub factor: f64 = 1.0
+    pub roof_area: f64 = 0.0
+    pub gutter_length: f64 = 0.0
+    pub downpipe_length: f64 = 0.0
+    pub collector_length: f64 = 0.0
+    /// Set when `house.rain` is absent and Madrid is used.
+    @std.Json(omit_empty)
+    pub assumed: str = ""
+}
+
 @derive(std.Json)
 pub struct MepSummary {
     pub groups: u64 = 0
@@ -260,6 +276,8 @@ pub struct MepSummary {
     pub plumbing: Vec<PipeSummary> = []
     @std.Json(omit_empty)
     pub drainage: Vec<DrainSummary> = []
+    @std.Json(omit_empty)
+    pub rain: Option<RainSummary> = .None
 }
 
 pub fn find_group(sys: Systems, id: str) -> Option<SystemGroup> {
@@ -306,6 +324,7 @@ pub fn valid_node_kinds(group_kind: str) -> Vec<str> {
             "fixture_in", "fixture_out", "sink",
         ]),
         "vent" => kind_list(["vent_terminal", "stack", "trap", "cleanout"]),
+        "rainwater" => kind_list(["gutter", "downpipe", "roof_drain", "manhole"]),
         "electricity" => kind_list([
             "panel", "socket_16a", "socket_25a", "socket_20a", "light", "switch", "bell_push",
             "junction_box", "ev_charger", "heater", "ac", "pump", "sink", "cooktop",
@@ -640,6 +659,229 @@ pub fn circuit_path(c: Compiled, sys: Systems, g: SystemGroup) -> CircuitPath {
 
 fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
 
+// ---------------------------------------------------------------------------
+// Rainwater (CTE DB-HS 5 Appendix B and Tables 4.6 to 4.9)
+
+/// Isohyet lines of CTE DB-HS 5 Table B.1.
+pub const RAIN_ISOYETS: [f64; 12] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0]
+/// Rainfall intensity (mm/h) for zone A, Table B.1.
+pub const RAIN_INTENSITY_A: [f64; 12] = [30.0, 65.0, 90.0, 125.0, 155.0, 180.0, 210.0, 240.0, 275.0, 300.0, 330.0, 365.0]
+/// Rainfall intensity (mm/h) for zone B, Table B.1.
+pub const RAIN_INTENSITY_B: [f64; 12] = [30.0, 50.0, 70.0, 90.0, 110.0, 135.0, 150.0, 170.0, 195.0, 220.0, 240.0, 265.0]
+
+/// Default rainfall when `house.rain` is missing: Madrid, zone A, isohyet 30 (90 mm/h).
+pub fn default_rain() -> Rain { Rain { zone: "A".clone(), isohyet: 30.0 } }
+
+/// The rain parameters of a house, or Madrid when absent.
+pub fn effective_rain(h: House) -> Rain {
+    if h.rain is .Some(r) { return r.clone() }
+    default_rain()
+}
+
+pub fn rain_is_assumed(h: House) -> bool { h.rain is .None }
+
+/// Rainfall intensity i in mm/h from CTE DB-HS 5 Table B.1.
+pub fn rain_intensity(zone: str, isohyet: f64) -> f64 {
+    let raw = (isohyet / 10.0).round() - 1.0
+    let k = raw.max(0.0).min(11.0).to_u64()
+    if zone == "B" { RAIN_INTENSITY_B[k] } else { RAIN_INTENSITY_A[k] }
+}
+
+/// Correction factor f = i / 100 of CTE DB-HS 5 4.2.
+pub fn rain_factor(h: House) -> f64 {
+    let r = effective_rain(h)
+    rain_intensity(r.zone, r.isohyet) / 100.0
+}
+
+/// Flat roof drains required by Table 4.6, by actual roof area.
+pub fn flat_roof_drains_required(area: f64) -> u64 {
+    if area < 100.0 - EPS { return 2 }
+    if area < 200.0 - EPS { return 3 }
+    if area <= 500.0 + EPS { return 4 }
+    let n = (area / 150.0).ceil().to_u64()
+    if n < 4 { 4 } else { n }
+}
+
+/// Gutter diameters and maximum projected roof area (m²), CTE DB-HS 5 Table 4.7.
+priv const GUTTER_SIZES: [f64; 5] = [100.0, 125.0, 150.0, 200.0, 250.0]
+priv const GUTTER_AREA_05: [f64; 5] = [35.0, 60.0, 90.0, 185.0, 335.0]
+priv const GUTTER_AREA_1: [f64; 5] = [45.0, 80.0, 125.0, 260.0, 475.0]
+priv const GUTTER_AREA_2: [f64; 5] = [65.0, 115.0, 175.0, 370.0, 670.0]
+priv const GUTTER_AREA_4: [f64; 5] = [95.0, 165.0, 255.0, 520.0, 930.0]
+
+/// Downpipe diameters and maximum projected roof area (m²), CTE DB-HS 5 Table 4.8.
+priv const DOWNPIPE_SIZES: [f64; 8] = [50.0, 63.0, 75.0, 90.0, 110.0, 125.0, 160.0, 200.0]
+priv const DOWNPIPE_AREA: [f64; 8] = [65.0, 113.0, 177.0, 318.0, 580.0, 805.0, 1544.0, 2700.0]
+
+/// Rainwater collector diameters and maximum projected roof area (m²), CTE DB-HS 5 Table 4.9.
+priv const RAIN_COLLECTOR_SIZES: [f64; 7] = [90.0, 110.0, 125.0, 160.0, 200.0, 250.0, 315.0]
+priv const RAIN_COLLECTOR_AREA_1: [f64; 7] = [125.0, 229.0, 310.0, 614.0, 1070.0, 1920.0, 2016.0]
+priv const RAIN_COLLECTOR_AREA_2: [f64; 7] = [178.0, 323.0, 440.0, 862.0, 1510.0, 2710.0, 4589.0]
+priv const RAIN_COLLECTOR_AREA_4: [f64; 7] = [253.0, 458.0, 620.0, 1228.0, 2140.0, 3850.0, 6500.0]
+
+/// Minimum gutter diameter for an effective area (m²) and slope (fraction), Table 4.7.
+pub fn gutter_required_dn(effective_area: f64, slope: f64) -> f64 {
+    if effective_area <= 0.0 { return 0.0 }
+    let col: u64 = if slope >= 0.04 - EPS { 4 } else if slope >= 0.02 - EPS { 2 } else if slope >= 0.01 - EPS { 1 } else { 0 }
+    for i in 0..GUTTER_SIZES.len() {
+        let lim = if col == 4 { GUTTER_AREA_4[i] } else if col == 2 { GUTTER_AREA_2[i] } else if col == 1 { GUTTER_AREA_1[i] } else { GUTTER_AREA_05[i] }
+        if effective_area <= lim + EPS { return GUTTER_SIZES[i] }
+    }
+    GUTTER_SIZES[GUTTER_SIZES.len() - 1]
+}
+
+/// Minimum downpipe diameter for an effective area (m²), Table 4.8.
+pub fn downpipe_required_dn(effective_area: f64) -> f64 {
+    if effective_area <= 0.0 { return 0.0 }
+    for i in 0..DOWNPIPE_SIZES.len() {
+        if effective_area <= DOWNPIPE_AREA[i] + EPS { return DOWNPIPE_SIZES[i] }
+    }
+    DOWNPIPE_SIZES[DOWNPIPE_SIZES.len() - 1]
+}
+
+/// Minimum rainwater collector diameter for an effective area (m²) and slope, Table 4.9.
+pub fn rain_collector_required_dn(effective_area: f64, slope: f64) -> f64 {
+    if effective_area <= 0.0 { return 0.0 }
+    let col: u64 = if slope >= 0.04 - EPS { 4 } else if slope >= 0.02 - EPS { 2 } else { 1 }
+    for i in 0..RAIN_COLLECTOR_SIZES.len() {
+        let lim = if col == 4 { RAIN_COLLECTOR_AREA_4[i] } else if col == 2 { RAIN_COLLECTOR_AREA_2[i] } else { RAIN_COLLECTOR_AREA_1[i] }
+        if effective_area <= lim + EPS { return RAIN_COLLECTOR_SIZES[i] }
+    }
+    RAIN_COLLECTOR_SIZES[RAIN_COLLECTOR_SIZES.len() - 1]
+}
+
+/// Equivalent roof area (m²) of residual UDs plus rainwater in a mixed collector, CTE DB-HS 5 4.3.
+pub fn mixed_collector_area(ud: f64, factor: f64, rain_effective_area: f64) -> f64 {
+    let ud_area = if ud <= 0.0 {
+        0.0
+    } else if ud <= 250.0 + EPS {
+        90.0
+    } else {
+        0.36 * ud
+    }
+    ud_area * factor + rain_effective_area
+}
+
+/// Direct roof catchment area (m²) assigned to each gutter, downpipe and roof drain node.
+pub struct RainCatchment {
+    pub id: str
+    pub level: str
+    pub kind: str
+    pub area: f64
+}
+
+priv fn rain_node_xy(n: SystemNode) -> (f64, f64) {
+    let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+    let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+    (x, y)
+}
+
+priv fn rain_system_kind(sys: Systems, id: str) -> str {
+    for g in sys.groups { if g.id == id { return g.kind.clone() } }
+    "".clone()
+}
+
+priv fn add_rain_catchment(mut out: Vec<RainCatchment>, id: str, level: str, kind: str, area: f64) {
+    for i in 0..out.len() {
+        if out[i].id == id {
+            out[i].area += area
+            return
+        }
+    }
+    out.push(RainCatchment { id: id.clone(), level: level.clone(), kind: kind.clone(), area })
+}
+
+/// Projects roof surfaces onto their catchment nodes following the same roof areas as solar/measure.
+pub fn rain_catchments(c: Compiled, sys: Systems) -> Vec<RainCatchment> {
+    let out: Vec<RainCatchment> = []
+    for k in 0..c.levels.len() {
+        let lv = c.levels[k]
+        for f in lv.n.roof_planes {
+            if f.hidden { continue }
+            let area = f.r.area()
+            if area <= EPS { continue }
+            let ids: Vec<str> = []
+            let kinds: Vec<str> = []
+            for n in sys.nodes {
+                if n.level != lv.n.id || rain_system_kind(sys, n.system) != "rainwater" { continue }
+                if n.kind != "gutter" && n.kind != "downpipe" { continue }
+                let (x, y) = rain_node_xy(n)
+                if f.r.touches(x, y) {
+                    ids.push(n.id.clone())
+                    kinds.push(n.kind.clone())
+                }
+            }
+            if ids.len() > 0 {
+                let share = area / ids.len().to_f64()
+                for j in 0..ids.len() { add_rain_catchment(mut out, ids[j].clone(), lv.n.id.clone(), kinds[j].clone(), share) }
+            }
+        }
+        let rects = level_flat_rects(c, k)
+        let flat = area_union(rects)
+        if flat > 0.01 {
+            let ids: Vec<str> = []
+            for n in sys.nodes {
+                if n.level != lv.n.id || rain_system_kind(sys, n.system) != "rainwater" { continue }
+                if n.kind != "roof_drain" { continue }
+                let (x, y) = rain_node_xy(n)
+                if in_any(rects, x, y) { ids.push(n.id.clone()) }
+            }
+            if ids.len() > 0 {
+                let share = flat / ids.len().to_f64()
+                for j in 0..ids.len() { add_rain_catchment(mut out, ids[j].clone(), lv.n.id.clone(), "roof_drain".clone(), share) }
+            }
+        }
+    }
+    out
+}
+
+/// Total visible roof area (m²) used for rainwater: pitched projections and uncovered flat roofs.
+pub fn rain_roof_area(c: Compiled) -> f64 {
+    let total: f64 = 0.0
+    for k in 0..c.levels.len() {
+        for f in c.levels[k].n.roof_planes {
+            if !f.hidden { total += f.r.area() }
+        }
+        let flat = level_flat_area(c, k)
+        if flat > 0.0 { total += flat }
+    }
+    total
+}
+
+/// Rainwater summary for `MepSummary`.
+pub fn rain_summary(c: Compiled, sys: Systems) -> Option<RainSummary> {
+    let has_group = false
+    for g in sys.groups { if g.kind == "rainwater" { has_group = true } }
+    if !has_group && c.house.rain is .None { return .None }
+    let r = effective_rain(c.house)
+    let i = rain_intensity(r.zone, r.isohyet)
+    let f = i / 100.0
+    let gutter: f64 = 0.0
+    let downpipe: f64 = 0.0
+    let collector: f64 = 0.0
+    for run in sys.runs {
+        if rain_system_kind(sys, run.system) != "rainwater" { continue }
+        let l = run_length(c, sys, run.clone())
+        let fk = match find_node(sys, run.from) { .Some(n) => n.kind.clone(), .None => "".clone() }
+        let tk = match find_node(sys, run.to) { .Some(n) => n.kind.clone(), .None => "".clone() }
+        if fk == "gutter" || tk == "gutter" {
+            gutter += l
+        } else if fk == "downpipe" || tk == "downpipe" {
+            downpipe += l
+        } else {
+            collector += l
+        }
+    }
+    let assumed = if rain_is_assumed(c.house) {
+        "Rainfall from Madrid (zone A, isohyet 30, i = 90 mm/h) is assumed because `rain` is missing.".clone()
+    } else { "".clone() }
+    .Some(RainSummary {
+        zone: r.zone.clone(), isohyet: r.isohyet, intensity: i, factor: f,
+        roof_area: round2(rain_roof_area(c)), gutter_length: round2(gutter),
+        downpipe_length: round2(downpipe), collector_length: round2(collector), assumed,
+    })
+}
+
 /// Circuit and pipe quantities, rounded for display.
 pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
     let .Some(sys) = c.house.systems else { return .None }
@@ -703,7 +945,8 @@ pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
             }
         }
     }
-    .Some(MepSummary { groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage })
+    let rain = rain_summary(c, sys)
+    .Some(MepSummary { groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage, rain })
 }
 
 pub fn effective_material(g: SystemGroup, r: SystemRun) -> str {
