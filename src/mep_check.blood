@@ -229,29 +229,25 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
     // 6. Wet zones, ITC-BT-27 and ITC-BT-25 Table 2 note 2.
     check_wet_zones(c, sys, mut v)
 
-    // 7. Voltage drop, ITC-BT-25 3.
-    for r in sys.runs {
-        if group_kind(sys, r.system) != "electricity" { continue }
-        let .Some(cg) = circuit_for_run(sys, r) else { continue }
-        let i_a = cg.breaker_a ?? 0.0
-        let s_mm2 = r.section_mm2 ?? cg.section_mm2 ?? 0.0
-        if i_a <= 0.0 || s_mm2 <= 0.0 { continue }
-        let vd = voltage_drop_pct(c, sys, r.clone(), i_a, s_mm2)
-        if vd > VOLTAGE_DROP_LIMIT_PCT + 0.0001 {
-            let routed = r.path.len() >= 2
-            let severity = if routed { "error".clone() } else { "warning".clone() }
+    // 7. Voltage drop to the farthest point, ITC-BT-19 and ITC-BT-52 (C13).
+    for g in sys.groups {
+        if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
+        let path = circuit_path(c, sys, g.clone())
+        if path.worst_node.is_empty() { continue }
+        let limit = voltage_drop_limit_pct(g.circuit_type)
+        if path.drop_pct > limit + 0.0001 {
+            let severity = if path.routed { "error".clone() } else { "warning".clone() }
             let level = "".clone()
             let at_x = 0.0
             let at_y = 0.0
-            for n in sys.nodes {
-                if n.id == r.from { level = n.level.clone(); let (x, y) = node_xy(n); at_x = x; at_y = y }
+            if find_node(sys, path.worst_node.clone()) is .Some(n) {
+                level = n.level.clone()
+                let (x, y) = node_xy(n)
+                at_x = x
+                at_y = y
             }
-            for n in sys.nodes {
-                if n.id == r.to { let (x, y) = node_xy(n); at_x = (at_x + x) / 2.0; at_y = (at_y + y) / 2.0 }
-            }
-            let l = run_length(c, sys, r.clone())
-            let h = mep_finding("elec_voltage_drop", severity, level, [r.id.clone(), cg.id.clone()], "Run ${r.id} on ${cg.circuit_type} has ${dec(vd)}% voltage drop over ${dec(l)} m (limit 3%).", "Use a larger `section_mm2`, shorten the route, or split the circuit.")
-            v.push(set_at(set_ml(move h, vd, VOLTAGE_DROP_LIMIT_PCT), at_x, at_y))
+            let h = mep_finding("elec_voltage_drop", severity, level, [path.worst_node.clone(), g.id.clone()], "Circuit ${g.id} (${g.circuit_type}) to ${path.worst_node} has ${dec(path.drop_pct)}% voltage drop over ${dec(path.length)} m (limit ${dec(limit)}%).", "Use a larger `section_mm2`, shorten the route, or split the circuit.")
+            v.push(set_at(set_ml(move h, path.drop_pct, limit), at_x, at_y))
         }
     }
 }
@@ -287,21 +283,6 @@ priv fn main_electrical(sys: Systems) -> str {
     for g in sys.groups { if g.kind == "electricity" && g.circuit_type.is_empty() { return g.id.clone() } }
     for g in sys.groups { if g.kind == "electricity" { return g.id.clone() } }
     "".clone()
-}
-
-priv fn circuit_limits(ct: str) -> Option<(f64, f64, f64, f64)> {
-    match ct {
-        "C1" | "C6" => .Some((10.0, 1.5, 16.0, 30.0)),
-        "C2" | "C7" => .Some((16.0, 2.5, 20.0, 20.0)),
-        "C3" => .Some((25.0, 6.0, 25.0, 2.0)),
-        "C4" => .Some((20.0,4.0,20.0,3.0)),
-        "C5" | "C12" => .Some((16.0, 2.5, 20.0, 6.0)),
-        "C8" | "C9" => .Some((25.0, 6.0, 25.0, 0.0)),
-        "C10" => .Some((16.0, 2.5, 20.0, 1.0)),
-        "C11" => .Some((10.0, 1.5, 16.0, 0.0)),
-        "C13" => .Some((0.0, 2.5, 20.0, 3.0)),
-        _ => .None,
-    }
 }
 
 priv struct RoomCounts {
@@ -433,21 +414,6 @@ priv fn check_wet_zones(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
             }
         }
     }
-}
-
-priv fn circuit_for_run(sys: Systems, r: SystemRun) -> Option<SystemGroup> {
-    for g in sys.groups {
-        if g.kind == "electricity" && g.id == r.system && !g.circuit_type.is_empty() { return .Some(g.clone()) }
-    }
-    for id in [r.from.clone(), r.to.clone()] {
-        let .Some(n) = find_node(sys, id) else { continue }
-        if !n.circuit.is_empty() {
-            for g in sys.groups {
-                if g.kind == "electricity" && !g.circuit_type.is_empty() && (g.id == n.circuit || g.circuit_type == n.circuit) { return .Some(g.clone()) }
-            }
-        }
-    }
-    .None
 }
 
 // ---------------------------------------------------------------------------

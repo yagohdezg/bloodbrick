@@ -117,10 +117,21 @@ pub struct CircuitSummary {
     pub section_mm2: Option<f64> = .None
     pub points: u64
     pub max_length: f64
+    pub path_length: f64 = 0.0
+    @std.Json(omit_empty)
+    pub worst_node: str = ""
     pub voltage_drop_pct: f64
     @std.Json(omit_empty)
     pub rcd_id: str = ""
     pub dedicated_rcd: bool = false
+}
+
+/// Voltage drop along the worst path from the panel to a point of a circuit.
+pub struct CircuitPath {
+    pub length: f64 = 0.0
+    pub drop_pct: f64 = 0.0
+    pub worst_node: str = ""
+    pub routed: bool = true
 }
 
 @derive(std.Json)
@@ -314,6 +325,7 @@ pub fn node_circuit_type(sys: Systems, n: SystemNode) -> str {
         "socket_16a" => "C2".clone(),
         "socket_25a" => "C3".clone(),
         "socket_20a" => "C4".clone(),
+        "ev_charger" => "C13".clone(),
         _ => "".clone(),
     }
 }
@@ -336,11 +348,145 @@ pub fn circuit_points(sys: Systems, g: SystemGroup) -> u64 {
 /// at 20 °C it would be 56). Drop is computed at 230 V single phase: 2·L·I / (γ·S) / 230 × 100.
 pub const GAMMA_COPPER_70C: f64 = 48.0
 pub const VOLTAGE_DROP_LIMIT_PCT: f64 = 3.0
+pub const VOLTAGE_DROP_LIMIT_C13_PCT: f64 = 5.0
+
+/// ITC-BT-19 gives 3% for every circuit; ITC-BT-52 allows 5% for C13 (EV charger).
+pub fn voltage_drop_limit_pct(circuit_type: str) -> f64 {
+    if circuit_type == "C13" { VOLTAGE_DROP_LIMIT_C13_PCT } else { VOLTAGE_DROP_LIMIT_PCT }
+}
+
+/// Breaker, minimum section, minimum conduit and maximum points of a circuit, ITC-BT-25 Table 1.
+pub fn circuit_limits(ct: str) -> Option<(f64, f64, f64, f64)> {
+    match ct {
+        "C1" | "C6" => .Some((10.0, 1.5, 16.0, 30.0)),
+        "C2" | "C7" => .Some((16.0, 2.5, 20.0, 20.0)),
+        "C3" => .Some((25.0, 6.0, 25.0, 2.0)),
+        "C4" => .Some((20.0, 4.0, 20.0, 3.0)),
+        "C5" | "C12" => .Some((16.0, 2.5, 20.0, 6.0)),
+        "C8" | "C9" => .Some((25.0, 6.0, 25.0, 0.0)),
+        "C10" => .Some((16.0, 2.5, 20.0, 1.0)),
+        "C11" => .Some((10.0, 1.5, 16.0, 0.0)),
+        "C13" => .Some((0.0, 2.5, 20.0, 3.0)),
+        _ => .None,
+    }
+}
+
+pub fn voltage_drop_segment_pct(length: f64, breaker_a: f64, section_mm2: f64) -> f64 {
+    if breaker_a <= 0.0 || section_mm2 <= 0.0 { return 0.0 }
+    (2.0 * length * breaker_a) / (GAMMA_COPPER_70C * section_mm2) / 230.0 * 100.0
+}
 
 pub fn voltage_drop_pct(c: Compiled, sys: Systems, run: SystemRun, breaker_a: f64, section_mm2: f64) -> f64 {
-    if breaker_a <= 0.0 || section_mm2 <= 0.0 { return 0.0 }
-    let l = run_length(c, sys, run.clone())
-    (2.0 * l * breaker_a) / (GAMMA_COPPER_70C * section_mm2) / 230.0 * 100.0
+    voltage_drop_segment_pct(run_length(c, sys, run), breaker_a, section_mm2)
+}
+
+/// Circuit a run belongs to: its own circuit group, an endpoint's `circuit`, or (on the
+/// main electrical group) the circuit type inferred from a non-panel endpoint.
+pub fn circuit_for_run(sys: Systems, r: SystemRun) -> Option<SystemGroup> {
+    for g in sys.groups {
+        if g.kind == "electricity" && g.id == r.system && !g.circuit_type.is_empty() { return .Some(g.clone()) }
+    }
+    let ends: Vec<str> = [r.from.clone(), r.to.clone()]
+    for i in 0..ends.len() {
+        let id = ends[i].clone()
+        let .Some(n) = find_node(sys, id) else { continue }
+        if !n.circuit.is_empty() {
+            for g in sys.groups {
+                if g.kind == "electricity" && !g.circuit_type.is_empty() && (g.id == n.circuit || g.circuit_type == n.circuit) { return .Some(g.clone()) }
+            }
+        }
+    }
+    let .Some(rg) = find_group(sys, r.system) else { return .None }
+    if rg.kind != "electricity" { return .None }
+    for i in 0..ends.len() {
+        let id = ends[i].clone()
+        let .Some(n) = find_node(sys, id) else { continue }
+        if n.kind == "panel" { continue }
+        let ct = node_circuit_type(sys, n)
+        if ct.is_empty() { continue }
+        for g in sys.groups {
+            if g.kind == "electricity" && !g.circuit_type.is_empty() && g.circuit_type == ct { return .Some(g.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn system_index_of(xs: [str], x: str) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == x { return .Some(i) } }
+    .None
+}
+
+/// Walks the runs of a circuit from the panel and sums the drop to its farthest point.
+pub fn circuit_path(c: Compiled, sys: Systems, g: SystemGroup) -> CircuitPath {
+    let empty = CircuitPath { length: 0.0, drop_pct: 0.0, worst_node: "".clone(), routed: true }
+    let runs: Vec<SystemRun> = []
+    for r in sys.runs {
+        let .Some(cg) = circuit_for_run(sys, r.clone()) else { continue }
+        if cg.id == g.id { runs.push(r.clone()) }
+    }
+    if runs.len() == 0 { return empty }
+    let breaker = match g.breaker_a {
+        .Some(b) => b,
+        .None => match circuit_limits(g.circuit_type) { .Some(lim) => lim.0, .None => 0.0 },
+    }
+    let ids: Vec<str> = []
+    for n in sys.nodes {
+        if n.kind == "panel" && !includes(ids, n.id.clone()) { ids.push(n.id.clone()) }
+    }
+    for r in runs {
+        if !includes(ids, r.from.clone()) { ids.push(r.from.clone()) }
+        if !includes(ids, r.to.clone()) { ids.push(r.to.clone()) }
+    }
+    let n = ids.len()
+    let total_len: Vec<f64> = Vec.filled(n, 0.0)
+    let total_drop: Vec<f64> = Vec.filled(n, 0.0)
+    let all_routed: Vec<bool> = Vec.filled(n, true)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+    for i in 0..n {
+        let .Some(nd) = find_node(sys, ids[i].clone()) else { continue }
+        if nd.kind == "panel" {
+            seen[i] = true
+            queue.push(i)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let a = queue[head]
+        head += 1
+        for r in runs {
+            let .Some(ia) = system_index_of(ids, r.from.clone()) else { continue }
+            let .Some(ib) = system_index_of(ids, r.to.clone()) else { continue }
+            let b = if ia == a { ib } else if ib == a { ia } else { continue }
+            if seen[b] { continue }
+            let l = run_length(c, sys, r.clone())
+            let s = r.section_mm2 ?? g.section_mm2 ?? 0.0
+            total_len[b] = total_len[a] + l
+            total_drop[b] = total_drop[a] + voltage_drop_segment_pct(l, breaker, s)
+            all_routed[b] = all_routed[a] && r.path.len() >= 2
+            seen[b] = true
+            queue.push(b)
+        }
+    }
+    let best_len = 0.0
+    let best_drop = 0.0
+    let best_node = "".clone()
+    let best_routed = true
+    let found = false
+    for i in 0..n {
+        if !seen[i] { continue }
+        let .Some(nd) = find_node(sys, ids[i].clone()) else { continue }
+        if nd.kind == "panel" { continue }
+        if !found || total_drop[i] > best_drop + 0.0000001 || ((total_drop[i] - best_drop).abs() <= 0.0000001 && total_len[i] > best_len) {
+            found = true
+            best_len = total_len[i]
+            best_drop = total_drop[i]
+            best_node = ids[i].clone()
+            best_routed = all_routed[i]
+        }
+    }
+    if !found { return empty }
+    CircuitPath { length: best_len, drop_pct: best_drop, worst_node: best_node, routed: best_routed }
 }
 
 fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
@@ -352,24 +498,18 @@ pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
     for g in sys.groups {
         if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
         let points = circuit_points(sys, g)
-        let breaker = g.breaker_a ?? 0.0
-        let section = g.section_mm2 ?? 0.0
         let max_len = 0.0
-        let max_vd = 0.0
         for r in sys.runs {
-            let from_mine = node_is_in_circuit(sys, r.from, g)
-            let to_mine = node_is_in_circuit(sys, r.to, g)
-            let mine = r.system == g.id || (from_mine && to_mine) || (r.system == g.parent && g.parent != "" && from_mine)
-            if !mine { continue }
+            let .Some(cg) = circuit_for_run(sys, r.clone()) else { continue }
+            if cg.id != g.id { continue }
             let l = run_length(c, sys, r.clone())
             if l > max_len { max_len = l }
-            let s = r.section_mm2 ?? section
-            let vd = voltage_drop_pct(c, sys, r, breaker, s)
-            if vd > max_vd { max_vd = vd }
         }
+        let path = circuit_path(c, sys, g.clone())
         circuits.push(CircuitSummary {
             id: g.id.clone(), circuit_type: g.circuit_type.clone(), breaker_a: g.breaker_a, section_mm2: g.section_mm2,
-            points, max_length: round2(max_len), voltage_drop_pct: round2(max_vd), rcd_id: g.rcd_id.clone(), dedicated_rcd: g.dedicated_rcd,
+            points, max_length: round2(max_len), path_length: round2(path.length), worst_node: path.worst_node.clone(),
+            voltage_drop_pct: round2(path.drop_pct), rcd_id: g.rcd_id.clone(), dedicated_rcd: g.dedicated_rcd,
         })
     }
     let plumbing: Vec<PipeSummary> = []
@@ -415,11 +555,6 @@ pub fn mep_summary(c: Compiled) -> Option<MepSummary> {
         }
     }
     .Some(MepSummary { groups: sys.groups.len(), nodes: sys.nodes.len(), runs: sys.runs.len(), circuits, plumbing, drainage })
-}
-
-priv fn node_is_in_circuit(sys: Systems, id: str, g: SystemGroup) -> bool {
-    let .Some(n) = find_node(sys, id) else { return false }
-    node_in_circuit(sys, n, g)
 }
 
 pub fn effective_material(g: SystemGroup, r: SystemRun) -> str {
