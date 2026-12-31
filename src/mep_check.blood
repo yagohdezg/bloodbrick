@@ -295,13 +295,16 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
     }
     let ev_present = false
     let ac_present = false
+    let electric_heating = has_circuit(sys, "C8")
     for n in sys.nodes {
         if n.kind == "ev_charger" { ev_present = true }
         if n.kind == "ac" { ac_present = true }
+        if n.kind == "heater" { electric_heating = true }
     }
-    let heat_pump = any_heat_pump(c) || any_heat_pump_node(c, sys)
+    if has_circuit(sys, "C9") { ac_present = true }
+    if has_circuit(sys, "C13") { ev_present = true }
     let usable = m.usable > 160.0 + EPS
-    let elevated = usable || ev_present || ac_present || heat_pump || has_circuit(sys, "C8") || has_circuit(sys, "C9") || has_circuit(sys, "C10") || has_circuit(sys, "C11") || has_circuit(sys, "C13") || lights > 30 || general_sockets > 20 || wet_sockets > 6
+    let elevated = electrical_grade(c, m, sys.clone()) == "elevated"
     if elevated {
         if lights > 30 && !has_circuit(sys, "C6") {
             let h = mep_finding("elec_grade_circuits", "error", "", ["C6".clone()], "More than 30 lighting points need the additional circuit C6.", "Add a second lighting circuit C6.")
@@ -319,7 +322,7 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
             let h = mep_finding("elec_grade_circuits", "error", "", ["C7".clone()], "More than 160 m² of usable floor area needs the additional circuit C7.", "Add the additional general socket circuit C7 for houses over 160 m².")
             v.push(set_ml(move h, m.usable, 160.0))
         }
-        if (heat_pump || ac_present) && !has_extra_circuit(sys) {
+        if (electric_heating || ac_present) && !has_extra_circuit(sys) {
             let h = mep_finding("elec_grade_circuits", "error", "", ["extra".clone()], "Elevated electrification needs an additional circuit (C6-C13).", "Add the applicable additional circuit: C6/C7/C12 for extra points, or C8-C11/C13 for heating, AC, hot water, dryer or EV charging.")
             v.push(move h)
         }
@@ -350,45 +353,86 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
         }
     }
 
-    // 4. Circuit breaker, section, conduit and point limits, ITC-BT-25 Table 1.
+    // 4. Circuit breaker, section, conduit, point limits and load, ITC-BT-25 Table 1.
     for g in sys.groups {
         if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
-        let .Some(lim) = circuit_limits(g.circuit_type) else { continue }
-        let nominal_a = lim.0
-        let min_section = lim.1
-        let min_conduit = lim.2
-        let max_points = lim.3
+        let .Some(spec) = circuit_spec(g.circuit_type) else { continue }
+        let nominal_a = spec.nominal_a
+        let min_section = spec.min_section
+        let min_conduit = spec.min_conduit
+        let max_points = spec.max_points.to_f64()
         if nominal_a > 0.0 && g.breaker_a is .Some(b) && (b - nominal_a).abs() > 0.01 {
             let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "breaker".clone()], "Circuit ${g.id} (${g.circuit_type}) has a ${dec(b)} A breaker; the table gives ${dec(nominal_a)} A.", "Set `breaker_a` to the nominal value for ${g.circuit_type}.")
             v.push(set_ml(move h, b, nominal_a))
         }
+        let section_small = false
         if g.section_mm2 is .Some(s) && s < min_section - EPS {
+            section_small = true
             let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "section".clone()], "Circuit ${g.id} (${g.circuit_type}) uses ${dec(s)} mm² copper; the minimum is ${dec(min_section)} mm².", "Increase `section_mm2` to at least ${dec(min_section)}.")
             v.push(set_ml(move h, s, min_section))
         }
-        if g.conduit_mm is .Some(con) && con < min_conduit - EPS {
-            let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "conduit".clone()], "Circuit ${g.id} (${g.circuit_type}) uses a ${dec(con)} mm conduit; the minimum is ${dec(min_conduit)} mm.", "Increase `conduit_mm` to at least ${dec(min_conduit)}.")
-            v.push(set_ml(move h, con, min_conduit))
+        let conduit_required = circuit_conduit_min_mm(sys, g.clone())
+        if g.conduit_mm is .Some(con) {
+            if con < min_conduit - EPS {
+                let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "conduit".clone()], "Circuit ${g.id} (${g.circuit_type}) uses a ${dec(con)} mm conduit; the minimum is ${dec(min_conduit)} mm.", "Increase `conduit_mm` to at least ${dec(min_conduit)}.")
+                v.push(set_ml(move h, con, min_conduit))
+            }
+            if con < conduit_required - EPS {
+                let h = mep_finding("elec_conduit_fill", "error", "", [g.id.clone(), "conduit".clone()], "Circuit ${g.id} (${g.circuit_type}) uses a ${dec(con)} mm conduit; ITC-BT-21 Table 5 needs ${dec(conduit_required)} mm for its wires.", "Increase `conduit_mm` to at least ${dec(conduit_required)} mm.")
+                v.push(set_ml(move h, con, conduit_required))
+            }
         }
         let pts = circuit_points(sys, g)
-        if max_points > 0.0 && pts.to_f64() > max_points + 0.0001 {
+        let pts_exceed = max_points > 0.0 && pts.to_f64() > max_points + 0.0001
+        if pts_exceed {
             let h = mep_finding("elec_circuit_limits", "error", "", [g.id.clone(), "points".clone()], "Circuit ${g.id} (${g.circuit_type}) has $pts points; the maximum is ${dec(max_points)}.", "Split the points over another circuit.")
             v.push(set_ml(move h, pts.to_f64(), max_points))
         }
+        let phases = board_phases(sys, g.clone())
+        let voltage = board_voltage(sys, g.clone())
+        let section = circuit_effective_section(g.clone())
+        let iz = cable_ampacity_iz(section, phases)
+        let breaker = match g.breaker_a {
+            .Some(b) => b,
+            .None => nominal_a,
+        }
+        if g.breaker_a is .Some(b) && iz > 0.0 && b > iz + EPS {
+            let h = mep_finding("elec_circuit_ampacity", "error", "", [g.id.clone(), "ampacity".clone()], "Circuit ${g.id} (${g.circuit_type}) has a ${dec(b)} A breaker; its cable ampacity Iz is ${dec(iz)} A.", "Use a larger `section_mm2` or a smaller `breaker_a`.")
+            v.push(set_ml(move h, b, iz))
+        }
         let load = circuit_load_w(sys, g.clone())
-        if load > 0.0 {
-            let phases = board_phases(sys, g.clone())
-            let voltage = board_voltage(sys, g.clone())
-            let breaker = match g.breaker_a {
-                .Some(b) => b,
-                .None => match circuit_limits(g.circuit_type) { .Some(lim) => lim.0, .None => 0.0 },
+        let current = circuit_current_a(sys, g.clone())
+        let invalid_table = pts_exceed || (nominal_a > 0.0 && breaker < nominal_a - EPS) || section_small
+        if load > 0.0 && breaker > 0.0 {
+            let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0f64 }
+            let capacity = breaker * voltage * factor
+            if load > capacity + 0.0001 {
+                let sev = if invalid_table || nominal_a <= 0.0 { "error".clone() } else { "warning".clone() }
+                let h = mep_finding("elec_circuit_load", sev, "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) carries ${dec(load)} W of declared appliance load; its ${dec(breaker)} A breaker at ${dec(voltage)} V allows ${dec(capacity)} W.", "Reduce the loads on ${g.id} or split them over another circuit.")
+                v.push(set_ml(move h, load, capacity))
             }
-            if breaker > 0.0 {
-                let factor: f64 = if phases == 3 { (3.0f64).sqrt() } else { 1.0f64 }
-                let capacity = breaker * voltage * factor
-                if load > capacity + 0.0001 {
-                    let h = mep_finding("elec_circuit_load", "error", "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) carries ${dec(load)} W; its ${dec(breaker)} A breaker at ${dec(voltage)} V allows ${dec(capacity)} W.", "Reduce the loads on ${g.id} or split them over another circuit.")
-                    v.push(set_ml(move h, load, capacity))
+        }
+        if breaker > 0.0 && current > breaker + 0.0001 && invalid_table {
+            let h = mep_finding("elec_circuit_load", "error", "", [g.id.clone(), "load".clone()], "Circuit ${g.id} (${g.circuit_type}) has a design current of ${dec(current)} A above its ${dec(breaker)} A breaker (Table 1 nominal ${dec(nominal_a)} A).", "Use the Table 1 nominal breaker and section, or split the points over another circuit.")
+            v.push(set_ml(move h, current, breaker))
+        }
+    }
+
+    // 4b. Main supply grade, IGA and contracted power, ITC-BT-10.
+    if electrical_main_summary(c, m, sys.clone()) is .Some(main) {
+        let min_iga: f64 = if main.grade == "elevated" { 40.0 } else { 25.0 }
+        let board_id = main_electrical(sys)
+        if main.iga_a is .Some(iga) && iga < min_iga - EPS {
+            let h = mep_finding("elec_grade_power", "error", "", [board_id.clone(), "iga".clone()], "Main board ${board_id} has a ${dec(iga)} A IGA; ${main.grade} electrification needs at least ${dec(min_iga)} A.", "Set `iga_a` on ${board_id} to at least ${dec(min_iga)} A (recommended ${dec(main.recommended_iga_a)} A).")
+            v.push(set_ml(move h, iga, min_iga))
+        }
+        for g in sys.groups {
+            if g.kind != "electricity" || !g.circuit_type.is_empty() || g.id != board_id { continue }
+            if g.contracted_kw is .Some(kw) {
+                let contracted_w = kw * 1000.0
+                if contracted_w < main.demand_w - EPS {
+                    let h = mep_finding("elec_contracted_power", "warning", "", [g.id.clone(), "contracted".clone()], "Contracted power ${dec(kw)} kW is below the estimated demand ${dec(main.demand_w / 1000.0)} kW; contracting less is allowed if it is what you want.", "Contract at least ${dec(main.recommended_contracted_w / 1000.0)} kW, or keep it lower as a deliberate choice.")
+                    v.push(set_ml(move h, contracted_w, main.demand_w))
                 }
             }
         }
