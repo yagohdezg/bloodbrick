@@ -33,6 +33,118 @@ pub fn group_visible(d: Discipline, g: SystemGroup) -> bool {
     }
 }
 
+/// View-only layer switches of the four plumbing systems. It is never written to the house.
+@derive(Copy, Eq)
+pub struct MepMask {
+    pub cold_water: bool = true
+    pub hot_water: bool = true
+    pub drainage: bool = true
+    pub vent: bool = true
+}
+
+pub fn MepMask.all() -> MepMask { MepMask {} }
+
+pub fn MepMask.allows(m: MepMask, kind: str) -> bool {
+    match kind {
+        "cold_water" => m.cold_water,
+        "hot_water" => m.hot_water,
+        "drainage" => m.drainage,
+        "vent" => m.vent,
+        _ => true,
+    }
+}
+
+pub fn MepMask.toggled(m: MepMask, kind: str) -> MepMask {
+    match kind {
+        "cold_water" => MepMask { cold_water: !m.cold_water, hot_water: m.hot_water, drainage: m.drainage, vent: m.vent },
+        "hot_water" => MepMask { cold_water: m.cold_water, hot_water: !m.hot_water, drainage: m.drainage, vent: m.vent },
+        "drainage" => MepMask { cold_water: m.cold_water, hot_water: m.hot_water, drainage: !m.drainage, vent: m.vent },
+        "vent" => MepMask { cold_water: m.cold_water, hot_water: m.hot_water, drainage: m.drainage, vent: !m.vent },
+        _ => m,
+    }
+}
+
+/// A comma-separated system filter from the command line or MCP, such as `drainage` or `cold_water,vent`.
+pub fn parse_system_mask(text: str) -> Option<MepMask> {
+    let t = ascii_lower(text.trim())
+    if t.is_empty() || t == "all" { return .Some(MepMask {}) }
+    let m = MepMask { cold_water: false, hot_water: false, drainage: false, vent: false }
+    let any = false
+    for part in std.text.split(t, ",") {
+        let q = part.trim()
+        if q.is_empty() { continue }
+        match q {
+            "cold_water" | "cold" => { m.cold_water = true; any = true },
+            "hot_water" | "hot" => { m.hot_water = true; any = true },
+            "drainage" | "drain" => { m.drainage = true; any = true },
+            "vent" => { m.vent = true; any = true },
+            "plumbing" | "water" => {
+                m.cold_water = true
+                m.hot_water = true
+                m.drainage = true
+                m.vent = true
+                any = true
+            },
+            "electricity" | "heating" | "ventilation" | "structure" => { any = true },
+            _ => return .None,
+        }
+    }
+    if !any { return .None }
+    .Some(m)
+}
+
+/// `system` from a view or export: empty means all systems.
+pub fn view_mask_from_text(text: str) -> Option<MepMask> {
+    if text.trim().is_empty() { return .Some(MepMask {}) }
+    parse_system_mask(text)
+}
+
+pub fn group_shown(d: Discipline, g: SystemGroup, m: MepMask) -> bool {
+    group_visible(d, g) && m.allows(g.kind.clone())
+}
+
+/// The line patterns shared by the plan drawing and the legend.
+@derive(Copy, Eq)
+pub enum LinePattern { Solid, ShortDash, DashDot }
+
+/// The diagram symbol of a system in a legend.
+@derive(Copy, Eq)
+pub enum MepSymbol { None, Valve, Stack, FlowArrow, Panel }
+
+/// One row of the shared style table: color, line, width, symbol and legend words.
+pub struct MepStyle {
+    pub color: V3
+    pub pattern: LinePattern
+    pub width: f64
+    pub symbol: MepSymbol
+    pub label: str
+    pub flow_arrows: bool
+}
+
+/// One system's style. A run that is buried uses `DashDot` in place of its pattern.
+pub fn system_style(kind: str, ct: str) -> MepStyle {
+    match kind {
+        "cold_water" => MepStyle { color: mep_rgb(37.0, 99.0, 235.0), pattern: .Solid, width: 2.2, symbol: .Valve, label: "Cold water".clone(), flow_arrows: false },
+        "hot_water" => MepStyle { color: mep_rgb(220.0, 38.0, 38.0), pattern: .Solid, width: 2.2, symbol: .Valve, label: "Hot water".clone(), flow_arrows: false },
+        "drainage" => MepStyle { color: mep_rgb(120.0, 83.0, 59.0), pattern: .Solid, width: 3.8, symbol: .Stack, label: "Drainage".clone(), flow_arrows: true },
+        "vent" => MepStyle { color: mep_rgb(22.0, 163.0, 74.0), pattern: .ShortDash, width: 2.0, symbol: .Stack, label: "Vent pipe".clone(), flow_arrows: false },
+        "electricity" => MepStyle {
+            color: circuit_color(ct),
+            pattern: .Solid,
+            width: 2.4,
+            symbol: .Panel,
+            label: if ct.is_empty() { "Electricity".clone() } else { ct.clone() },
+            flow_arrows: false,
+        },
+        "heating" => MepStyle { color: mep_rgb(217.0, 70.0, 239.0), pattern: .Solid, width: 2.2, symbol: .Valve, label: "Heating".clone(), flow_arrows: false },
+        "ventilation" => MepStyle { color: mep_rgb(13.0, 148.0, 136.0), pattern: .ShortDash, width: 2.0, symbol: .Stack, label: "Ventilation".clone(), flow_arrows: false },
+        _ => MepStyle { color: mep_rgb(100.0, 116.0, 139.0), pattern: .Solid, width: 2.4, symbol: .None, label: kind.replace("_", " "), flow_arrows: false },
+    }
+}
+
+pub fn group_style(g: SystemGroup) -> MepStyle { system_style(g.kind.clone(), g.circuit_type.clone()) }
+pub fn run_style(g: SystemGroup) -> MepStyle { group_style(g) }
+
 fn mep_rgb(r: f64, g: f64, b: f64) -> V3 { v3(r, g, b) }
 
 /// Standard readable colors for MEP systems and electrical circuits.
@@ -52,18 +164,7 @@ pub fn circuit_color(ct: str) -> V3 {
     }
 }
 
-pub fn system_color(g: SystemGroup) -> V3 {
-    match g.kind {
-        "cold_water" => mep_rgb(37.0, 99.0, 235.0),
-        "hot_water" => mep_rgb(220.0, 38.0, 38.0),
-        "drainage" => mep_rgb(120.0, 83.0, 59.0),
-        "vent" => mep_rgb(22.0, 163.0, 74.0),
-        "electricity" => circuit_color(g.circuit_type),
-        "heating" => mep_rgb(217.0, 70.0, 239.0),
-        "ventilation" => mep_rgb(13.0, 148.0, 136.0),
-        _ => mep_rgb(100.0, 116.0, 139.0),
-    }
-}
+pub fn system_color(g: SystemGroup) -> V3 { group_style(g).color }
 
 pub fn color_u32(c: V3) -> u32 {
     let r = c.x.round().max(0.0).min(255.0).to_u64()
@@ -102,6 +203,11 @@ pub fn node_visible(d: Discipline, sys: Systems, n: SystemNode) -> bool {
     group_visible(d, g)
 }
 
+pub fn node_shown(d: Discipline, sys: Systems, n: SystemNode, m: MepMask) -> bool {
+    let .Some(g) = node_group(sys, n) else { return false }
+    group_shown(d, g, m)
+}
+
 pub fn node_color(sys: Systems, n: SystemNode) -> V3 {
     if node_group(sys, n) is .Some(g) {
         if g.kind == "electricity" {
@@ -138,6 +244,58 @@ pub fn run_color(sys: Systems, r: SystemRun, g: SystemGroup) -> V3 {
     system_color(g)
 }
 
+pub fn run_line_pattern(r: SystemRun, st: MepStyle) -> LinePattern {
+    if r.buried { .DashDot } else { st.pattern }
+}
+
+/// One row of the legend: the same color, line, width, symbol and words that the plan draws.
+pub struct LegendItem {
+    pub id: str
+    pub kind: str
+    pub label: str
+    pub color: V3
+    pub pattern: LinePattern
+    pub width: f64
+    pub symbol: MepSymbol
+    pub flow_arrows: bool
+}
+
+/// Legend rows grouped by system, filtered by the discipline and the view-only mask.
+pub fn legend_items(sys: Systems, d: Discipline, mask: MepMask) -> Vec<LegendItem> {
+    let out: Vec<LegendItem> = []
+    for g in sys.groups {
+        if !group_shown(d, g.clone(), mask) { continue }
+        let st = group_style(g.clone())
+        let label = if g.kind == "electricity" {
+            if g.circuit_type.is_empty() { "Panel / board".clone() } else { "${g.circuit_type} · ${g.id}" }
+        } else { st.label.clone() }
+        let color = if g.kind == "electricity" && g.circuit_type.is_empty() { circuit_color("") } else { st.color }
+        out.push(LegendItem {
+            id: g.id.clone(), kind: g.kind.clone(), label, color, pattern: st.pattern, width: st.width,
+            symbol: st.symbol, flow_arrows: st.flow_arrows,
+        })
+    }
+    out
+}
+
+pub fn mep_legend_items(sys: Systems, d: Discipline, mask: MepMask) -> Vec<LegendItem> { legend_items(sys, d, mask) }
+
+pub fn mep_legend(sys: Systems, d: Discipline, mask: MepMask) -> Vec<LegendItem> { legend_items(sys, d, mask) }
+
+pub fn discipline_label(d: Discipline) -> str {
+    match d {
+        .House => "House".clone(),
+        .Plumbing => "Plumbing".clone(),
+        .Electricity => "Electricity".clone(),
+        .Coordination => "Coordination".clone(),
+    }
+}
+
+/// The title of a discipline plan sheet, for example "Plumbing — Ground".
+pub fn plan_sheet_title(d: Discipline, level_name: str) -> str {
+    "${discipline_label(d)} — $level_name"
+}
+
 fn mep_key(kind: str, ct: str) -> str {
     if kind == "electricity" {
         if ct.is_empty() { "mep_electricity_main".clone() } else { "mep_electricity_$ct".clone() }
@@ -151,44 +309,94 @@ fn short_num(x: f64) -> str {
     if (r - r.round()).abs() < 0.0001 { "${r.round().to_i64()}" } else { std.text.fmt_f64_fixed(r, 1) }
 }
 
-fn run_label(sys: Systems, r: SystemRun, g: SystemGroup) -> str {
-    if g.kind == "electricity" {
-        let ct = run_circuit_type(sys, r, g)
-        if !ct.is_empty() { return ct }
-        return "".clone()
-    }
+fn run_label(sys: Systems, r: SystemRun, g: SystemGroup, ids: bool) -> str {
     let s = ""
-    if r.dn_mm is .Some(d) {
-        s = "Ø${short_num(d)}"
-    } else if g.default_dn_mm is .Some(d) {
-        s = "Ø${short_num(d)}"
+    if g.kind == "electricity" {
+        let ct = run_circuit_type(sys, r.clone(), g)
+        if !ct.is_empty() { s = ct } else { s = "".clone() }
+        if ids && !r.id.is_empty() {
+            if !s.is_empty() { s.push(" · ") }
+            s.push(r.id.clone())
+        }
+        return s
+    }
+    let dn: Option<f64> = match r.dn_mm {
+        .Some(d) => .Some(d),
+        .None => match g.default_dn_mm {
+            .Some(d) => .Some(d),
+            .None => if g.kind == "drainage" { .Some(50.0) } else { .None },
+        },
+    }
+    if dn is .Some(d) {
+        if g.kind == "drainage" { s = "DN ${short_num(d)}" } else { s = "Ø${short_num(d)}" }
     }
     if r.slope is .Some(sl) {
-        if !s.is_empty() { s.push(" ") }
+        if !s.is_empty() { s.push(" · ") }
         s.push("${short_num(sl * 100.0)}%")
+    }
+    if r.path.len() >= 2 {
+        let p0 = r.path[0]
+        let p1 = r.path[r.path.len() - 1]
+        if p0.len() > 2 && p1.len() > 2 {
+            let z0 = p0[2]
+            let z1 = p1[2]
+            if (z1 - z0).abs() > 0.01 {
+                if !s.is_empty() { s.push(" · ") }
+                if z1 < z0 { s.push("drop ${short_num((z0 - z1).abs())} m") }
+                else { s.push("rise ${short_num((z1 - z0).abs())} m") }
+            }
+        }
+    }
+    if ids && !r.id.is_empty() {
+        if !s.is_empty() { s.push(" · ") }
+        s.push(r.id.clone())
     }
     s
 }
 
-fn mep_dashed(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, c: V3, u: f64) {
+priv fn mep_stroke_piece(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, len: f64, a: f64, b: f64, g: f64, c: V3) {
+    if b <= a || len < 0.001 { return }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let t0 = (a / len).max(0.0).min(1.0)
+    let t1 = (b / len).max(0.0).min(1.0)
+    l.line(x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1, g, c)
+}
+
+pub fn mep_stroke(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, c: V3, pattern: LinePattern, u: f64) {
     let dx = x1 - x0
     let dy = y1 - y0
     let len = (dx * dx + dy * dy).sqrt()
     if len < 0.001 { return }
-    if len < u * 12.0 {
-        l.line(x0, y0, x1, y1, g, c)
-        return
-    }
-    let t: f64 = 0.0
-    while t < len {
-        let a = t / len
-        let b = ((t + u * 8.0) / len).min(1.0)
-        l.line(x0 + dx * a, y0 + dy * a, x0 + dx * b, y0 + dy * b, g, c)
-        t += u * 14.0
+    match pattern {
+        .Solid => l.line(x0, y0, x1, y1, g, c),
+        .ShortDash => {
+            let dash = u * 5.5
+            let step = u * 9.5
+            let t: f64 = 0.0
+            while t < len {
+                mep_stroke_piece(mut l, x0, y0, x1, y1, len, t, (t + dash).min(len), g, c)
+                t += step
+            }
+        },
+        .DashDot => {
+            let long = u * 11.0
+            let gap = u * 3.0
+            let dot = u * 1.4
+            let t: f64 = 0.0
+            while t < len {
+                mep_stroke_piece(mut l, x0, y0, x1, y1, len, t, (t + long).min(len), g, c)
+                t += long + gap
+                if t < len {
+                    mep_stroke_piece(mut l, x0, y0, x1, y1, len, t, (t + dot).min(len), g, c)
+                    t += dot + gap
+                }
+            }
+        },
     }
 }
 
-fn mep_circle(mut l: Canvas, x: f64, y: f64, r: f64, g: f64, c: V3) {
+pub fn mep_circle(mut l: Canvas, x: f64, y: f64, r: f64, g: f64, c: V3) {
     let seg: u64 = 24
     let px = x + r
     let py = y
@@ -204,6 +412,18 @@ fn mep_circle(mut l: Canvas, x: f64, y: f64, r: f64, g: f64, c: V3) {
 
 fn mep_plain(mut l: Canvas, x: f64, y: f64, p: f64, s: str, c: V3) {
     l.text(x - text_width(s, p) / 2.0, y - p * 3.5, p, s, c)
+}
+
+fn mep_arrow(mut l: Canvas, x: f64, y: f64, ux: f64, uy: f64, size: f64, c: V3) {
+    let bx = x - ux * size
+    let by = y - uy * size
+    let px = -uy
+    let py = ux
+    let w = size * 0.55
+    let g = (size * 0.30).max(0.8)
+    l.line(x, y, bx + px * w, by + py * w, g, c)
+    l.line(x, y, bx - px * w, by - py * w, g, c)
+    l.line(bx + px * w, by + py * w, bx - px * w, by - py * w, g, c)
 }
 
 fn draw_mep_node(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: SystemNode, col: V3, u: f64, ids: bool) {
@@ -254,10 +474,20 @@ fn draw_mep_node(mut l: Canvas, e: Scale, c: Compiled, sys: Systems, n: SystemNo
             l.line(x - q, y - q * 0.45, x, y, u * 1.5, col)
             l.line(x + q, y + q * 0.45, x, y, u * 1.5, col)
         },
+        "valve" => {
+            // Two opposed triangles, the common valve symbol.
+            let q = r * 0.95
+            for s in [-1.0f64, 1.0] {
+                let ex = x + s * q
+                l.line(ex, y - q, ex, y + q, u * 1.9, col)
+                l.line(ex, y - q, x, y, u * 1.9, col)
+                l.line(ex, y + q, x, y, u * 1.9, col)
+            }
+        },
         "stack" => {
             l.fill_rect(x - r * 1.25, y - r * 1.25, x + r * 1.25, y + r * 1.25, v3(255.0, 255.0, 255.0), 0.78)
+            l.fill_quarter(x, y, r * 1.05, col)
             mep_circle(mut l, x, y, r * 1.05, u * 2.0, col)
-            mep_circle(mut l, x, y, r * 0.62, u * 1.5, col)
             let dn = n.dn_mm ?? 110.0
             label(mut l, x, y + u * 17.0, u * 0.9, "Ø${short_num(dn)}", col)
         },
@@ -308,63 +538,380 @@ pub fn run_plan_points(c: Compiled, sys: Systems, r: SystemRun) -> Vec<(f64, f64
     pts
 }
 
+@derive(Copy)
+struct Seg2 { ax: f64, ay: f64, bx: f64, by: f64 }
+
+struct RunPlan {
+    run: SystemRun
+    group: SystemGroup
+    style: MepStyle
+    pattern: LinePattern
+    color: V3
+    pts_m: Vec<(f64, f64)>
+    segs: Vec<Seg2>
+}
+
+struct Occupancy {
+    boxes: Vec<Rect>
+    segs: Vec<Seg2>
+}
+
+fn seg_rect_hit(s: Seg2, r: Rect) -> bool {
+    let dx = s.bx - s.ax
+    let dy = s.by - s.ay
+    let t0 = 0.0
+    let t1 = 1.0
+    if dx.abs() < 0.000001 {
+        if s.ax < r.x0 || s.ax > r.x1 { return false }
+    } else {
+        let a = (r.x0 - s.ax) / dx
+        let b = (r.x1 - s.ax) / dx
+        let lo = a.min(b)
+        let hi = a.max(b)
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+        if t0 > t1 { return false }
+    }
+    if dy.abs() < 0.000001 {
+        if s.ay < r.y0 || s.ay > r.y1 { return false }
+    } else {
+        let a = (r.y0 - s.ay) / dy
+        let b = (r.y1 - s.ay) / dy
+        let lo = a.min(b)
+        let hi = a.max(b)
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+        if t0 > t1 { return false }
+    }
+    true
+}
+
+fn occ_clear(occ: Occupancy, box: Rect, w: f64, h: f64, margin: f64) -> bool {
+    if box.x0 < margin || box.y0 < margin || box.x1 > w - margin || box.y1 > h - margin { return false }
+    for q in occ.boxes { if box.overlap(q) > 0.0 { return false } }
+    for s in occ.segs { if seg_rect_hit(s, box.grow(1.0)) { return false } }
+    true
+}
+
+fn seg_cross_t(a: Seg2, b: Seg2) -> Option<f64> {
+    let rx = a.bx - a.ax
+    let ry = a.by - a.ay
+    let sx = b.bx - b.ax
+    let sy = b.by - b.ay
+    let den = rx * sy - ry * sx
+    if den.abs() < 0.000001 { return .None }
+    let qx = b.ax - a.ax
+    let qy = b.ay - a.ay
+    let t = (qx * sy - qy * sx) / den
+    let u = (qx * ry - qy * rx) / den
+    if t > 0.025 && t < 0.975 && u > 0.025 && u < 0.975 { .Some(t) } else { .None }
+}
+
+fn node_dirs(c: Compiled, sys: Systems, n: SystemNode) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let p = node_pos(c, n.clone())
+    for r in sys.runs {
+        if r.from != n.id && r.to != n.id { continue }
+        let pts = run_plan_points(c, sys, r.clone())
+        if pts.len() < 2 { continue }
+        let a = pts[0]
+        let b = pts[pts.len() - 1]
+        let da = (a.0 - p[0]) * (a.0 - p[0]) + (a.1 - p[1]) * (a.1 - p[1])
+        let db = (b.0 - p[0]) * (b.0 - p[0]) + (b.1 - p[1]) * (b.1 - p[1])
+        let q = if da < db { b } else { a }
+        let dx = q.0 - p[0]
+        let dy = q.1 - p[1]
+        let len = (dx * dx + dy * dy).sqrt()
+        if len > 0.0001 { out.push((dx / len, dy / len)) }
+    }
+    out
+}
+
+fn draw_junction(mut l: Canvas, x: f64, y: f64, dirs: Vec<(f64, f64)>, degree: u64, col: V3, u: f64) {
+    if degree >= 3 {
+        l.disc(x, y, u * 4.5, v3(255.0, 255.0, 255.0))
+        l.disc(x, y, u * 3.0, col)
+        for d in dirs {
+            l.line(x, y, x + d.0 * u * 8.0, y - d.1 * u * 8.0, u * 1.7, col)
+        }
+    } else if degree == 2 && dirs.len() >= 2 {
+        let a = dirs[0]
+        let b = dirs[1]
+        let dot = a.0 * b.0 + a.1 * b.1
+        if dot < -0.96 { return }
+        let r = u * 4.2
+        let steps: u64 = 6
+        let px = x + a.0 * r
+        let py = y - a.1 * r
+        for i in 1..=steps {
+            let t = i.to_f64() / steps.to_f64()
+            let dx = a.0 * (1.0 - t) + b.0 * t
+            let dy = a.1 * (1.0 - t) + b.1 * t
+            let dl = (dx * dx + dy * dy).sqrt().max(0.0001)
+            let nx = x + dx / dl * r
+            let ny = y - dy / dl * r
+            l.line(px, py, nx, ny, u * 1.6, col)
+            px = nx
+            py = ny
+        }
+    }
+}
+
 /// Overlays active MEP runs, symbols and filtered findings on the washed architectural plan.
-pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, u: f64) {
+pub fn mep_plan_overlay(mut l: Canvas, e: Scale, c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, mask: MepMask, u: f64) -> Vec<Rect> {
     let lev = c.levels[k].n.id
+    let occ = Occupancy { boxes: [], segs: [] }
+    let placed_labels: Vec<Rect> = []
     if c.house.systems is .Some(sys) {
+        let plans: Vec<RunPlan> = []
         for r in sys.runs {
-            let .Some(g) = find_group(sys, r.system) else { continue }
-            if !group_visible(d, g) { continue }
-            let col = run_color(sys, r, g)
+            let .Some(g) = find_group(sys, r.system.clone()) else { continue }
+            if !group_shown(d, g.clone(), mask) { continue }
+            let st = group_style(g.clone())
+            let pattern = run_line_pattern(r.clone(), st.clone())
+            let col = run_color(sys, r.clone(), g.clone())
             let pts = run_plan_points(c, sys, r.clone())
             if pts.len() < 2 { continue }
-            let schematic = r.path.len() < 2
-            let dashed = g.kind == "vent" || schematic
-            let thick = if g.kind == "drainage" { u * 3.4 } else if g.kind == "cold_water" || g.kind == "hot_water" { u * 2.8 } else { u * 2.4 }
-            let best = 0.0
-            let mx = 0.0
-            let my = 0.0
-            for i in 1..pts.len() {
-                let x0 = e.px(pts[i - 1].0)
-                let y0 = e.py(pts[i - 1].1)
-                let x1 = e.px(pts[i].0)
-                let y1 = e.py(pts[i].1)
-                if dashed {
-                    mep_dashed(mut l, x0, y0, x1, y1, thick, col, u)
-                } else {
-                    l.line(x0, y0, x1, y1, thick, col)
+            let segs: Vec<Seg2> = []
+            plans.push(RunPlan { run: r.clone(), group: g.clone(), style: st, pattern, color: col, pts_m: pts, segs })
+        }
+        // Lateral offset of coincident parallel runs, about 2.5 mm at sheet scale.
+        let spacing = u * 8.5
+        for i in 0..plans.len() {
+            let pts = plans[i].pts_m
+            let segs: Vec<Seg2> = []
+            for j in 1..pts.len() {
+                let a = pts[j - 1]
+                let b = pts[j]
+                let dx = b.0 - a.0
+                let dy = b.1 - a.1
+                let len = (dx * dx + dy * dy).sqrt()
+                if len < 0.0001 { continue }
+                let total: u64 = 0
+                let rank: u64 = 0
+                for q in 0..plans.len() {
+                    let pp = plans[q].pts_m
+                    for m in 1..pp.len() {
+                        let p0 = pp[m - 1]
+                        let p1 = pp[m]
+                        let qx = p1.0 - p0.0
+                        let qy = p1.1 - p0.1
+                        let qlen = (qx * qx + qy * qy).sqrt()
+                        if qlen < 0.0001 { continue }
+                        let cross = dx * qy - dy * qx
+                        if (cross / (len * qlen)).abs() > 0.02 { continue }
+                        let dist = ((p0.0 - a.0) * dy - (p0.1 - a.1) * dx).abs() / len
+                        if dist > 0.06 { continue }
+                        let t0 = ((p0.0 - a.0) * dx + (p0.1 - a.1) * dy) / len
+                        let t1 = ((p1.0 - a.0) * dx + (p1.1 - a.1) * dy) / len
+                        if t0.max(t1) < 0.02 || t0.min(t1) > len - 0.02 { continue }
+                        total += 1
+                        if q < i || (q == i && m - 1 < j - 1) { rank += 1 }
+                    }
                 }
-                let dx = x1 - x0
-                let dy = y1 - y0
-                let len2 = dx * dx + dy * dy
-                if len2 > best {
-                    best = len2
-                    mx = (x0 + x1) / 2.0
-                    my = (y0 + y1) / 2.0
-                }
+                let ax0 = e.px(a.0)
+                let ay0 = e.py(a.1)
+                let bx0 = e.px(b.0)
+                let by0 = e.py(b.1)
+                let dxp = bx0 - ax0
+                let dyp = by0 - ay0
+                let lenp = (dxp * dxp + dyp * dyp).sqrt().max(0.0001)
+                let shift = if total > 1 { (rank.to_f64() - (total - 1).to_f64() / 2.0) * spacing } else { 0.0 }
+                let nx = -dyp / lenp
+                let ny = dxp / lenp
+                segs.push(Seg2 { ax: ax0 + nx * shift, ay: ay0 + ny * shift, bx: bx0 + nx * shift, by: by0 + ny * shift })
             }
-            let text = run_label(sys, r, g)
-            if !text.is_empty() && best > u * u * 400.0 {
-                label(mut l, mx, my, u * 0.9, text, col)
+            plans[i].segs = segs
+        }
+        // Draw the runs, breaking the upper line where runs cross, and add flow arrows.
+        let prior: Vec<Seg2> = []
+        for i in 0..plans.len() {
+            let segs = plans[i].segs.clone()
+            let width = u * plans[i].style.width
+            let col = plans[i].color
+            let pattern = plans[i].pattern
+            for s in segs {
+                let dx = s.bx - s.ax
+                let dy = s.by - s.ay
+                let len = (dx * dx + dy * dy).sqrt()
+                if len < 0.001 { continue }
+                let cuts: Vec<f64> = []
+                for p in prior {
+                    if seg_cross_t(s, p) is .Some(t) { cuts.push(t) }
+                }
+                if cuts.len() == 0 {
+                    mep_stroke(mut l, s.ax, s.ay, s.bx, s.by, width, col, pattern, u)
+                } else {
+                    cuts.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+                    let half = (u * 4.5 / len).max(0.01)
+                    let cur = 0.0
+                    for t in cuts {
+                        let lo = (t - half).max(0.0)
+                        let hi = (t + half).min(1.0)
+                        if lo > cur + 0.0005 {
+                            mep_stroke(mut l, s.ax + dx * cur, s.ay + dy * cur, s.ax + dx * lo, s.ay + dy * lo, width, col, pattern, u)
+                        }
+                        if hi > cur { cur = hi }
+                    }
+                    if cur < 0.9995 {
+                        mep_stroke(mut l, s.ax + dx * cur, s.ay + dy * cur, s.bx, s.by, width, col, pattern, u)
+                    }
+                }
+                occ.segs.push(s)
+            }
+            for s in segs { prior.push(s) }
+            // Flow arrows in the direction from -> to.
+            let drainage = plans[i].group.kind == "drainage"
+            let arrow_size = if drainage { u * 5.2 } else { u * 4.0 }
+            let arrows: u64 = 0
+            let spent: f64 = 0.0
+            let total_len: f64 = 0.0
+            for j in 0..segs.len() {
+                let a = plans[i].pts_m[j]
+                let b = plans[i].pts_m[j + 1]
+                total_len += ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt()
+            }
+            let next_s: f64 = if drainage && total_len < 1.5 { total_len * 0.5 } else { 0.75 }
+            for j in 0..segs.len() {
+                let a = plans[i].pts_m[j]
+                let b = plans[i].pts_m[j + 1]
+                let sl = ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt()
+                if sl < 0.0001 { continue }
+                let sg = segs[j]
+                let sx = sg.bx - sg.ax
+                let sy = sg.by - sg.ay
+                let slen = (sx * sx + sy * sy).sqrt().max(0.0001)
+                let ux = sx / slen
+                let uy = sy / slen
+                if drainage {
+                    while next_s < spent + sl - 0.02 {
+                        let f = ((next_s - spent) / sl).clamp(0.0, 1.0)
+                        mep_arrow(mut l, sg.ax + sx * f, sg.ay + sy * f, ux, uy, arrow_size, col)
+                        arrows += 1
+                        next_s += 1.5
+                    }
+                }
+                spent += sl
+            }
+            if arrows == 0 && spent > 0.15 {
+                let best_len = 0.0
+                let best_j: u64 = 0
+                for j in 0..segs.len() {
+                    let sg = segs[j]
+                    let l0 = ((sg.bx - sg.ax) * (sg.bx - sg.ax) + (sg.by - sg.ay) * (sg.by - sg.ay)).sqrt()
+                    if l0 > best_len { best_len = l0; best_j = j }
+                }
+                if segs.len() > 0 {
+                    let sg = segs[best_j]
+                    let sx = sg.bx - sg.ax
+                    let sy = sg.by - sg.ay
+                    let slen = (sx * sx + sy * sy).sqrt().max(0.0001)
+                    let f = if drainage { 0.5 } else { 0.72 }
+                    mep_arrow(mut l, sg.ax + sx * f, sg.ay + sy * f, sx / slen, sy / slen, arrow_size, col)
+                }
             }
         }
+        // Subject symbols on the plan, then their occupancy before labels.
+        let node_list: Vec<SystemNode> = []
         for n in sys.nodes {
             if n.level != lev { continue }
-            if !node_visible(d, sys, n) { continue }
-            draw_mep_node(mut l, e, c, sys, n, node_color(sys, n), u, ids)
+            if !node_shown(d, sys, n.clone(), mask) { continue }
+            node_list.push(n.clone())
+        }
+        for n in node_list.clone() {
+            let p = node_pos(c, n.clone())
+            let x = e.px(p[0])
+            let y = e.py(p[1])
+            let dirs = node_dirs(c, sys, n.clone())
+            draw_junction(mut l, x, y, dirs, node_degree(sys, n.id.clone()), node_color(sys, n.clone()), u)
+        }
+        for n in node_list.clone() {
+            draw_mep_node(mut l, e, c, sys, n.clone(), node_color(sys, n.clone()), u, ids)
+            let p = node_pos(c, n.clone())
+            let x = e.px(p[0])
+            let y = e.py(p[1])
+            occ.boxes.push(rect(x - u * 18.0, y - u * 16.0, x + u * 18.0, y + u * 24.0))
+        }
+        // Findings occupy a place too, so labels stay clear of them.
+        for i in 0..findings.len() {
+            let q = findings[i]
+            if q.level != lev || q.at.len() != 2 || !finding_visible(d, q.code) { continue }
+            let x = e.px(q.at[0])
+            let y = e.py(q.at[1])
+            occ.boxes.push(rect(x - u * 17.0, y - u * 17.0, x + u * 17.0, y + u * 17.0))
+        }
+        // Labels try candidate places along each segment and keep clear of everything already drawn.
+        for i in 0..plans.len() {
+            let text = run_label(sys, plans[i].run.clone(), plans[i].group.clone(), ids)
+            if text.is_empty() { continue }
+            let p = u * 0.9
+            let tw = text_width(text, p)
+            let hw = tw / 2.0 + p * 1.5
+            let hh = p * 5.0
+            let segs = plans[i].segs
+            let order: Vec<(f64, u64)> = []
+            for j in 0..segs.len() {
+                let sg = segs[j]
+                let l0 = ((sg.bx - sg.ax) * (sg.bx - sg.ax) + (sg.by - sg.ay) * (sg.by - sg.ay)).sqrt()
+                order.push((l0, j))
+            }
+            order.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal } }
+            let placed = false
+            for (l0, j) in order {
+                if placed { break }
+                if l0 < u * 12.0 { continue }
+                let sg = segs[j]
+                let sx = sg.bx - sg.ax
+                let sy = sg.by - sg.ay
+                let slen = (sx * sx + sy * sy).sqrt().max(0.0001)
+                let ux = sx / slen
+                let uy = sy / slen
+                let nx = -uy
+                let ny = ux
+                for frac in [0.5f64, 0.35, 0.65, 0.2, 0.8] {
+                    if placed { break }
+                    let cx0 = sg.ax + sx * frac
+                    let cy0 = sg.ay + sy * frac
+                    for side in [1.0f64, -1.0, 1.9, -1.9] {
+                        if placed { break }
+                        let dist = hh + u * 2.4
+                        let cx = cx0 + nx * side * dist
+                        let cy = cy0 + ny * side * dist
+                        let box = rect(cx - hw, cy - hh, cx + hw, cy + hh)
+                        if occ_clear(occ, box, l.w.to_f64(), l.h.to_f64(), u * 3.0) {
+                            label(mut l, cx, cy, p, text, plans[i].color)
+                            occ.boxes.push(box)
+                            placed_labels.push(box)
+                            placed = true
+                        }
+                    }
+                }
+            }
+        }
+        // Findings on top of the plan.
+        for i in 0..findings.len() {
+            let q = findings[i]
+            if q.level != lev || q.at.len() != 2 || !finding_visible(d, q.code) { continue }
+            let x = e.px(q.at[0])
+            let y = e.py(q.at[1])
+            let t = "${i + 1}"
+            l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
+            l.disc(x, y, u * 13.0, v3(206.0, 44.0, 38.0))
+            l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
+        }
+    } else {
+        for i in 0..findings.len() {
+            let q = findings[i]
+            if q.level != lev || q.at.len() != 2 || !finding_visible(d, q.code) { continue }
+            let x = e.px(q.at[0])
+            let y = e.py(q.at[1])
+            let t = "${i + 1}"
+            l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
+            l.disc(x, y, u * 13.0, v3(206.0, 44.0, 38.0))
+            l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
         }
     }
-    for i in 0..findings.len() {
-        let q = findings[i]
-        if q.level != lev || q.at.len() != 2 { continue }
-        if !finding_visible(d, q.code) { continue }
-        let x = e.px(q.at[0])
-        let y = e.py(q.at[1])
-        let t = "${i + 1}"
-        l.disc(x, y, u * 15.0, v3(255.0, 255.0, 255.0))
-        l.disc(x, y, u * 13.0, v3(206.0, 44.0, 38.0))
-        l.text(x - text_width(t, u * 2.0) / 2.0, y - u * 7.0, u * 2.0, t, v3(255.0, 255.0, 255.0))
-    }
+    placed_labels
 }
 
 // ---------------------------------------------------------------------------
@@ -482,7 +1029,7 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
     // Runs.
     for r in sys.runs {
         let .Some(g) = find_group(sys, r.system) else { continue }
-        if !group_visible(s.discipline, g) { continue }
+        if !group_shown(s.discipline, g.clone(), s.mask) { continue }
         let from_ok = if find_node(sys, r.from) is .Some(n) { node_in_cap(c, n, cap) } else { false }
         let to_ok = if find_node(sys, r.to) is .Some(n) { node_in_cap(c, n, cap) } else { false }
         if s.level is .Some(_) && !from_ok && !to_ok { continue }
@@ -514,7 +1061,7 @@ pub fn mep_mesh(c: Compiled, s: Scene, mut tris: Vec<Tri>, mut palette: Palette,
     // Nodes.
     for n in sys.nodes {
         if !node_in_cap(c, n, cap) { continue }
-        if !node_visible(s.discipline, sys, n) { continue }
+        if !node_shown(s.discipline, sys, n.clone(), s.mask) { continue }
         let .Some(g) = node_group(sys, n) else { continue }
         let col = node_color(sys, n)
         let ct = if g.kind == "electricity" { node_circuit_type(sys, n) } else { "".clone() }

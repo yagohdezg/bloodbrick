@@ -88,6 +88,21 @@ priv fn Canvas.line_a(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64,
 
 pub fn Canvas.disc(mut l: Canvas, x: f64, y: f64, r: f64, c: V3) { l.line(x, y, x, y, r * 2.0, c) }
 
+/// A filled quarter disc, used by the stack symbol in plumbing plans.
+pub fn Canvas.fill_quarter(mut l: Canvas, cx: f64, cy: f64, r: f64, c: V3) {
+    let i0 = (cx - r).floor().max(0.0).to_u64()
+    let i1 = (cx + r).ceil().max(0.0).min(l.w.to_f64()).to_u64()
+    let j0 = (cy - r).floor().max(0.0).to_u64()
+    let j1 = (cy + r).ceil().max(0.0).min(l.h.to_f64()).to_u64()
+    for y in j0..j1 {
+        for x in i0..i1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let dy = y.to_f64() + 0.5 - cy
+            if dx >= 0.0 && dy <= 0.0 && dx * dx + dy * dy <= r * r { l.put(x, y, c, 1.0) }
+        }
+    }
+}
+
 pub fn Canvas.frame(mut l: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, g: f64, c: V3) {
     l.line(x0, y0, x1, y0, g, c)
     l.line(x1, y0, x1, y1, g, c)
@@ -155,7 +170,7 @@ pub fn rect_scale(g: Rect, width: u64, max_ratio: f64) -> (Scale, u64) {
 pub fn plan_scale(g: Rect, width: u64) -> (Scale, u64) { rect_scale(g, width, 1.6) }
 
 /// The plan of level `k` with its structure on top.
-pub fn frame_plan(c: Compiled, k: u64, findings: [Finding], members: [Member], width: u64) -> image.Image { paint_plan(c, k, findings, false, width, members, true, .House) }
+pub fn frame_plan(c: Compiled, k: u64, findings: [Finding], members: [Member], width: u64) -> image.Image { paint_plan(c, k, findings, false, width, 0u64, members, true, .House, MepMask {}) }
 
 /// The same, colored by load and with the chosen piece and its path highlighted.
 pub fn frame_plan_marked(c: Compiled, k: u64, findings: [Finding], members: [Member], b: Option<LoadBreakdown>, color_load: bool, selected: Option<PieceLoad>, width: u64) -> image.Image {
@@ -164,7 +179,7 @@ pub fn frame_plan_marked(c: Compiled, k: u64, findings: [Finding], members: [Mem
 
 /// The marked frame plan zoomed and panned in house axes, in a sheet of `width` by `height`.
 pub fn frame_plan_marked_view(c: Compiled, k: u64, findings: [Finding], members: [Member], b: Option<LoadBreakdown>, color_load: bool, selected: Option<PieceLoad>, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
-    paint_plan_view(c, k, findings, false, width, height, members, true, .House, zoom, pan_x, pan_y, b, color_load, selected, .None)
+    paint_plan_view(c, k, findings, false, width, height, members, true, .House, MepMask {}, zoom, pan_x, pan_y, b, color_load, selected, .None)
 }
 
 /// The frame plan at one simulation step, with fallen pieces red and translucent and beams bent by
@@ -175,21 +190,46 @@ pub fn frame_plan_state(c: Compiled, k: u64, findings: [Finding], state: FrameSt
 
 /// The frame plan of one simulation step zoomed and panned in house axes, in a sheet of `width` by `height`.
 pub fn frame_plan_state_view(c: Compiled, k: u64, findings: [Finding], state: FrameState, width: u64, height: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
-    paint_plan_view(c, k, findings, false, width, height, [], true, .House, zoom, pan_x, pan_y, .None, false, .None, .Some(state.clone()))
+    paint_plan_view(c, k, findings, false, width, height, [], true, .House, MepMask {}, zoom, pan_x, pan_y, .None, false, .None, .Some(state.clone()))
 }
 
 /// Draws level `k`. `findings` are marked with their number in the list, starting at 1.
-pub fn plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64) -> image.Image { paint_plan(c, k, findings, ids, width, [], false, .House) }
+pub fn plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64) -> image.Image { paint_plan(c, k, findings, ids, width, 0u64, [], false, .House, MepMask {}) }
 
 /// Plan in a discipline view: an MEP overlay over a washed-out architectural shell.
 pub fn plan_discipline(c: Compiled, k: u64, findings: [Finding], d: Discipline, width: u64, height: u64) -> image.Image {
-    let _ = height
-    paint_plan(c, k, findings, true, width, [], false, d)
+    paint_plan(c, k, findings, true, width, height, [], false, d, MepMask {})
 }
 
 /// Plan in a discipline view, with labels optional.
 pub fn plan_discipline_ids(c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, width: u64) -> image.Image {
-    paint_plan(c, k, findings, ids, width, [], false, d)
+    paint_plan(c, k, findings, ids, width, 0u64, [], false, d, MepMask {})
+}
+
+/// Plan in a discipline view with the view-only layer mask and optional sheet proportions.
+pub fn plan_discipline_mask(c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, width: u64, height: u64, mask: MepMask) -> image.Image {
+    paint_plan(c, k, findings, ids, width, height, [], false, d, mask)
+}
+
+/// A printable discipline sheet: title, legend, north arrow, scale bar and the chosen layers.
+pub fn plan_discipline_sheet(c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, width: u64, height: u64, mask: MepMask) -> image.Image {
+    paint_plan(c, k, findings, ids, width, height, [], false, d, mask)
+}
+
+/// The placed run label boxes of a discipline plan, in its output pixels. Used by tests.
+pub fn plan_discipline_label_boxes(c: Compiled, k: u64, findings: [Finding], ids: bool, d: Discipline, width: u64, height: u64, mask: MepMask) -> Vec<Rect> {
+    let tight = plan_bounds(c, k, findings)
+    let g = sheet_bounds(tight, width.to_f64(), height.to_f64())
+    let ss: u64 = 2
+    let w = width * ss
+    let (e, hbase) = plan_scale(g, w)
+    let h2 = hbase + hbase % 2
+    let u = (w.to_f64() / 1200.0) * (tight.width() / g.width())
+    let l = Canvas.new(w, h2, PAPER)
+    let boxes = mep_plan_overlay(mut l, e, c, k, findings, ids, d, mask, u)
+    let out: Vec<Rect> = []
+    for b in boxes { out.push(rect(b.x0 / 2.0, b.y0 / 2.0, b.x1 / 2.0, b.y1 / 2.0)) }
+    out
 }
 
 /// The bounds `g`, with more paper on two sides to have the proportions of a sheet of `w` by `h`.
@@ -203,7 +243,12 @@ pub fn sheet_bounds(g: Rect, w: f64, h: f64) -> Rect {
 /// Plan in a discipline view, zoomed and panned in house coordinates. It fills a sheet of `w` by `h`,
 /// or as high as the house needs when `h` is 0.
 pub fn plan_view(c: Compiled, k: u64, findings: [Finding], d: Discipline, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64) -> image.Image {
-    paint_plan_view(c, k, findings, true, w, h, [], false, d, zoom, pan_x, pan_y, .None, false, .None, .None)
+    plan_view_mask(c, k, findings, d, w, h, zoom, pan_x, pan_y, MepMask {})
+}
+
+/// Plan view with the view-only layer mask.
+pub fn plan_view_mask(c: Compiled, k: u64, findings: [Finding], d: Discipline, w: u64, h: u64, zoom: f64, pan_x: f64, pan_y: f64, mask: MepMask) -> image.Image {
+    paint_plan_view(c, k, findings, true, w, h, [], false, d, mask, zoom, pan_x, pan_y, .None, false, .None, .None)
 }
 
 /// The view scale of a plan at a given zoom and pan, in the units of `w` and `h`.
@@ -244,11 +289,11 @@ pub fn plan_view_pixel_scale(c: Compiled, k: u64, findings: [Finding], width: u6
     rect_view_pixel_scale(tight, width, height, 2u64, 1.6, zoom, pan_x, pan_y)
 }
 
-priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, members: [Member], frame: bool, d: Discipline) -> image.Image {
-    paint_plan_view(c, k, findings, ids, width, 0, members, frame, d, 1.0, 0.0, 0.0, .None, false, .None, .None)
+priv fn paint_plan(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, height: u64, members: [Member], frame: bool, d: Discipline, mask: MepMask) -> image.Image {
+    paint_plan_view(c, k, findings, ids, width, height, members, frame, d, mask, 1.0, 0.0, 0.0, .None, false, .None, .None)
 }
 
-priv fn paint_plan_view(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, height: u64, members: [Member], frame: bool, d: Discipline, zoom: f64, pan_x: f64, pan_y: f64, b: Option<LoadBreakdown>, color_load: bool, selected: Option<PieceLoad>, state: Option<FrameState>) -> image.Image {
+priv fn paint_plan_view(c: Compiled, k: u64, findings: [Finding], ids: bool, width: u64, height: u64, members: [Member], frame: bool, d: Discipline, mask: MepMask, zoom: f64, pan_x: f64, pan_y: f64, b: Option<LoadBreakdown>, color_load: bool, selected: Option<PieceLoad>, state: Option<FrameState>) -> image.Image {
     let n = c.levels[k]
     let tight = plan_bounds(c, k, findings)
     let g = sheet_bounds(tight, width.to_f64(), height.to_f64())
@@ -325,7 +370,8 @@ priv fn paint_plan_view(c: Compiled, k: u64, findings: [Finding], ids: bool, wid
     }
     if mep {
         l.fill_rect(0.0, 0.0, w.to_f64(), h2.to_f64(), v3(255.0, 255.0, 255.0), 0.62)
-        mep_plan_overlay(mut l, e, c, k, findings, ids, d, u)
+        let _ = mep_plan_overlay(mut l, e, c, k, findings, ids, d, mask, u)
+        draw_discipline_sheet_extras(mut l, e, c, k, n, d, mask, u, w.to_f64(), h2.to_f64())
     } else {
         for i in 0..findings.len() {
             let q = findings[i]
@@ -1084,6 +1130,138 @@ priv fn plan_obstacles(c: Compiled, e: Scale) -> Vec<Rect> {
 priv fn free_box(r: Rect, obs: [Rect]) -> bool {
     for o in obs { if r.overlap(o) > 0.0 { return false } }
     true
+}
+
+priv fn legend_metrics(items: [LegendItem], title: str, u: f64, max_w: f64, max_h: f64) -> (f64, f64, f64) {
+    if max_w <= 0.0 || max_h <= 0.0 { return (0.0, 0.0, 0.0) }
+    let max_label = 0.0
+    for it in items {
+        let w0 = text_width(it.label.clone(), 1.0)
+        if w0 > max_label { max_label = w0 }
+    }
+    let title_w = text_width(title.clone(), 1.0)
+    let unit_w = (33.0 + max_label).max(title_w + 6.0)
+    let nrows = if items.len() > 0 { items.len() } else { 1u64 }
+    let unit_h = nrows.to_f64() * 10.4 + 20.0
+    let dot = (max_w / unit_w).min(max_h / unit_h).min(u * 1.05)
+    if dot < u * 0.22 { return (0.0, 0.0, 0.0) }
+    let bw = unit_w * dot
+    if bw > max_w { return (0.0, 0.0, 0.0) }
+    (bw, unit_h * dot, dot)
+}
+
+priv fn draw_legend_symbol(mut l: Canvas, sym: MepSymbol, cx: f64, cy: f64, r: f64, col: V3) {
+    let g = (r * 0.42).max(0.8)
+    match sym {
+        .Valve => {
+            for s in [-1.0f64, 1.0] {
+                let ex = cx + s * r
+                l.line(ex, cy - r * 0.80, ex, cy + r * 0.80, g, col)
+                l.line(ex, cy - r * 0.80, cx, cy, g, col)
+                l.line(ex, cy + r * 0.80, cx, cy, g, col)
+            }
+        },
+        .Stack => {
+            l.fill_quarter(cx, cy, r, col)
+            mep_circle(mut l, cx, cy, r, g, col)
+        },
+        .FlowArrow => {
+            l.line(cx - r, cy, cx + r, cy, g, col)
+            l.line(cx + r, cy, cx + r * 0.1, cy - r * 0.62, g, col)
+            l.line(cx + r, cy, cx + r * 0.1, cy + r * 0.62, g, col)
+        },
+        .Panel => {
+            l.frame(cx - r, cy - r * 0.72, cx + r, cy + r * 0.72, g, col)
+            l.line(cx - r * 0.2, cy - r * 0.45, cx - r * 0.55, cy + r * 0.05, g, col)
+            l.line(cx - r * 0.55, cy + r * 0.05, cx + r * 0.3, cy + r * 0.05, g, col)
+            l.line(cx + r * 0.3, cy + r * 0.05, cx - r * 0.1, cy + r * 0.45, g, col)
+        },
+        .None => (),
+    }
+}
+
+priv fn draw_legend_block(mut l: Canvas, items: [LegendItem], title: str, u: f64, box: Rect, dot: f64) {
+    l.fill_rect(box.x0, box.y0, box.x1, box.y1, PAPER, 1.0)
+    l.frame(box.x0, box.y0, box.x1, box.y1, u * 0.95, v3(58.0, 64.0, 72.0))
+    let x0 = box.x0 + 3.0 * dot
+    let y = box.y0 + 3.0 * dot
+    let tw = text_width(title.clone(), dot)
+    l.text(box.x0 + (box.width() - tw) / 2.0, y, dot, title.clone(), INK)
+    let dy = y + 10.4 * dot + 2.0 * dot
+    l.line(x0, dy, box.x1 - 3.0 * dot, dy, u * 0.75, v3(128.0, 136.0, 146.0))
+    let row0 = dy + 2.0 * dot
+    if items.len() == 0 {
+        l.text(x0, row0, dot, "No systems in this discipline.", SOFT)
+        return
+    }
+    for j in 0..items.len() {
+        let it = items[j]
+        let ry = row0 + j.to_f64() * 10.4 * dot
+        let mid = ry + 3.2 * dot
+        l.fill_rect(x0, ry + 0.7 * dot, x0 + 4.0 * dot, ry + 4.7 * dot, it.color, 1.0)
+        let lw = (u * it.width * 0.85).max(dot * 0.6)
+        mep_stroke(mut l, x0 + 6.0 * dot, mid, x0 + 17.0 * dot, mid, lw, it.color, it.pattern, dot)
+        draw_legend_symbol(mut l, it.symbol, x0 + 21.5 * dot, mid, 2.0 * dot, it.color)
+        l.text(x0 + 27.0 * dot, ry, dot, it.label.clone(), INK)
+    }
+}
+
+priv fn draw_discipline_sheet_extras(mut l: Canvas, e: Scale, c: Compiled, k: u64, n: BuiltLevel, d: Discipline, mask: MepMask, u: f64, w: f64, h: f64) {
+    let _ = k
+    let hb = house_bounds(n)
+    let hb_l = e.px(hb.x0)
+    let hb_r = e.px(hb.x1)
+    let hb_t = e.py(hb.y1)
+    let hb_b = e.py(hb.y0)
+    let pad = u * 7.0
+    let safe_y1 = h - u * 18.0
+    let obs = plan_obstacles(c, e)
+    let items: Vec<LegendItem> = match c.house.systems {
+        .Some(sys) => mep_legend(sys, d, mask),
+        .None => [],
+    }
+    let lvl = if n.n.name.is_empty() { n.n.id.clone() } else { n.n.name.clone() }
+    let title = plan_sheet_title(d, lvl.clone())
+    let legend_box: Option<Rect> = .None
+    let legend_corner: u64 = 9
+    let done = false
+    for corner in [3u64, 2u64, 1u64, 0u64] {
+        if done { continue }
+        let cell = corner_cell(corner, pad, hb_l, hb_t, hb_r, hb_b, w, h, safe_y1)
+        if cell.width() <= 0.0 || cell.depth() <= 0.0 { continue }
+        let (bw, bh, dot) = legend_metrics(items, title.clone(), u, cell.width(), cell.depth())
+        if bw <= 0.0 || bh <= 0.0 { continue }
+        let box = anchor_corner(corner, cell, bw, bh)
+        if !free_box(box, obs) { continue }
+        draw_legend_block(mut l, items, title.clone(), u, box, dot)
+        legend_box = .Some(box)
+        legend_corner = corner
+        done = true
+    }
+    // North arrow in an upper corner when there is room.
+    let r = u * 12.0
+    let p = u * 1.35
+    let nw = r * 2.0 + u * 2.0
+    let nh = 7.0 * p + u * 1.2 + r * 2.0
+    let ndone = false
+    for corner in [1u64, 0u64, 3u64, 2u64] {
+        if ndone { continue }
+        let by1 = if corner >= 2 { h - u * 32.0 } else { safe_y1 }
+        let cell = corner_cell(corner, pad, hb_l, hb_t, hb_r, hb_b, w, h, by1)
+        if cell.width() < nw || cell.depth() < nh { continue }
+        let box = anchor_corner(corner, cell, nw, nh)
+        if !free_box(box, obs) { continue }
+        if legend_box is .Some(lb) && box.overlap(lb) > 0.0 { continue }
+        let cx = box.x0 + box.width() / 2.0
+        let top = box.y0
+        let ly = top
+        l.text(cx - text_width("N", p) / 2.0, ly, p, "N", INK)
+        let cy = top + 7.0 * p + u * 1.2 + r
+        draw_compass(mut l, cx, cy, r, u)
+        ndone = true
+    }
+    let side_right = legend_corner == 2
+    draw_scale_bar(mut l, e, u, w, h, side_right)
 }
 
 priv fn draw_sheet_extras(mut l: Canvas, e: Scale, c: Compiled, k: u64, n: BuiltLevel, u: f64, w: f64, h: f64) {

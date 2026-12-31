@@ -60,6 +60,13 @@ priv const DOT: f32 = 8.0
 
 priv const H_CONTROL: f32 = 28.0
 priv const H_CONTROL_SM: f32 = 24.0
+/// The line sample of a legend row, and its pattern marks.
+priv const LEGEND_LINE_W: f32 = SP_24 + SP_8
+priv const LEGEND_LINE_THIN: f32 = LINE
+priv const LEGEND_LINE_THICK: f32 = LINE_BOLD + 0.5
+priv const LEGEND_DASH: f32 = SP_4 + SP_2
+priv const LEGEND_GAP: f32 = SP_4
+priv const LEGEND_DOT: f32 = SP_2
 /// A row of the price table. Its tallest control is the select of the library, which is 34 high whatever we say.
 priv const H_ROW: f32 = 38.0
 // Type: five sizes. The faces are in typeface.blood.
@@ -785,7 +792,7 @@ priv fn group_name(g: bloodbrick.SystemGroup) -> str {
         "cold_water" => "Cold water".clone(),
         "hot_water" => "Hot water".clone(),
         "drainage" => "Drainage".clone(),
-        "vent" => "Ventilation".clone(),
+        "vent" => "Vent pipe".clone(),
         "electricity" => if g.circuit_type.is_empty() { "Electricity".clone() } else { g.circuit_type.clone() },
         "heating" => "Heating".clone(),
         _ => g.kind.replace("_", " "),
@@ -817,11 +824,145 @@ priv fn system_dn(sys: bloodbrick.Systems, id: str) -> Option<f64> {
     if found { .Some(best) } else { .None }
 }
 
-priv fn legend_row(mut v: ui.View<Msg>, key: str, text: str, col: bloodbrick.V3, k: Look) {
-    v.row(key, ui.Box { gap: SP_8, align: .Center }) { mut v =>
+/// Draws the line sample of a legend row with the same pattern and width as the plan.
+priv fn legend_line(mut q: ui.canvas.Ctx, pattern: bloodbrick.LinePattern, width: f64, col: bloodbrick.V3) {
+    let st = ui.canvas.StrokeStyle { width: if width >= 3.0 { LEGEND_LINE_THICK } else { LEGEND_LINE_THIN }, ink: ui.Color.from_rgb(bloodbrick.color_u32(col), 1.0), caps: ui.CAP_ROUND }
+    let y = SP_8
+    match pattern {
+        .Solid => q.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(LEGEND_LINE_W, y), st),
+        .ShortDash => {
+            let t: f32 = 0.0
+            while t < LEGEND_LINE_W {
+                let b = (t + LEGEND_DASH).min(LEGEND_LINE_W)
+                q.line(ui.canvas.Pt.new(t, y), ui.canvas.Pt.new(b, y), st)
+                t += LEGEND_DASH + LEGEND_GAP
+            }
+        },
+        .DashDot => {
+            let t: f32 = 0.0
+            while t < LEGEND_LINE_W {
+                let b = (t + LEGEND_DASH * 2.0).min(LEGEND_LINE_W)
+                q.line(ui.canvas.Pt.new(t, y), ui.canvas.Pt.new(b, y), st)
+                t += LEGEND_DASH * 2.0 + LEGEND_GAP
+                if t < LEGEND_LINE_W {
+                    let d = (t + LEGEND_DOT).min(LEGEND_LINE_W)
+                    q.line(ui.canvas.Pt.new(t, y), ui.canvas.Pt.new(d, y), st)
+                    t += LEGEND_DOT + LEGEND_GAP
+                }
+            }
+        },
+    }
+}
+
+/// Draws the diagram symbol of a legend row, on the same small grid as the plan symbol.
+priv fn legend_symbol(mut q: ui.canvas.Ctx, sym: bloodbrick.MepSymbol, size: f32, ink: ui.Color) {
+    let cx = size / 2.0
+    let cy = size / 2.0
+    let r = size * 0.36
+    let st = ui.canvas.StrokeStyle { width: LEGEND_LINE_THIN, ink, caps: ui.CAP_ROUND }
+    match sym {
+        .Valve => {
+            for s in [-1.0f32, 1.0] {
+                let ex = cx + s * r
+                q.line(ui.canvas.Pt.new(ex, cy - r * 0.8), ui.canvas.Pt.new(ex, cy + r * 0.8), st)
+                q.line(ui.canvas.Pt.new(ex, cy - r * 0.8), ui.canvas.Pt.new(cx, cy), st)
+                q.line(ui.canvas.Pt.new(ex, cy + r * 0.8), ui.canvas.Pt.new(cx, cy), st)
+            }
+        },
+        .Stack => {
+            let seg: u64 = 12
+            let px = cx + r
+            let py = cy
+            for i in 1..=seg {
+                let a = i.to_f32() / seg.to_f32() * 2.0 * 3.1415927
+                let nx = cx + r * a.cos()
+                let ny = cy + r * a.sin()
+                q.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(nx, ny), st)
+                px = nx
+                py = ny
+            }
+            let a0: f32 = -3.1415927 / 2.0
+            let a1: f32 = -3.1415927 / 4.0
+            q.tri_solid(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + r * a0.cos(), cy + r * a0.sin()), ui.canvas.Pt.new(cx + r * a1.cos(), cy + r * a1.sin()), ink, 0u32)
+            q.tri_solid(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + r * a1.cos(), cy + r * a1.sin()), ui.canvas.Pt.new(cx + r, cy), ink, 0u32)
+        },
+        .FlowArrow => {
+            q.line(ui.canvas.Pt.new(cx - r, cy), ui.canvas.Pt.new(cx + r, cy), st)
+            q.line(ui.canvas.Pt.new(cx + r, cy), ui.canvas.Pt.new(cx + r * 0.1, cy - r * 0.62), st)
+            q.line(ui.canvas.Pt.new(cx + r, cy), ui.canvas.Pt.new(cx + r * 0.1, cy + r * 0.62), st)
+        },
+        .Panel => {
+            let x0 = cx - r
+            let x1 = cx + r
+            let y0 = cy - r * 0.72
+            let y1 = cy + r * 0.72
+            q.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+            q.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
+            q.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
+            q.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+            q.line(ui.canvas.Pt.new(cx - r * 0.2, cy - r * 0.45), ui.canvas.Pt.new(cx - r * 0.55, cy + r * 0.05), st)
+            q.line(ui.canvas.Pt.new(cx - r * 0.55, cy + r * 0.05), ui.canvas.Pt.new(cx + r * 0.3, cy + r * 0.05), st)
+            q.line(ui.canvas.Pt.new(cx + r * 0.3, cy + r * 0.05), ui.canvas.Pt.new(cx - r * 0.1, cy + r * 0.45), st)
+        },
+        .None => (),
+    }
+}
+
+/// One reusable legend row: color swatch, line sample, symbol and word.
+priv fn legend_item_row(mut v: ui.View<Msg>, key: str, it: bloodbrick.LegendItem, k: Look) {
+    let col = it.color
+    let pattern = it.pattern
+    let width = it.width
+    let symbol = it.symbol
+    let label = it.label.clone()
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
         let sw = v.style(ui.Style { radius: R_MARK, bg: .Some(ui.Color.from_rgb(bloodbrick.color_u32(col), 1.0)) })
         v.rect("sw", ui.Box { w: .Fixed { pt: SP_12 }, h: .Fixed { pt: SP_12 }, style: sw })
-        v.text_box("t", text, .Fill, .Hug, k.ink)
+        v.canvas_static("line", ui.Size { w: LEGEND_LINE_W, h: SP_16 }) { mut q => legend_line(mut q, pattern, width, col) }
+        v.canvas_static("sym", ui.Size { w: SP_16, h: SP_16 }) { mut q => legend_symbol(mut q, symbol, SP_16, ui.Color.from_rgb(bloodbrick.color_u32(col), 1.0)) }
+        v.text_box("t", label, .Fill, .Hug, k.ink)
+    }
+}
+
+/// A clickable chip that turns one plumbing layer on or off.
+priv fn layer_chip(mut v: ui.View<Msg>, key: str, label: str, on: bool, kind: str) {
+    let bg = if on { ACCENT_SOFT } else { BG_RAIL }
+    let ink = if on { ACCENT } else { SOFT }
+    let edge = if on { ACCENT_EDGE } else { BORDER }
+    let st = v.style(ui.Style {
+        bg: .Some(c(bg))
+        hover_bg: .Some(c(if on { ACCENT_SOFT_HOVER } else { HOVER }))
+        border_w: LINE
+        border: .Some(c(edge))
+        radius: R_MARK
+        pad: ui.Insets.xy(SP_8, SP_4)
+    })
+    let tx = v.style(ui.Style { color: .Some(c(ink)), font: ui.Font.sized(PT_SMALL, FACE_TEXT_STRONG) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: H_CONTROL_SM }, align: .Center, style: st }) { mut v =>
+        v.on_click(.MepLayer(kind.clone()))
+        v.describe_switch(on)
+        v.describe_click_label(label.clone())
+        v.text("t", label, tx)
+    }
+}
+
+/// Four layer switches above the MEP legend.
+priv fn mep_layers(mut v: ui.View<Msg>, s: State) {
+    let labels: [str; 4] = ["Cold water", "Hot water", "Drainage", "Vent pipe"]
+    let kinds: [str; 4] = ["cold_water", "hot_water", "drainage", "vent"]
+    v.grid("mep_layers", ui.Box { w: .Fill, h: .Hug, gap: SP_4 }, [
+        ui.GridTrack.Fr { n: 1.0 },
+        ui.GridTrack.Fr { n: 1.0 },
+    ]) { mut v =>
+        let cell: u64 = 0
+        for i in 0..4 {
+            let ci = cell
+            let kk = kinds[i].clone()
+            let on = s.mep_mask.allows(kk.clone())
+            let text = labels[i].clone()
+            v.row_ix(ci, ui.Box { w: .Fill, h: .Hug }, |mut v| layer_chip(mut v, "layer", text, on, kk))
+            cell += 1
+        }
     }
 }
 
@@ -847,8 +988,12 @@ priv fn finding_card(mut v: ui.View<Msg>, key: str, i: u64, h: bloodbrick.Findin
 }
 
 priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
-    let title = match s.discipline { .House => "House", .Plumbing => "Plumbing", .Electricity => "Electricity", .Coordination => "Coordination" }
-    v.text("title", title, k.title)
+    let title = bloodbrick.discipline_label(s.discipline)
+    v.row("mep_title", ui.Box { w: .Fill, h: .Hug, gap: SP_8, align: .Center }) { mut v =>
+        v.text("title", title, k.title)
+        v.space()
+        small_button(mut v, "save_plan", "Save plan", .Secondary, false, .PlanSave)
+    }
     let .Some(sys) = s.ws.house.systems else {
         mep_start_card(mut v, s, k)
         return
@@ -857,28 +1002,14 @@ priv fn mep_panel(mut v: ui.View<Msg>, s: State, k: Look) {
         mep_palette_card(mut v, s, k)
         mep_selected_card(mut v, s, k)
         section(mut v, "legend_s", "COLOR LEGEND", k)
+        if s.discipline == .Plumbing || s.discipline == .Coordination { mep_layers(mut v, s) }
         let st = card(mut v)
+        let items = bloodbrick.mep_legend_items(sys, s.discipline, s.mep_mask)
         v.col("legend_card", ui.Box { style: st, gap: SP_8 }) { mut v =>
-            if s.discipline == .Electricity {
-                let shown: u64 = 0
-                for i in 0..sys.groups.len() {
-                    let g = sys.groups[i]
-                    if g.kind != "electricity" || g.circuit_type.is_empty() { continue }
-                    shown += 1
-                    legend_row(mut v, "l$i", "${g.circuit_type} · ${g.id}", bloodbrick.system_color(g), k)
-                }
-                legend_row(mut v, "lpanel", "Panel / board", bloodbrick.circuit_color(""), k)
-                if shown == 0 { v.label_styled("No electrical circuits defined.", k.small) }
+            if items.len() == 0 {
+                v.label_styled("No systems for this discipline.", k.small)
             } else {
-                let shown: u64 = 0
-                for i in 0..sys.groups.len() {
-                    let g = sys.groups[i]
-                    if !bloodbrick.group_visible(s.discipline, g) { continue }
-                    let name = if g.kind == "electricity" && g.circuit_type.is_empty() { "Main electrical board".clone() } else if g.kind == "electricity" { "${g.circuit_type} · ${g.id}" } else { "${group_name(g)} · ${g.id}" }
-                    shown += 1
-                    legend_row(mut v, "l$i", name, bloodbrick.system_color(g), k)
-                }
-                if shown == 0 { v.label_styled("No groups for this discipline.", k.small) }
+                for i in 0..items.len() { legend_item_row(mut v, "l$i", items[i].clone(), k) }
             }
         }
         if s.discipline == .Electricity || s.discipline == .Coordination {
@@ -999,7 +1130,7 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
         let preview: Option<PlanAffine> = .None
         let shown_chart: Chart = if s.mode == .Ground { s.ground_drawing() } else { .Natural }
         if s.is_flat_drawing() && !s.native && !p.is_none() {
-            if plan is .Some(r) && r.mode == s.mode && r.chart == shown_chart && r.rev == s.rev && r.level == s.level { preview = .Some(plan_affine(s, f, r)) }
+            if plan is .Some(r) && r.mode == s.mode && r.chart == shown_chart && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.mask == s.mep_mask { preview = .Some(plan_affine(s, f, r)) }
         }
         if preview is .Some(pa) {
             if pa.w > 0.5 && pa.h > 0.5 && pa.x + pa.w > 0.0 && pa.y + pa.h > 0.0 {

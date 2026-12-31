@@ -75,7 +75,7 @@ priv const WALK_ACTION_NS: u64 = 220_000_000u64
 @derive(Copy, Eq) pub enum Grab { None, Orbit, Move, Wall(u8), Pan, Handle(u64) }
 
 /// Things that need files or processes. The main loop does them.
-pub enum Job { Save, Load(str), Survey(str), Example, Update, ConnectClaude, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto }
+pub enum Job { Save, Load(str), Survey(str), Example, Update, ConnectClaude, ReloadDisk, DeleteHouse(str), RenameHouse { file: str, name: str }, SavePhoto, SavePlan }
 
 @derive(Copy, Eq) pub enum Where { N, S, E, W }
 
@@ -218,6 +218,9 @@ pub enum Msg {
     MepHeight(str)
     MepDnStep(i64)
     MepStart
+    /// Toggle one view-only plumbing layer: cold_water, hot_water, drainage or vent.
+    MepLayer(str)
+    PlanSave
     /// Photo mode: take a picture, run or pause it, choose quality, save or leave.
     Photo
     PhotoRun(bool)
@@ -313,6 +316,8 @@ pub struct State {
     pub dirty: bool = false
     pub mode: Mode = .Exterior
     pub discipline: bloodbrick.Discipline = .House
+    /// View-only layer switches of the four plumbing systems. Never saved in the house.
+    pub mep_mask: bloodbrick.MepMask = bloodbrick.MepMask {}
     /// MEP plan editor state: armed placement, system, join and selected handle.
     pub mep: MepUi = MepUi {}
     pub tab: Tab = .Details
@@ -1139,7 +1144,7 @@ pub fn State.pick_at(s: State, x: f64, y: f64) -> Option<Pick> {
         let node_d = MEP_PICK_NODE_PTS
         for n in sys.nodes {
             if n.level != lev_id { continue }
-            if !bloodbrick.node_visible(s.discipline, sys, n.clone()) { continue }
+            if !bloodbrick.node_shown(s.discipline, sys, n.clone(), s.mep_mask) { continue }
             let np = bloodbrick.node_pos(s.ws.c, n.clone())
             let (qx, qy) = f.point(np[0], np[1])
             let d = ((px - qx) * (px - qx) + (py - qy) * (py - qy)).sqrt()
@@ -1152,7 +1157,7 @@ pub fn State.pick_at(s: State, x: f64, y: f64) -> Option<Pick> {
         let run_d = MEP_PICK_RUN_PTS
         for r in sys.runs {
             let .Some(g) = bloodbrick.find_group(sys, r.system.clone()) else { continue }
-            if !bloodbrick.group_visible(s.discipline, g) { continue }
+            if !bloodbrick.group_shown(s.discipline, g, s.mep_mask) { continue }
             let pts = bloodbrick.run_plan_points(s.ws.c, sys, r.clone())
             if pts.len() < 2 { continue }
             let d = run_polyline_dist_screen(f, pts, px, py)
@@ -1570,6 +1575,7 @@ pub fn State.enter(mut s: State, move ws: bloodbrick.Workspace, path: str) needs
     s.section_cut = []
     s.sync_section()
     s.mep = MepUi {}
+    s.mep_mask = bloodbrick.MepMask {}
     if !s.has_house() { s.mode = .Ground; s.chart = .Natural }
     s.pick = .None
     s.dirty = path.is_empty()
@@ -2978,6 +2984,12 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MepKind(kind) => { s.menu = ""; mep_set_kind(mut s, kind) }
         .MepDnStep(dir) => mep_dn_step(mut s, dir)
         .MepStart => mep_start_plumbing(mut s)
+        .MepLayer(kind) => s.mep_mask = s.mep_mask.toggled(kind)
+        .PlanSave => if s.has_house() && s.discipline != .House {
+            s.job = .Some(.SavePlan)
+        } else {
+            s.say("Open a discipline plan to save it.", false)
+        }
         .SunLive(on) => s.sun_active = on
         .Look(l) => if s.render_look != l {
             s.render_look = l
