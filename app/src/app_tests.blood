@@ -3734,8 +3734,8 @@ test "electrical plan: palette, selected card and circuit row work in the headle
     provide { std.sys.MemFs, ui.WindowHost } {
         let s = with_mep()?
         send(mut s, .Discipline(.Electricity))
-        s.resize(1280.0, 2400.0)
-        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 2400.0)
+        s.resize(1280.0, 4200.0)
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 4200.0)
         let sh = ui.Window.headless(.Light)
         let side = ui.key("page_stack").child("root").child("body").child("side")
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
@@ -3864,6 +3864,225 @@ test "electrical panel: Open one-line diagram opens the panel and Escape closes 
         assert s.panel_open
         send(mut s, .Show(.Exterior))
         assert !s.panel_open
+    }
+}
+
+test "lighting simulator: controls refresh cached room readouts and plan overlays" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .Show(.Plan))
+        // One lamp in the living room, so lamp modes have something to switch on.
+        send(mut s, .MepPlace("light".clone()))
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        send(mut s, .Clear)
+        assert s.lighting_cache_key is .Some(_)
+        let .Some(k0) = s.lighting_cache_key else { assert false; return }
+        assert k0.rev == s.rev && k0.level == s.level && k0.day == 172u64 && k0.hour_12 == 144i64 && k0.lamps == .Auto
+        let rooms0 = s.lighting_rooms()
+        assert rooms0.len() > 0u64 && rooms0.len() == s.lighting_cache.len()
+        // Asking again with the same key keeps the cached readouts.
+        let before = s.lighting_cache[0].avg_lux
+        s.refresh_lighting()
+        assert s.lighting_cache_key is .Some(_) && s.lighting_cache[0].avg_lux == before
+        // Day and night, lamps off and on.
+        send(mut s, .LightLamps(.Off))
+        send(mut s, .SunHour(12.0))
+        let noon = s.lighting_rooms()
+        assert noon.len() == rooms0.len()
+        let noon_lux = noon[0].avg_lux
+        assert !noon[0].lamps_on && noon[0].artificial_lux == 0.0
+        send(mut s, .SunHour(22.0))
+        let night_off = s.lighting_rooms()
+        assert night_off[0].avg_lux < noon_lux && night_off[0].daylight_lux < noon[0].daylight_lux
+        send(mut s, .LightLamps(.On))
+        let night_on = s.lighting_rooms()
+        assert night_on[0].lamps_on && night_on[0].avg_lux > night_off[0].avg_lux && night_on[0].artificial_lux > 0.0
+        send(mut s, .LightLamps(.Auto))
+        let night_auto = s.lighting_rooms()
+        assert night_auto[0].lamps_on && night_auto[0].avg_lux > night_off[0].avg_lux
+        // Seasons at this hour.
+        send(mut s, .LightLamps(.Off))
+        send(mut s, .SunHour(12.0))
+        send(mut s, .SunDay(172))
+        let summer = s.seasonal_rows("".clone())
+        send(mut s, .SunDay(355))
+        let winter = s.seasonal_rows("".clone())
+        assert summer.len() == 4u64 && winter.len() == 4u64
+        assert summer[2].avg_lux > 0.0 && summer[0].avg_lux > 0.0
+        assert (summer[2].avg_lux - summer[0].avg_lux).abs() > 1.0
+        let first_room = s.lighting_rooms()[0].room.clone()
+        assert s.seasonal_rows(first_room).len() == 4u64
+        send(mut s, .SunHour(22.0))
+        let night_seasons = s.seasonal_rows("".clone())
+        assert night_seasons.len() == 4u64 && night_seasons[2].avg_lux < summer[2].avg_lux
+        send(mut s, .SunHour(12.0))
+        // The plan render cache follows the overlay, season, hour and lamps.
+        send(mut s, .SunDay(172))
+        send(mut s, .SunHour(12.0))
+        send(mut s, .LightOverlay(.Off))
+        s.area = Spot { x: 360.0, y: 260.0 }
+        let sh = ui.Window.headless(.Light)
+        let p = Picture {}
+        assert p.update(mut s, mut sh, 1.0)
+        assert !p.update(mut s, mut sh, 1.0)
+        send(mut s, .LightOverlay(.Levels))
+        assert s.lighting_cache_key is .Some(_)
+        assert p.update(mut s, mut sh, 1.0)
+        let .Some(r1) = p.plan_rendered else { assert false; return }
+        assert r1.light_overlay == .Levels && r1.light_day == 172u64 && r1.light_hour == 144i64 && r1.light_lamps == .Off
+        assert !p.update(mut s, mut sh, 1.0)
+        send(mut s, .LightOverlay(.Tones))
+        assert p.update(mut s, mut sh, 1.0)
+        let .Some(r2) = p.plan_rendered else { assert false; return }
+        assert r2.light_overlay == .Tones
+        send(mut s, .SunDay(355))
+        assert p.update(mut s, mut sh, 1.0)
+        let .Some(r3) = p.plan_rendered else { assert false; return }
+        assert r3.light_day == 355u64
+        send(mut s, .SunHour(22.0))
+        assert p.update(mut s, mut sh, 1.0)
+        let .Some(r4) = p.plan_rendered else { assert false; return }
+        assert r4.light_hour == 264i64
+        send(mut s, .LightLamps(.On))
+        assert p.update(mut s, mut sh, 1.0)
+        let .Some(r5) = p.plan_rendered else { assert false; return }
+        assert r5.light_lamps == .On
+        send(mut s, .LightOverlay(.Off))
+        assert p.update(mut s, mut sh, 1.0)
+        let .Some(r6) = p.plan_rendered else { assert false; return }
+        assert r6.light_overlay == .Off
+    }
+}
+
+test "electrical plan: light photometry changes as one undo step and resets to room defaults" {
+    provide { std.sys.MemFs } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .MepPlace("light".clone()))
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        let .Some(p) = s.pick.clone() else { assert false; return }
+        let id = p.id.clone()
+        // Lumens.
+        let rev0 = s.rev
+        send(mut s, .MepLightLumens(1200.0))
+        assert s.rev == rev0 + 1u64
+        let .Some(sy0) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n0) = bloodbrick.find_node(sy0, id.clone()) else { assert false; return }
+        assert n0.lumens == .Some(1200.0) && n0.kelvin is .None && n0.beam_deg is .None && n0.dim_pct is .None
+        send(mut s, .Undo)
+        let .Some(sy1) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n1) = bloodbrick.find_node(sy1, id.clone()) else { assert false; return }
+        assert n1.lumens is .None
+        send(mut s, .MepLightLumens(1200.0))
+        send(mut s, .MepLightLumensStep(1))
+        let .Some(sy2) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n2) = bloodbrick.find_node(sy2, id.clone()) else { assert false; return }
+        assert n2.lumens == .Some(1300.0)
+        send(mut s, .MepLightLumens(50.0))
+        let .Some(sy3) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n3) = bloodbrick.find_node(sy3, id.clone()) else { assert false; return }
+        assert n3.lumens == .Some(100.0)
+        // Kelvin.
+        send(mut s, .MepLightKelvin(2700.0))
+        let .Some(sy4) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n4) = bloodbrick.find_node(sy4, id.clone()) else { assert false; return }
+        assert n4.kelvin == .Some(2700.0)
+        send(mut s, .Undo)
+        let .Some(sy5) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n5) = bloodbrick.find_node(sy5, id.clone()) else { assert false; return }
+        assert n5.kelvin is .None
+        send(mut s, .MepLightKelvin(4000.0))
+        send(mut s, .MepLightKelvinStep(1))
+        let .Some(sy6) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n6) = bloodbrick.find_node(sy6, id.clone()) else { assert false; return }
+        assert n6.kelvin == .Some(4100.0)
+        send(mut s, .MepLightKelvin(10000.0))
+        send(mut s, .MepLightKelvinStep(1))
+        let .Some(sy7) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n7) = bloodbrick.find_node(sy7, id.clone()) else { assert false; return }
+        assert n7.kelvin == .Some(10000.0)
+        // Beam and brightness.
+        send(mut s, .MepLightBeam(45.0))
+        let .Some(sy8) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n8) = bloodbrick.find_node(sy8, id.clone()) else { assert false; return }
+        assert n8.beam_deg == .Some(45.0)
+        send(mut s, .Undo)
+        send(mut s, .MepLightBeam(360.0))
+        send(mut s, .MepLightDim(50.0))
+        let .Some(sy9) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n9) = bloodbrick.find_node(sy9, id.clone()) else { assert false; return }
+        assert n9.beam_deg == .Some(360.0) && n9.dim_pct == .Some(50.0)
+        send(mut s, .Undo)
+        let .Some(sy10) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n10) = bloodbrick.find_node(sy10, id.clone()) else { assert false; return }
+        assert n10.dim_pct is .None && n10.beam_deg == .Some(360.0)
+        send(mut s, .MepLightDim(0.0))
+        // Reset clears every override in one undo step, and undo restores them.
+        send(mut s, .MepLightLumens(800.0))
+        send(mut s, .MepLightKelvin(3000.0))
+        let rev_reset = s.rev
+        send(mut s, .MepLightReset)
+        assert s.rev == rev_reset + 1u64
+        let .Some(sy11) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n11) = bloodbrick.find_node(sy11, id.clone()) else { assert false; return }
+        assert n11.lumens is .None && n11.kelvin is .None && n11.beam_deg is .None && n11.dim_pct is .None
+        send(mut s, .Undo)
+        let .Some(sy12) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n12) = bloodbrick.find_node(sy12, id) else { assert false; return }
+        assert n12.lumens == .Some(800.0) && n12.kelvin == .Some(3000.0) && n12.beam_deg == .Some(360.0) && n12.dim_pct == .Some(0.0)
+    }
+}
+
+test "electrical panel: lighting simulator and light editor render in the headless window at 1280 x 800" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = with_mep()?
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .Show(.Plan))
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let page = side.child("page")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(page.child("lighting_s")) is .Some(_)
+        assert w.rect_of(page.child("lighting_card")) is .Some(_)
+        assert w.rect_of(page.child("lighting_card").child("light_overlay_box").child("light_overlay")) is .Some(_)
+        assert w.rect_of(page.child("lighting_card").child("light_when_box").child("light_seasons")) is .Some(_)
+        assert w.rect_of(page.child("lighting_card").child("light_when_box").child("light_hours")) is .Some(_)
+        assert w.rect_of(page.child("lighting_card").child("light_when_box").child("light_hour_slider")) is .Some(_)
+        assert w.rect_of(page.child("lighting_card").child("light_lamps_box").child("light_lamps")) is .Some(_)
+        // The room readouts and seasonal rows sit lower in the card.
+        s.resize(1280.0, 2400.0)
+        let w2 = ui.Scene.open<Msg>(4096u64, 1280.0, 2400.0)
+        let _ = w2.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w2.rect_of(page.child("lighting_card").child("light_room_0")) is .Some(_)
+        assert w2.rect_of(page.child("lighting_card").child("light_room_0").child("head").child("status")) is .Some(_)
+        assert w2.rect_of(page.child("lighting_card").child("light_seasons_box").child("light_season_0")) is .Some(_)
+        // Select a light and edit its photometry through the card.
+        send(mut s, .MepPlace("light".clone()))
+        drag(mut s, 3.15, 4.25, 3.15, 4.25)
+        let .Some(p) = s.pick.clone() else { assert false; return }
+        let id = p.id.clone()
+        s.resize(1280.0, 3000.0)
+        let w3 = ui.Scene.open<Msg>(4096u64, 1280.0, 3000.0)
+        let _ = w3.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let card = page.child("mep_point_card")
+        assert w3.rect_of(card.child("light_box")) is .Some(_)
+        assert w3.rect_of(card.child("light_box").child("light_output_box").child("light_lm_row").child("lm_up")) is .Some(_)
+        assert w3.rect_of(card.child("light_box").child("light_tone_box").child("light_k_row").child("light_k_swatch")) is .Some(_)
+        assert w3.rect_of(card.child("light_box").child("light_beam_box").child("light_beam_pills")) is .Some(_)
+        assert w3.rect_of(card.child("light_box").child("light_dim_box").child("light_dim_pills")) is .Some(_)
+        send(mut s, .MepLightLumens(1200.0))
+        assert w3.rect_of(card.child("light_box").child("light_reset")) is .None
+        w3.invalidate()
+        let _ = w3.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        let reset = card.child("light_box").child("light_reset")
+        assert w3.rect_of(reset) is .Some(_)
+        click_app(mut s, mut w3, mut sh, reset)
+        let .Some(sys) = s.ws.house.systems.clone() else { assert false; return }
+        let .Some(n) = bloodbrick.find_node(sys, id) else { assert false; return }
+        assert n.lumens is .None
     }
 }
 

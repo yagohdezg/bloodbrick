@@ -7,7 +7,7 @@ priv struct SunKey { x: i64 = 0, y: i64 = 0, z: i64 = 0 }
 priv const STUDIO: SunKey = SunKey { x: 0, y: 0, z: 0 }
 
 @derive(Copy, Eq)
-priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool, tests: u64, chart: Chart, discipline: bloodbrick.Discipline, mask: bloodbrick.MepMask, pz: i64, ppx: i64, ppy: i64, sun: SunKey, sel: u64, color_load: bool, look: u8, sky: u8 = 0u8, tone: u8 = 0u8, sim_seq: u64, sim_step: i64, mark: Option<[f64; 3]> = .None }
+priv struct Shot { rev: u64, mode: Mode, level: u64, rotation: f64, elevation: f64, zoom: f64, w: u64, h: u64, fast: bool, tests: u64, chart: Chart, discipline: bloodbrick.Discipline, mask: bloodbrick.MepMask, pz: i64, ppx: i64, ppy: i64, sun: SunKey, sel: u64, color_load: bool, look: u8, sky: u8 = 0u8, tone: u8 = 0u8, sim_seq: u64, sim_step: i64, mark: Option<[f64; 3]> = .None, light_overlay: bloodbrick.LightOverlay = .Off, light_lamps: bloodbrick.LampMode = .Auto, light_day: u64 = 172u64, light_hour: i64 = 144i64 }
 
 /// Everything a first-person frame depends on, quantized so tiny float noise does not redraw.
 @derive(Copy, Eq)
@@ -42,6 +42,7 @@ priv struct PhotoKey {
     c5: i64,
     sky: u8 = 0u8,
     tone: u8 = 0u8,
+    lamps: u8 = 0u8,
 }
 
 /// The exact flat view currently uploaded to the graphics card.
@@ -69,6 +70,26 @@ pub struct PlanShot {
     pub sim_step: i64 = -1i64
     /// One-line diagram of the electrical panel instead of the plan.
     pub panel: bool = false
+    /// Lighting overlay drawn on the plan, when it is on.
+    pub light_overlay: bloodbrick.LightOverlay = .Off
+    pub light_lamps: bloodbrick.LampMode = .Auto
+    pub light_day: u64 = 172u64
+    pub light_hour: i64 = 144i64
+}
+
+/// Lighting overlay of the plan when it is on screen in Electricity, otherwise none.
+pub fn active_light_spec(s: State) -> bloodbrick.LightOverlaySpec {
+    if s.mode == .Plan && s.discipline == .Electricity && !s.panel_open && s.light_overlay != .Off {
+        return bloodbrick.LightOverlaySpec { overlay: s.light_overlay, day: s.sun_day, hour: s.sun_hour, lamps: s.light_lamps }
+    }
+    bloodbrick.LightOverlaySpec {}
+}
+
+/// Hour of a lighting spec quantized in steps of five minutes, as the cache key uses.
+pub fn light_hour_quant(hour: f64) -> i64 { (hour * 12.0).round().to_i64() }
+
+priv fn lamp_code(m: bloodbrick.LampMode) -> u8 {
+    match m { .Auto => 0u8, .On => 1u8, .Off => 2u8 }
 }
 
 /// Where the cached plan image is drawn inside the stage, in points.
@@ -449,9 +470,12 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
     let sel = pick_key(s)
     let sim_seq = s.sim_seq()
     let sim_step = s.sim_code()
+    let lspec = active_light_spec(s)
+    let lhour = light_hour_quant(lspec.hour)
     let same_geom = match p.plan_rendered {
         .Some(r) => r.mode == mode && r.panel == s.panel_open && r.chart == chart && r.rev == s.rev && r.level == s.level && r.discipline == s.discipline && r.mask == s.mep_mask && r.w == w
             && (if r.sheet_h == 0u64 { r.h } else { r.sheet_h }) == h
+            && r.light_overlay == lspec.overlay && r.light_lamps == lspec.lamps && r.light_day == lspec.day && r.light_hour == lhour
             && (if mode == .Frame { r.tests == s.tests && r.sel == sel && r.color_load == s.load_colors && r.sim_seq == sim_seq && r.sim_step == sim_step } else { true }),
         .None => false,
     }
@@ -476,7 +500,11 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
         bloodbrick.panel_diagram(s.ws.c, w)
     } else {
         match mode {
-            .Plan => bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y, s.mep_mask),
+            .Plan => if lspec.overlay != .Off {
+                bloodbrick.plan_view_lit(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y, s.mep_mask, lspec)
+            } else {
+                bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, v.zoom, v.pan_x, v.pan_y, s.mep_mask)
+            },
             .Riser => bloodbrick.riser_sheet(s.ws.c, s.ws.report.findings, s.mep_mask, w, h),
             .Plot => bloodbrick.site_plan_view(s.ws.c, w, h, v.zoom, v.pan_x, v.pan_y),
             .Ground => ground_view_image(s, w, h, v),
@@ -494,6 +522,7 @@ priv fn update_plan_picture(mut p: Picture, mut s: State, mut sh: ui.Window, w: 
         zoom: v.zoom, pan_x: v.pan_x, pan_y: v.pan_y,
         w: aw, h: ah, sheet_h: h,
         tests: s.tests, sel, color_load: s.load_colors, sim_seq, sim_step, panel: s.panel_open,
+        light_overlay: lspec.overlay, light_lamps: lspec.lamps, light_day: lspec.day, light_hour: lhour,
     })
     p.plan_renders += 1u64
     p.plan_settling = false
@@ -529,11 +558,11 @@ priv fn photo_key_of(s: State, scale: f64) -> PhotoKey {
         c1 = quant(s.elevation)
         c2 = quant(s.zoom)
     }
-    PhotoKey { rev: s.rev, walk: s.mode == .Walk, w, h, q, day: s.sun_day, hour: quant(s.sun_hour), c0, c1, c2, c3, c4, c5, sky: sky_code(s.sky_look), tone: tone_code(s.tone_look) }
+    PhotoKey { rev: s.rev, walk: s.mode == .Walk, w, h, q, day: s.sun_day, hour: quant(s.sun_hour), c0, c1, c2, c3, c4, c5, sky: sky_code(s.sky_look), tone: tone_code(s.tone_look), lamps: lamp_code(s.light_lamps) }
 }
 
 priv fn build_photo(mut p: Picture, s: State, w: u64, h: u64) -> Option<bloodbrick.Photo> {
-    let env = bloodbrick.PhotoEnv.from_house_sky(s.ws.c, s.sun_day, s.sun_hour, s.sky_look)
+    let env = bloodbrick.PhotoEnv.from_house_full(s.ws.c, s.sun_day, s.sun_hour, s.sky_look, s.light_lamps)
     let settings = bloodbrick.PhotoSettings { quality: s.photo.quality, seed: 1u64, filter: true, tone: s.tone_look }
     if s.mode == .Walk {
         let wk = match s.walker { .Some(x) => x.clone(), .None => return .None }
@@ -695,11 +724,17 @@ pub fn Picture.update_par(mut p: Picture, mut s: State, mut sh: ui.Window, scale
     }
     let ss: u64 = if !flat && !fast && w * h <= 360_000u64 { 2u64 } else { 1u64 }
     let turn = if flat { 0.0 } else { 1.0 }
-    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, mask: s.mep_mask, pz: quant(s.plan_view.zoom), ppx: quant(s.plan_view.pan_x), ppy: quant(s.plan_view.pan_y), sun: sun_key(sun), sel: pick_key(s), color_load: s.load_colors, look: look_code(s.view_look()), sky: sky_code(s.sky_look), tone: tone_code(s.tone_look), sim_seq: s.sim_seq(), sim_step: s.sim_code(), mark: s.mark }
+    let lspec = active_light_spec(s)
+    let lhour = light_hour_quant(lspec.hour)
+    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, mask: s.mep_mask, pz: quant(s.plan_view.zoom), ppx: quant(s.plan_view.pan_x), ppy: quant(s.plan_view.pan_y), sun: sun_key(sun), sel: pick_key(s), color_load: s.load_colors, look: look_code(s.view_look()), sky: sky_code(s.sky_look), tone: tone_code(s.tone_look), sim_seq: s.sim_seq(), sim_step: s.sim_code(), mark: s.mark, light_overlay: lspec.overlay, light_lamps: lspec.lamps, light_day: lspec.day, light_hour: lhour }
     if p.shot is .Some(x) && x == want { return false }
     p.shot = .Some(want)
     let i = match s.mode {
-        .Plan => bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y, s.mep_mask),
+        .Plan => if lspec.overlay != .Off {
+            bloodbrick.plan_view_lit(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y, s.mep_mask, lspec)
+        } else {
+            bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y, s.mep_mask)
+        },
         .Plot => bloodbrick.site_plan_view(s.ws.c, w, h, s.plot_view.zoom, s.plot_view.pan_x, s.plot_view.pan_y),
         .Ground => ground_picture(s, w, h),
         .Frame if s.flat => {
@@ -782,11 +817,17 @@ pub fn Picture.update(mut p: Picture, mut s: State, mut sh: ui.Window, scale: f6
     }
     let ss: u64 = if !flat && !fast && w * h <= 360_000u64 { 2u64 } else { 1u64 }
     let turn = if flat { 0.0 } else { 1.0 }
-    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, mask: s.mep_mask, pz: quant(s.plan_view.zoom), ppx: quant(s.plan_view.pan_x), ppy: quant(s.plan_view.pan_y), sun: sun_key(sun), sel: pick_key(s), color_load: s.load_colors, look: look_code(s.view_look()), sky: sky_code(s.sky_look), tone: tone_code(s.tone_look), sim_seq: s.sim_seq(), sim_step: s.sim_code(), mark: s.mark }
+    let lspec = active_light_spec(s)
+    let lhour = light_hour_quant(lspec.hour)
+    let want = Shot { rev: s.rev, mode: s.mode, level: s.level, rotation: s.rotation * turn, elevation: s.elevation * turn, zoom: s.zoom * turn, w, h, fast, tests: s.tests, chart: s.chart, discipline: s.discipline, mask: s.mep_mask, pz: quant(s.plan_view.zoom), ppx: quant(s.plan_view.pan_x), ppy: quant(s.plan_view.pan_y), sun: sun_key(sun), sel: pick_key(s), color_load: s.load_colors, look: look_code(s.view_look()), sky: sky_code(s.sky_look), tone: tone_code(s.tone_look), sim_seq: s.sim_seq(), sim_step: s.sim_code(), mark: s.mark, light_overlay: lspec.overlay, light_lamps: lspec.lamps, light_day: lspec.day, light_hour: lhour }
     if p.shot is .Some(x) && x == want { return false }
     p.shot = .Some(want)
     let i = match s.mode {
-        .Plan => bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y, s.mep_mask),
+        .Plan => if lspec.overlay != .Off {
+            bloodbrick.plan_view_lit(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y, s.mep_mask, lspec)
+        } else {
+            bloodbrick.plan_view_mask(s.ws.c, s.level, s.ws.report.findings, s.discipline, w, h, s.plan_view.zoom, s.plan_view.pan_x, s.plan_view.pan_y, s.mep_mask)
+        },
         .Plot => bloodbrick.site_plan_view(s.ws.c, w, h, s.plot_view.zoom, s.plot_view.pan_x, s.plot_view.pan_y),
         .Ground => ground_picture(s, w, h),
         .Frame if s.flat => {

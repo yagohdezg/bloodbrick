@@ -13,8 +13,8 @@ pub const NARROW: f32 = 960.0
 /// How far pointer down and up may move and still count as a plain click, in screen points.
 priv const CLICK_SLOP: f64 = 2.0
 /// Hours the sun can be moved to.
-pub const FIRST_HOUR: f64 = 6.0
-pub const LAST_HOUR: f64 = 21.0
+pub const FIRST_HOUR: f64 = 0.0
+pub const LAST_HOUR: f64 = 23.5
 
 /// Places to start from: name, latitude, longitude, height and hours from UTC.
 pub struct City { pub name: str, pub lat: f64, pub lon: f64, pub elevation_m: f64, pub tz_offset: f64 }
@@ -187,6 +187,9 @@ pub enum Msg {
     Tone(bloodbrick.ToneLook)
     SunDay(u64)
     SunHour(f64)
+    /// Lighting simulator controls, never saved in the house.
+    LightOverlay(bloodbrick.LightOverlay)
+    LightLamps(bloodbrick.LampMode)
     City(u64)
     EditLocation { field: str, value: str }
     /// What is around the plot. `kind` is `street` or `neighbor`.
@@ -233,6 +236,14 @@ pub enum Msg {
     MepRating(str)
     MepHeightStep(i64)
     MepHeightReset
+    /// Light photometry of the selected light.
+    MepLightLumens(f64)
+    MepLightLumensStep(i64)
+    MepLightKelvin(f64)
+    MepLightKelvinStep(i64)
+    MepLightBeam(f64)
+    MepLightDim(f64)
+    MepLightReset
     MepLink
     MepUnlink
     MepUnlinkLight
@@ -308,6 +319,38 @@ pub struct PhotoUi {
     pub quality: bloodbrick.Quality = .Good
     pub samples: u64 = 0
     pub target: u64 = 24u64
+}
+
+/// Cache key of the lighting simulation shown for the open level.
+@derive(Copy, Eq)
+pub struct LightingUiKey {
+    pub rev: u64,
+    pub level: u64,
+    pub day: u64,
+    pub hour_12: i64,
+    pub lamps: bloodbrick.LampMode,
+}
+
+/// Cache key of the four-season lighting comparison at one hour.
+@derive(Copy, Eq)
+pub struct SeasonalUiKey {
+    pub rev: u64,
+    pub level: u64,
+    pub hour_12: i64,
+    pub lamps: bloodbrick.LampMode,
+}
+
+/// Average light level and tone of one season at the selected hour.
+@derive(Copy)
+pub struct LightSeasonRow {
+    pub avg_lux: f64,
+    pub effective_kelvin: f64,
+}
+
+/// One room's four-season rows, in `SEASON_DAYS` order.
+pub struct RoomSeasonLighting {
+    pub room: str,
+    pub rows: Vec<LightSeasonRow> = [],
 }
 
 /// A version house kept in memory because the house has no file yet or the file could not be written.
@@ -454,6 +497,16 @@ pub struct State {
     pub sun_active: bool = false
     pub sun_day: u64 = 172
     pub sun_hour: f64 = 12.0
+    /// View-only lighting simulator controls. Never saved in the house.
+    pub light_overlay: bloodbrick.LightOverlay = .Off
+    pub light_lamps: bloodbrick.LampMode = .Auto
+    /// Cached lighting readouts for the open level at the current day, hour and lamps.
+    pub lighting_cache_key: Option<LightingUiKey> = .None
+    pub lighting_cache: Vec<bloodbrick.RoomLighting> = []
+    /// Cached four-season comparison for the open level at the current hour and lamps.
+    pub seasonal_key: Option<SeasonalUiKey> = .None
+    pub seasonal_level: Vec<LightSeasonRow> = []
+    pub seasonal_rooms: Vec<RoomSeasonLighting> = []
     /// Live 3D look chosen by the person and saved in the settings file.
     pub render_look: bloodbrick.RenderLook = .Realistic
     /// Set when the look changes, so the main loop writes the settings file.
@@ -553,6 +606,82 @@ pub fn State.sync_solar(mut s: State) {
     if s.solar_report is .Some(_) && s.solar_rev == s.rev { return }
     s.solar_report = .Some(bloodbrick.solar_report(s.ws.c))
     s.solar_rev = s.rev
+}
+
+/// The key of the lighting simulation for the open level.
+pub fn State.lighting_key(s: State) -> LightingUiKey {
+    LightingUiKey {
+        rev: s.rev,
+        level: s.level,
+        day: s.sun_day,
+        hour_12: (s.sun_hour * 12.0).round().to_i64(),
+        lamps: s.light_lamps,
+    }
+}
+
+/// Cached room lighting readouts of the open level.
+pub fn State.lighting_rooms(s: State) -> Vec<bloodbrick.RoomLighting> { s.lighting_cache.clone() }
+
+/// Four-season comparison rows for the open level, or for one room when `room_id` is set.
+pub fn State.seasonal_rows(s: State, room_id: str) -> Vec<LightSeasonRow> {
+    if !room_id.is_empty() {
+        for r in s.seasonal_rooms { if r.room == room_id { return r.rows.clone() } }
+    }
+    s.seasonal_level.clone()
+}
+
+/// Recomputes the lighting readouts and seasonal summary only when their key changed and only
+/// while the Electricity discipline is on screen. Scrolling or drawing never repeats the work.
+pub fn State.refresh_lighting(mut s: State) {
+    if s.discipline != .Electricity || !s.has_house() { return }
+    if s.ws.c.levels.len() == 0u64 { return }
+    let lvl = if s.level < s.ws.c.levels.len() { s.level } else { 0u64 }
+    let key = LightingUiKey {
+        rev: s.rev,
+        level: lvl,
+        day: s.sun_day,
+        hour_12: (s.sun_hour * 12.0).round().to_i64(),
+        lamps: s.light_lamps,
+    }
+    let same = match s.lighting_cache_key { .Some(k) => k == key, .None => false }
+    if !same {
+        let (_, reports) = bloodbrick.simulate_level_lighting(s.ws.c, lvl, s.sun_day, s.sun_hour, s.light_lamps)
+        s.lighting_cache = reports
+        s.lighting_cache_key = .Some(key)
+    }
+    let skey = SeasonalUiKey { rev: key.rev, level: key.level, hour_12: key.hour_12, lamps: key.lamps }
+    let same_season = match s.seasonal_key { .Some(k) => k == skey, .None => false }
+    if same_season { return }
+    let level_rows: Vec<LightSeasonRow> = []
+    let room_rows: Vec<RoomSeasonLighting> = []
+    for si in 0..bloodbrick.SEASON_DAYS.len() {
+        let day = bloodbrick.SEASON_DAYS[si]
+        let (_, reports) = bloodbrick.simulate_level_lighting(s.ws.c, lvl, day, s.sun_hour, s.light_lamps)
+        let sum_lux = 0.0
+        let sum_area = 0.0
+        let sum_k = 0.0
+        let sum_kw = 0.0
+        for r in reports {
+            let area = r.area_m2.max(0.01)
+            sum_lux += r.avg_lux * area
+            sum_area += area
+            let w = r.avg_lux.max(1.0) * area
+            sum_k += r.effective_kelvin * w
+            sum_kw += w
+            if si == 0u64 { room_rows.push(RoomSeasonLighting { room: r.room.clone(), rows: [] }) }
+            for j in 0..room_rows.len() {
+                if room_rows[j].room == r.room {
+                    room_rows[j].rows.push(LightSeasonRow { avg_lux: r.avg_lux, effective_kelvin: r.effective_kelvin })
+                }
+            }
+        }
+        let avg = if sum_area > 0.0 { sum_lux / sum_area } else { 0.0 }
+        let kel = if sum_kw > 0.0 { sum_k / sum_kw } else { 3000.0 }
+        level_rows.push(LightSeasonRow { avg_lux: avg, effective_kelvin: kel })
+    }
+    s.seasonal_level = level_rows
+    s.seasonal_rooms = room_rows
+    s.seasonal_key = .Some(skey)
 }
 
 /// Recomputes findings when the state's date differs from the one the workspace was opened with.
@@ -1400,6 +1529,7 @@ pub fn State.changed(mut s: State, r: bloodbrick.Summary, what: str) {
     if s.level >= s.ws.house.levels.len() { s.level = 0 }
     if s.pick is .Some(p) && !pick_valid(s, p) { s.pick = .None }
     s.sync_section()
+    s.refresh_lighting()
     let t = what.clone()
     if r.difference.abs() >= 1.0 { t.push(" · ${signed(r.difference)}") }
     if r.introduced.len() > 0 { t.push(" · ${r.introduced[0].message}") } else if r.resolved.len() > 0 { t.push(" · ${r.resolved.len()} fixed") }
@@ -3204,6 +3334,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .MepRating(kind) => mep_set_socket_rating(mut s, kind)
         .MepHeightStep(dir) => mep_height_step(mut s, dir)
         .MepHeightReset => mep_height_reset(mut s)
+        .MepLightLumens(v) => mep_set_light_lumens(mut s, v)
+        .MepLightLumensStep(d) => mep_step_light_lumens(mut s, d)
+        .MepLightKelvin(v) => mep_set_light_kelvin(mut s, v)
+        .MepLightKelvinStep(d) => mep_step_light_kelvin(mut s, d)
+        .MepLightBeam(v) => mep_set_light_beam(mut s, v)
+        .MepLightDim(v) => mep_set_light_dim(mut s, v)
+        .MepLightReset => mep_reset_light_photometry(mut s)
         .MepLink => mep_link_arm(mut s)
         .MepUnlink => mep_unlink_controls(mut s)
         .MepUnlinkLight => mep_unlink_light_selected(mut s)
@@ -3253,6 +3390,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .SunDay(d) => s.sun_day = std.num.min(std.num.max(d, 1u64), 365u64)
         // In steps of 5 minutes.
         .SunHour(h) => if std.f64.is_finite(h) { s.sun_hour = (h.clamp(FIRST_HOUR, LAST_HOUR) * 12.0).round() / 12.0 }
+        .LightOverlay(o) => s.light_overlay = o
+        .LightLamps(m) => s.light_lamps = m
         .City(i) => go_to_city(mut s, i)
         .AddStreet(w) => add_street(mut s, w)
         .AddNeighbor(w) => add_neighbor(mut s, w)
@@ -3365,5 +3504,6 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Nop => ()
         .Quit => cmds.quit()
     }
+    s.refresh_lighting()
     move cmds
 }
