@@ -61,7 +61,14 @@ pub fn walk_photo_camera(cam: WalkCamera) -> PhotoCamera {
 pub struct PhotoLight {
     pub pos: V3
     pub color: V3
+    /// Unit axis of the beam in house axes.
+    pub dir: V3 = v3(0.0, 0.0, -1.0)
+    /// Beam angle in degrees; 360 is isotropic.
+    pub beam_deg: f64 = 360.0
 }
+
+/// Calibration from lumens per solid angle to photo candela.
+pub const PHOTO_LAMP_GAIN: f64 = 5.5
 
 /// The sun, sky and lamps that light a photo.
 pub struct PhotoEnv {
@@ -86,10 +93,15 @@ pub fn uniform_env(radiance: V3) -> PhotoEnv {
 
 /// Clear-sky sun and sky for the house location, day and hour, with the house lamps on at night.
 pub fn PhotoEnv.from_house(c: Compiled, day: u64, hour: f64) -> PhotoEnv {
-    PhotoEnv.from_house_sky(c, day, hour, .Physical)
+    PhotoEnv.from_house_full(c, day, hour, .Physical, .Auto)
 }
 
 pub fn PhotoEnv.from_house_sky(c: Compiled, day: u64, hour: f64, sky: SkyLook) -> PhotoEnv {
+    PhotoEnv.from_house_full(c, day, hour, sky, .Auto)
+}
+
+/// Clear-sky sun, sky and lamps for the house location, day, hour and lamp mode.
+pub fn PhotoEnv.from_house_full(c: Compiled, day: u64, hour: f64, sky: SkyLook, lamps: LampMode) -> PhotoEnv {
     let loc = house_location(c.house)
     let pos = sun_position(loc, day, hour)
     let irr = clear_sky_irradiance(day, pos.elevation_deg, loc.elevation_m)
@@ -104,13 +116,29 @@ pub fn PhotoEnv.from_house_sky(c: Compiled, day: u64, hour: f64, sky: SkyLook) -
     // The land beyond the plot gives back a fifth of all the light it gets. Without it, rooms lose half of theirs.
     let sky_ground = v3(1.04, 1.02, 0.62).times(irr.ghi_wm2 * 0.20 / std.f64.PI)
     let lights: Vec<PhotoLight> = []
-    if !pos.above_horizon {
+    let lamp_on = match lamps {
+        .On => true,
+        .Off => false,
+        .Auto => !pos.above_horizon || pos.elevation_deg < 5.0,
+    }
+    if lamp_on {
         if c.house.systems is .Some(sys) {
             for n in sys.nodes {
                 if n.kind != "light" { continue }
-                let q = node_pos(c, n)
+                let lm = light_effective_lumens(c, n.clone())
+                if lm <= 0.0 { continue }
+                let k = light_kelvin(c, n.clone())
+                let beam = light_beam_deg(n.clone())
+                let rgb = kelvin_to_linear_rgb(k)
+                let intensity = lm / beam_solid_angle_sr(beam) * PHOTO_LAMP_GAIN
+                let q = node_pos(c, n.clone())
                 // Place the point source just below the 40 mm lamp diffuser so the ceiling and rose do not occlude it.
-                lights.push(PhotoLight { pos: v3(q[0], q[1], (q[2] - 0.05).max(0.0)), color: v3(1.0, 0.82, 0.60).times(1800.0) })
+                lights.push(PhotoLight {
+                    pos: v3(q[0], q[1], (q[2] - 0.05).max(0.0)),
+                    color: rgb.times(intensity),
+                    dir: v3(0.0, 0.0, -1.0),
+                    beam_deg: beam,
+                })
             }
         }
     }
@@ -714,11 +742,13 @@ fn env_direct(p: Photo, pt: V3, ng: V3, n: V3, albedo: V3, mut rng: std.rand.Rng
         if d2 < 0.000001 { continue }
         let dist = d2.sqrt()
         let l = v.times(1.0 / dist)
+        let beam = lamp_beam_factor(l.times(-1.0).dot(light.dir), light.beam_deg)
+        if beam <= 0.0 { continue }
         let ndl = n.dot(l)
         if ndl <= 0.0 { continue }
         let vis = shadow_transmit(p, pt.plus(ng.times(PHOTO_EPS)), l, dist - 0.001)
         if vis > 0.0 {
-            let s = v_mul(light.color, albedo).times(ndl * vis / (std.f64.PI * d2))
+            let s = v_mul(light.color, albedo).times(ndl * vis * beam / (std.f64.PI * d2))
             sum = sum.plus(s)
         }
     }
