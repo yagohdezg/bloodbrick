@@ -1,0 +1,191 @@
+/// Lighting plan overlay tests: color ramps, smooth plan fields, badges, legend and zoomed views.
+namespace bloodbrick
+
+priv const LV_HOUSE: str = r#"{"name":"Light overlay test","plot":{"outline":[[0,0],[20,0],[20,15],[0,15]],"terrain":{"z":0}},"site":{"x":5,"y":5},"rules":{"floor_area":100,"footprint":100},"start":[1,0.5],"levels":[{"id":"house","name":"House","z":0,"height":2.6,"outline":[[0,0,10,6]],"roof_planes":[{"id":"roof","r":[-0.3,-0.3,10.3,6.3],"p":[2.65,0,0]}],"rooms":[{"id":"south","name":"South room","r":[0.2,0.2,4.9,5.8],"use":"living"},{"id":"north","name":"North room","r":[5.1,0.2,9.8,5.8],"use":"double"}],"openings":[{"id":"w-south","type":"window","at":[2.6,0.15],"dir":"x","width":2.4,"height":1.6,"base":0.8}]}]}"#
+
+priv fn lv_light(id: str, room: str, x: f64, y: f64, lumens: f64, kelvin: f64) -> SystemNode {
+    SystemNode {
+        id: id.clone(), system: "c1".clone(), kind: "light".clone(), level: "house".clone(),
+        room: room.clone(), at: [x, y].to_vec(),
+        lumens: .Some(lumens), kelvin: .Some(kelvin),
+    }
+}
+
+priv fn lv_house(nodes: Vec<SystemNode>) -> House fails { std.json.Bad } {
+    let h = std.json.decode<House>(LV_HOUSE)?
+    h.systems = .Some(Systems {
+        groups: [
+            SystemGroup { id: "elec_main".clone(), kind: "electricity".clone() },
+            SystemGroup {
+                id: "c1".clone(), kind: "electricity".clone(), parent: "elec_main".clone(),
+                circuit_type: "C1".clone(), breaker_a: .Some(10.0), section_mm2: .Some(1.5), conduit_mm: .Some(16.0),
+            },
+        ],
+        nodes: nodes.clone(),
+        runs: [],
+    })
+    h
+}
+
+priv fn lv_diff(a: image.Image, b: image.Image) -> bool {
+    if a.w != b.w || a.h != b.h || a.pixels.len() != b.pixels.len() { return true }
+    for i in 0..a.pixels.len() { if a.pixels[i] != b.pixels[i] { return true } }
+    false
+}
+
+priv fn lv_diff_count(a: image.Image, b: image.Image) -> u64 {
+    if a.w != b.w || a.h != b.h || a.pixels.len() != b.pixels.len() { return 1000000u64 }
+    let n: u64 = 0
+    let px = a.w.to_u64() * a.h.to_u64()
+    for i in 0..px {
+        let k = i * 4
+        if a.pixels[k] != b.pixels[k] || a.pixels[k + 1] != b.pixels[k + 1] || a.pixels[k + 2] != b.pixels[k + 2] { n += 1 }
+    }
+    n
+}
+
+priv fn lv_nonwhite(img: image.Image) -> u64 {
+    let n: u64 = 0
+    let px = img.w.to_u64() * img.h.to_u64()
+    for i in 0..px {
+        let k = i * 4
+        if img.pixels[k] < 245 || img.pixels[k + 1] < 245 || img.pixels[k + 2] < 245 { n += 1 }
+    }
+    n
+}
+
+priv fn lv_warmth(img: image.Image) -> i64 {
+    let s: i64 = 0
+    let px = img.w.to_u64() * img.h.to_u64()
+    for i in 0..px {
+        let k = i * 4
+        s += img.pixels[k].to_i64() - img.pixels[k + 2].to_i64()
+    }
+    s
+}
+
+priv fn lv_lum(c: V3) -> f64 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+
+test "lighting view: parse and format overlay modes" {
+    assert parse_light_overlay("") is .Some(.Off)
+    assert parse_light_overlay("off") is .Some(.Off)
+    assert parse_light_overlay("levels") is .Some(.Levels)
+    assert parse_light_overlay("lux") is .Some(.Levels)
+    assert parse_light_overlay("tones") is .Some(.Tones)
+    assert parse_light_overlay("tone") is .Some(.Tones)
+    assert parse_light_overlay("kelvin") is .Some(.Tones)
+    assert parse_light_overlay(" Levels ") is .Some(.Levels)
+    assert parse_light_overlay("neon") is .None
+    assert LightOverlay.as_str(.Off) == "off"
+    assert LightOverlay.as_str(.Levels) == "levels"
+    assert LightOverlay.as_str(.Tones) == "tones"
+    let spec = LightOverlaySpec {}
+    assert spec.overlay == .Off && spec.day == 172u64 && spec.hour == 12.0 && spec.lamps == .Auto
+}
+
+test "lighting view: lux ramp is a smooth log monotonic false-color scale" {
+    let c0 = lux_heatmap_color(0.0)
+    assert c0.x < 40.0 && c0.y < 40.0 && c0.z > 50.0
+    let c1 = lux_heatmap_color(50.0)
+    let c2 = lux_heatmap_color(150.0)
+    let c3 = lux_heatmap_color(300.0)
+    let c4 = lux_heatmap_color(500.0)
+    let c5 = lux_heatmap_color(1000.0)
+    let c6 = lux_heatmap_color(2500.0)
+    assert lv_lum(c0) < lv_lum(c1) && lv_lum(c1) < lv_lum(c2)
+    assert lv_lum(c2) < lv_lum(c3) && lv_lum(c3) < lv_lum(c4) && lv_lum(c4) < lv_lum(c5)
+    assert c5.x > 245.0 && c5.y > 230.0 && c5.z > 190.0
+    assert c6.x == c5.x && c6.y == c5.y && c6.z == c5.z
+    assert lux_heatmap_color(-10.0).x == c0.x && lux_heatmap_color(-10.0).z == c0.z
+    // Between stops, the color moves smoothly rather than jumping.
+    let mid = lux_heatmap_color(100.0)
+    assert lv_lum(mid) > lv_lum(c1) && lv_lum(mid) < lv_lum(c2)
+    assert lv_lum(c0) < 45.0
+}
+
+test "lighting view: tone map keeps warm and cool hues and scales brightness" {
+    let warm = tone_map_color(500.0, 2700.0, 0.0, 0.0, 0.0)
+    let cool = tone_map_color(500.0, 6500.0, 0.0, 0.0, 0.0)
+    assert warm.x / warm.z.max(1.0) > cool.x / cool.z.max(1.0) * 1.5
+    assert warm.x > warm.z && cool.z > cool.x * 0.75
+    let dark = tone_map_color(0.0, 2700.0, 0.0, 0.0, 0.0)
+    assert dark.x == 24.0 && dark.y == 26.0 && dark.z == 32.0
+    let dim = tone_map_color(30.0, 2700.0, 0.0, 0.0, 0.0)
+    assert lv_lum(dark) < lv_lum(dim) && lv_lum(dim) < lv_lum(warm)
+    let bright = tone_map_color(900.0, 2700.0, 0.0, 0.0, 0.0)
+    assert lv_lum(warm) < lv_lum(bright)
+    assert bright.x >= 254.0
+    // A normalized linear warm tone matches the Kelvin fallback hue closely.
+    let lin = kelvin_to_linear_rgb(2700.0)
+    let mx = lin.x.max(lin.y).max(lin.z)
+    let from_rgb = tone_map_color(500.0, 6500.0, lin.x / mx, lin.y / mx, lin.z / mx)
+    assert (from_rgb.x - warm.x).abs() < 8.0 && from_rgb.x > from_rgb.z
+}
+
+test "lighting view: lit plan overlays draw smooth distinct fields and respond to time and lamps" {
+    let warm_h = lv_house([
+        lv_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0),
+        lv_light("l-north", "north", 7.4, 3.0, 1000.0, 2700.0),
+    ].to_vec())?
+    let cw = compile(warm_h)
+    let fs = Workspace.open(lv_house([
+        lv_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0),
+        lv_light("l-north", "north", 7.4, 3.0, 1000.0, 2700.0),
+    ].to_vec())?)?.report.findings
+    let off = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec {})
+    let plain = plan_discipline_mask(cw, 0, fs, true, .Electricity, 400, 0, MepMask {})
+    assert !lv_diff(off, plain)
+    let levels = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 172, hour: 12.0, lamps: .Off })
+    let tones = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Tones, day: 172, hour: 12.0, lamps: .Off })
+    assert levels.w == 400 && levels.h > 0 && levels.pixels.len() == levels.w.to_u64() * levels.h.to_u64() * 4
+    assert tones.w == 400 && tones.h > 0 && tones.pixels.len() == tones.w.to_u64() * tones.h.to_u64() * 4
+    assert lv_nonwhite(levels) > 10000 && lv_nonwhite(tones) > 10000
+    assert lv_diff_count(off, levels) > 5000
+    assert lv_diff_count(off, tones) > 5000
+    assert lv_diff(levels, tones)
+    // House plan also draws the field under walls and furniture.
+    let house_lit = plan_discipline_lit(cw, 0, fs, true, .House, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 172, hour: 12.0, lamps: .Off })
+    let house_off = plan_discipline_lit(cw, 0, fs, true, .House, 400, 0, MepMask {}, LightOverlaySpec {})
+    assert lv_diff(house_off, house_lit) && lv_nonwhite(house_lit) > 10000
+    // Summer noon versus winter night with lamps off.
+    let summer = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 172, hour: 12.0, lamps: .Off })
+    let winter = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 355, hour: 22.0, lamps: .Off })
+    assert lv_diff_count(summer, winter) > 3000
+    let tones_summer = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Tones, day: 172, hour: 12.0, lamps: .Off })
+    let tones_winter = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Tones, day: 355, hour: 22.0, lamps: .Off })
+    assert lv_diff(tones_summer, tones_winter)
+    // Turning warm lamps on at night visibly changes both overlays.
+    let night_warm_off = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 355, hour: 22.0, lamps: .Off })
+    let night_warm_on = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 355, hour: 22.0, lamps: .On })
+    assert lv_diff_count(night_warm_off, night_warm_on) > 3000
+    // Warm (2700 K) versus cool (6500 K) lamps give visibly different tone maps.
+    let cool_h = lv_house([
+        lv_light("l-south", "south", 2.6, 3.0, 3000.0, 6500.0),
+        lv_light("l-north", "north", 7.4, 3.0, 1000.0, 6500.0),
+    ].to_vec())?
+    let cc = compile(cool_h)
+    let tones_warm_n = plan_discipline_lit(cw, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Tones, day: 355, hour: 22.0, lamps: .On })
+    let tones_cool_n = plan_discipline_lit(cc, 0, fs, true, .Electricity, 400, 0, MepMask {}, LightOverlaySpec { overlay: .Tones, day: 355, hour: 22.0, lamps: .On })
+    assert lv_diff_count(tones_warm_n, tones_cool_n) > 3000
+    assert lv_warmth(tones_warm_n) > lv_warmth(tones_cool_n) + 1000
+}
+
+test "lighting view: zoomed and panned lit plan view renders cleanly" {
+    let h = lv_house([
+        lv_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0),
+        lv_light("l-north", "north", 7.4, 3.0, 1000.0, 2700.0),
+    ].to_vec())?
+    let t = Workspace.open(h)?
+    let c = t.c
+    let fs = t.report.findings
+    let base = plan_view_lit(c, 0, fs, .Electricity, 500, 0, 1.0, 0.0, 0.0, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 172, hour: 12.0, lamps: .Auto })
+    let zoomed = plan_view_lit(c, 0, fs, .Electricity, 500, 320, 2.0, 0.8, -0.4, MepMask {}, LightOverlaySpec { overlay: .Levels, day: 172, hour: 12.0, lamps: .Auto })
+    assert base.w == 500 && base.h > 0 && lv_nonwhite(base) > 10000
+    assert zoomed.w == 500 && zoomed.h == 320 && zoomed.pixels.len() == 500u64 * 320u64 * 4
+    assert lv_nonwhite(zoomed) > 10000
+    let zoomed_tones = plan_view_lit(c, 0, fs, .Electricity, 500, 320, 2.0, 0.8, -0.4, MepMask {}, LightOverlaySpec { overlay: .Tones, day: 355, hour: 22.0, lamps: .On })
+    assert lv_diff(zoomed, zoomed_tones)
+    let off_lit = plan_view_lit(c, 0, fs, .Electricity, 500, 320, 2.0, 0.8, -0.4, MepMask {}, LightOverlaySpec {})
+    let off_mask = plan_view_mask(c, 0, fs, .Electricity, 500, 320, 2.0, 0.8, -0.4, MepMask {})
+    assert !lv_diff(off_lit, off_mask)
+}
