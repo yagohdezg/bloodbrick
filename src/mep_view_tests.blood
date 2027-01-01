@@ -1017,6 +1017,60 @@ test "mep views: house fittings are real tagged geometry below the ceiling" {
     assert bottom < 2.5 - 0.03 && bottom > 2.5 - 0.06
 }
 
+test "mep views: house light fittings respect explicit height overrides" {
+    let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
+    let sys = match base.systems { .Some(s) => s.clone(), .None => Systems {} }
+    for n in mut sys.nodes {
+        if n.id == "l1" { n.at = [1.5, 2.0, 2.0] }
+    }
+    let h = base.clone()
+    h.systems = .Some(sys)
+    let tm = tagged_mesh(compile(h), Scene {})
+    let l1_top: f64 = -100.0
+    let l1_bot: f64 = 100.0
+    let l2_top: f64 = -100.0
+    for tri in tm.tris {
+        let idx = tri.tag.to_u64()
+        if idx >= tm.tags.len() { continue }
+        let name = tm.tags[idx].name
+        if name == "light l1" {
+            l1_top = l1_top.max(tri.a.z).max(tri.b.z).max(tri.c.z)
+            l1_bot = l1_bot.min(tri.a.z).min(tri.b.z).min(tri.c.z)
+        }
+        if name == "light l2" {
+            l2_top = l2_top.max(tri.a.z).max(tri.b.z).max(tri.c.z)
+        }
+    }
+    assert (l1_top - 2.0).abs() < 0.0001
+    assert (l1_bot - 1.96).abs() < 0.0001
+    assert (l2_top - 2.5).abs() < 0.0001
+}
+
+test "mep views: default lights follow pitched roof ceilings and overrides still move them" {
+    let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
+    let h = base.clone()
+    // Pitched roof over the room: z = 2.5 + 0.2 * y (at y = 2.0, ceiling is 2.9 m vs level.height 2.5 m).
+    h.levels[0].roof_planes = [RoofPlane { id: "south".clone(), r: Rect { x0: -0.4, y0: -0.4, x1: 6.4, y1: 4.4 }, p: [2.5, 0.0, 0.2] }]
+    let sys = match h.systems { .Some(s) => s.clone(), .None => Systems {} }
+    for n in mut sys.nodes {
+        if n.id == "l2" { n.at = [4.0, 2.0, 2.1] }
+    }
+    h.systems = .Some(sys)
+    let c = compile(h)
+    let tm = tagged_mesh(c, Scene {})
+    let l1_top: f64 = -100.0
+    let l2_top: f64 = -100.0
+    for tri in tm.tris {
+        let idx = tri.tag.to_u64()
+        if idx >= tm.tags.len() { continue }
+        let name = tm.tags[idx].name
+        if name == "light l1" { l1_top = l1_top.max(tri.a.z).max(tri.b.z).max(tri.c.z) }
+        if name == "light l2" { l2_top = l2_top.max(tri.a.z).max(tri.b.z).max(tri.c.z) }
+    }
+    assert (l1_top - 2.9).abs() < 0.0001
+    assert (l2_top - 2.1).abs() < 0.0001
+}
+
 test "mep views: wall_face and sockets snap to south and north walls" {
     let base = std.json.decode<House>(MEP_VIEW_HOUSE)?
     let sys = match base.systems { .Some(s) => s.clone(), .None => Systems {} }
