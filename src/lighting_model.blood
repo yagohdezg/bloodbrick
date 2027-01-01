@@ -1,0 +1,146 @@
+/// Photometric model of electrical lights: color temperature, beam angle and output.
+namespace bloodbrick
+
+/// Whether the lamps of a photo are on, off, or follow the sun.
+@derive(Copy, Eq)
+pub enum LampMode { Auto, On, Off }
+
+pub fn parse_lamp_mode(s: str) -> Option<LampMode> {
+    let t = std.text.lower(s.trim())
+    match t {
+        "" | "auto" => .Some(.Auto),
+        "on" => .Some(.On),
+        "off" => .Some(.Off),
+        _ => .None,
+    }
+}
+
+pub fn LampMode.as_str(m: LampMode) -> str {
+    match m {
+        .Auto => "auto".clone(),
+        .On => "on".clone(),
+        .Off => "off".clone(),
+    }
+}
+
+/// Default luminous flux in lumens, color temperature in kelvin and beam angle in degrees for a room use.
+pub fn light_defaults_for_room(room_use: str) -> (f64, f64, f64) {
+    let u = std.text.lower(room_use.trim())
+    match u {
+        "kitchen" | "study" | "office" => (1200.0, 4000.0, 120.0),
+        "bathroom" | "toilet" => (800.0, 4000.0, 120.0),
+        "living" | "dining" | "living_dining" | "living room" => (1000.0, 2700.0, 120.0),
+        "bedroom" | "double" | "single" => (800.0, 2700.0, 120.0),
+        "hallway" | "corridor" | "entry" | "entrance" | "stairs" | "stair" | "hall" => (600.0, 3000.0, 120.0),
+        "garage" | "utility" | "laundry" | "storage" | "basement" => (1200.0, 4000.0, 120.0),
+        _ => (800.0, 3000.0, 120.0),
+    }
+}
+
+/// The use of the room a light node sits in; empty outdoors, on the plot or in a porch.
+pub fn light_room_use(c: Compiled, n: SystemNode) -> str {
+    if n.level == "plot" { return "".clone() }
+    for k in c.levels {
+        if k.n.id != n.level { continue }
+        if !n.room.is_empty() {
+            for r in k.n.rooms {
+                if r.id == n.room {
+                    if r.use == "porch" { return "".clone() }
+                    return r.use.clone()
+                }
+            }
+        }
+        let x = if n.at.len() > 0 { n.at[0] } else { 0.0 }
+        let y = if n.at.len() > 1 { n.at[1] } else { 0.0 }
+        if room_at(k.n, x, y) is .Some(i) {
+            let use = k.n.rooms[i].use.clone()
+            if use == "porch" { return "".clone() }
+            return use
+        }
+        return "".clone()
+    }
+    "".clone()
+}
+
+pub fn light_lumens(c: Compiled, n: SystemNode) -> f64 {
+    if n.lumens is .Some(x) { return x }
+    let (lm, _, _) = light_defaults_for_room(light_room_use(c, n))
+    lm
+}
+
+pub fn light_kelvin(c: Compiled, n: SystemNode) -> f64 {
+    if n.kelvin is .Some(x) { return x }
+    let (_, k, _) = light_defaults_for_room(light_room_use(c, n))
+    k
+}
+
+pub fn light_beam_deg(n: SystemNode) -> f64 {
+    n.beam_deg ?? 120.0
+}
+
+pub fn light_dim_pct(n: SystemNode) -> f64 {
+    n.dim_pct ?? 100.0
+}
+
+pub fn light_effective_lumens(c: Compiled, n: SystemNode) -> f64 {
+    light_lumens(c, n) * (light_dim_pct(n) / 100.0).clamp(0.0, 1.0)
+}
+
+/// Electrical power of a light: its declared `power_w`, otherwise about 95 lm/W.
+pub fn light_estimated_w(c: Compiled, n: SystemNode) -> f64 {
+    if n.power_w is .Some(x) { return x }
+    light_lumens(c, n) / 95.0
+}
+
+/// sRGB color in 0..255 of a black body at `kelvin`, clamped from 1500 to 12000 K (Tanner Helland approximation).
+pub fn kelvin_to_srgb(kelvin: f64) -> V3 {
+    let t = kelvin.clamp(1500.0, 12000.0) / 100.0
+    let r = if t <= 66.0 { 255.0 } else { 329.698727446 * std.f64.pow(t - 60.0, -0.1332047592) }
+    let g = if t <= 66.0 { 99.4708025861 * t.ln() - 161.1195681661 } else { 288.1221695283 * std.f64.pow(t - 60.0, -0.0755148492) }
+    let b = if t >= 66.0 { 255.0 } else if t <= 19.0 { 0.0 } else { 138.5177312231 * (t - 10.0).ln() - 305.0447927307 }
+    v3(r.clamp(0.0, 255.0), g.clamp(0.0, 255.0), b.clamp(0.0, 255.0))
+}
+
+/// Linear RGB of a black body, normalized so its luminance is 1.0.
+pub fn kelvin_to_linear_rgb(kelvin: f64) -> V3 {
+    let lin = srgb_to_linear(kelvin_to_srgb(kelvin))
+    let lum = 0.2126 * lin.x + 0.7152 * lin.y + 0.0722 * lin.z
+    if lum <= 0.0 { return v3(1.0, 1.0, 1.0) }
+    lin.times(1.0 / lum)
+}
+
+pub fn tone_label(kelvin: f64) -> str {
+    if kelvin < 3000.0 { "Warm".clone() }
+    else if kelvin < 3500.0 { "Warm white".clone() }
+    else if kelvin < 4500.0 { "Neutral".clone() }
+    else if kelvin < 5500.0 { "Cool white".clone() }
+    else { "Daylight".clone() }
+}
+
+/// Relative intensity of a lamp in the direction whose cosine from the lamp axis is `cos_angle`.
+/// Isotropic at 360 degrees, full in the core, half at the half angle and a faint spill beyond it.
+pub fn lamp_beam_factor(cos_angle: f64, beam_deg: f64) -> f64 {
+    if beam_deg >= 359.0 { return 1.0 }
+    let c = cos_angle.clamp(-1.0, 1.0)
+    if beam_deg <= 180.0 && c <= -0.1 { return 0.0 }
+    let half = beam_deg.max(1.0) * std.f64.PI / 360.0
+    let ratio = c.acos() / half
+    if ratio <= 0.5 { return 1.0 }
+    if ratio <= 1.0 {
+        let t = (ratio - 0.5) * 2.0
+        let s = t * t * (3.0 - 2.0 * t)
+        return 1.0 - 0.5 * s
+    }
+    if ratio <= 1.5 {
+        let t = (ratio - 1.0) * 2.0
+        let s = t * t * (3.0 - 2.0 * t)
+        return 0.5 - 0.45 * s
+    }
+    0.05
+}
+
+/// Solid angle in steradians of a light beam cone, capped at a minimum effective angle near 18 degrees.
+pub fn beam_solid_angle_sr(beam_deg: f64) -> f64 {
+    let a = beam_deg.clamp(15.0, 360.0) * std.f64.PI / 360.0
+    (2.0 * std.f64.PI * (1.0 - a.cos())).max(0.08)
+}

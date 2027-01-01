@@ -1,0 +1,215 @@
+namespace bloodbrick
+
+priv fn lm_light(lumens: Option<f64>, kelvin: Option<f64>, beam_deg: Option<f64>, dim_pct: Option<f64>) -> SystemNode {
+    SystemNode {
+        id: "l1".clone(), system: "c1".clone(), kind: "light".clone(), level: "house".clone(),
+        room: "living".clone(), at: [3.0f64, 4.0].to_vec(), lumens, kelvin, beam_deg, dim_pct,
+    }
+}
+
+priv fn lm_systems(node: SystemNode) -> Systems {
+    Systems {
+        groups: [SystemGroup { id: "c1".clone(), kind: "electricity".clone(), circuit_type: "C1".clone() }],
+        nodes: [node.clone()],
+        runs: [],
+    }
+}
+
+priv fn lm_workspace(node: SystemNode) -> Workspace fails { Invalid, std.json.Bad } {
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.systems = .Some(lm_systems(node))
+    Workspace.open(h)?
+}
+
+priv fn lm_bad(node: SystemNode, needle: str) -> bool fails { std.json.Bad } {
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.systems = .Some(lm_systems(node))
+    for m in validate(h) { if m.contains(needle) { return true } }
+    false
+}
+
+test "lighting model: lamp modes parse and print" {
+    assert parse_lamp_mode("") is .Some(.Auto)
+    assert parse_lamp_mode("AUTO") is .Some(.Auto)
+    assert parse_lamp_mode(" On ") is .Some(.On)
+    assert parse_lamp_mode("off") is .Some(.Off)
+    assert parse_lamp_mode("dim") is .None
+    assert LampMode.as_str(.Auto) == "auto"
+    assert LampMode.as_str(.On) == "on"
+    assert LampMode.as_str(.Off) == "off"
+}
+
+test "lighting model: photometric JSON round-trip and omitted defaults" {
+    let legacy = SystemNode { id: "l1".clone(), system: "c1".clone(), kind: "light".clone(), level: "g".clone(), at: [1.0f64, 2.0].to_vec() }
+    let text = std.json.encode(legacy)
+    assert !text.contains("lumens") && !text.contains("kelvin") && !text.contains("beam_deg") && !text.contains("dim_pct")
+    let back = std.json.decode<SystemNode>(text)?
+    assert back.lumens is .None && back.kelvin is .None && back.beam_deg is .None && back.dim_pct is .None
+    assert std.json.encode(back) == text
+
+    let full = SystemNode {
+        id: "l1".clone(), system: "c1".clone(), kind: "light".clone(), level: "g".clone(), at: [1.0f64, 2.0].to_vec(),
+        lumens: .Some(1200.0), kelvin: .Some(4000.0), beam_deg: .Some(45.0), dim_pct: .Some(60.0),
+    }
+    let ft = std.json.encode(full)
+    assert ft.contains("\"lumens\"") && ft.contains("\"kelvin\"") && ft.contains("\"beam_deg\"") && ft.contains("\"dim_pct\"")
+    let fb = std.json.decode<SystemNode>(ft)?
+    assert fb.lumens == .Some(1200.0) && fb.kelvin == .Some(4000.0) && fb.beam_deg == .Some(45.0) && fb.dim_pct == .Some(60.0)
+    assert std.json.encode(fb) == ft
+}
+
+test "lighting model: validation bounds the photometric fields" {
+    assert lm_bad(lm_light(.Some(0.0), .None, .None, .None), "lumens must be greater than zero")?
+    assert lm_bad(lm_light(.Some(-5.0), .None, .None, .None), "lumens must be greater than zero")?
+    assert lm_bad(lm_light(.None, .Some(1000.0), .None, .None), "kelvin must go from 1800 to 10000")?
+    assert lm_bad(lm_light(.None, .Some(12000.0), .None, .None), "kelvin must go from 1800 to 10000")?
+    assert lm_bad(lm_light(.None, .None, .Some(5.0), .None), "beam_deg must go from 15 to 360")?
+    assert lm_bad(lm_light(.None, .None, .Some(400.0), .None), "beam_deg must go from 15 to 360")?
+    assert lm_bad(lm_light(.None, .None, .None, .Some(-1.0)), "dim_pct must go from 0 to 100")?
+    assert lm_bad(lm_light(.None, .None, .None, .Some(101.0)), "dim_pct must go from 0 to 100")?
+
+    let ok = lm_light(.Some(800.0), .Some(1800.0), .Some(15.0), .Some(0.0))
+    assert !lm_bad(ok.clone(), "lumens")? && !lm_bad(ok.clone(), "kelvin")? && !lm_bad(ok.clone(), "beam_deg")? && !lm_bad(ok, "dim_pct")?
+    let ok2 = lm_light(.Some(800.0), .Some(10000.0), .Some(360.0), .Some(100.0))
+    assert !lm_bad(ok2.clone(), "lumens")? && !lm_bad(ok2.clone(), "kelvin")? && !lm_bad(ok2.clone(), "beam_deg")? && !lm_bad(ok2, "dim_pct")?
+}
+
+test "lighting model: room defaults, aliases and node helpers" {
+    let (kl, kk, kb) = light_defaults_for_room("kitchen")
+    assert kl == 1200.0 && kk == 4000.0 && kb == 120.0
+    let (bl, bk, _) = light_defaults_for_room("bedroom")
+    assert bl == 800.0 && bk == 2700.0
+    let (dl, dk, _) = light_defaults_for_room("double")
+    assert dl == 800.0 && dk == 2700.0
+    let (_, sk, _) = light_defaults_for_room("stair")
+    assert sk == 3000.0
+    let (ll, lk, _) = light_defaults_for_room("living")
+    assert ll == 1000.0 && lk == 2700.0
+    let (gl, gk, _) = light_defaults_for_room("garage")
+    assert gl == 1200.0 && gk == 4000.0
+    let (_, uk, _) = light_defaults_for_room("mystery")
+    assert uk == 3000.0
+
+    let t = lm_workspace(lm_light(.None, .None, .None, .None))?
+    let .Some(sys) = t.house.systems else { assert false; return }
+    let .Some(n) = find_node(sys, "l1") else { assert false; return }
+    assert light_room_use(t.c, n.clone()) == "living"
+    assert light_lumens(t.c, n.clone()) == 1000.0
+    assert light_kelvin(t.c, n.clone()) == 2700.0
+    assert light_beam_deg(n.clone()) == 120.0
+    assert light_dim_pct(n.clone()) == 100.0
+    assert (light_effective_lumens(t.c, n.clone()) - 1000.0).abs() < 0.001
+    assert (light_estimated_w(t.c, n.clone()) - 1000.0 / 95.0).abs() < 0.001
+
+    let dimmed = n.clone()
+    dimmed.dim_pct = .Some(35.0)
+    assert (light_effective_lumens(t.c, dimmed.clone()) - 350.0).abs() < 0.001
+    dimmed.power_w = .Some(12.0)
+    assert light_estimated_w(t.c, dimmed) == 12.0
+
+    let no_room = n.clone()
+    no_room.room = "".clone()
+    assert light_room_use(t.c, no_room) == "living"
+    let plot = n.clone()
+    plot.level = "plot".clone()
+    assert light_room_use(t.c, plot).is_empty()
+}
+
+test "lighting model: kelvin maps to linear RGB with unit luminance and a warm-to-cool shift" {
+    for k in [1800.0f64, 2700.0, 4000.0, 6500.0, 10000.0] {
+        let c = kelvin_to_linear_rgb(k)
+        let lum = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+        assert (lum - 1.0).abs() < 0.001
+    }
+    let w = kelvin_to_linear_rgb(2700.0)
+    let n = kelvin_to_linear_rgb(4000.0)
+    let d = kelvin_to_linear_rgb(6500.0)
+    assert w.x > w.z
+    assert d.z > w.z
+    assert w.z < n.z && n.z < d.z
+    assert w.x / w.z > n.x / n.z && n.x / n.z > d.x / d.z
+
+    assert tone_label(2700.0) == "Warm"
+    assert tone_label(2999.0) == "Warm"
+    assert tone_label(3000.0) == "Warm white"
+    assert tone_label(3500.0) == "Neutral"
+    assert tone_label(4500.0) == "Cool white"
+    assert tone_label(5500.0) == "Daylight"
+    assert tone_label(6500.0) == "Daylight"
+}
+
+test "lighting model: narrow beams concentrate power and drop off axis" {
+    assert lamp_beam_factor(0.0, 360.0) == 1.0
+    assert lamp_beam_factor(0.5, 360.0) == 1.0
+    assert lamp_beam_factor(-0.9, 360.0) == 1.0
+    assert lamp_beam_factor(-0.9, 359.0) == 1.0
+
+    let sr45 = beam_solid_angle_sr(45.0)
+    let sr120 = beam_solid_angle_sr(120.0)
+    assert sr45 < sr120
+    assert 1.0 / sr45 > 1.0 / sr120
+    assert (beam_solid_angle_sr(360.0) - 4.0 * std.f64.PI).abs() < 0.0001
+    assert beam_solid_angle_sr(5.0) == beam_solid_angle_sr(15.0)
+    assert beam_solid_angle_sr(15.0) >= 0.08
+
+    let half_cos = (22.5 * std.f64.PI / 180.0).cos()
+    assert (lamp_beam_factor(half_cos, 45.0) - 0.5).abs() < 0.01
+    let spill_cos = (33.75 * std.f64.PI / 180.0).cos()
+    assert (lamp_beam_factor(spill_cos, 45.0) - 0.05).abs() < 0.01
+    let off30 = (30.0 * std.f64.PI / 180.0).cos()
+    assert lamp_beam_factor(off30, 45.0) < 0.3
+    assert lamp_beam_factor(off30, 120.0) > 0.99
+    assert lamp_beam_factor(-0.2, 45.0) == 0.0
+    assert lamp_beam_factor(-0.2, 120.0) == 0.0
+}
+
+test "lighting model: photo lamps follow mode, dimming, beam and color temperature" {
+    let day = 172u64
+    let night = 2.0
+    let noon = 12.0
+    let base = lm_workspace(lm_light(.None, .None, .None, .None))?
+
+    let off = PhotoEnv.from_house_full(base.c, day, night, .Gradient, .Off)
+    assert off.lights.len() == 0
+    let on = PhotoEnv.from_house_full(base.c, day, noon, .Gradient, .On)
+    assert on.lights.len() == 1
+    let auto_night = PhotoEnv.from_house_full(base.c, day, night, .Gradient, .Auto)
+    let auto_noon = PhotoEnv.from_house_full(base.c, day, noon, .Gradient, .Auto)
+    assert auto_night.lights.len() == 1 && auto_noon.lights.len() == 0
+    assert PhotoEnv.from_house(base.c, day, night).lights.len() == 1
+    assert PhotoEnv.from_house(base.c, day, noon).lights.len() == 0
+
+    let dim0_w = lm_workspace(lm_light(.None, .None, .None, .Some(0.0)))?
+    let dim0_on = PhotoEnv.from_house_full(dim0_w.c, day, noon, .Gradient, .On)
+    assert dim0_on.lights.len() == 0
+
+    let warm_w = lm_workspace(lm_light(.None, .Some(2700.0), .None, .None))?
+    let cool_w = lm_workspace(lm_light(.None, .Some(6500.0), .None, .None))?
+    let warm = PhotoEnv.from_house_full(warm_w.c, day, noon, .Gradient, .On)
+    let cool = PhotoEnv.from_house_full(cool_w.c, day, noon, .Gradient, .On)
+    assert warm.lights.len() == 1 && cool.lights.len() == 1
+    assert warm.lights[0].color.x > cool.lights[0].color.x
+    assert cool.lights[0].color.z > warm.lights[0].color.z
+    assert (warm.lights[0].beam_deg - 120.0).abs() < 0.0001
+    assert warm.lights[0].dir.z < -0.99
+
+    let spot_w = lm_workspace(lm_light(.None, .None, .Some(45.0), .None))?
+    let flood_w = lm_workspace(lm_light(.None, .None, .Some(120.0), .None))?
+    let spot = PhotoEnv.from_house_full(spot_w.c, day, noon, .Gradient, .On)
+    let flood = PhotoEnv.from_house_full(flood_w.c, day, noon, .Gradient, .On)
+    assert spot.lights[0].color.x > flood.lights[0].color.x
+    assert (spot.lights[0].beam_deg - 45.0).abs() < 0.0001
+}
+
+test "lighting model: diff names lumens and color temperature changes" {
+    let a = lm_workspace(lm_light(.Some(800.0), .Some(2700.0), .None, .None))?
+    let b = lm_workspace(lm_light(.Some(1200.0), .Some(4000.0), .None, .None))?
+    let d = diff_houses(a, b)
+    let saw_lm = false
+    let saw_k = false
+    for item in d.items {
+        if item.text.contains("lumens") { saw_lm = true }
+        if item.text.contains("color temperature") { saw_k = true }
+    }
+    assert saw_lm && saw_k
+}
