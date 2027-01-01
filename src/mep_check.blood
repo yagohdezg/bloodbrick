@@ -690,6 +690,47 @@ priv fn check_electrical(c: Compiled, m: Measures, sys: Systems, mut v: Vec<Find
     check_meter_and_supply(c, sys, mut v)
     check_outdoor_circuits(c, sys, mut v)
     check_buried_electrical(c, sys, mut v)
+
+    // 9. Room lighting level and color temperature consistency.
+    check_lighting(c, sys, mut v)
+}
+
+priv fn check_lighting(c: Compiled, sys: Systems, mut v: Vec<Finding>) {
+    let any_light = false
+    for n in sys.nodes { if n.kind == "light" { any_light = true } }
+    if !any_light { return }
+    let report = lighting_report(c, 355u64, 22.0, .On, "")
+    for r in report.rooms {
+        if r.use == "porch" { continue }
+        let ids: Vec<str> = []
+        let min_k = 1.0e30
+        let max_k = 0.0
+        for n in sys.nodes {
+            if n.kind != "light" { continue }
+            if n.level != r.level { continue }
+            if node_room_id(c, sys, n.clone()) != r.room { continue }
+            ids.push(n.id.clone())
+            let k = light_kelvin(c, n)
+            if k < min_k { min_k = k }
+            if k > max_k { max_k = k }
+        }
+        if ids.len() == 0 { continue }
+        let limit = r.target_lux * 0.7
+        if r.avg_lux < limit {
+            let all_ids: Vec<str> = [r.room.clone()]
+            for id in ids { all_ids.push(id.clone()) }
+            let msg = "Room ${r.name} (${r.room}) averages ${dec(r.avg_lux)} lx at night with ${dec(r.total_lumens)} lm of lighting; its target is ${dec(r.target_lux)} lx (minimum ${dec(limit)} lx)."
+            let fix = "Increase the `lumens` of the room's lights or add another light point."
+            let h = mep_finding("elec_room_lux_low", "warning", r.level.clone(), all_ids, msg, fix)
+            v.push(set_ml(move h, r.avg_lux, limit))
+        }
+        if ids.len() >= 2 && max_k - min_k > 1000.0 {
+            let msg = "Room ${r.name} (${r.room}) mixes lights from ${dec(min_k)} K to ${dec(max_k)} K, a ${dec(max_k - min_k)} K range; the eye sees mixed tones as uneven."
+            let fix = "Choose lamps within 1000 K of each other (for example all 3000 K or all 4000 K)."
+            let h = mep_finding("elec_light_tone_mix", "warning", r.level.clone(), ids, msg, fix)
+            v.push(set_ml(move h, max_k - min_k, 1000.0))
+        }
+    }
 }
 
 priv fn elec_seg_distance(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64 {

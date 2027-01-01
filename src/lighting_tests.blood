@@ -1,0 +1,246 @@
+/// Lighting simulation tests: lux, color temperature, shadows and MEP lighting checks.
+namespace bloodbrick
+
+/// A two-room house: a south-facing living room with a window and a windowless north bedroom.
+priv const LT_HOUSE: str = r#"{"name":"Lighting test","plot":{"outline":[[0,0],[20,0],[20,15],[0,15]],"terrain":{"z":0}},"site":{"x":5,"y":5},"rules":{"floor_area":100,"footprint":100},"start":[1,0.5],"levels":[{"id":"house","name":"House","z":0,"height":2.6,"outline":[[0,0,10,6]],"roof_planes":[{"id":"roof","r":[-0.3,-0.3,10.3,6.3],"p":[2.65,0,0]}],"rooms":[{"id":"south","name":"South room","r":[0.2,0.2,4.9,5.8],"use":"living"},{"id":"north","name":"North room","r":[5.1,0.2,9.8,5.8],"use":"double"}],"openings":[{"id":"w-south","type":"window","at":[2.6,0.15],"dir":"x","width":2.4,"height":1.6,"base":0.8}]}]}"#
+
+priv fn lt_light(id: str, room: str, x: f64, y: f64, lumens: f64, kelvin: f64) -> SystemNode {
+    SystemNode {
+        id: id.clone(), system: "c1".clone(), kind: "light".clone(), level: "house".clone(),
+        room: room.clone(), at: [x, y].to_vec(),
+        lumens: .Some(lumens), kelvin: .Some(kelvin),
+    }
+}
+
+priv fn lt_systems(nodes: Vec<SystemNode>) -> Systems {
+    Systems {
+        groups: [
+            SystemGroup { id: "elec_main".clone(), kind: "electricity".clone() },
+            SystemGroup {
+                id: "c1".clone(), kind: "electricity".clone(), parent: "elec_main".clone(),
+                circuit_type: "C1".clone(), breaker_a: .Some(10.0), section_mm2: .Some(1.5), conduit_mm: .Some(16.0),
+            },
+        ],
+        nodes: nodes.clone(),
+        runs: [],
+    }
+}
+
+priv fn lt_house(nodes: Vec<SystemNode>) -> House fails { std.json.Bad } {
+    let h = std.json.decode<House>(LT_HOUSE)?
+    h.systems = .Some(lt_systems(nodes))
+    h
+}
+
+priv fn lt_report(h: House, day: u64, hour: f64, lamps: LampMode) -> LightingReport {
+    lighting_report(compile(h), day, hour, lamps, "")
+}
+
+priv fn lt_room(r: LightingReport, id: str) -> RoomLighting {
+    for q in r.rooms { if q.room == id { return q.clone() } }
+    assert false
+    r.rooms[0].clone()
+}
+
+priv fn lt_has_code(fs: [Finding], code: str) -> bool {
+    for f in fs { if f.code == code { return true } }
+    false
+}
+
+test "lighting: kelvin round-trip for warm, neutral and cool lamps" {
+    for k in [2700.0f64, 4000.0, 6500.0] {
+        let got = linear_rgb_to_kelvin(kelvin_to_linear_rgb(k))
+        assert (got - k).abs() < 250.0
+    }
+}
+
+test "lighting: season presets, targets and labels" {
+    assert parse_season_day("winter") == .Some(355u64)
+    assert parse_season_day("Spring") == .Some(80u64)
+    assert parse_season_day("summer") == .Some(172u64)
+    assert parse_season_day("fall") == .Some(264u64)
+    assert parse_season_day("monsoon") is .None
+    assert season_name_for_day(172u64) == "summer"
+    assert season_name_for_day(355u64) == "winter"
+    assert room_target_lux("kitchen") == 300.0
+    assert room_target_lux("bathroom") == 200.0
+    assert room_target_lux("living") == 150.0
+    assert room_target_lux("double") == 100.0
+    assert room_target_lux("mystery") == 150.0
+}
+
+test "lighting: shadow index blocks on opaque walls and passes through glazing" {
+    let h = lt_house([lt_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0)].to_vec())?
+    let c = compile(h)
+    let m = tagged_mesh(c, Scene { terrain: true, furniture: false, garden: false })
+    let idx = build_shadow_index(m)
+    // A solid wall separates the two rooms at x = 5.
+    assert idx.blocked(v3(4.4, 3.0, 1.2), v3(5.6, 3.0, 1.2))
+    // The same room is clear.
+    assert !idx.blocked(v3(1.5, 3.0, 1.2), v3(3.5, 3.0, 1.2))
+    // Through the south glazing, the segment crosses no opaque triangle.
+    assert !idx.blocked(v3(2.0, 0.6, 1.6), v3(2.0, -0.5, 1.6))
+}
+
+test "lighting: summer noon is bright daylight, night is dark or lamp lit" {
+    let h = lt_house([
+        lt_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0),
+        lt_light("l-north", "north", 7.4, 3.0, 1000.0, 2700.0),
+    ].to_vec())?
+    let noon = lt_report(h.clone(), 172, 12.0, .On)
+    let s_noon = lt_room(noon.clone(), "south")
+    let n_noon = lt_room(noon, "north")
+    assert s_noon.daylight_lux > 500.0
+    assert s_noon.avg_lux > 1000.0
+    assert s_noon.effective_kelvin > 5000.0
+    assert n_noon.daylight_lux < 0.01
+
+    let night_off = lt_report(h.clone(), 355, 22.0, .Off)
+    assert lt_room(night_off.clone(), "south").avg_lux < 0.01
+    assert lt_room(night_off, "north").avg_lux < 0.01
+
+    let night_on = lt_report(h.clone(), 355, 22.0, .On)
+    let s_night = lt_room(night_on.clone(), "south")
+    assert s_night.daylight_lux < 0.01
+    assert s_night.artificial_lux > 50.0
+    assert s_night.lamps_on
+    assert s_night.effective_kelvin < s_noon.effective_kelvin
+}
+
+test "lighting: artificial light scales with declared lumens" {
+    let h1 = lt_house([lt_light("l-n", "north", 7.4, 3.0, 500.0, 2700.0)].to_vec())?
+    let h2 = lt_house([lt_light("l-n", "north", 7.4, 3.0, 1000.0, 2700.0)].to_vec())?
+    let r1 = lt_room(lt_report(h1, 355, 22.0, .On), "north")
+    let r2 = lt_room(lt_report(h2, 355, 22.0, .On), "north")
+    assert r1.artificial_lux > 5.0
+    assert r2.artificial_lux > r1.artificial_lux * 1.8
+    assert r2.artificial_lux < r1.artificial_lux * 2.2
+}
+
+test "lighting: opaque walls keep a lamp out of an adjacent room" {
+    let h = lt_house([lt_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0)].to_vec())?
+    let rep = lt_report(h, 355, 22.0, .On)
+    let s = lt_room(rep.clone(), "south")
+    let n = lt_room(rep, "north")
+    assert s.artificial_lux > 50.0
+    assert n.artificial_lux < 0.01 && n.avg_lux < 0.01
+}
+
+test "lighting: season and window orientation change daylight" {
+    let h = lt_house([lt_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0)].to_vec())?
+    let summer = lt_room(lt_report(h.clone(), 172, 12.0, .Off), "south")
+    let winter_eve = lt_room(lt_report(h.clone(), 355, 18.0, .Off), "south")
+    let north = lt_room(lt_report(h.clone(), 172, 12.0, .Off), "north")
+    assert summer.daylight_lux > 500.0
+    assert winter_eve.daylight_lux < summer.daylight_lux * 0.05
+    assert north.daylight_lux < 0.01
+    assert summer.daylight_lux > north.daylight_lux + 100.0
+}
+
+test "lighting: Auto lamps turn off in sunlit rooms and on at night" {
+    let h = lt_house([
+        lt_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0),
+        lt_light("l-north", "north", 7.4, 3.0, 1000.0, 2700.0),
+    ].to_vec())?
+    let noon = lt_report(h.clone(), 172, 12.0, .Auto)
+    let s_noon = lt_room(noon.clone(), "south")
+    assert s_noon.daylight_lux > 500.0 && !s_noon.lamps_on && s_noon.total_lumens == 0.0 && s_noon.artificial_lux < 0.01
+    let n_noon = lt_room(noon, "north")
+    assert n_noon.lamps_on && n_noon.total_lumens > 999.0
+
+    let night = lt_report(h.clone(), 355, 22.0, .Auto)
+    let s_night = lt_room(night.clone(), "south")
+    let n_night = lt_room(night, "north")
+    assert s_night.lamps_on && s_night.total_lumens > 2999.0 && s_night.artificial_lux > 50.0
+    assert n_night.lamps_on && n_night.total_lumens > 999.0 && n_night.artificial_lux > 10.0
+}
+
+test "lighting: seasonal matrix has 20 slots per room with realistic variation" {
+    let h = lt_house([
+        lt_light("l-south", "south", 2.6, 3.0, 3000.0, 2700.0),
+        lt_light("l-north", "north", 7.4, 3.0, 1000.0, 2700.0),
+    ].to_vec())?
+    let rep = seasonal_lighting_report(compile(h), .Auto, "")
+    assert rep.rooms.len() == 2 && rep.assumptions.len() > 0
+    let south_slots: Vec<SeasonalSlot> = []
+    for r in rep.rooms {
+        assert r.slots.len() == 20
+        if r.room == "south" {
+            for s in r.slots { south_slots.push(s.clone()) }
+        }
+    }
+    assert south_slots.len() == 20
+    let seasons: Vec<str> = []
+    let hours: Vec<f64> = []
+    let tones: Vec<str> = []
+    let max_l = 0.0
+    let min_l = 1.0e30
+    for s in south_slots {
+        if !includes(seasons, s.season.clone()) { seasons.push(s.season.clone()) }
+        let h_seen = false
+        for q in hours { if q == s.hour { h_seen = true } }
+        if !h_seen { hours.push(s.hour) }
+        if !includes(tones, s.tone.clone()) { tones.push(s.tone.clone()) }
+        assert s.avg_lux >= 0.0 && s.effective_kelvin >= 1800.0 && s.effective_kelvin <= 10000.0
+        if s.avg_lux > max_l { max_l = s.avg_lux }
+        if s.avg_lux < min_l { min_l = s.avg_lux }
+    }
+    assert seasons.len() == 4 && hours.len() == 5
+    assert max_l > min_l * 5.0 && tones.len() >= 2
+}
+
+test "mep lighting: dim room triggers elec_room_lux_low" {
+    let h = lt_house([lt_light("l-dim", "south", 2.6, 3.0, 100.0, 3000.0)].to_vec())?
+    let t = Workspace.open(h)?
+    let fs = mep_findings(t.c, t.measures)
+    let found = false
+    let saw_room = false
+    let saw_light = false
+    for f in fs {
+        if f.code == "elec_room_lux_low" {
+            found = true
+            assert f.severity == "warning" && f.message.contains("lx")
+            for id in f.ids {
+                if id == "south" { saw_room = true }
+                if id == "l-dim" { saw_light = true }
+            }
+        }
+    }
+    assert found && saw_room && saw_light
+}
+
+test "mep lighting: mixed kelvin triggers elec_light_tone_mix" {
+    let h = lt_house([
+        lt_light("l-warm", "south", 1.8, 3.0, 2500.0, 2700.0),
+        lt_light("l-cool", "south", 3.6, 3.0, 2500.0, 5000.0),
+    ].to_vec())?
+    let t = Workspace.open(h)?
+    let fs = mep_findings(t.c, t.measures)
+    assert lt_has_code(fs, "elec_light_tone_mix")
+    assert !lt_has_code(fs, "elec_room_lux_low")
+    let saw_ids = false
+    for f in fs {
+        if f.code == "elec_light_tone_mix" {
+            assert f.severity == "warning"
+            let has_warm = false
+            let has_cool = false
+            for id in f.ids {
+                if id == "l-warm" { has_warm = true }
+                if id == "l-cool" { has_cool = true }
+            }
+            if has_warm && has_cool { saw_ids = true }
+        }
+    }
+    assert saw_ids
+}
+
+test "mep lighting: adequate matching lights raise neither lighting warning" {
+    let h = lt_house([
+        lt_light("l-a", "south", 1.8, 3.0, 2500.0, 3000.0),
+        lt_light("l-b", "south", 3.6, 3.0, 2500.0, 3000.0),
+    ].to_vec())?
+    let t = Workspace.open(h)?
+    let fs = mep_findings(t.c, t.measures)
+    assert !lt_has_code(fs, "elec_room_lux_low")
+    assert !lt_has_code(fs, "elec_light_tone_mix")
+}

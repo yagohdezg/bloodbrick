@@ -278,7 +278,7 @@ priv struct STri {
 }
 
 /// Uniform 2D occlusion grid over opaque mesh triangles for fast sun-ray tests.
-priv struct ShadowIndex {
+pub struct ShadowIndex {
     tris: Vec<STri>,
     x0: f64,
     y0: f64,
@@ -291,7 +291,7 @@ priv struct ShadowIndex {
     zmax: f64,
 }
 
-priv fn ray_hits_tri(t: STri, o: V3, d: V3, max_d: f64) -> bool {
+priv fn ray_hits_tri(t: STri, o: V3, d: V3, min_d: f64, max_d: f64) -> bool {
     let pvec = d.cross(t.e2)
     let det = t.e1.dot(pvec)
     if det.abs() < 0.000000000001 { return false }
@@ -303,11 +303,11 @@ priv fn ray_hits_tri(t: STri, o: V3, d: V3, max_d: f64) -> bool {
     let v = d.dot(qvec) * inv
     if v < -0.0000001 || u + v > 1.0000001 { return false }
     let dist = t.e2.dot(qvec) * inv
-    dist > 0.0005 && dist < max_d
+    dist > min_d && dist < max_d
 }
 
 /// True when an opaque triangle blocks the ray from `o` towards `d` before it leaves the scene.
-priv fn ShadowIndex.shadowed(idx: ShadowIndex, o: V3, d: V3) -> bool {
+pub fn ShadowIndex.shadowed(idx: ShadowIndex, o: V3, d: V3) -> bool {
     if idx.tris.len() == 0 { return false }
     let tmax = if d.z > 0.000001 { (idx.zmax - o.z) / d.z } else { 500.0 }
     if tmax <= 0.0 { return false }
@@ -351,7 +351,7 @@ priv fn ShadowIndex.shadowed(idx: ShadowIndex, o: V3, d: V3) -> bool {
             let ti = idx.items[k]
             let tri = idx.tris[ti]
             if tri.zmax <= o.z { continue }
-            if ray_hits_tri(tri, o, d, tmax + 0.001) { return true }
+            if ray_hits_tri(tri, o, d, 0.0005, tmax + 0.001) { return true }
         }
         if step_x == 0 && step_y == 0 { break }
         let next_t = tmax_x.min(tmax_y)
@@ -368,7 +368,95 @@ priv fn ShadowIndex.shadowed(idx: ShadowIndex, o: V3, d: V3) -> bool {
     false
 }
 
-priv fn build_shadow_index(m: TaggedMesh) -> ShadowIndex {
+/// True when an opaque triangle lies on the finite segment from `o` to `target`.
+pub fn ShadowIndex.blocked(idx: ShadowIndex, o: V3, target: V3) -> bool {
+    if idx.tris.len() == 0 { return false }
+    let seg = target.minus(o)
+    let seg_len = seg.dot(seg).sqrt()
+    if seg_len <= 0.02 { return false }
+    let d = seg.times(1.0 / seg_len)
+    let gx1 = idx.x0 + idx.nx.to_f64() * idx.cell
+    let gy1 = idx.y0 + idx.ny.to_f64() * idx.cell
+    let lo: f64 = 0.0
+    let hi: f64 = seg_len
+    if d.x.abs() < 0.000000001 {
+        if o.x < idx.x0 || o.x > gx1 { return false }
+    } else {
+        let a = (idx.x0 - o.x) / d.x
+        let b = (gx1 - o.x) / d.x
+        lo = lo.max(a.min(b))
+        hi = hi.min(a.max(b))
+    }
+    if d.y.abs() < 0.000000001 {
+        if o.y < idx.y0 || o.y > gy1 { return false }
+    } else {
+        let a = (idx.y0 - o.y) / d.y
+        let b = (gy1 - o.y) / d.y
+        lo = lo.max(a.min(b))
+        hi = hi.min(a.max(b))
+    }
+    if lo > hi { return false }
+    let start = o.plus(d.times(lo))
+    let nx = idx.nx.to_i64()
+    let ny = idx.ny.to_i64()
+    let ix = (((start.x - idx.x0) * idx.inv_cell).floor().to_i64())
+    let iy = (((start.y - idx.y0) * idx.inv_cell).floor().to_i64())
+    if ix < 0 { ix = 0 } else if ix >= nx { ix = nx - 1 }
+    if iy < 0 { iy = 0 } else if iy >= ny { iy = ny - 1 }
+    let zlow = o.z.min(target.z) - 0.001
+    let min_d = 0.002
+    let max_d = seg_len - 0.02
+    if max_d <= min_d { return false }
+    let step_x: i64 = 0
+    let step_y: i64 = 0
+    let tmax_x = 1000000000.0
+    let tmax_y = 1000000000.0
+    let tdelta_x = 1000000000.0
+    let tdelta_y = 1000000000.0
+    if d.x > 0.000000001 {
+        step_x = 1
+        tmax_x = (idx.x0 + (ix + 1).to_f64() * idx.cell - o.x) / d.x
+        tdelta_x = idx.cell / d.x
+    } else if d.x < -0.000000001 {
+        step_x = -1
+        tmax_x = (idx.x0 + ix.to_f64() * idx.cell - o.x) / d.x
+        tdelta_x = idx.cell / (-d.x)
+    }
+    if d.y > 0.000000001 {
+        step_y = 1
+        tmax_y = (idx.y0 + (iy + 1).to_f64() * idx.cell - o.y) / d.y
+        tdelta_y = idx.cell / d.y
+    } else if d.y < -0.000000001 {
+        step_y = -1
+        tmax_y = (idx.y0 + iy.to_f64() * idx.cell - o.y) / d.y
+        tdelta_y = idx.cell / (-d.y)
+    }
+    loop {
+        let cell = iy.to_u64() * idx.nx + ix.to_u64()
+        let s = idx.offsets[cell]
+        let e = idx.offsets[cell + 1]
+        for k in s..e {
+            let ti = idx.items[k]
+            let tri = idx.tris[ti]
+            if tri.zmax < zlow { continue }
+            if ray_hits_tri(tri, o, d, min_d, max_d) { return true }
+        }
+        if step_x == 0 && step_y == 0 { break }
+        let next_t = tmax_x.min(tmax_y)
+        if next_t > hi { break }
+        if tmax_x < tmax_y {
+            ix += step_x
+            tmax_x += tdelta_x
+        } else {
+            iy += step_y
+            tmax_y += tdelta_y
+        }
+        if ix < 0 || iy < 0 || ix >= nx || iy >= ny { break }
+    }
+    false
+}
+
+pub fn build_shadow_index(m: TaggedMesh) -> ShadowIndex {
     let tris: Vec<STri> = []
     let xmin: f64 = UNBOUNDED
     let ymin: f64 = UNBOUNDED

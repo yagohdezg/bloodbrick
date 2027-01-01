@@ -144,6 +144,15 @@ try {
   assert.ok(mep.nodes.length >= 1 && mep.nodes.every(n => n.level === 'house'))
   mep = JSON.parse((await use('systems', { level: 'nope' })).content[0].text)
   assert.equal(mep.nodes.length, 0)
+  // Lighting simulation: one snapshot and the 4-season × 5-hour matrix.
+  r = await use('systems', { action: 'lighting', season: 'summer', hour: 12, lamps: 'on' })
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  let lit = r.structuredContent
+  assert.equal(lit.season, 'summer'); assert.equal(lit.day, 172); assert.equal(lit.hour, 12); assert.equal(lit.lamps, 'on')
+  assert.ok(lit.rooms.length > 0 && lit.rooms.every(q => q.avg_lux >= 0 && q.effective_kelvin > 1500) && Array.isArray(lit.assumptions) && lit.assumptions.length > 0)
+  r = await use('systems', { action: 'lighting', seasonal: true })
+  assert.ok(!r.isError, r.content?.[0]?.text)
+  assert.ok(r.structuredContent.rooms.length > 0 && r.structuredContent.rooms.every(q => q.slots.length === 20 && q.slots.every(x => x.season && x.hour >= 0 && x.avg_lux >= 0)))
   // Water proposal previews without mutating, then applies as one undo step.
   r = await use('systems', { action: 'propose', what: 'water' }); assert.ok(!r.isError, r.content?.[0]?.text)
   assert.ok(r.structuredContent.nodes > 0 && r.structuredContent.runs > 0 && r.structuredContent.fixtures > 0 && r.structuredContent.shutoffs > 0)
@@ -257,7 +266,7 @@ try {
   const { inputSchema } = tools.find(t => t.name === 'view'); assert.ok(inputSchema.properties.view.enum.includes('walk_shot') && inputSchema.properties.view.enum.includes('riser') && inputSchema.properties.view.enum.includes('panel') && inputSchema.properties.discipline.enum.length === 5 && inputSchema.properties.discipline.enum.includes('heating'))
   assert.ok(tools.find(t => t.name === 'edit').inputSchema.properties.message)
   assert.ok(tools.find(t => t.name === 'open').inputSchema.properties.app)
-  const systemsSchema = tools.find(t => t.name === 'systems').inputSchema; assert.ok(systemsSchema.properties.action.enum.includes('propose') && systemsSchema.properties.what.enum.includes('cables') && systemsSchema.properties.what.enum.includes('drains') && systemsSchema.properties.what.enum.includes('heating') && systemsSchema.properties.apply && systemsSchema.properties.hot_washer && systemsSchema.properties.pump && systemsSchema.properties.reset)
+  const systemsSchema = tools.find(t => t.name === 'systems').inputSchema; assert.ok(systemsSchema.properties.action.enum.includes('propose') && systemsSchema.properties.action.enum.includes('lighting') && systemsSchema.properties.what.enum.includes('cables') && systemsSchema.properties.what.enum.includes('drains') && systemsSchema.properties.what.enum.includes('heating') && systemsSchema.properties.apply && systemsSchema.properties.hot_washer && systemsSchema.properties.pump && systemsSchema.properties.reset && systemsSchema.properties.day && systemsSchema.properties.season && systemsSchema.properties.hour && systemsSchema.properties.lamps && systemsSchema.properties.seasonal)
   assert.ok(inputSchema.properties.look.enum.includes('drawing') && inputSchema.properties.look.enum.includes('realistic'))
   r = await use('view', { view: 'exterior', look: 'drawing', width: 600 }); assert.equal(r.content[0].mimeType, 'image/png')
   assert.ok((await use('view', { view: 'walk_shot' })).isError)

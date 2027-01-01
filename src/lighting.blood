@@ -1,0 +1,745 @@
+/// Room daylight and artificial lighting simulation: lux, uniformity and color temperature.
+namespace bloodbrick
+
+/// Working plane height above the level floor, in meters.
+pub const WORK_PLANE_Z: f64 = 0.80
+/// Representative day of year for each season (winter, spring, summer, autumn).
+pub const SEASON_DAYS: [u64; 4] = [355u64, 80u64, 172u64, 264u64]
+pub const SEASON_NAMES: [str; 4] = ["winter", "spring", "summer", "autumn"]
+pub const SEASONAL_HOURS: [f64; 5] = [9.0, 12.0, 15.0, 18.0, 22.0]
+
+pub fn parse_season_day(s: str) -> Option<u64> {
+    let t = std.text.lower(s.trim())
+    match t {
+        "winter" => .Some(355u64),
+        "spring" => .Some(80u64),
+        "summer" => .Some(172u64),
+        "autumn" | "fall" => .Some(264u64),
+        _ => .None,
+    }
+}
+
+pub fn season_name_for_day(day: u64) -> str {
+    let d = clamp_day_light(day)
+    let best: u64 = 0
+    let best_dist: u64 = 1000
+    for i in 0..SEASON_DAYS.len() {
+        let raw = if d >= SEASON_DAYS[i] { d - SEASON_DAYS[i] } else { SEASON_DAYS[i] - d }
+        let wrapped = if raw < 365u64 - raw { raw } else { 365u64 - raw }
+        if wrapped < best_dist {
+            best_dist = wrapped
+            best = i
+        }
+    }
+    SEASON_NAMES[best].clone()
+}
+
+pub fn room_target_lux(room_use: str) -> f64 {
+    let u = std.text.lower(room_use.trim())
+    match u {
+        "kitchen" | "study" | "office" => 300.0,
+        "bathroom" | "toilet" => 200.0,
+        "living" | "dining" | "living_dining" | "garage" | "utility" | "laundry" => 150.0,
+        "bedroom" | "double" | "single" | "hallway" | "corridor" | "entry" | "entrance" |
+        "stairs" | "stair" | "hall" | "storage" | "basement" => 100.0,
+        _ => 150.0,
+    }
+}
+
+/// Correlated color temperature in kelvin of a linear sRGB color, by the CIE XYZ and McCamy formulas.
+pub fn linear_rgb_to_kelvin(rgb: V3) -> f64 {
+    let x = 0.4124564 * rgb.x + 0.3575761 * rgb.y + 0.1804375 * rgb.z
+    let y = 0.2126729 * rgb.x + 0.7151522 * rgb.y + 0.0721750 * rgb.z
+    let z = 0.0193339 * rgb.x + 0.1191920 * rgb.y + 0.9503041 * rgb.z
+    let sum = x + y + z
+    if sum <= 0.000000000001 { return 3000.0 }
+    let cx = x / sum
+    let cy = y / sum
+    let n = (cx - 0.3320) / (0.1858 - cy)
+    let cct = 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33
+    cct.clamp(1800.0, 10000.0)
+}
+
+@derive(std.Json)
+pub struct LightSample {
+    pub x: f64,
+    pub y: f64,
+    pub room: str,
+    pub lux: f64,
+    pub daylight_lux: f64,
+    pub artificial_lux: f64,
+    pub kelvin: f64,
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+@derive(std.Json)
+pub struct RoomLightGrid {
+    pub room: str,
+    pub x0: f64,
+    pub y0: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub nx: u64,
+    pub ny: u64,
+    pub samples: Vec<LightSample>,
+    pub inside: Vec<bool>,
+}
+
+@derive(std.Json)
+pub struct LevelLightGrid {
+    pub level: str,
+    pub day: u64,
+    pub hour: f64,
+    pub lamps: str,
+    pub rooms: Vec<RoomLightGrid>,
+}
+
+@derive(std.Json)
+pub struct RoomLighting {
+    pub room: str,
+    pub name: str,
+    pub level: str,
+    pub use: str,
+    pub area_m2: f64,
+    pub target_lux: f64,
+    pub avg_lux: f64,
+    pub min_lux: f64,
+    pub max_lux: f64,
+    pub uniformity: f64,
+    pub daylight_lux: f64,
+    pub artificial_lux: f64,
+    pub effective_kelvin: f64,
+    pub tone: str,
+    pub lamps_on: bool,
+    pub lamp_count: u64,
+    pub total_lumens: f64,
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct LightingReport {
+    pub day: u64,
+    pub season: str,
+    pub hour: f64,
+    pub lamps: str,
+    pub sun_elevation_deg: f64,
+    pub sun_azimuth_deg: f64,
+    pub exterior_lux: f64,
+    pub sky_kelvin: f64,
+    pub rooms: Vec<RoomLighting>,
+    pub assumptions: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SeasonalSlot {
+    pub season: str,
+    pub day: u64,
+    pub hour: f64,
+    pub exterior_lux: f64,
+    pub avg_lux: f64,
+    pub daylight_lux: f64,
+    pub artificial_lux: f64,
+    pub effective_kelvin: f64,
+    pub tone: str,
+    pub lamps_on: bool,
+}
+
+@derive(std.Json)
+pub struct RoomSeasonalLighting {
+    pub room: str,
+    pub name: str,
+    pub level: str,
+    pub use: str,
+    pub target_lux: f64,
+    pub slots: Vec<SeasonalSlot>,
+}
+
+@derive(std.Json)
+pub struct SeasonalLightingReport {
+    pub lamps: str,
+    pub rooms: Vec<RoomSeasonalLighting>,
+    pub assumptions: Vec<str>,
+}
+
+@derive(Copy)
+priv struct LampScene {
+    room: Option<u64>,
+    pos: V3,
+    lumens: f64,
+    kelvin: f64,
+    beam: f64,
+    rgb: V3,
+}
+
+@derive(Copy)
+priv struct WindowScene {
+    room: Option<u64>,
+    center: V3,
+    n_out: V3,
+    area: f64,
+    sky_vis: f64,
+}
+
+priv struct RoomGeom {
+    id: str,
+    name: str,
+    use: str,
+    x0: f64,
+    y0: f64,
+    dx: f64,
+    dy: f64,
+    nx: u64,
+    ny: u64,
+    inside: Vec<bool>,
+    area: f64,
+    surface_area: f64,
+    rho: f64,
+    target: f64,
+    lamp_count: u64,
+    open_air_room: bool,
+}
+
+priv struct LevelScene {
+    id: str,
+    floor_z: f64,
+    height: f64,
+    rooms: Vec<RoomGeom>,
+    windows: Vec<WindowScene>,
+    lamps: Vec<LampScene>,
+}
+
+priv struct LightingScene {
+    idx: ShadowIndex,
+    levels: Vec<LevelScene>,
+    loc: Location,
+}
+
+priv struct DayRoom {
+    day_lux: Vec<f64>,
+    day_rgb: Vec<V3>,
+    day_avg: f64,
+    lamps_on: bool,
+}
+
+priv fn clamp_day_light(day: u64) -> u64 {
+    if day < 1u64 { 1u64 } else if day > 365u64 { 365u64 } else { day }
+}
+
+priv fn lround0(x: f64) -> f64 { x.round() }
+priv fn lround1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+priv fn lround2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+priv fn lround3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+priv fn lround4(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 }
+
+priv fn direct_efficacy(elev_deg: f64) -> f64 {
+    95.0 + 20.0 * (elev_deg / 60.0).clamp(0.0, 1.0)
+}
+
+priv fn sun_cct_kelvin(elev_deg: f64) -> f64 {
+    if elev_deg <= 0.0 { return 2200.0 }
+    if elev_deg <= 5.0 { return 2400.0 + 800.0 * (elev_deg / 5.0) }
+    if elev_deg <= 25.0 { return 3200.0 + 1800.0 * ((elev_deg - 5.0) / 20.0) }
+    if elev_deg <= 65.0 { return 5000.0 + 700.0 * ((elev_deg - 25.0) / 40.0) }
+    5700.0
+}
+
+priv fn sky_cct_kelvin(elev_deg: f64) -> f64 {
+    if elev_deg <= 0.0 { return 8500.0 }
+    6500.0 + 1500.0 * (elev_deg / 60.0).clamp(0.0, 1.0)
+}
+
+priv fn exterior_daylight_lux(elev_deg: f64, sun_above: bool, sun_z: f64, irr: Irradiance) -> f64 {
+    let sky = irr.dhi_wm2 * 120.0
+    if !sun_above { return sky }
+    irr.dni_wm2 * direct_efficacy(elev_deg) * sun_z.max(0.0) + sky
+}
+
+priv fn material_rho(house: House, id: str, fallback: f64) -> f64 {
+    if id.is_empty() { return fallback }
+    let .Some(m) = find_material(house, id) else { return fallback }
+    if !is_valid_hex_color(m.color) { return fallback }
+    let lin = srgb_to_linear(hex_color(m.color))
+    let lum = 0.2126 * lin.x + 0.7152 * lin.y + 0.0722 * lin.z
+    lum.clamp(0.12, 0.88)
+}
+
+priv fn window_sky_visibility(idx: ShadowIndex, center: V3, n_out: V3) -> f64 {
+    let pi = std.f64.PI
+    let p0 = center.plus(n_out.times(0.12))
+    let up = v3(0.0, 0.0, 1.0)
+    let c35 = (35.0 * pi / 180.0).cos()
+    let s35 = (35.0 * pi / 180.0).sin()
+    let d1 = n_out.times(c35).plus(up.times(s35)).unit()
+    let tang0 = n_out.cross(up)
+    let tang = if tang0.dot(tang0) > 0.0001 { tang0.unit() } else { v3(1.0, 0.0, 0.0) }
+    let c65 = (65.0 * pi / 180.0).cos()
+    let s65 = (65.0 * pi / 180.0).sin()
+    let d2 = n_out.times(c65).plus(up.times(s65)).plus(tang.times(0.30)).unit()
+    let l1 = if idx.shadowed(p0, d1) { 0.0 } else { 1.0 }
+    let l2 = if idx.shadowed(p0, d2) { 0.0 } else { 1.0 }
+    (l1 + l2) * 0.5
+}
+
+priv fn build_lighting_scene(c: Compiled) -> LightingScene {
+    let m = tagged_mesh(c, Scene { terrain: true, furniture: false, garden: false })
+    let idx = build_shadow_index(m)
+    let loc = house_location(c.house)
+    let levels: Vec<LevelScene> = []
+    for ki in 0..c.levels.len() {
+        let b = c.levels[ki]
+        let lev = b.n
+        let floor_z = lev.z
+        let height = lev.height
+        let rooms: Vec<RoomGeom> = []
+        for ri in 0..lev.rooms.len() {
+            let room = lev.rooms[ri]
+            let area = area_union(room.r.rs)
+            let x0: f64 = 1.0e30
+            let y0: f64 = 1.0e30
+            let x1: f64 = -1.0e30
+            let y1: f64 = -1.0e30
+            let perim = 0.0
+            for r in room.r.rs {
+                x0 = x0.min(r.x0)
+                y0 = y0.min(r.y0)
+                x1 = x1.max(r.x1)
+                y1 = y1.max(r.y1)
+                perim += 2.0 * ((r.x1 - r.x0) + (r.y1 - r.y0))
+            }
+            if x1 <= x0 || y1 <= y0 {
+                x0 = 0.0
+                y0 = 0.0
+                x1 = 0.4
+                y1 = 0.4
+            }
+            let w = x1 - x0
+            let d = y1 - y0
+            let nx0 = ((w / 0.40).ceil().max(3.0)).to_u64()
+            let ny0 = ((d / 0.40).ceil().max(3.0)).to_u64()
+            let nx = nx0
+            let ny = ny0
+            if nx * ny > 225u64 {
+                let scale = (225.0 / (nx * ny).to_f64()).sqrt()
+                nx = (nx.to_f64() * scale).floor().to_u64()
+                ny = (ny.to_f64() * scale).floor().to_u64()
+                if nx < 3u64 { nx = 3u64 }
+                if ny < 3u64 { ny = 3u64 }
+                while nx * ny > 225u64 {
+                    if nx >= ny && nx > 3u64 {
+                        nx -= 1u64
+                    } else if ny > 3u64 {
+                        ny -= 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            let dx = if w > 0.0 { w / nx.to_f64() } else { 0.4 }
+            let dy = if d > 0.0 { d / ny.to_f64() } else { 0.4 }
+            let inside: Vec<bool> = []
+            for j in 0..ny {
+                for i in 0..nx {
+                    let x = x0 + (i.to_f64() + 0.5) * dx
+                    let y = y0 + (j.to_f64() + 0.5) * dy
+                    inside.push(in_any(room.r.rs, x, y))
+                }
+            }
+            let rho_floor = material_rho(c.house, resolve_floor_material(c.house, lev, room), 0.30)
+            let rho_ceiling = material_rho(c.house, resolve_ceiling_material(c.house, lev, room), 0.75)
+            let rho_wall_n = material_rho(c.house, resolve_wall_face_material(c.house, lev, room, "N".clone()), 0.55)
+            let rho_wall_s = material_rho(c.house, resolve_wall_face_material(c.house, lev, room, "S".clone()), 0.55)
+            let rho_wall_e = material_rho(c.house, resolve_wall_face_material(c.house, lev, room, "E".clone()), 0.55)
+            let rho_wall_w = material_rho(c.house, resolve_wall_face_material(c.house, lev, room, "W".clone()), 0.55)
+            let rho_wall = (rho_wall_n + rho_wall_s + rho_wall_e + rho_wall_w) / 4.0
+            let wall_area = perim * height
+            let surface_area = (2.0 * area + wall_area).max(0.01)
+            let weight = area * (rho_floor + rho_ceiling) + wall_area * rho_wall
+            let rho = (weight / surface_area).clamp(0.15, 0.80)
+            let name = if room.name.is_empty() { room.id.clone() } else { room.name.clone() }
+            rooms.push(RoomGeom {
+                id: room.id.clone(), name, use: room.use.clone(),
+                x0, y0, dx, dy, nx, ny, inside,
+                area, surface_area, rho,
+                target: room_target_lux(room.use.clone()),
+                lamp_count: 0,
+                open_air_room: room.use == "porch",
+            })
+        }
+        let windows: Vec<WindowScene> = []
+        for h in b.openings {
+            if h.type != "window" && h.type != "sliding" && h.type != "patio_door" { continue }
+            if !opens_outside(lev, h) { continue }
+            let room_side = if open_air(lev, h.side0.clone()) { h.side1.clone() } else { h.side0.clone() }
+            if open_air(lev, room_side.clone()) { continue }
+            let ridx: Option<u64> = .None
+            for ri in 0..lev.rooms.len() {
+                if lev.rooms[ri].id == room_side { ridx = .Some(ri) }
+            }
+            if ridx is .None { continue }
+            let n_out = if h.horizontal {
+                if room_side == h.side1 { v3(0.0, -1.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+            } else {
+                if room_side == h.side1 { v3(-1.0, 0.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+            }
+            let center = v3(h.r.cx(), h.r.cy(), (h.z0 + h.z1) / 2.0)
+            let vis = window_sky_visibility(idx, center, n_out)
+            windows.push(WindowScene { room: ridx, center, n_out, area: h.width * h.height, sky_vis: vis })
+        }
+        let lamps: Vec<LampScene> = []
+        if c.house.systems is .Some(sys) {
+            for n in sys.nodes {
+                if n.kind != "light" { continue }
+                if n.level != lev.id { continue }
+                let p = node_pos(c, n)
+                let x = p[0]
+                let y = p[1]
+                let z = p[2] - 0.06
+                let ri: Option<u64> = .None
+                if !n.room.is_empty() {
+                    for q in 0..lev.rooms.len() {
+                        if lev.rooms[q].id == n.room { ri = .Some(q) }
+                    }
+                }
+                if ri is .None {
+                    if room_at(lev, x, y) is .Some(q) { ri = .Some(q) }
+                }
+                let lum = light_effective_lumens(c, n)
+                let kel = light_kelvin(c, n)
+                let beam = light_beam_deg(n)
+                lamps.push(LampScene { room: ri, pos: v3(x, y, z), lumens: lum, kelvin: kel, beam, rgb: kelvin_to_linear_rgb(kel) })
+                if ri is .Some(q) {
+                    if q < rooms.len() { rooms[q].lamp_count += 1 }
+                }
+            }
+        }
+        levels.push(LevelScene { id: lev.id.clone(), floor_z, height, rooms, windows, lamps })
+    }
+    LightingScene { idx, levels, loc }
+}
+
+priv fn lighting_assumptions() -> Vec<str> {
+    [
+        "Clear-sky irradiance at the house location (Madrid when no location is set), without clouds or weather.".clone(),
+        "Glazing transmittance 0.72; opaque walls, roofs and overhangs cast hard shadows.".clone(),
+        "Interior surfaces bounce diffuse light with a split-flux cavity reflectance per room.".clone(),
+        "Artificial light follows each lamp's lumens, beam angle and color temperature, and is blocked by opaque walls.".clone(),
+    ]
+}
+
+priv fn seasonal_assumptions() -> Vec<str> {
+    let v = lighting_assumptions()
+    v.push("Seasonal slots use representative days winter 355, spring 80, summer 172 and autumn 264 at 9, 12, 15, 18 and 22 local hours.".clone())
+    v
+}
+
+priv fn simulate_scene_level(scene: LightingScene, level_idx: u64, day: u64, hour: f64, lamps: LampMode) -> (LevelLightGrid, Vec<RoomLighting>) {
+    let level = scene.levels[level_idx]
+    let pi = std.f64.PI
+    let sun = sun_position(scene.loc, day, hour)
+    let irr = clear_sky_irradiance(day, sun.elevation_deg, scene.loc.elevation_m)
+    let sky_lux = irr.dhi_wm2 * 120.0
+    let direct_norm_lux = if sun.above_horizon { irr.dni_wm2 * direct_efficacy(sun.elevation_deg) } else { 0.0 }
+    let exterior_lux = exterior_daylight_lux(sun.elevation_deg, sun.above_horizon, sun.dir.z, irr)
+    let ext_diffuse = sky_lux * 0.5 + exterior_lux * 0.10
+    let sun_kelvin = sun_cct_kelvin(sun.elevation_deg)
+    let sky_kelvin = sky_cct_kelvin(sun.elevation_deg)
+    let sun_rgb = kelvin_to_linear_rgb(sun_kelvin)
+    let sky_rgb = kelvin_to_linear_rgb(sky_kelvin)
+    let has_day = sun.above_horizon && (irr.dni_wm2 > 0.0 || irr.dhi_wm2 > 0.0)
+
+    // Phase 1: daylight for every room, then decide lamps for that room.
+    let day_rooms: Vec<DayRoom> = []
+    for ri in 0..level.rooms.len() {
+        let room = level.rooms[ri]
+        let n = room.nx * room.ny
+        let day_lux: Vec<f64> = Vec.filled(n, 0.0)
+        let day_rgb: Vec<V3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+        let n_inside: u64 = 0
+        for p in 0..n { if room.inside[p] { n_inside += 1u64 } }
+        let cell_area = if n_inside > 0 { room.area / n_inside.to_f64() } else { 0.0 }
+        let diffuse_flux = 0.0
+        if has_day && ext_diffuse > 0.0 {
+            for w in level.windows {
+                let mine = match w.room { .Some(q) => q == ri, .None => false }
+                if mine { diffuse_flux += w.area * ext_diffuse * w.sky_vis * 0.72 }
+            }
+        }
+        let direct_flux = 0.0
+        if has_day && n_inside > 0 {
+            for p in 0..n {
+                if !room.inside[p] { continue }
+                let i = p % room.nx
+                let j = p / room.nx
+                let x = room.x0 + (i.to_f64() + 0.5) * room.dx
+                let y = room.y0 + (j.to_f64() + 0.5) * room.dy
+                let pt = v3(x, y, level.floor_z + WORK_PLANE_Z)
+                let dl = 0.0
+                let drgb = v3(0.0, 0.0, 0.0)
+                let direct_component = 0.0
+                if sun.above_horizon && irr.dni_wm2 > 0.0 && sun.dir.z > 0.01 {
+                    if !scene.idx.shadowed(pt, sun.dir) {
+                        let trans = if room.open_air_room { 1.0 } else { 0.72 }
+                        let direct_lux = direct_norm_lux * sun.dir.z * trans
+                        dl += direct_lux
+                        direct_component += direct_lux
+                        drgb = drgb.plus(sun_rgb.times(direct_lux))
+                    }
+                }
+                if ext_diffuse > 0.0 {
+                    for w in level.windows {
+                        let mine = match w.room { .Some(q) => q == ri, .None => false }
+                        if !mine { continue }
+                        if w.sky_vis <= 0.0 { continue }
+                        let v = w.center.minus(pt)
+                        let d2 = v.dot(v)
+                        if d2 <= 0.01 { continue }
+                        let d = d2.sqrt()
+                        let cos_w = v.dot(w.n_out) / d
+                        if cos_w <= 0.02 { continue }
+                        let target = w.center.minus(w.n_out.times(0.05))
+                        if scene.idx.blocked(pt, target) { continue }
+                        let cos_p = ((w.center.z - pt.z) / d).max(0.0)
+                        if cos_p <= 0.0 { continue }
+                        let vf = (w.area * cos_w * cos_p / (pi * d2)).clamp(0.0, 0.5)
+                        let e = vf * ext_diffuse * w.sky_vis * 0.72
+                        dl += e
+                        drgb = drgb.plus(sky_rgb.times(e))
+                    }
+                }
+                day_lux[p] = dl
+                day_rgb[p] = drgb
+                direct_flux += direct_component * cell_area
+            }
+        }
+        let cavity = room.rho / (1.0 - room.rho).max(0.2)
+        let bounce_factor = cavity / room.surface_area.max(0.01)
+        let bounce_lux = (direct_flux + diffuse_flux) * bounce_factor
+        let bounce_rgb = sun_rgb.times(direct_flux * bounce_factor).plus(sky_rgb.times(diffuse_flux * bounce_factor))
+        for p in 0..n {
+            if room.inside[p] {
+                day_lux[p] += bounce_lux
+                day_rgb[p] = day_rgb[p].plus(bounce_rgb)
+            }
+        }
+        let day_sum = 0.0
+        for p in 0..n { if room.inside[p] { day_sum += day_lux[p] } }
+        let day_avg = if n_inside > 0 { day_sum / n_inside.to_f64() } else { 0.0 }
+        let lamps_on = if room.lamp_count == 0 {
+            false
+        } else {
+            match lamps {
+                .On => true,
+                .Off => false,
+                .Auto => !sun.above_horizon || sun.elevation_deg < 5.0 || day_avg < room.target,
+            }
+        }
+        day_rooms.push(DayRoom { day_lux, day_rgb, day_avg, lamps_on })
+    }
+
+    // Which lamps are on for this level? Assigned rooms follow their room, unassigned follow the mode.
+    let active: Vec<bool> = Vec.filled(level.lamps.len(), false)
+    for li in 0..level.lamps.len() {
+        let lp = level.lamps[li]
+        if lp.lumens <= 0.0 { continue }
+        let on = match lp.room {
+            .Some(q) => if q < day_rooms.len() { day_rooms[q].lamps_on } else { false },
+            .None => match lamps {
+                .On => true,
+                .Off => false,
+                .Auto => !sun.above_horizon || sun.elevation_deg < 5.0,
+            },
+        }
+        active[li] = on
+    }
+
+    // Phase 2: artificial light blended with daylight.
+    let grids: Vec<RoomLightGrid> = []
+    let reports: Vec<RoomLighting> = []
+    for ri in 0..level.rooms.len() {
+        let room = level.rooms[ri]
+        let dr = day_rooms[ri]
+        let n = room.nx * room.ny
+        let active_lumens = 0.0
+        let rgb_sum = v3(0.0, 0.0, 0.0)
+        for li in 0..level.lamps.len() {
+            if !active[li] { continue }
+            let lp = level.lamps[li]
+            let mine = match lp.room { .Some(q) => q == ri, .None => false }
+            if mine {
+                active_lumens += lp.lumens
+                rgb_sum = rgb_sum.plus(lp.rgb.times(lp.lumens))
+            }
+        }
+        let cavity_a = 0.28 * room.rho / (1.0 - room.rho).max(0.2)
+        let bounce_lux = if active_lumens > 0.0 { active_lumens * cavity_a / room.area.max(0.1) } else { 0.0 }
+        let mix_rgb = if active_lumens > 0.0 { rgb_sum.times(1.0 / active_lumens) } else { v3(0.0, 0.0, 0.0) }
+        let art_bounce_rgb = mix_rgb.times(bounce_lux)
+        let samples: Vec<LightSample> = []
+        let sum_lux = 0.0
+        let sum_day = 0.0
+        let sum_art = 0.0
+        let min_lux = 1.0e30
+        let max_lux = 0.0
+        let kelvin_weighted = 0.0
+        let kelvin_weight_sum = 0.0
+        let n_inside: u64 = 0
+        for p in 0..n {
+            let i = p % room.nx
+            let j = p / room.nx
+            let x = room.x0 + (i.to_f64() + 0.5) * room.dx
+            let y = room.y0 + (j.to_f64() + 0.5) * room.dy
+            if !room.inside[p] {
+                samples.push(LightSample {
+                    x: lround3(x), y: lround3(y), room: room.id.clone(),
+                    lux: 0.0, daylight_lux: 0.0, artificial_lux: 0.0, kelvin: 3000.0,
+                    r: 0.0, g: 0.0, b: 0.0,
+                })
+                continue
+            }
+            let pt = v3(x, y, level.floor_z + WORK_PLANE_Z)
+            let art_lux = bounce_lux
+            let art_rgb = art_bounce_rgb
+            for li in 0..level.lamps.len() {
+                if !active[li] { continue }
+                let lp = level.lamps[li]
+                if pt.z >= lp.pos.z && lp.beam <= 180.0 { continue }
+                let v = lp.pos.minus(pt)
+                let d2 = v.dot(v)
+                if d2 < 0.0001 { continue }
+                let dist = d2.sqrt()
+                let cos_inc = ((lp.pos.z - pt.z) / dist).max(0.0)
+                if cos_inc <= 0.0 { continue }
+                let cos_down = ((lp.pos.z - pt.z) / dist).clamp(-1.0, 1.0)
+                let bf = lamp_beam_factor(cos_down, lp.beam)
+                if bf <= 0.0 { continue }
+                if scene.idx.blocked(pt, lp.pos) { continue }
+                let intensity = (lp.lumens / beam_solid_angle_sr(lp.beam)) * bf
+                let e = intensity * cos_inc / d2
+                art_lux += e
+                art_rgb = art_rgb.plus(lp.rgb.times(e))
+            }
+            let dl = dr.day_lux[p]
+            let drgb = dr.day_rgb[p]
+            let total_lux = dl + art_lux
+            let total_rgb = drgb.plus(art_rgb)
+            let kel = if total_lux > 0.5 { linear_rgb_to_kelvin(total_rgb) } else { 3000.0 }
+            let mx = total_rgb.x.max(total_rgb.y).max(total_rgb.z)
+            let rr = if mx > 0.0000001 { total_rgb.x / mx } else { 0.0 }
+            let gg = if mx > 0.0000001 { total_rgb.y / mx } else { 0.0 }
+            let bb = if mx > 0.0000001 { total_rgb.z / mx } else { 0.0 }
+            samples.push(LightSample {
+                x: lround3(x), y: lround3(y), room: room.id.clone(),
+                lux: lround2(total_lux), daylight_lux: lround2(dl), artificial_lux: lround2(art_lux),
+                kelvin: lround1(kel), r: lround3(rr), g: lround3(gg), b: lround3(bb),
+            })
+            n_inside += 1u64
+            sum_lux += total_lux
+            sum_day += dl
+            sum_art += art_lux
+            if total_lux < min_lux { min_lux = total_lux }
+            if total_lux > max_lux { max_lux = total_lux }
+            kelvin_weighted += kel * total_lux
+            kelvin_weight_sum += total_lux
+        }
+        let avg = if n_inside > 0 { sum_lux / n_inside.to_f64() } else { 0.0 }
+        let avg_day = if n_inside > 0 { sum_day / n_inside.to_f64() } else { 0.0 }
+        let avg_art = if n_inside > 0 { sum_art / n_inside.to_f64() } else { 0.0 }
+        if n_inside == 0 { min_lux = 0.0 }
+        let uniformity = if avg > 0.0 { min_lux / avg } else { 0.0 }
+        let eff_kelvin = if kelvin_weight_sum > 0.5 { kelvin_weighted / kelvin_weight_sum } else { 3000.0 }
+        let target = room.target
+        let status = if avg < target * 0.7 { "dim".clone() } else if avg > target * 3.0 && avg_art > avg_day { "bright".clone() } else { "ok".clone() }
+        grids.push(RoomLightGrid {
+            room: room.id.clone(), x0: lround3(room.x0), y0: lround3(room.y0),
+            dx: lround4(room.dx), dy: lround4(room.dy), nx: room.nx, ny: room.ny,
+            samples, inside: room.inside.clone(),
+        })
+        reports.push(RoomLighting {
+            room: room.id.clone(), name: room.name.clone(), level: level.id.clone(), use: room.use.clone(),
+            area_m2: lround2(room.area), target_lux: lround1(target),
+            avg_lux: lround2(avg), min_lux: lround2(min_lux), max_lux: lround2(max_lux),
+            uniformity: lround3(uniformity), daylight_lux: lround2(avg_day), artificial_lux: lround2(avg_art),
+            effective_kelvin: lround0(eff_kelvin), tone: tone_label(eff_kelvin),
+            lamps_on: dr.lamps_on, lamp_count: room.lamp_count,
+            total_lumens: lround1(active_lumens), status,
+        })
+    }
+    let grid = LevelLightGrid { level: level.id.clone(), day, hour, lamps: lamps.as_str(), rooms: grids }
+    (grid, reports)
+}
+
+pub fn simulate_level_lighting(c: Compiled, level_idx: u64, day: u64, hour: f64, lamps: LampMode) -> (LevelLightGrid, Vec<RoomLighting>) {
+    let d = clamp_day_light(day)
+    let h = hour.clamp(0.0, 24.0)
+    let scene = build_lighting_scene(c)
+    if level_idx >= scene.levels.len() {
+        return (LevelLightGrid { level: "".clone(), day: d, hour: h, lamps: lamps.as_str(), rooms: [] }, [])
+    }
+    simulate_scene_level(scene, level_idx, d, h, lamps)
+}
+
+pub fn lighting_report(c: Compiled, day: u64, hour: f64, lamps: LampMode, level_filter: str) -> LightingReport {
+    let d = clamp_day_light(day)
+    let h = hour.clamp(0.0, 24.0)
+    let scene = build_lighting_scene(c)
+    let sun = sun_position(scene.loc, d, h)
+    let irr = clear_sky_irradiance(d, sun.elevation_deg, scene.loc.elevation_m)
+    let ext = exterior_daylight_lux(sun.elevation_deg, sun.above_horizon, sun.dir.z, irr)
+    let sky_k = sky_cct_kelvin(sun.elevation_deg)
+    let rooms: Vec<RoomLighting> = []
+    for ki in 0..scene.levels.len() {
+        if !level_filter.is_empty() && scene.levels[ki].id != level_filter { continue }
+        let (_, rs) = simulate_scene_level(scene, ki, d, h, lamps)
+        for r in rs { rooms.push(r.clone()) }
+    }
+    LightingReport {
+        day: d, season: season_name_for_day(d), hour: h, lamps: lamps.as_str(),
+        sun_elevation_deg: lround1(sun.elevation_deg), sun_azimuth_deg: lround1(sun.azimuth_deg),
+        exterior_lux: lround1(ext), sky_kelvin: lround0(sky_k),
+        rooms, assumptions: lighting_assumptions(),
+    }
+}
+
+pub fn seasonal_lighting_report(c: Compiled, lamps: LampMode, level_filter: str) -> SeasonalLightingReport {
+    let scene = build_lighting_scene(c)
+    let rooms: Vec<RoomSeasonalLighting> = []
+    for ki in 0..scene.levels.len() {
+        if !level_filter.is_empty() && scene.levels[ki].id != level_filter { continue }
+        for ri in 0..scene.levels[ki].rooms.len() {
+            let rg = scene.levels[ki].rooms[ri]
+            rooms.push(RoomSeasonalLighting {
+                room: rg.id.clone(), name: rg.name.clone(), level: scene.levels[ki].id.clone(),
+                use: rg.use.clone(), target_lux: lround1(rg.target), slots: [],
+            })
+        }
+    }
+    for si in 0..SEASON_DAYS.len() {
+        let day = SEASON_DAYS[si]
+        for hi in 0..SEASONAL_HOURS.len() {
+            let hour = SEASONAL_HOURS[hi]
+            let sun = sun_position(scene.loc, day, hour)
+            let irr = clear_sky_irradiance(day, sun.elevation_deg, scene.loc.elevation_m)
+            let ext = exterior_daylight_lux(sun.elevation_deg, sun.above_horizon, sun.dir.z, irr)
+            let rp: u64 = 0
+            for ki in 0..scene.levels.len() {
+                if !level_filter.is_empty() && scene.levels[ki].id != level_filter { continue }
+                let (_, rs) = simulate_scene_level(scene, ki, day, hour, lamps)
+                for ri in 0..rs.len() {
+                    let rr = rs[ri]
+                    if rp < rooms.len() {
+                        rooms[rp].slots.push(SeasonalSlot {
+                            season: SEASON_NAMES[si].clone(), day, hour,
+                            exterior_lux: lround1(ext), avg_lux: rr.avg_lux,
+                            daylight_lux: rr.daylight_lux, artificial_lux: rr.artificial_lux,
+                            effective_kelvin: rr.effective_kelvin, tone: rr.tone.clone(), lamps_on: rr.lamps_on,
+                        })
+                    }
+                    rp += 1u64
+                }
+            }
+        }
+    }
+    SeasonalLightingReport { lamps: lamps.as_str(), rooms, assumptions: seasonal_assumptions() }
+}
