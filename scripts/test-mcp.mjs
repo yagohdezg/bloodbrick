@@ -281,4 +281,4 @@ try {
   assert.equal(r.plants.length, 1); assert.equal(r.boundary.style, 'hedge'); assert.equal(r.paths.length, 1); assert.equal(r.outdoor.length, 1); assert.equal(r.railings.length, 1)
   r = await use('undo'); assert.equal(r.structuredContent.errors, 0)
   console.log('MCP OK')
-} finally { p.kill(); rmSync(dir, { recursive: true }) }
+} finally { p.kill(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) }

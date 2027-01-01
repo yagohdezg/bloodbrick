@@ -26,7 +26,7 @@ Everything in the window works without internet.
 Each change on GitHub builds the app for both systems: Actions, last run of `app`, Artifacts. To build it on Linux with Podman:
 
 ```sh
-scripts/linux/run.sh scripts/linux/test.sh       # tests of the engine and the app
+scripts/linux/run.sh scripts/linux/test.sh       # E2E tests of the engine and the app
 scripts/linux/run.sh scripts/linux/package.sh    # build/bloodbrick-linux.tar.gz
 scripts/linux/run.sh scripts/linux/shot.sh house.json "--show plan=plan"   # screenshot in build/plan.png
 ```
@@ -161,11 +161,10 @@ Bloodbrick lays out a frame in steel, timber or concrete, hides it in the walls 
 - **Checks**: steel by DB SE-A, timber by DB SE-M (as amended in 2009), masonry by DB SE-F, concrete by the Código Estructural, annex 19. Each check shows its value, its limit and its article.
 - **Stress test**: multiply use and snow, or take a beam or column away, and see what fails.
 
-The numbers are verified in three ways, every time:
+The numbers are verified in two ways, every time:
 
 1. Each beam is solved by two independent methods (stiffness and forces). They must agree.
 2. The weight put on the house, measured from its areas, must be the weight that reaches the ground, and arrive in the right place. If not, it is an error.
-3. The tests compare with published section tables, textbook beams, the buckling table of the rules and a frame done by hand.
 
 **It does not check** wind, earthquakes, joints, reinforcement of slabs and footings, punching or fire. Curved facades and very heavy layouts can end with errors that need a hand. It is a design aid: a structural engineer has to calculate and sign the real structure.
 
@@ -186,12 +185,15 @@ With `ground` in the house, the budget uses these volumes. **It does not check**
 
 The first time, `scripts/blood` downloads Blood 0.0.25, verifies its checksum and uses Clang from nixpkgs. Everything is kept in `~/.local/state/bloodbrick/blood`.
 
+Tests are end-to-end only (see [CONTRIBUTING.md](CONTRIBUTING.md)):
+
 ```sh
+scripts/blood check
 scripts/blood build -o build/bloodbrick
-scripts/blood test
 node scripts/test-mcp.mjs build/bloodbrick
 node scripts/test-live.mjs build/bloodbrick-app build/bloodbrick  # live link, hidden window (needs `nix develop` for the app libraries)
-node scripts/structures.mjs build/bloodbrick /path/to/houses   # designs the structure of each house and checks it
+scripts/linux/run.sh scripts/linux/test.sh                        # builds both binaries and runs both E2E suites in the container
+node scripts/structures.mjs build/bloodbrick /path/to/houses      # designs the structure of each house and checks it
 scripts/install.sh        # builds, tests and installs ~/.local/bin/bloodbrick, the one agents use
 ```
 
