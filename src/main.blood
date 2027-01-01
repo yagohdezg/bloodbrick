@@ -90,6 +90,8 @@ priv const HELP: str = """
                                              routes electrical cables and shares conduits
     bloodbrick systems house.json --place-points [--reset] [output.json]
                                              places lights, switches, sockets, panel and bonding
+    bloodbrick systems house.json lighting [--season S] [--day N] [--hour H] [--lamps M] [--level ID] [--seasonal]
+                                             simulates room lux and light color temperature
     bloodbrick solar house.json [day]        solar resource, shading, PV arrays and yearly energy balance as JSON
     bloodbrick example                       prints an example house
     bloodbrick guide                         house format
@@ -314,6 +316,13 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.
             let apply_now = false
             let hot_washer = false
             let out = "".clone()
+            let lighting = false
+            let seasonal = false
+            let season = "".clone()
+            let day: Option<u64> = .None
+            let hour: Option<f64> = .None
+            let lamps = "".clone()
+            let level = "".clone()
             let i: u64 = 2
             while i < a.len() {
                 let arg = a[i].clone()
@@ -338,12 +347,78 @@ priv fn run(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.
                 } else if arg == "--hot-washer" {
                     hot_washer = true
                     i += 1
+                } else if arg == "lighting" || arg == "--lighting" {
+                    lighting = true
+                    i += 1
+                } else if arg == "--seasonal" || arg == "seasonal" {
+                    seasonal = true
+                    i += 1
+                } else if arg == "--season" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--season` needs winter, spring, summer or autumn" } }
+                    season = a[i + 1].clone()
+                    i += 2
+                } else if arg.starts_with("--season=") {
+                    season = arg.replace("--season=", "").trim()
+                    i += 1
+                } else if arg == "--day" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--day` needs a day of year from 1 to 365" } }
+                    day = .Some(std.num.parse_u64(a[i + 1]) catch { _ => fail Invalid { message: "`--day` must be a number from 1 to 365" } })
+                    i += 2
+                } else if arg.starts_with("--day=") {
+                    let v = arg.replace("--day=", "").trim()
+                    day = .Some(std.num.parse_u64(v) catch { _ => fail Invalid { message: "`--day` must be a number from 1 to 365" } })
+                    i += 1
+                } else if arg == "--hour" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--hour` needs an hour from 0 to 24" } }
+                    hour = .Some(std.num.parse_f64(a[i + 1]) catch { _ => fail Invalid { message: "`--hour` must be a number from 0 to 24" } })
+                    i += 2
+                } else if arg.starts_with("--hour=") {
+                    let v = arg.replace("--hour=", "").trim()
+                    hour = .Some(std.num.parse_f64(v) catch { _ => fail Invalid { message: "`--hour` must be a number from 0 to 24" } })
+                    i += 1
+                } else if arg == "--lamps" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--lamps` needs auto, on or off" } }
+                    lamps = a[i + 1].clone()
+                    i += 2
+                } else if arg.starts_with("--lamps=") {
+                    lamps = arg.replace("--lamps=", "").trim()
+                    i += 1
+                } else if arg == "--level" {
+                    if i + 1 >= a.len() { fail Invalid { message: "`--level` needs a level id" } }
+                    level = a[i + 1].clone()
+                    i += 2
+                } else if arg.starts_with("--level=") {
+                    level = arg.replace("--level=", "").trim()
+                    i += 1
                 } else if out.is_empty() {
                     out = arg.clone()
                     i += 1
                 } else {
                     fail Invalid { message: "too many arguments for systems" }
                 }
+            }
+            if lighting {
+                let .Some(lm) = parse_lamp_mode(lamps.clone()) else {
+                    fail Invalid { message: "unknown lamps mode \"${lamps}\": use auto, on or off" }
+                }
+                if seasonal {
+                    say(std.json.format_pretty(std.json.encode(seasonal_lighting_report(t.c, lm, level.clone())))?)?
+                    return 0
+                }
+                let d: u64 = day ?? 172u64
+                if day is .Some(x) {
+                    if x < 1u64 || x > 365u64 { fail Invalid { message: "day must be from 1 to 365" } }
+                } else if !season.is_empty() {
+                    if parse_season_day(season.clone()) is .Some(sd) {
+                        d = sd
+                    } else {
+                        fail Invalid { message: "unknown season \"${season}\": use winter, spring, summer or autumn" }
+                    }
+                }
+                let h = hour ?? 12.0
+                if h < 0.0 || h > 24.0 { fail Invalid { message: "hour must be from 0 to 24" } }
+                say(std.json.format_pretty(std.json.encode(lighting_report(t.c, d, h, lm, level.clone())))?)?
+                return 0
             }
             if !what.is_empty() {
                 if what != "points" && what != "water" && what != "heating" && what != "circuits" && what != "cables" {
