@@ -4099,3 +4099,85 @@ test "electrical panel: Save PNG writes <house>-panel.png in the folder" {
         assert !s.bad && s.note.contains("One-panel.png")
     }
 }
+
+test "walk mode: choosing a season or hour turns on the live sun, and SunLive off returns to studio" {
+    provide { std.sys.MemFs } {
+        let s = open()?
+        send(mut s, .City(0))
+        send(mut s, .Show(.Walk))
+        assert s.mode == .Walk && !s.sun_active
+        let d0 = s.sun_dir()
+        assert d0.x == 0.0 && d0.y == 0.0 && d0.z == 0.0
+        send(mut s, .SunHour(22.0))
+        assert s.sun_active && s.sun_hour == 22.0 && s.sun_dir().z < 0.0
+        send(mut s, .SunLive(false))
+        assert !s.sun_active
+        let d1 = s.sun_dir()
+        assert d1.x == 0.0 && d1.y == 0.0 && d1.z == 0.0
+        send(mut s, .SunDay(355))
+        assert s.sun_active && s.sun_day == 355 && s.sun_dir().z < 0.0
+        send(mut s, .LightLamps(.On))
+        assert s.light_lamps == .On
+        send(mut s, .LightLamps(.Off))
+        assert s.light_lamps == .Off
+        send(mut s, .LightLamps(.Auto))
+        assert s.light_lamps == .Auto
+        // In Plan mode the same controls keep the studio light until Live 3D sun is ticked.
+        send(mut s, .Show(.Plan))
+        send(mut s, .SunLive(false))
+        send(mut s, .SunHour(22.0))
+        assert !s.sun_active
+    }
+}
+
+test "walk mode: SUN & LAMPS controls render at 1280 x 800 and apply" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        send(mut s, .Show(.Walk))
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let page = side.child("page")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(side.child("walk_head")) is .Some(_)
+        assert w.rect_of(page.child("walk_sun_h")) is .Some(_)
+        let sun = page.child("walk_sun")
+        assert w.rect_of(sun.child("live")) is .Some(_)
+        let seasons = sun.child("walk_when").child("walk_seasons")
+        let hours = sun.child("walk_when").child("walk_hours")
+        let lamps = sun.child("walk_lamps_box").child("walk_lamps")
+        assert w.rect_of(seasons) is .Some(_)
+        assert w.rect_of(hours) is .Some(_)
+        assert w.rect_of(sun.child("walk_when").child("walk_hour_slider")) is .Some(_)
+        assert w.rect_of(seasons.child("Winter")) is .Some(_)
+        assert w.rect_of(hours.child("22 h")) is .Some(_)
+        assert w.rect_of(lamps.child("Auto")) is .Some(_) && w.rect_of(lamps.child("On")) is .Some(_) && w.rect_of(lamps.child("Off")) is .Some(_)
+        click_app(mut s, mut w, mut sh, seasons.child("Winter"))
+        assert s.sun_day == 355 && s.sun_active
+        click_app(mut s, mut w, mut sh, hours.child("22 h"))
+        assert s.sun_hour == 22.0 && s.sun_dir().z < 0.0
+        click_app(mut s, mut w, mut sh, lamps.child("On"))
+        assert s.light_lamps == .On
+    }
+}
+
+test "solar tab and lighting card show the lamps and live sun controls" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = open()?
+        s.resize(1280.0, 800.0)
+        let w = ui.Scene.open<Msg>(4096u64, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Light)
+        let side = ui.key("page_stack").child("root").child("body").child("side")
+        let page = side.child("page")
+        send(mut s, .Open(.Solar))
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(page.child("sun").child("hours").child("22 h")) is .Some(_)
+        assert w.rect_of(page.child("sun").child("solar_lamps")) is .Some(_)
+        send(mut s, .Discipline(.Electricity))
+        send(mut s, .Show(.Plan))
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, app_see)
+        assert w.rect_of(page.child("lighting_card").child("elec_live_sun")) is .Some(_)
+    }
+}
