@@ -16,6 +16,7 @@
 #if defined(__x86_64__)
 #include <smmintrin.h>
 #endif
+#include "room_light.h"
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Shaders. Ported from the HLSL in viewport_win.c. The light, the materials and the background match src/render.blood.
@@ -48,18 +49,27 @@ static const char SHADERS[] =
     "  terrain_bounds: vec4<f32>,\n"
     "  land: vec4<f32>,\n"
     "  grade: vec4<f32>,\n"
+    "  vol_org: vec4<f32>,\n"
+    "  vol_inv: vec4<f32>,\n"
+    "  vol_far: vec4<f32>,\n"
+    "  win_c: array<vec4<f32>, 12>,\n"
+    "  win_s: array<vec4<f32>, 12>,\n"
+    "  win_r: array<vec4<f32>, 12>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> u: Frame;\n"
     "@group(0) @binding(1) var shadow_map: texture_depth_2d;\n"
     "@group(0) @binding(2) var shadow_cmp: sampler_comparison;\n"
     "@group(0) @binding(3) var tex_color: texture_2d_array<f32>;\n"
-    "@group(0) @binding(4) var tex_height: texture_2d_array<f32>;\n"
+    "@group(0) @binding(4) var tex_slope: texture_2d_array<f32>;\n"
     "@group(0) @binding(5) var pen_map: texture_2d_array<f32>;\n"
     "@group(0) @binding(6) var aniso: sampler;\n"
     "@group(0) @binding(7) var bilinear: sampler;\n"
     "@group(0) @binding(8) var hdr_tex: texture_2d<f32>;\n"
     "@group(0) @binding(9) var mask_tex: texture_2d<f32>;\n"
     "@group(0) @binding(10) var sky_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(11) var vol_light: texture_3d<f32>;\n"
+    "@group(0) @binding(12) var vol_dir: texture_3d<f32>;\n"
+    "@group(0) @binding(13) var<storage, read> keep: array<vec4<f32>>;\n"
     "struct VIn {\n"
     "  @location(0) p: vec3<f32>,\n"
     "  @location(1) n: vec3<f32>,\n"
@@ -68,9 +78,10 @@ static const char SHADERS[] =
     "  @location(4) kind: u32,\n"
     "  @location(5) tag: u32,\n"
     "  @location(6) rough: f32,\n"
+    "  @location(7) part: u32,\n"
     "};\n"
     "struct VOut {\n"
-    "  @builtin(position) pos: vec4<f32>,\n"
+    "  @invariant @builtin(position) pos: vec4<f32>,\n"
     "  @location(0) p: vec3<f32>,\n"
     "  @location(1) @interpolate(flat) n: vec3<f32>,\n"
     "  @location(2) uv: vec2<f32>,\n"
@@ -78,6 +89,7 @@ static const char SHADERS[] =
     "  @location(4) @interpolate(flat) k: u32,\n"
     "  @location(5) @interpolate(flat) tag: u32,\n"
     "  @location(6) @interpolate(flat) r: f32,\n"
+    "  @location(7) @interpolate(flat) part: u32,\n"
     "};\n"
     "@vertex fn scene_vs(v: VIn) -> VOut {\n"
     "  let q = v.p - u.eye.xyz;\n"
@@ -86,9 +98,14 @@ static const char SHADERS[] =
     "                    dot(q, u.up.xyz) * u.up.w,\n"
     "                    u.eye.w,\n"
     "                    dot(q, u.fwd.xyz));\n"
-    "  o.p = v.p; o.n = v.n; o.uv = v.uv; o.c = v.color; o.k = v.kind; o.tag = v.tag; o.r = v.rough;\n"
+    "  o.p = v.p; o.n = v.n; o.uv = v.uv; o.c = v.color; o.k = v.kind; o.tag = v.tag; o.r = v.rough; o.part = v.part;\n"
     "  return o;\n"
     "}\n"
+    "@vertex fn depth_vs(@location(0) p: vec3<f32>) -> @invariant @builtin(position) vec4<f32> {\n"
+    "  let q = p - u.eye.xyz;\n"
+    "  return vec4<f32>(dot(q, u.right.xyz) * u.right.w, dot(q, u.up.xyz) * u.up.w, u.eye.w, dot(q, u.fwd.xyz));\n"
+    "}\n"
+    "@fragment fn depth_ps() {}\n"
     "fn to_sun(p: vec3<f32>) -> vec3<f32> {\n"
     "  return vec3<f32>(dot(p, u.sun_u.xyz) + u.sun_u.w, dot(p, u.sun_v.xyz) + u.sun_v.w, dot(p, u.sun_w.xyz) + u.sun_w.w);\n"
     "}\n"
@@ -143,49 +160,64 @@ static const char SHADERS[] =
     "  if (k == 1u || k == 2u) { return 0.995 + (cell(floor(uv * 90.0)) - 0.5) * 0.03 * sat(1.0 - m * 60.0); }\n"
     "  return 1.0;\n"
     "}\n"
+    "fn sun_tap(t: vec2<f32>, z: f32) -> f32 {\n"
+    "  let inside = t.x >= 0.0 && t.x <= 1.0 && t.y >= 0.0 && t.y <= 1.0;\n"
+    "  let cmp = textureSampleCompareLevel(shadow_map, shadow_cmp, clamp(t, vec2<f32>(0.0), vec2<f32>(1.0)), z - u.px.w * 0.5);\n"
+    "  return select(1.0, cmp, inside);\n"
+    "}\n"
     "fn sunlight(p: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {\n"
     "  let slope = 1.0 - ndl;\n"
     "  let q = to_sun(p + n * u.sun.w * (1.5 + 2.5 * slope));\n"
     "  let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);\n"
+    "  // Most points are all in the sun or all in the shade: four corners say so, and only an edge is looked at closely.\n"
     "  var s = 0.0;\n"
-    "  for (var yy: i32 = -1; yy <= 1; yy = yy + 1) {\n"
-    "    for (var xx: i32 = -1; xx <= 1; xx = xx + 1) {\n"
-    "      let tuv = uv + vec2<f32>(f32(xx), f32(yy)) * u.px.w;\n"
-    "      let inside = tuv.x >= 0.0 && tuv.x <= 1.0 && tuv.y >= 0.0 && tuv.y <= 1.0;\n"
-    "      let cuv = clamp(tuv, vec2<f32>(0.0), vec2<f32>(1.0));\n"
-    "      let cmp = textureSampleCompareLevel(shadow_map, shadow_cmp, cuv, q.z - u.px.w * 0.5);\n"
-    "      s = s + select(1.0, cmp, inside);\n"
-    "    }\n"
+    "  for (var k: i32 = 0; k < 4; k = k + 1) { s = s + sun_tap(uv + vec2<f32>(f32(k & 1) * 2.0 - 1.0, f32(k >> 1u) * 2.0 - 1.0) * u.px.w, q.z); }\n"
+    "  if (s < 0.001 || s > 3.999) { return s * 0.25; }\n"
+    "  s = s + sun_tap(uv, q.z);\n"
+    "  for (var k: i32 = 0; k < 2; k = k + 1) {\n"
+    "    let o = (f32(k) * 2.0 - 1.0) * u.px.w;\n"
+    "    s = s + sun_tap(uv + vec2<f32>(o, 0.0), q.z) + sun_tap(uv + vec2<f32>(0.0, o), q.z);\n"
     "  }\n"
     "  return s / 9.0;\n"
+    "}\n"
+    "struct Surface { n: vec3<f32>, mul: vec3<f32>, height: f32, cut: bool };\n"
+    "// The texture of a point: its colour over the mean, its height and the normal of its relief.\n"
+    "fn surface(layer: u32, leaf: bool, relief: f32, n0: vec3<f32>, tuv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>, dp: vec3<f32>, dq: vec3<f32>) -> Surface {\n"
+    "  let ti = u.tex_info[layer - 1u];\n"
+    "  let uv = tuv * ti.x; let gx = du * ti.x; let gy = dv * ti.x;\n"
+    "  let slice = i32(layer - 1u);\n"
+    "  let s = textureSampleGrad(tex_color, aniso, uv, slice, gx, gy);\n"
+    "  var o: Surface;\n"
+    "  o.n = n0;\n"
+    "  o.mul = s.rgb * ti.yzw;\n"
+    "  o.height = select(s.a, 0.5, leaf);\n"
+    "  // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.\n"
+    "  o.cut = leaf && s.a < 0.5;\n"
+    "  let det = du.x * dv.y - dv.x * du.y;\n"
+    "  if (relief > 0.0001 && abs(det) > 1e-12) {\n"
+    "    let T = normalize((dp * dv.y - dq * du.y) / det);\n"
+    "    let B = normalize((dq * du.x - dp * dv.x) / det);\n"
+    "    let size = f32(textureDimensions(tex_slope).x);\n"
+    "    let g = textureSampleGrad(tex_slope, aniso, uv, slice, gx, gy).xy - vec2<f32>(128.0 / 255.0);\n"
+    "    o.n = normalize(n0 - (T * g.x + B * g.y) * (relief * 0.004 * ti.x * size));\n"
+    "  }\n"
+    "  return o;\n"
     "}\n"
     "@fragment fn scene_ps(i: VOut) -> @location(0) vec4<f32> {\n"
     "  var n = normalize(i.n);\n"
     "  let texid = (i.k >> 9u) & 127u;\n"
     "  let relief = f32((i.k >> 16u) & 255u) / 80.0;\n"
+    "  let leaf = (i.k & 128u) != 0u;\n"
     "  var base = i.c.rgb;\n"
     "  var a = i.c.a;\n"
-    "  var pat = pattern(i.k & 255u, i.uv);\n"
+    "  var pat = pattern(i.k & 63u, i.uv);\n"
     "  let du = dpdx(i.uv); let dv = dpdy(i.uv);\n"
     "  let dp = dpdx(i.p); let dq = dpdy(i.p);\n"
     "  if (texid > 0u && texid <= 32u) {\n"
-    "    let ti = u.tex_info[texid - 1u];\n"
-    "    let uv = i.uv * ti.x;\n"
-    "    let gx = du * ti.x; let gy = dv * ti.x;\n"
-    "    let slice = i32(texid - 1u);\n"
-    "    let s = textureSampleGrad(tex_color, aniso, uv, slice, gx, gy);\n"
-    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
-    "    if (s.a < 0.5) { discard; }\n"
-    "    let det = du.x * dv.y - dv.x * du.y;\n"
-    "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
-    "      let T = normalize((dp * dv.y - dq * du.y) / det);\n"
-    "      let B = normalize((dq * du.x - dp * dv.x) / det);\n"
-    "      let e = max(1.0 / 512.0, max(length(gx), length(gy))) * 0.5;\n"
-    "      let hu = textureSampleGrad(tex_height, aniso, uv + vec2<f32>(e, 0.0), slice, gx, gy).x - textureSampleGrad(tex_height, aniso, uv - vec2<f32>(e, 0.0), slice, gx, gy).x;\n"
-    "      let hv = textureSampleGrad(tex_height, aniso, uv + vec2<f32>(0.0, e), slice, gx, gy).x - textureSampleGrad(tex_height, aniso, uv - vec2<f32>(0.0, e), slice, gx, gy).x;\n"
-    "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
-    "    }\n"
-    "    base = base * (s.rgb * vec3<f32>(ti.y, ti.z, ti.w));\n"
+    "    let q = surface(texid, leaf, relief, n, i.uv, du, dv, dp, dq);\n"
+    "    if (q.cut) { discard; }\n"
+    "    n = q.n;\n"
+    "    base = base * q.mul;\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  let ndl = sat(dot(n, u.sun.xyz)) * u.tone.w;\n"
@@ -381,10 +413,10 @@ static const char SHADERS[] =
     "  let drop = u.eye.z - u.land.w;\n"
     "  if (d.z < -1e-6 && drop > 0.0 && u.terrain_bounds.z > u.terrain_bounds.x) {\n"
     "    let t = drop / -d.z;\n"
-    "    let c = land_at(u.eye.xy + d.xy * t, t);\n"
+    "    let c = land_at(u.eye.xy + d.xy * t, t) * u.look.x;\n"
     "    return vec4<f32>(c.x, c.y, c.z, 1.0);\n"
     "  }\n"
-    "  let c = live_sky(d, false);\n"
+    "  let c = live_sky(d, false) * u.look.x;\n"
     "  return vec4<f32>(c.x, c.y, c.z, 1.0);\n"
     "}\n"
     "@fragment fn tone_ps(i: Full) -> @location(0) vec4<f32> {\n"
@@ -406,55 +438,114 @@ static const char SHADERS[] =
     "  let t = clamp(s + vec3<f32>(noise), vec3<f32>(0.0), vec3<f32>(1.0));\n"
     "  return vec4<f32>(t.x, t.y, t.z, 1.0);\n"
     "}\n"
+    "// What is out there in a direction: the sky, and the land under a soft horizon.\n"
+    "fn outdoors(r: vec3<f32>) -> vec3<f32> { return mix(u.land.rgb, live_sky(vec3<f32>(r.xy, max(r.z, 0.0)), true), sstep(-0.10, 0.05, r.z)); }\n"
+    "struct RoomLight { mean: vec3<f32>, dir: vec3<f32>, known: f32 };\n"
+    "// The bounced light of a point in the air of a room, from the grid of src/bounce.blood.\n"
+    "fn light_at(p: vec3<f32>) -> RoomLight {\n"
+    "  let q = (p - u.vol_org.xyz) * u.vol_inv.xyz;\n"
+    "  var o: RoomLight;\n"
+    "  o.mean = u.vol_far.rgb; o.dir = vec3<f32>(0.0); o.known = 0.0;\n"
+    "  if (any(q < vec3<f32>(0.0)) || any(q > vec3<f32>(1.0))) { return o; }\n"
+    "  let a = textureSampleLevel(vol_light, bilinear, q, 0.0);\n"
+    "  if (a.a < 0.004) { return o; }\n"
+    "  let d = textureSampleLevel(vol_dir, bilinear, q, 0.0).xyz;\n"
+    "  o.mean = a.rgb * (u.vol_inv.w / a.a);\n"
+    "  o.dir = d / a.a;\n"
+    "  o.known = sat(a.a * 8.0);\n"
+    "  return o;\n"
+    "}\n"
+    "// The same point away from the walls of its room, for the light of the next one not to come through them.\n"
+    "fn kept(p: vec3<f32>, part: u32) -> vec3<f32> {\n"
+    "  if (part == 0u || part > arrayLength(&keep)) { return p; }\n"
+    "  let r = keep[part - 1u];\n"
+    "  return vec3<f32>(clamp(p.xy, r.xy, r.zw), p.z);\n"
+    "}\n"
+    "// What a smooth surface mirrors of the room around it, without its windows.\n"
+    "fn room_seen(l: RoomLight, r: vec3<f32>) -> vec3<f32> { return l.mean * clamp(1.0 + 1.5 * dot(l.dir, r), 0.3, 2.0); }\n"
+    "// How much of a reflected ray ends in a window: sharp on a polished floor and wide on a dull one.\n"
+    "fn windows_seen(p: vec3<f32>, r: vec3<f32>, rough: f32) -> f32 {\n"
+    "  var seen = 0.0;\n"
+    "  let count = i32(u.vol_far.w);\n"
+    "  for (var k: i32 = 0; k < count; k = k + 1) {\n"
+    "    let room = u.win_r[k];\n"
+    "    if (p.x < room.x || p.y < room.y || p.x > room.z || p.y > room.w) { continue; }\n"
+    "    let c = u.win_c[k]; let h = u.win_s[k];\n"
+    "    if (p.z < h.w || p.z > c.w) { continue; }\n"
+    "    let along_x = h.z > 0.5;\n"
+    "    let to = select(c.x - p.x, c.y - p.y, along_x);\n"
+    "    let go = select(r.x, r.y, along_x);\n"
+    "    if (to * go <= 0.0001) { continue; }\n"
+    "    let t = to / go;\n"
+    "    let hit = p + r * t;\n"
+    "    let side = abs(select(hit.y - c.y, hit.x - c.x, along_x)) - h.x;\n"
+    "    let blur = max(0.012, t * rough * rough * 1.1);\n"
+    "    seen = seen + sstep(blur, -blur, side) * sstep(blur, -blur, abs(hit.z - c.z) - h.y);\n"
+    "  }\n"
+    "  return sat(seen);\n"
+    "}\n"
+    "// Share of the light around that a surface mirrors (the fit of Karis for the GGX lobe).\n"
+    "fn mirror_share(f0: vec3<f32>, rough: f32, ndv: f32) -> vec3<f32> {\n"
+    "  let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);\n"
+    "  let k = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;\n"
+    "  return f0 * (-1.04 * k + r.z) + vec3<f32>(1.04 * k + r.w);\n"
+    "}\n"
+    "fn sun_glint(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32, f0: vec3<f32>) -> vec3<f32> {\n"
+    "  let h = normalize(l + v);\n"
+    "  let ndh = sat(dot(n, h)); let ndl = sat(dot(n, l)); let ndv = sat(dot(n, v)) + 1e-4;\n"
+    "  let a = max(rough * rough, 0.003); let a2 = a * a;\n"
+    "  let d = ndh * ndh * (a2 - 1.0) + 1.0;\n"
+    "  let vis = 0.5 / mix(2.0 * ndl * ndv, ndl + ndv, a);\n"
+    "  let m = 1.0 - sat(dot(v, h)); let m2 = m * m;\n"
+    "  return (f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m)) * min(a2 / (3.14159265 * d * d) * vis * ndl, 24.0);\n"
+    "}\n"
     "@fragment fn scene_real_ps(i: VOut) -> @location(0) vec4<f32> {\n"
     "  var n = normalize(i.n);\n"
     "  let texid = (i.k >> 9u) & 127u;\n"
     "  let relief = f32((i.k >> 16u) & 255u) / 80.0;\n"
+    "  let leaf = (i.k & 128u) != 0u;\n"
     "  let terrain = i.r < 0.0;\n"
-    "  let rough = sat(abs(i.r));\n"
+    "  var rough = sat(abs(i.r));\n"
     "  let base_srgb = i.c.rgb;\n"
     "  var a = i.c.a;\n"
-    "  var pat = pattern(i.k & 255u, i.uv);\n"
+    "  var pat = pattern(i.k & 63u, i.uv);\n"
     "  let du = dpdx(i.uv); let dv = dpdy(i.uv); let dp = dpdx(i.p); let dq = dpdy(i.p);\n"
     "  var tex_mul = vec3<f32>(1.0, 1.0, 1.0);\n"
     "  if (texid > 0u && texid <= 32u) {\n"
-    "    let ti = u.tex_info[texid - 1u];\n"
-    "    let uv = i.uv * ti.x; let gx = du * ti.x; let gy = dv * ti.x;\n"
-    "    let slice = i32(texid - 1u);\n"
-    "    let s = textureSampleGrad(tex_color, aniso, uv, slice, gx, gy);\n"
-    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
-    "    if (s.a < 0.5) { discard; }\n"
-    "    let det = du.x * dv.y - dv.x * du.y;\n"
-    "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
-    "      let T = normalize((dp * dv.y - dq * du.y) / det);\n"
-    "      let B = normalize((dq * du.x - dp * dv.x) / det);\n"
-    "      let e = max(1.0 / 512.0, max(length(gx), length(gy))) * 0.5;\n"
-    "      let hu = textureSampleGrad(tex_height, aniso, uv + vec2<f32>(e, 0.0), slice, gx, gy).x - textureSampleGrad(tex_height, aniso, uv - vec2<f32>(e, 0.0), slice, gx, gy).x;\n"
-    "      let hv = textureSampleGrad(tex_height, aniso, uv + vec2<f32>(0.0, e), slice, gx, gy).x - textureSampleGrad(tex_height, aniso, uv - vec2<f32>(0.0, e), slice, gx, gy).x;\n"
-    "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
-    "    }\n"
-    "    tex_mul = s.rgb * vec3<f32>(ti.y, ti.z, ti.w);\n"
+    "    let q = surface(texid, leaf, relief, n, i.uv, du, dv, dp, dq);\n"
+    "    if (q.cut) { discard; }\n"
+    "    n = q.n;\n"
+    "    tex_mul = q.mul;\n"
+    "    // Joints and pores are duller than what stands out.\n"
+    "    if (!terrain) { rough = clamp(rough + (0.62 - q.height) * 0.35 * (1.0 - rough), 0.04, 1.0); }\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  let base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, vec3<f32>(0.0)), vec3<f32>(2.2)) * pat;\n"
     "  let view = normalize(u.eye.xyz - i.p);\n"
-    "  let nf = select(n, -n, dot(n, view) < 0.0 && texid != 20u);\n"
+    "  let nf = select(n, -n, dot(n, view) < 0.0 && !leaf);\n"
     "  let ndv = sat(dot(nf, view));\n"
+    "  let indoor_vol = u.vol_inv.w > 0.0;\n"
     "  if (a < 0.999) {\n"
-    "    let f = live_fresnel(ndv, 0.04);\n"
-    "    let rd = reflect(-view, nf);\n"
-    "    let rb = normalize(mix(rd, nf, rough * rough * 0.4));\n"
-    "    let refl = live_sky(rb, true) * (f * LIVE_ENV_REFLECT);\n"
+    "    let one = live_fresnel(ndv, 0.04);\n"
+    "    let f = 2.0 * one / (1.0 + one);\n"
+    "    let r = reflect(-view, nf);\n"
+    "    var mirrored = live_sky(r, true) * LIVE_ENV_REFLECT;\n"
+    "    if (indoor_vol) {\n"
+    "      let here = light_at(i.p + nf * u.vol_org.w);\n"
+    "      mirrored = mix(outdoors(r) * u.look.x, room_seen(here, r), here.known);\n"
+    "    }\n"
     "    let lum = dot(base_lin, vec3<f32>(0.2126, 0.7152, 0.0722));\n"
     "    let tint = 0.98 * (0.95 + 0.05 * lum);\n"
-    "    let ra = sat(1.0 - (1.0 - f) * tint);\n"
-    "    return vec4<f32>(refl.x, refl.y, refl.z, ra);\n"
+    "    return vec4<f32>(mirrored * f, sat(1.0 - (1.0 - f) * tint));\n"
     "  }\n"
     "  let L = normalize(u.real_sun.xyz);\n"
     "  let ndl = sat(dot(nf, L));\n"
     "  var vis = 1.0;\n"
     "  if (ndl > 0.001 && (u.sun_real.r + u.sun_real.g + u.sun_real.b) > 0.0) { vis = sunlight(i.p, nf, ndl); }\n"
     "  var ao = 1.0;\n"
+    "  var ao_near = 1.0;\n"
+    "  var indoor_rad = vec3<f32>(0.0);\n"
+    "  var in_room = 0.0;\n"
     "  var room = 0.0;\n"
     "  let lev = (i.k >> 24u) & 255u;\n"
     "  if (lev > 0u && lev <= u32(u.look.z + 0.5)) {\n"
@@ -475,12 +566,36 @@ static const char SHADERS[] =
     "    ao = mix(1.0, pa * win, inner);\n"
     "    let floor_k = sstep(0.25, 0.0, i.p.z - po.x) * sstep(0.6, 0.9, abs(nf.z));\n"
     "    ao = ao * (1.0 - 0.5 * pm.a * floor_k * inner);\n"
+    "    ao_near = (1.0 - 0.45 * oc) * (1.0 - pared * (0.25 * foot + 0.15 * edge)) * (1.0 - 0.55 * pm.a * floor_k);\n"
     "    if (inner < 0.99) {\n"
     "      let outk = 1.0 - sstep(0.0, 0.5, inner);\n"
     "      let foot_o = exp(-max(0.0, i.p.z - po.x) / 0.35);\n"
     "      let eave_o = exp(-max(0.0, po.y - i.p.z) / 0.30);\n"
     "      ao = ao * (1.0 - outk * pared * (0.28 * foot_o + 0.16 * eave_o));\n"
     "    }\n"
+    "  }\n"
+    "  if (indoor_vol && room > 0.01) {\n"
+    "    // In a room: the light that the grid has for this side, the sun through the windows, and the room and its windows mirrored.\n"
+    "    let face = normalize(select(i.n, -i.n, dot(i.n, view) < 0.0));\n"
+    "    let here = light_at(kept(i.p + face * u.vol_org.w, i.part));\n"
+    "    let around = here.mean * max(1.0 + 2.0 * dot(here.dir, nf), 0.12);\n"
+    "    let metal = (i.k & 64u) != 0u;\n"
+    "    let f0 = select(vec3<f32>(0.04), base_lin, metal);\n"
+    "    let share = mirror_share(f0, rough, ndv);\n"
+    "    let body = select(base_lin * (vec3<f32>(1.0) - share), vec3<f32>(0.0), metal);\n"
+    "    let soft_ao = mix(1.0, ao_near, 0.6);\n"
+    "    var inside = body * (around * soft_ao + u.sun_real.rgb * (ndl * vis / 3.14159265));\n"
+    "    if (ndl > 0.001 && vis > 0.0) { inside = inside + u.sun_real.rgb * sun_glint(nf, view, L, rough, f0) * vis; }\n"
+    "    let r = reflect(-view, nf);\n"
+    "    var mirrored = room_seen(here, r) * soft_ao;\n"
+    "    if (rough < 0.75) {\n"
+    "      let w = windows_seen(i.p, r, rough);\n"
+    "      if (w > 0.0) { mirrored = mix(mirrored, outdoors(r), w * sstep(0.35, 0.95, ao_near)); }\n"
+    "    }\n"
+    "    inside = inside + mirrored * share;\n"
+    "    in_room = here.known * room;\n"
+    "    if (in_room > 0.99) { return vec4<f32>(inside, 1.0); }\n"
+    "    indoor_rad = inside;\n"
     "  }\n"
     "  let hemi = mix(u.hemi_gnd.rgb, u.hemi_sky.rgb, 0.5 + 0.5 * nf.z);\n"
     "  var rad = base_lin * (hemi * ao + u.sun_real.rgb * (ndl * vis)) / 3.14159265;\n"
@@ -502,13 +617,14 @@ static const char SHADERS[] =
     "    let ek = live_fresnel(ndv, 0.04 + 0.08 * (1.0 - rough)) * LIVE_ENV_REFLECT * (1.0 - 0.45 * rough) * ao;\n"
     "    rad = rad + ec * ek;\n"
     "  }\n"
+    "  if (in_room > 0.0) { rad = mix(rad * u.look.x, indoor_rad, in_room); } else { rad = rad * u.look.x; }\n"
     "  if (terrain) {\n"
     "    let edge = min(min(i.p.x - u.terrain_bounds.x, u.terrain_bounds.z - i.p.x), min(i.p.y - u.terrain_bounds.y, u.terrain_bounds.w - i.p.y));\n"
     "    let fade = sstep(0.0, 1.5, edge);\n"
-    "    rad = mix(land_at(i.p.xy, length(i.p - u.eye.xyz)), rad, fade);\n"
+    "    rad = mix(land_at(i.p.xy, length(i.p - u.eye.xyz)) * u.look.x, rad, fade);\n"
     "  }\n"
     "  let fog = sat((length(i.p - u.eye.xyz) - 70.0) / 210.0);\n"
-    "  rad = mix(rad, u.sky_hor.rgb, fog);\n"
+    "  rad = mix(rad, u.sky_hor.rgb * u.look.x, fog);\n"
     "  return vec4<f32>(rad.x, rad.y, rad.z, 1.0);\n"
     "}\n";
 
@@ -519,30 +635,34 @@ typedef struct FrameData {
     float sun_real[4], real_sun[4], sky_top[4], sky_hor[4], sky_gnd[4], hemi_sky[4], hemi_gnd[4], look[4];
     float pen_bounds[4], pen_z[16][4], pen_out[16][4], terrain_bounds[4], land[4];
     float grade[4];
+    float vol_org[4]; // corner of the grid of light, and how far from a surface it is read
+    float vol_inv[4]; // one over its size, and how much its light is raised: 0 without a grid
+    float vol_far[4]; // light where the grid knows nothing, and how many windows follow
+    float win_c[WINDOWS][4], win_s[WINDOWS][4], win_r[WINDOWS][4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
-_Static_assert(sizeof(FrameData) == 1392u, "FrameData must match the WGSL uniform layout");
+_Static_assert(sizeof(FrameData) == 2016u, "FrameData must match the WGSL uniform layout");
 
 typedef struct Vertex {
     float p[3], n[3], uv[2];
     uint8_t color[4];
     float rough; // signed: negative marks terrain
-    uint32_t kind; // bits 0..7 pattern, bit 8 ceiling, 9..15 texture, 16..23 relief, 24..31 level
+    uint32_t kind; // bits 0..5 pattern, bit 6 metal, bit 7 leaf, bit 8 ceiling, 9..15 layer of its texture, 16..23 relief, 24..31 level
     uint32_t tag;
+    uint32_t part; // the piece of a room it belongs to, from 1, or 0
 } Vertex;
-_Static_assert(sizeof(Vertex) == 48u, "Vertex must match the input layout");
+_Static_assert(sizeof(Vertex) == 52u, "Vertex must match the input layout");
 
-#define TRI_FLOATS 28u
+#define TRI_FLOATS 29u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
 #define TEX_COUNT 32u // At least the names of src/textures.blood, and the size of tex_info.
-#define TEX_LEVELS 10u
-#define TEX_SIZE 512u
 #define MSAA 4u
 
 typedef struct Mesh {
     WGPUBuffer buf;
-    uint32_t opaque; // vertices, which come first
+    uint32_t solid;  // vertices without the cards of leaves, which come first
+    uint32_t opaque; // those and the leaves
     uint32_t total;
 } Mesh;
 
@@ -584,8 +704,14 @@ typedef struct Gpu {
 
     WGPUTexture tex_color;
     WGPUTextureView tex_color_view;
-    WGPUTexture tex_height;
-    WGPUTextureView tex_height_view;
+    WGPUTexture tex_slope;
+    WGPUTextureView tex_slope_view;
+    uint32_t tex_size, tex_levels, tex_room, tex_used; // room: layers of the arrays
+    uint8_t tex_layer[TEX_COUNT + 1u]; // layer of each texture from 1, or 0
+
+    WGPUTexture vol_light, vol_dir, vol_dummy;
+    WGPUTextureView vol_light_view, vol_dir_view, vol_dummy_view;
+    RoomLight light;
     bool tex_ready, tex_failed;
     float tex_info[32][4];
 
@@ -610,13 +736,13 @@ typedef struct Gpu {
     float terrain[4], terrain_z;
 
     WGPUSampler shadow_cmp, bilinear, aniso;
-    WGPUBuffer frame_buf;
+    WGPUBuffer frame_buf, keep_buf;
 
     WGPUBindGroupLayout lay_uniform, lay_scene, lay_tone, lay_edge;
     WGPUPipelineLayout pl_uniform, pl_scene, pl_tone, pl_edge;
     WGPUBindGroup bg_uniform, bg_scene, bg_tone, bg_edge;
 
-    WGPURenderPipeline pipe_shadow;
+    WGPURenderPipeline pipe_shadow, pipe_depth;
     WGPURenderPipeline pipe_sky_draw, pipe_sky_real;
     WGPURenderPipeline pipe_mask;
     WGPURenderPipeline pipe_draw_opaque, pipe_draw_blend;
@@ -715,12 +841,24 @@ static void drop_arrays(void) {
     drop_scene_bind();
     if (g.tex_color_view) { wgpuTextureViewRelease(g.tex_color_view); g.tex_color_view = NULL; }
     if (g.tex_color) { wgpuTextureRelease(g.tex_color); g.tex_color = NULL; }
-    if (g.tex_height_view) { wgpuTextureViewRelease(g.tex_height_view); g.tex_height_view = NULL; }
-    if (g.tex_height) { wgpuTextureRelease(g.tex_height); g.tex_height = NULL; }
+    if (g.tex_slope_view) { wgpuTextureViewRelease(g.tex_slope_view); g.tex_slope_view = NULL; }
+    if (g.tex_slope) { wgpuTextureRelease(g.tex_slope); g.tex_slope = NULL; }
     if (g.pen_view) { wgpuTextureViewRelease(g.pen_view); g.pen_view = NULL; }
     if (g.pen_tex) { wgpuTextureRelease(g.pen_tex); g.pen_tex = NULL; }
     g.pen_count = 0u;
     g.tex_ready = false;
+    g.tex_room = g.tex_used = 0u;
+    memset(g.tex_layer, 0, sizeof g.tex_layer);
+}
+
+static void drop_light(void) {
+    drop_scene_bind();
+    if (g.vol_light_view) { wgpuTextureViewRelease(g.vol_light_view); g.vol_light_view = NULL; }
+    if (g.vol_light) { wgpuTextureRelease(g.vol_light); g.vol_light = NULL; }
+    if (g.vol_dir_view) { wgpuTextureViewRelease(g.vol_dir_view); g.vol_dir_view = NULL; }
+    if (g.vol_dir) { wgpuTextureRelease(g.vol_dir); g.vol_dir = NULL; }
+    g.light.vol_inv[3] = 0.0f;
+    g.light.window_count = 0u;
 }
 
 static void drop_pen(void) {
@@ -735,9 +873,12 @@ void bb_gpu_close(void) {
     drop_targets();
     for (int i = 0; i < 2; i++) {
         if (g.mesh[i].buf) { wgpuBufferRelease(g.mesh[i].buf); g.mesh[i].buf = NULL; }
-        g.mesh[i].opaque = g.mesh[i].total = 0u;
+        g.mesh[i].solid = g.mesh[i].opaque = g.mesh[i].total = 0u;
     }
     drop_arrays();
+    drop_light();
+    if (g.vol_dummy_view) { wgpuTextureViewRelease(g.vol_dummy_view); g.vol_dummy_view = NULL; }
+    if (g.vol_dummy) { wgpuTextureRelease(g.vol_dummy); g.vol_dummy = NULL; }
     if (g.dummy_array_view) { wgpuTextureViewRelease(g.dummy_array_view); g.dummy_array_view = NULL; }
     if (g.dummy_array) { wgpuTextureRelease(g.dummy_array); g.dummy_array = NULL; }
     if (g.sky_view) { wgpuTextureViewRelease(g.sky_view); g.sky_view = NULL; }
@@ -751,6 +892,7 @@ void bb_gpu_close(void) {
     if (g.shadow_view) { wgpuTextureViewRelease(g.shadow_view); g.shadow_view = NULL; }
     if (g.shadow) { wgpuTextureRelease(g.shadow); g.shadow = NULL; }
     if (g.pipe_shadow) { wgpuRenderPipelineRelease(g.pipe_shadow); g.pipe_shadow = NULL; }
+    if (g.pipe_depth) { wgpuRenderPipelineRelease(g.pipe_depth); g.pipe_depth = NULL; }
     if (g.pipe_sky_draw) { wgpuRenderPipelineRelease(g.pipe_sky_draw); g.pipe_sky_draw = NULL; }
     if (g.pipe_sky_real) { wgpuRenderPipelineRelease(g.pipe_sky_real); g.pipe_sky_real = NULL; }
     if (g.pipe_mask) { wgpuRenderPipelineRelease(g.pipe_mask); g.pipe_mask = NULL; }
@@ -772,6 +914,7 @@ void bb_gpu_close(void) {
     if (g.shadow_cmp) { wgpuSamplerRelease(g.shadow_cmp); g.shadow_cmp = NULL; }
     if (g.bilinear) { wgpuSamplerRelease(g.bilinear); g.bilinear = NULL; }
     if (g.aniso) { wgpuSamplerRelease(g.aniso); g.aniso = NULL; }
+    if (g.keep_buf) { wgpuBufferRelease(g.keep_buf); g.keep_buf = NULL; }
     if (g.frame_buf) { wgpuBufferRelease(g.frame_buf); g.frame_buf = NULL; }
     if (g.queue) { wgpuQueueRelease(g.queue); g.queue = NULL; }
     if (g.dev) { wgpuDeviceRelease(g.dev); g.dev = NULL; }
@@ -797,23 +940,27 @@ static WGPUBindGroup build_uniform_bg(WGPUTextureView sky) {
 }
 
 static WGPUBindGroup build_scene_bg(WGPUTextureView sky) {
-    WGPUBindGroupEntry e[9] = {
-        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+    WGPUBindGroupEntry e[12] = {
         WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
     };
+    e[9].binding = 11u; e[9].textureView = g.vol_light_view ? g.vol_light_view : g.vol_dummy_view;
+    e[10].binding = 12u; e[10].textureView = g.vol_dir_view ? g.vol_dir_view : g.vol_dummy_view;
     e[0].binding = 0u; e[0].buffer = g.frame_buf; e[0].size = sizeof(FrameData);
     e[1].binding = 1u; e[1].textureView = g.shadow_view;
     e[2].binding = 2u; e[2].sampler = g.shadow_cmp;
     e[3].binding = 3u; e[3].textureView = g.tex_color_view ? g.tex_color_view : g.dummy_array_view;
-    e[4].binding = 4u; e[4].textureView = g.tex_height_view ? g.tex_height_view : g.dummy_array_view;
+    e[4].binding = 4u; e[4].textureView = g.tex_slope_view ? g.tex_slope_view : g.dummy_array_view;
     e[5].binding = 5u; e[5].textureView = g.pen_view ? g.pen_view : g.dummy_array_view;
     e[6].binding = 6u; e[6].sampler = g.aniso;
     e[7].binding = 7u; e[7].sampler = g.bilinear;
     e[8].binding = 10u; e[8].textureView = sky ? sky : (g.sky_view ? g.sky_view : g.sky_dummy_view);
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     d.layout = g.lay_scene;
-    d.entryCount = 9u;
+    e[11].binding = 13u; e[11].buffer = g.keep_buf; e[11].size = ROOM_PARTS * 16u;
+    d.entryCount = 12u;
     d.entries = e;
     return wgpuDeviceCreateBindGroup(g.dev, &d);
 }
@@ -907,6 +1054,15 @@ static bool make_shadow(void) {
     return g.shadow_view != NULL;
 }
 
+static WGPUTexture make_volume(uint32_t nx, uint32_t ny, uint32_t nz) {
+    WGPUTextureDescriptor t = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    t.size.width = nx; t.size.height = ny; t.size.depthOrArrayLayers = nz;
+    t.format = WGPUTextureFormat_RGBA16Float;
+    t.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    t.dimension = WGPUTextureDimension_3D;
+    return wgpuDeviceCreateTexture(g.dev, &t);
+}
+
 static void make_dummy(void) {
     g.dummy_array = make_texture(1u, 1u, 1u, 1u, WGPUTextureFormat_RGBA8Unorm,
                                  WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
@@ -920,6 +1076,8 @@ static void make_dummy(void) {
     g.sky_dummy = make_texture(1u, 1u, 1u, 1u, WGPUTextureFormat_RGBA32Float,
                                WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
     if (g.sky_dummy) g.sky_dummy_view = wgpuTextureCreateView(g.sky_dummy, NULL);
+    g.vol_dummy = make_volume(1u, 1u, 1u);
+    if (g.vol_dummy) g.vol_dummy_view = wgpuTextureCreateView(g.vol_dummy, NULL);
 }
 
 static bool make_samplers(void) {
@@ -948,7 +1106,9 @@ static bool make_samplers(void) {
 }
 
 static bool make_bind_group_layouts(void) {
-    WGPUBindGroupLayoutEntry e[11] = {
+    WGPUBindGroupLayoutEntry e[14] = {
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
@@ -984,13 +1144,21 @@ static bool make_bind_group_layouts(void) {
     e[10].binding = 10u; e[10].visibility = WGPUShaderStage_Fragment;
     e[10].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
     e[10].texture.viewDimension = WGPUTextureViewDimension_2D;
+    e[13].binding = 13u; e[13].visibility = WGPUShaderStage_Fragment;
+    e[13].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    e[13].buffer.minBindingSize = 16u;
+    for (uint32_t i = 11u; i < 13u; i++) {
+        e[i].binding = i; e[i].visibility = WGPUShaderStage_Fragment;
+        e[i].texture.sampleType = WGPUTextureSampleType_Float;
+        e[i].texture.viewDimension = WGPUTextureViewDimension_3D;
+    }
 
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     WGPUBindGroupLayoutEntry ue[2] = { e[0], e[10] };
     ld.entryCount = 2u; ld.entries = ue;
     g.lay_uniform = wgpuDeviceCreateBindGroupLayout(g.dev, &ld);
-    WGPUBindGroupLayoutEntry se[9] = { e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[10] };
-    ld.entryCount = 9u; ld.entries = se;
+    WGPUBindGroupLayoutEntry se[12] = { e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[10], e[11], e[12], e[13] };
+    ld.entryCount = 12u; ld.entries = se;
     g.lay_scene = wgpuDeviceCreateBindGroupLayout(g.dev, &ld);
     WGPUBindGroupLayoutEntry te[3] = { e[0], e[7], e[8] };
     ld.entryCount = 3u; ld.entries = te;
@@ -1011,7 +1179,7 @@ static bool make_pipeline_layouts(void) {
     return g.pl_uniform && g.pl_scene && g.pl_tone && g.pl_edge;
 }
 
-static WGPUVertexAttribute VERTEX_ATTRS[7];
+static WGPUVertexAttribute VERTEX_ATTRS[8];
 static WGPUVertexBufferLayout VBL_FULL;
 static WGPUVertexBufferLayout VBL_SHADOW;
 
@@ -1023,10 +1191,11 @@ static void make_vertex_layouts(void) {
     VERTEX_ATTRS[4].format = WGPUVertexFormat_Uint32; VERTEX_ATTRS[4].offset = 40u; VERTEX_ATTRS[4].shaderLocation = 4u;
     VERTEX_ATTRS[5].format = WGPUVertexFormat_Uint32; VERTEX_ATTRS[5].offset = 44u; VERTEX_ATTRS[5].shaderLocation = 5u;
     VERTEX_ATTRS[6].format = WGPUVertexFormat_Float32; VERTEX_ATTRS[6].offset = 36u; VERTEX_ATTRS[6].shaderLocation = 6u;
+    VERTEX_ATTRS[7].format = WGPUVertexFormat_Uint32; VERTEX_ATTRS[7].offset = 48u; VERTEX_ATTRS[7].shaderLocation = 7u;
     VBL_FULL = (WGPUVertexBufferLayout)WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     VBL_FULL.stepMode = WGPUVertexStepMode_Vertex;
     VBL_FULL.arrayStride = sizeof(Vertex);
-    VBL_FULL.attributeCount = 7u;
+    VBL_FULL.attributeCount = 8u;
     VBL_FULL.attributes = VERTEX_ATTRS;
     VBL_SHADOW = (WGPUVertexBufferLayout)WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     VBL_SHADOW.stepMode = WGPUVertexStepMode_Vertex;
@@ -1075,7 +1244,7 @@ static WGPURenderPipeline create_pipe(const char *vs, const char *fs, WGPUPipeli
     WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
     ct.format = format;
     ct.blend = blend;
-    ct.writeMask = WGPUColorWriteMask_All;
+    ct.writeMask = fs && strcmp(fs, "depth_ps") == 0 ? WGPUColorWriteMask_None : WGPUColorWriteMask_All;
     WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
     if (fs && format != WGPUTextureFormat_Undefined) {
         fragment.module = g.shader;
@@ -1110,20 +1279,27 @@ static bool make_pipelines(void) {
     ds_read.depthWriteEnabled = WGPUOptionalBool_False;
     ds_read.depthCompare = WGPUCompareFunction_GreaterEqual;
 
+    g.pipe_depth = create_pipe("depth_vs", "depth_ps", g.pl_uniform, WGPUTextureFormat_RGBA16Float, MSAA, false, &ds_write, WGPUCullMode_Back, NULL);
+    // After the depths are known, each point is lit once and the sky only where there is nothing.
+    WGPUDepthStencilState ds_same = ds_write;
+    ds_same.depthCompare = WGPUCompareFunction_GreaterEqual;
+    WGPUDepthStencilState ds_empty = ds_disabled;
+    ds_empty.depthCompare = WGPUCompareFunction_Equal;
+
     WGPUBlendState bl_draw, bl_real;
     blend_drawing(&bl_draw);
     blend_real(&bl_real);
 
     g.pipe_sky_draw = create_pipe("full_vs", "sky_ps", g.pl_uniform, WGPUTextureFormat_RGBA8Unorm, MSAA, true, &ds_disabled, WGPUCullMode_None, NULL);
-    g.pipe_sky_real = create_pipe("full_vs", "sky_real_ps", g.pl_uniform, WGPUTextureFormat_RGBA16Float, MSAA, true, &ds_disabled, WGPUCullMode_None, NULL);
+    g.pipe_sky_real = create_pipe("full_vs", "sky_real_ps", g.pl_uniform, WGPUTextureFormat_RGBA16Float, MSAA, true, &ds_empty, WGPUCullMode_None, NULL);
     g.pipe_mask = create_pipe("scene_vs", "mask_ps", g.pl_uniform, WGPUTextureFormat_R8Unorm, MSAA, false, &ds_read, WGPUCullMode_None, NULL);
     g.pipe_draw_opaque = create_pipe("scene_vs", "scene_ps", g.pl_scene, WGPUTextureFormat_RGBA8Unorm, MSAA, false, &ds_write, WGPUCullMode_Back, NULL);
     g.pipe_draw_blend = create_pipe("scene_vs", "scene_ps", g.pl_scene, WGPUTextureFormat_RGBA8Unorm, MSAA, false, &ds_read, WGPUCullMode_None, &bl_draw);
-    g.pipe_real_opaque = create_pipe("scene_vs", "scene_real_ps", g.pl_scene, WGPUTextureFormat_RGBA16Float, MSAA, false, &ds_write, WGPUCullMode_Back, NULL);
+    g.pipe_real_opaque = create_pipe("scene_vs", "scene_real_ps", g.pl_scene, WGPUTextureFormat_RGBA16Float, MSAA, false, &ds_same, WGPUCullMode_Back, NULL);
     g.pipe_real_blend = create_pipe("scene_vs", "scene_real_ps", g.pl_scene, WGPUTextureFormat_RGBA16Float, MSAA, false, &ds_read, WGPUCullMode_None, &bl_real);
     g.pipe_tone = create_pipe("full_vs", "tone_ps", g.pl_tone, WGPUTextureFormat_RGBA8Unorm, 1u, true, NULL, WGPUCullMode_None, NULL);
     g.pipe_edge = create_pipe("full_vs", "edge_ps", g.pl_edge, WGPUTextureFormat_RGBA8Unorm, 1u, true, NULL, WGPUCullMode_None, &bl_draw);
-    return g.pipe_shadow && g.pipe_sky_draw && g.pipe_sky_real && g.pipe_mask
+    return g.pipe_shadow && g.pipe_depth && g.pipe_sky_draw && g.pipe_sky_real && g.pipe_mask
         && g.pipe_draw_opaque && g.pipe_draw_blend && g.pipe_real_opaque && g.pipe_real_blend
         && g.pipe_tone && g.pipe_edge;
 }
@@ -1134,6 +1310,10 @@ static bool make_frame_buffer(void) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g.frame_buf = wgpuDeviceCreateBuffer(g.dev, &bd);
     if (!g.frame_buf) return false;
+    bd.size = ROOM_PARTS * 16u;
+    bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    g.keep_buf = wgpuDeviceCreateBuffer(g.dev, &bd);
+    if (!g.keep_buf) return false;
     g.bg_uniform = build_uniform_bg(NULL);
     return g.bg_uniform != NULL;
 }
@@ -1244,7 +1424,7 @@ int32_t bb_gpu_open(void) {
     ok = ok && make_pipeline_layouts();
     ok = ok && make_samplers();
     make_dummy();
-    ok = ok && g.dummy_array_view != NULL && g.sky_dummy_view != NULL;
+    ok = ok && g.dummy_array_view != NULL && g.sky_dummy_view != NULL && g.vol_dummy_view != NULL;
     ok = ok && make_frame_buffer();
     ok = ok && make_shadow();
     ok = ok && make_scene_bind();
@@ -1272,13 +1452,11 @@ static bool is_leaf(const float *t) {
     return t[25] * t[25] + t[26] * t[26] + t[27] * t[27] > 1e-7f;
 }
 
-static uint8_t to_byte(float x) { return (uint8_t)(x <= 0.0f ? 0.0f : (x >= 255.0f ? 255.0f : x + 0.5f)); }
-
 int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint64_t count) {
     if (!g.dev || slot < 0 || slot > 1 || count > MAX_TRIS) return 0;
     Mesh *m = &g.mesh[slot];
     if (m->buf) { wgpuBufferRelease(m->buf); m->buf = NULL; }
-    m->opaque = m->total = 0u;
+    m->solid = m->opaque = m->total = 0u;
     g.shadow_stale = true;
     if (count == 0u) {
         if (slot == 0) { g.terrain[0] = g.terrain[1] = g.terrain[2] = g.terrain[3] = 0.0f; }
@@ -1293,10 +1471,11 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
     float tlo[2] = { 1e30f, 1e30f }, thi[2] = { -1e30f, -1e30f }, tz[2] = { 1e30f, -1e30f };
     bool has_terrain = false;
-    for (int pass = 0; pass < 2; pass++) {
+    // First what is solid, then the cards of leaves, which have holes, and then the glass.
+    for (int pass = 0; pass < 3; pass++) {
         for (uint64_t i = 0; i < count; i++) {
             const float *t = tris + i * TRI_FLOATS;
-            if ((t[18] >= 0.999f) != (pass == 0)) continue;
+            if ((t[18] < 0.999f ? 2 : ((uint32_t)(t[21] + 0.5f) == LEAVES ? 1 : 0)) != pass) continue;
             float a[3], b[3];
             for (int k = 0; k < 3; k++) {
                 a[k] = t[3 + k] - t[k];
@@ -1340,17 +1519,20 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 q->color[2] = to_byte(t[17]);
                 q->color[3] = to_byte(t[18] * 255.0f);
                 q->rough = roughness;
-                uint32_t texid = 0u, rel = 0u;
+                uint32_t layer = 0u, rel = 0u, flags = 0u;
                 if (g.tex_ready && t[21] >= 1.0f) {
-                    texid = (uint32_t)(t[21] + 0.5f);
-                    if (texid > TEX_COUNT) texid = 0u;
-                    if (texid && t[22] > 0.0f) {
+                    uint32_t texid = (uint32_t)(t[21] + 0.5f);
+                    layer = texid <= TEX_COUNT ? g.tex_layer[texid] : 0u;
+                    if (texid == LEAVES) flags |= 128u;
+                    if (texid == BRASS || texid == STEEL) flags |= 64u;
+                    if (layer && t[22] > 0.0f) {
                         float rv = t[22] * 80.0f + 0.5f;
                         rel = rv <= 0.0f ? 0u : (rv >= 255.0f ? 255u : (uint32_t)rv);
                     }
                 }
-                q->kind = ((uint32_t)t[19] & 255u) | (t[20] > 0.5f ? 256u : 0u) | (texid << 9) | (rel << 16) | (level << 24);
+                q->kind = ((uint32_t)t[19] & 63u) | flags | (t[20] > 0.5f ? 256u : 0u) | (layer << 9) | (rel << 16) | (level << 24);
                 q->tag = tags[i];
+                q->part = t[28] > 0.5f && t[28] < (float)ROOM_PARTS ? (uint32_t)(t[28] + 0.5f) : 0u;
             }
             if (leaf) {
                 v[n] = v[n - 3u];
@@ -1359,7 +1541,8 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 n += 3u;
             }
         }
-        if (pass == 0) m->opaque = n;
+        if (pass == 0) m->solid = n;
+        if (pass == 1) m->opaque = n;
     }
     if (slot == 0) {
         if (has_terrain) {
@@ -1388,7 +1571,7 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 g.radius = fmaxf(sqrtf(sum) * 0.5f, 1.0f);
             }
         } else {
-            m->opaque = m->total = 0u;
+            m->solid = m->opaque = m->total = 0u;
         }
     }
     free(v);
@@ -1424,54 +1607,160 @@ static void write_image(WGPUTexture tex, uint32_t slice, uint32_t mip, const uin
     }
 }
 
+static WGPUTextureView array_view(WGPUTexture tex, WGPUTextureFormat format) {
+    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    vd.dimension = WGPUTextureViewDimension_2DArray;
+    vd.baseMipLevel = 0u; vd.mipLevelCount = g.tex_levels;
+    vd.baseArrayLayer = 0u; vd.arrayLayerCount = g.tex_room;
+    vd.aspect = WGPUTextureAspect_All;
+    vd.format = format;
+    return wgpuTextureCreateView(tex, &vd);
+}
+
+/// Makes room for more textures, and keeps the ones already there. A house uses a few of them, and each takes megabytes.
+static bool grow_textures(uint32_t size) {
+    uint32_t old = g.tex_room, room = old ? old * 2u : 8u;
+    if (room > TEX_COUNT) room = TEX_COUNT;
+    if (!old) {
+        g.tex_size = size;
+        g.tex_levels = 1u;
+        while ((size >> g.tex_levels) > 0u) g.tex_levels++;
+    }
+    const WGPUTextureUsage usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+    WGPUTexture color = make_texture(size, size, room, g.tex_levels, WGPUTextureFormat_RGBA8Unorm, usage, 1u);
+    WGPUTexture slope = make_texture(size, size, room, g.tex_levels, WGPUTextureFormat_RG8Unorm, usage, 1u);
+    if (!color || !slope) {
+        if (color) wgpuTextureRelease(color);
+        if (slope) wgpuTextureRelease(slope);
+        return false;
+    }
+    if (old) {
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g.dev, NULL);
+        for (uint32_t l = 0u; enc && l < g.tex_levels; l++) {
+            WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+            from.mipLevel = to.mipLevel = l;
+            from.aspect = to.aspect = WGPUTextureAspect_All;
+            WGPUExtent3D all = { size >> l, size >> l, old };
+            from.texture = g.tex_color; to.texture = color;
+            wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &all);
+            from.texture = g.tex_slope; to.texture = slope;
+            wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &all);
+        }
+        WGPUCommandBuffer cmd = enc ? wgpuCommandEncoderFinish(enc, NULL) : NULL;
+        if (enc) wgpuCommandEncoderRelease(enc);
+        if (!cmd) { wgpuTextureRelease(color); wgpuTextureRelease(slope); return false; }
+        wgpuQueueSubmit(g.queue, 1u, &cmd);
+        wgpuCommandBufferRelease(cmd);
+        wgpuTextureViewRelease(g.tex_color_view); wgpuTextureRelease(g.tex_color);
+        wgpuTextureViewRelease(g.tex_slope_view); wgpuTextureRelease(g.tex_slope);
+    }
+    g.tex_room = room;
+    g.tex_color = color; g.tex_slope = slope;
+    g.tex_color_view = array_view(color, WGPUTextureFormat_RGBA8Unorm);
+    g.tex_slope_view = array_view(slope, WGPUTextureFormat_RG8Unorm);
+    return g.tex_color_view && g.tex_slope_view;
+}
+
 int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
                        float inv_size, float gain_r, float gain_g, float gain_b) {
-    if (!g.dev || g.tex_failed || slot < 1 || slot > (int32_t)TEX_COUNT || !color || !height || size != TEX_SIZE) return 0;
+    if (!g.dev || g.tex_failed || slot < 1 || slot > (int32_t)TEX_COUNT || !color || !height) return 0;
+    if (size < 4u || size > 4096u || (size & (size - 1u)) || (g.tex_room && size != g.tex_size)) return 0;
+    uint8_t *tmp = (uint8_t *)malloc((size_t)size * size * 4u);
+    if (!tmp) return 0;
     wgpuDevicePushErrorScope(g.dev, WGPUErrorFilter_Validation);
-    if (!g.tex_color || !g.tex_height) {
-        g.tex_color = make_texture(size, size, TEX_COUNT, TEX_LEVELS, WGPUTextureFormat_RGBA8Unorm,
-                                   WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
-        g.tex_height = make_texture(size, size, TEX_COUNT, TEX_LEVELS, WGPUTextureFormat_R8Unorm,
-                                    WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
-        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-        vd.dimension = WGPUTextureViewDimension_2DArray;
-        vd.baseMipLevel = 0u; vd.mipLevelCount = TEX_LEVELS;
-        vd.baseArrayLayer = 0u; vd.arrayLayerCount = TEX_COUNT;
-        vd.aspect = WGPUTextureAspect_All;
-        if (g.tex_color) { vd.format = WGPUTextureFormat_RGBA8Unorm; g.tex_color_view = wgpuTextureCreateView(g.tex_color, &vd); }
-        if (g.tex_height) { vd.format = WGPUTextureFormat_R8Unorm; g.tex_height_view = wgpuTextureCreateView(g.tex_height, &vd); }
-        if (!g.tex_color || !g.tex_height || !g.tex_color_view || !g.tex_height_view) {
-            g.tex_failed = true;
-            g.tex_ready = false;
-            WGPUErrorType err = scope_pop();
-            if (err != WGPUErrorType_NoError) g.tex_failed = true;
-            drop_arrays();
-            return 0;
-        }
+    uint32_t layer = g.tex_layer[slot];
+    bool ok = true;
+    if (!layer) {
+        if (g.tex_used == g.tex_room) ok = grow_textures(size);
+        if (ok) layer = ++g.tex_used;
     }
     uint64_t coff = 0u, hoff = 0u;
     uint32_t w = size;
-    for (uint32_t l = 0u; l < TEX_LEVELS; l++) {
-        write_image(g.tex_color, (uint32_t)(slot - 1), l, color + coff, w, w, 4u);
-        write_image(g.tex_height, (uint32_t)(slot - 1), l, height + hoff, w, w, 1u);
+    for (uint32_t l = 0u; ok && l < g.tex_levels; l++) {
+        const uint8_t *c = color + coff;
+        if (slot != (int32_t)LEAVES) {
+            // Only leaves have holes: the rest takes its height there.
+            memcpy(tmp, c, (size_t)w * w * 4u);
+            for (size_t i = 0u; i < (size_t)w * w; i++) tmp[i * 4u + 3u] = height[hoff + i];
+            c = tmp;
+        }
+        write_image(g.tex_color, layer - 1u, l, c, w, w, 4u);
+        slopes_of(height + hoff, w, l, tmp);
+        write_image(g.tex_slope, layer - 1u, l, tmp, w, w, 2u);
         coff += (uint64_t)w * w * 4u;
         hoff += (uint64_t)w * w;
         w >>= 1u;
     }
-    g.tex_info[slot - 1][0] = inv_size;
-    g.tex_info[slot - 1][1] = gain_r;
-    g.tex_info[slot - 1][2] = gain_g;
-    g.tex_info[slot - 1][3] = gain_b;
-    g.tex_ready = true;
-    make_scene_bind();
+    free(tmp);
+    if (ok) {
+        g.tex_info[layer - 1u][0] = inv_size;
+        g.tex_info[layer - 1u][1] = gain_r;
+        g.tex_info[layer - 1u][2] = gain_g;
+        g.tex_info[layer - 1u][3] = gain_b;
+        g.tex_layer[slot] = (uint8_t)layer;
+        g.tex_ready = true;
+        make_scene_bind();
+    }
     WGPUErrorType err = scope_pop();
-    if (err != WGPUErrorType_NoError || !g.bg_scene) {
+    if (!ok || err != WGPUErrorType_NoError || !g.bg_scene) {
         drop_arrays();
         g.tex_failed = true;
         return 0;
     }
     return 1;
 }
+
+/// The bounced light of the rooms, from src/bounce.blood. `info`: corner, step along the floor and up, how far from a surface it is
+/// read, how much it is raised and the light where nothing is known; then twelve numbers for each window. Without points it is taken away.
+int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, uint32_t windows, const float *data) {
+    if (!g.dev) return 0;
+    uint64_t n = (uint64_t)nx * ny * nz;
+    if (n == 0u) { drop_light(); return make_scene_bind() ? 1 : 0; }
+    if (!info || !data || nx > 2048u || ny > 2048u || nz > 2048u || n > 4000000u) return 0;
+    size_t row = ((size_t)nx * 8u + 255u) & ~(size_t)255u;
+    uint8_t *a = (uint8_t *)calloc(row, (size_t)ny * nz), *b = (uint8_t *)calloc(row, (size_t)ny * nz);
+    if (!a || !b) { free(a); free(b); return 0; }
+    light_texels(data, nx, n, row, a, b);
+    wgpuDevicePushErrorScope(g.dev, WGPUErrorFilter_Validation);
+    drop_light();
+    g.vol_light = make_volume(nx, ny, nz);
+    g.vol_dir = make_volume(nx, ny, nz);
+    for (int k = 0; k < 2; k++) {
+        WGPUTexture tex = k ? g.vol_dir : g.vol_light;
+        if (!tex) continue;
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = tex;
+        dst.aspect = WGPUTextureAspect_All;
+        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        layout.bytesPerRow = (uint32_t)row;
+        layout.rowsPerImage = ny;
+        WGPUExtent3D extent = { nx, ny, nz };
+        wgpuQueueWriteTexture(g.queue, &dst, k ? b : a, row * ny * nz, &layout, &extent);
+    }
+    free(a); free(b);
+    if (g.vol_light) g.vol_light_view = wgpuTextureCreateView(g.vol_light, NULL);
+    if (g.vol_dir) g.vol_dir_view = wgpuTextureCreateView(g.vol_dir, NULL);
+    light_info(&g.light, nx, ny, nz, info, windows);
+    make_scene_bind();
+    WGPUErrorType err = scope_pop();
+    if (err != WGPUErrorType_NoError || !g.vol_light_view || !g.vol_dir_view || !g.bg_scene) {
+        drop_light();
+        make_scene_bind();
+        return 0;
+    }
+    return 1;
+}
+
+/// Where the grid of light can be read in each piece of a room: x0, y0, x1, y1.
+int32_t bb_gpu_rooms(uint32_t count, const float *keep) {
+    if (!g.dev || !g.keep_buf) return 0;
+    if (count > ROOM_PARTS) count = ROOM_PARTS;
+    if (count && keep) wgpuQueueWriteBuffer(g.queue, g.keep_buf, 0u, keep, (size_t)count * 16u);
+    return 1;
+}
+
+/// How bright the next pictures are, for eyes used to the light where they are. 0: the one of the time of the day.
+void bb_gpu_exposure(float k) { g.light.exposure = isfinite(k) && k > 0.0f ? k : 0.0f; }
 
 int32_t bb_gpu_penumbra(uint32_t w, uint32_t h, uint32_t count, float x0, float y0, float sx, float sy,
                         const float *info, const uint8_t *data) {
@@ -1562,7 +1851,6 @@ static void sunlight_now(float s[3], float tone[4]) {
 #define LIVE_HEMI_OUT 1.35f
 #define LIVE_HEMI_IN 1.95f
 #define LIVE_ENV_REFLECT 0.3f
-#define LIVE_EXPOSURE_OUT 0.92f
 #define LIVE_EXPOSURE_IN 1.0f
 
 static float srgb_lin(float c255) {
@@ -1712,6 +2000,7 @@ static bool render(const float *cam, uint32_t highlight, float outline, uint32_t
     bool real = look != 0u && !g.pen_failed;
     if (real) {
         live_env_now(&f, interior != 0u);
+        light_now(&f, &g.light);
         if (g.env_ready && sky_look != 0u) {
             memcpy(f.sky_top, g.sky_env, 3u * sizeof(float));
             memcpy(f.sky_hor, g.sky_env + 3u, 3u * sizeof(float));
@@ -1770,12 +2059,16 @@ static bool render(const float *cam, uint32_t highlight, float outline, uint32_t
         rp.depthStencilAttachment = &da;
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
         if (pass) {
+            wgpuRenderPassEncoderSetPipeline(pass, g.pipe_depth);
+            wgpuRenderPassEncoderSetBindGroup(pass, 0u, g.bg_uniform, 0u, NULL);
+            for (int i = 0; i < 2; i++) draw_mesh(pass, &g.mesh[i], 0u, g.mesh[i].solid);
+            wgpuRenderPassEncoderSetBindGroup(pass, 0u, g.bg_scene, 0u, NULL);
+            wgpuRenderPassEncoderSetPipeline(pass, g.pipe_real_opaque);
+            for (int i = 0; i < 2; i++) draw_mesh(pass, &g.mesh[i], 0u, g.mesh[i].opaque);
             wgpuRenderPassEncoderSetPipeline(pass, g.pipe_sky_real);
             wgpuRenderPassEncoderSetBindGroup(pass, 0u, g.bg_uniform, 0u, NULL);
             wgpuRenderPassEncoderDraw(pass, 3u, 1u, 0u, 0u);
             wgpuRenderPassEncoderSetBindGroup(pass, 0u, g.bg_scene, 0u, NULL);
-            wgpuRenderPassEncoderSetPipeline(pass, g.pipe_real_opaque);
-            for (int i = 0; i < 2; i++) draw_mesh(pass, &g.mesh[i], 0u, g.mesh[i].opaque);
             wgpuRenderPassEncoderSetPipeline(pass, g.pipe_real_blend);
             for (int i = 0; i < 2; i++) draw_mesh(pass, &g.mesh[i], g.mesh[i].opaque, g.mesh[i].total - g.mesh[i].opaque);
             wgpuRenderPassEncoderEnd(pass);
