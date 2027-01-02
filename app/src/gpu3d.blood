@@ -9,6 +9,7 @@ pub extern service GpuFfi {
     fn frame(@ptr cam: [f32], highlight: u32, look: u32, interior: u32, sky: u32, tone: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
     fn sky(n: u32, @ptr texels: [f32], @ptr env: [f32]) -> i32 = "bb_gpu_sky"
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, @ptr info: [f32], @ptr data: [u8]) -> i32 = "bb_gpu_penumbra"
+    fn lights(count: u32, @ptr data: [f32]) -> i32 = "bb_gpu_lights"
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn pins(@ptr list: [f32], count: u64, @ptr style: [f32]) -> i32 = "bb_gpu_pins"
     fn hide() = "bb_gpu_hide"
@@ -29,6 +30,7 @@ pub service Gpu {
     fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, sky: u32, tone: u32, x: f64, y: f64, w: f64, h: f64) -> i32
     fn sky(n: u32, texels: [f32], env: [f32]) -> i32
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32
+    fn lights(count: u32, data: [f32]) -> i32
     fn set_sun(x: f32, y: f32, z: f32)
     fn pins(list: [f32], count: u64, style: [f32]) -> i32
     fn hide()
@@ -52,6 +54,7 @@ pub layer Gpu.Live: Gpu needs { GpuFfi } {
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32 {
         GpuFfi.penumbra(w, h, count, x0, y0, sx, sy, info, data)
     }
+    fn lights(count: u32, data: [f32]) -> i32 { GpuFfi.lights(count, data) }
     fn set_sun(x: f32, y: f32, z: f32) { GpuFfi.set_sun(x, y, z) }
     fn pins(list: [f32], count: u64, style: [f32]) -> i32 { GpuFfi.pins(list, count, style) }
     fn hide() { GpuFfi.hide() }
@@ -118,6 +121,8 @@ pub struct Gpu3d {
     pen: Option<bloodbrick.PenumbraSet> = .None
     /// What the sky table on the card was made for: the effective sun direction.
     sky_key: Option<SkyKey> = .None
+    /// The live lamps last sent to the card, 16 floats each.
+    lights: Vec<f32> = []
     /// The off-screen picture, reused between frames (Linux).
     pix: Vec<u8> = []
     pub pix_w: u64 = 0u64
@@ -310,6 +315,7 @@ priv fn Gpu3d.drop(mut g: Gpu3d) {
     g.pen_rev = .None
     g.pen = .None
     g.sky_key = .None
+    g.lights = []
 }
 
 /// The most pixels of an off-screen picture, about a 4K screen: beyond it the picture is enlarged a little instead of getting slow.
@@ -397,6 +403,20 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     let sun = s.sun_dir()
     let sky = s.sky_look
     let tone = s.tone_look
+    let light_floats: Vec<f32> = if look == .Realistic {
+        let ll = bloodbrick.live_lights_for(s.ws.c, sun, s.light_lamps, s.sun_active)
+        bloodbrick.live_lights_floats(ll)
+    } else { Vec.new<f32>() }
+    let light_count = (light_floats.len() / 16u64).to_u32()
+    if !same_floats(light_floats, g.lights) {
+        if Gpu.lights(light_count, light_floats) != 1 {
+            Gpu.close()
+            g.drop()
+            return .Off
+        }
+        g.lights = light_floats.clone()
+        g.last = []
+    }
     let sky_code: u32 = if sky == .Physical { 1u32 } else { 0u32 }
     let tone_code: u32 = if tone == .Agx { 1u32 } else { 0u32 }
     if look == .Realistic && sky == .Physical {
@@ -426,6 +446,10 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     g.part = part
     let scale = scale * part
     for q in [x * scale, y * scale, w * scale, h * scale] { shot.push(q.to_f32()) }
+    let lamp_sig: u32 = match s.light_lamps { .Auto => 0u32, .On => 1u32, .Off => 2u32 }
+    shot.push(lamp_sig.to_f64().to_f32())
+    shot.push(light_count.to_f64().to_f32())
+    shot.push(if s.sun_active { 1.0f32 } else { 0.0f32 })
     for q in sun_floats { shot.push(q) }
     let pins = pin_floats(s)
     if g.shown && tag == g.tag && same_floats(shot, g.last) && same_floats(pins, g.pins) { return .Same }
