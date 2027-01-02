@@ -1,0 +1,107 @@
+/// Pictures of a house from fixed cameras, drawn by the graphics card without opening the window, and how long each one takes.
+/// To compare two versions of the 3D by eye and by speed:
+///   bloodbrick-app studio samples/showcase.json samples/showcase-cameras.txt build/studio
+namespace bloodbrick_app
+
+/// The size of the pictures, in pixels.
+priv const STUDIO_W: f64 = 1600.0
+priv const STUDIO_H: f64 = 1000.0
+/// How many times each picture is drawn to measure it.
+priv const STUDIO_REPEATS: u64 = 25
+
+/// One line of the cameras file: a name, `walk` or `exterior` or `cutaway`, the day and hour of the sun, and its numbers:
+/// `x y z yaw pitch` (degrees) for walk, `rotation elevation zoom` for the others. What follows `#` is not read.
+/// A walk camera may end with how open every door is, from 0 to 1.
+struct StudioShot { name: str, mode: Mode, day: u64, hour: f64, v: Vec<f64> }
+
+priv fn studio_shots(text: str) -> Vec<StudioShot> fails { bloodbrick.Invalid } {
+    let out: Vec<StudioShot> = []
+    for raw in std.text.split(text, "\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let w: Vec<str> = []
+        for q in std.text.split(line, " ") { if !q.trim().is_empty() { w.push(q.trim().clone()) } }
+        let bad = bloodbrick.Invalid { message: "Cannot read the camera \"$line\"" }
+        if w.len() < 7 { fail bad }
+        let mode: Mode = match w[1] { "walk" => .Walk, "exterior" => .Exterior, "cutaway" => .Cutaway, _ => fail bad }
+        let v: Vec<f64> = []
+        for i in 2..w.len() {
+            v.push(std.num.parse_f64(w[i]) catch { _ => fail bad })
+        }
+        if mode == .Walk && v.len() < 7 { fail bad }
+        let rest: Vec<f64> = []
+        for i in 2..v.len() { rest.push(v[i]) }
+        out.push(StudioShot { name: w[0].clone(), mode, day: v[0].clamp(1.0, 365.0).to_u64(), hour: v[1], v: rest })
+    }
+    out
+}
+
+priv fn studio_state(ws: bloodbrick.Workspace, q: StudioShot) -> State {
+    let s = State { ws: ws.clone(), mode: q.mode, area: Spot { x: STUDIO_W, y: STUDIO_H } }
+    s.sun_active = true
+    s.sun_day = q.day
+    s.sun_hour = q.hour
+    if q.mode == .Walk {
+        s.enter_walk()
+        if s.walker is .Some(w) {
+            let n = w.clone()
+            n.x = q.v[0]
+            n.y = q.v[1]
+            n.z = q.v[2] - n.eye_height
+            n.yaw = q.v[3] * std.f64.PI / 180.0
+            n.pitch = q.v[4] * std.f64.PI / 180.0
+            if q.v.len() > 5 {
+                for i in 0..n.doors.len() {
+                    let d = n.doors[i].clone()
+                    d.open = q.v[5].clamp(0.0, 1.0)
+                    n.doors[i] = d
+                }
+            }
+            s.walker = .Some(n)
+        }
+    } else {
+        s.rotation = q.v[0]
+        s.elevation = q.v[1]
+        s.zoom = q.v[2]
+    }
+    s
+}
+
+/// Draws every camera of the file into `folder`. Gives the code of the program.
+pub fn studio(house: str, cameras: str, folder: str) -> u8 needs { Machine, Gpu, GpuFfi, std.tasks.Tasks } {
+    try {
+        let ws = read_house_on(house, bloodbrick.today_date())?
+        let text = std.sys.Fs.read_text(cameras) catch { _ => fail bloodbrick.Invalid { message: "Cannot read $cameras" } }
+        let g = Gpu3d {}
+        defer Gpu.close()
+        for q in studio_shots(text)? {
+            let s = studio_state(ws, q)
+            let p = Picture {}
+            let t0 = std.perf.now_ns()
+            if g.update(mut s, mut p, 1.0) != .Picture { fail bloodbrick.Invalid { message: "The graphics card did not draw ${q.name}" } }
+            let first = std.perf.now_ns() - t0
+            let t1 = std.perf.now_ns()
+            if g.light_wanted(s) is .Some(job) { g.take_light(light_compute(job)) }
+            let baked = std.perf.now_ns() - t1
+            if g.update(mut s, mut p, 1.0) != .Picture { fail bloodbrick.Invalid { message: "The graphics card did not draw ${q.name}" } }
+            let packed = Gpu.picture_size()
+            let (w, h) = (packed >> 32u64, packed & 0xffffffffu64)
+            let px: Vec<u8> = Vec.filled<u8>(w * h * 4u64, 0u8)
+            if Gpu.copy(mut px) != 1 { fail bloodbrick.Invalid { message: "The picture of ${q.name} could not be read" } }
+            let ms: Vec<f64> = []
+            for i in 0..STUDIO_REPEATS {
+                // A hair to the side, so that it is drawn again.
+                let k = if i % 2u64 == 0u64 { 0.0001 } else { -0.0001 }
+                if q.mode == .Walk { if s.walker is .Some(a) { let n = a.clone(); n.yaw += k; s.walker = .Some(n) } } else { s.rotation += k }
+                let t = std.perf.now_ns()
+                let _ = g.update(mut s, mut p, 1.0)
+                ms.push((std.perf.now_ns() - t).to_f64() / 1_000_000.0)
+            }
+            ms.sort()
+            let path = std.path.join(folder, "${q.name}.png")
+            std.sys.Fs.write(path, bloodbrick.png(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px })?) catch { _ => fail bloodbrick.Invalid { message: "Cannot write $path" } }
+            std.sys.Stdio.write_out("${q.name}: first ${num_text(first.to_f64() / 1_000_000.0, 0)} ms, light ${num_text(baked.to_f64() / 1_000_000.0, 0)} ms, then ${num_text(ms[ms.len() / 2], 2)} ms each\n") catch { _ => () }
+        }
+    } catch { bloodbrick.Invalid { message } => { std.sys.Stdio.eprintln(message); return 1 } }
+    0
+}

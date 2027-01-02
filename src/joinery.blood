@@ -1,0 +1,887 @@
+/// Doors, windows, skirting boards and sills with the sections of real joinery.
+/// Everything is drawn from profiles: a ring joins two rectangles seen from the front at two depths, mitred at the corners,
+/// so a frame, a bevelled panel or a casing is a short list of rings.
+namespace bloodbrick
+
+/// Width of a casing around a door, and how far it sticks out of the wall.
+priv const CASING_W: f64 = 0.07
+priv const CASING_T: f64 = 0.012
+/// Lining of an interior door and frame of an exterior one, seen from the front.
+priv const LINING_T: f64 = 0.03
+priv const DOOR_FRAME_T: f64 = 0.045
+/// How deep the frame of an exterior door is.
+priv const DOOR_FRAME_D: f64 = 0.11
+/// Gap between a leaf and its frame.
+priv const LEAF_GAP: f64 = 0.003
+priv const LEAF_T: f64 = 0.04
+priv const ENTRANCE_T: f64 = 0.055
+/// The casing shows this much of the edge of the lining.
+priv const CASING_BACK: f64 = 0.005
+/// What a casing covers of the wall beside its opening.
+priv const CASING_OVER: f64 = CASING_W + CASING_BACK - LINING_T
+priv const SKIRTING_H: f64 = 0.08
+priv const SKIRTING_T: f64 = 0.01
+
+/// Axes of a piece: `x` across it, `y` through it and z up.
+@derive(Copy)
+priv struct Jig { o: V3, x: V3, y: V3 }
+
+/// A rectangle seen from the front of a piece.
+@derive(Copy)
+priv struct Flat { x0: f64, z0: f64, x1: f64, z1: f64 }
+
+/// What a piece is made of. Each board takes its own stretch of the texture, from `seed`.
+@derive(Copy)
+priv struct Board { m: Material, mat: u16, seed: f64 }
+
+priv const UP: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+priv const ACROSS: V3 = V3 { x: 1.0, y: 0.0, z: 0.0 }
+priv const THROUGH: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+
+priv fn flat(x0: f64, z0: f64, x1: f64, z1: f64) -> Flat { Flat { x0, z0, x1, z1 } }
+priv fn Flat.inset(f: Flat, k: f64) -> Flat { flat(f.x0 + k, f.z0 + k, f.x1 - k, f.z1 - k) }
+/// Inset at the sides and the top: the bottom stays on the floor.
+priv fn Flat.inset_up(f: Flat, k: f64) -> Flat { flat(f.x0 + k, f.z0, f.x1 - k, f.z1 - k) }
+priv fn Flat.wide(f: Flat) -> f64 { f.x1 - f.x0 }
+priv fn Flat.tall(f: Flat) -> f64 { f.z1 - f.z0 }
+
+priv fn Jig.at(j: Jig, p: V3) -> V3 {
+    v3(j.o.x + j.x.x * p.x + j.y.x * p.y, j.o.y + j.x.y * p.x + j.y.y * p.y, j.o.z + p.z)
+}
+
+priv fn fraction(v: f64) -> f64 { v - v.floor() }
+
+@derive(Copy)
+priv struct Corner { p: V3, u: f64, v: f64 }
+
+priv fn push_corners(mut d: Draft, a: Corner, b: Corner, c: Corner, st: Board) {
+    let n = b.p.minus(a.p).cross(c.p.minus(a.p))
+    if n.dot(n) < 0.0000000000000001 { return }
+    d.t.push(Tri {
+        a: a.p, b: b.p, c: c.p, m: st.m, mat: st.mat, tag: d.tag,
+        ua: a.u.to_f32(), va: a.v.to_f32(), ub: b.u.to_f32(), vb: b.v.to_f32(), uc: c.u.to_f32(), vc: c.v.to_f32(),
+    })
+}
+
+/// A flat face of a piece, turned towards `out`, with the grain along `grain` and cut at the height of a cutaway.
+priv fn jquad(mut d: Draft, j: Jig, p: [V3; 4], out: V3, grain: V3, st: Board, part: u64) {
+    let n = p[2].minus(p[0]).cross(p[3].minus(p[1]))
+    if n.dot(n) < 0.0000000000000001 { return }
+    let nu = n.unit()
+    let g = grain
+    // End grain.
+    if nu.dot(g).abs() > 0.9 { g = if nu.z.abs() > 0.5 { ACROSS } else { UP } }
+    let ua = g.cross(nu).unit()
+    let k = part.to_f64()
+    let du = fraction(st.seed * 0.7548776 + k * 0.6180339) * 1.3
+    let dv = fraction(st.seed * 0.5698402 + k * 0.7548776) * 1.7
+    let q: [Corner; 4] = [Corner { p: p[0], u: 0.0, v: 0.0 }; 4]
+    let mirrored = j.x.x * j.y.y - j.x.y * j.y.x < 0.0
+    let turn = (nu.dot(out) < 0.0) != mirrored
+    let over = false
+    for i in 0..4 {
+        let s = if turn { p[3 - i] } else { p[i] }
+        q[i] = Corner { p: j.at(s), u: s.dot(ua) + du, v: s.dot(g) + dv }
+        if q[i].p.z > d.cut { over = true }
+    }
+    if !over {
+        push_corners(mut d, q[0], q[1], q[2], st)
+        push_corners(mut d, q[0], q[2], q[3], st)
+        return
+    }
+    let kept: Vec<Corner> = []
+    for i in 0..4 {
+        let a = q[i]
+        let b = q[(i + 1) % 4]
+        if a.p.z <= d.cut { kept.push(a) }
+        if (a.p.z <= d.cut) != (b.p.z <= d.cut) {
+            let t = (d.cut - a.p.z) / (b.p.z - a.p.z)
+            kept.push(Corner { p: a.p.plus(b.p.minus(a.p).times(t)), u: a.u + (b.u - a.u) * t, v: a.v + (b.v - a.v) * t })
+        }
+    }
+    for i in 2..kept.len() { push_corners(mut d, kept[0], kept[i - 1], kept[i], st) }
+}
+
+/// Four mitred faces that join rectangle `a` at depth `ya` with rectangle `b` at depth `yb`. `air` is the side of y seen: 1 or -1.
+/// The profile goes from the outside towards the middle of the piece, with the solid behind it.
+/// `closed` has a bottom too. `single` is cut from one upright board, and not made of four.
+priv fn ring_of(mut d: Draft, j: Jig, a: Flat, ya: f64, b: Flat, yb: f64, air: f64, closed: bool, single: bool, st: Board, part: u64) {
+    let dy = -air * (yb - ya)
+    let lying = if single { UP } else { ACROSS }
+    let k = if single { 0u64 } else { 1u64 }
+    jquad(mut d, j, [v3(a.x0, ya, a.z0), v3(b.x0, yb, b.z0), v3(b.x0, yb, b.z1), v3(a.x0, ya, a.z1)], v3(dy, air * (b.x0 - a.x0), 0.0), UP, st, part)
+    jquad(mut d, j, [v3(a.x1, ya, a.z0), v3(b.x1, yb, b.z0), v3(b.x1, yb, b.z1), v3(a.x1, ya, a.z1)], v3(-dy, air * (a.x1 - b.x1), 0.0), UP, st, part + k)
+    jquad(mut d, j, [v3(a.x0, ya, a.z1), v3(b.x0, yb, b.z1), v3(b.x1, yb, b.z1), v3(a.x1, ya, a.z1)], v3(0.0, air * (a.z1 - b.z1), -dy), lying, st, part + 2 * k)
+    if closed { jquad(mut d, j, [v3(a.x0, ya, a.z0), v3(b.x0, yb, b.z0), v3(b.x1, yb, b.z0), v3(a.x1, ya, a.z0)], v3(0.0, air * (b.z0 - a.z0), dy), lying, st, part + 3 * k) }
+}
+
+priv fn bevel(mut d: Draft, j: Jig, a: Flat, ya: f64, b: Flat, yb: f64, air: f64, st: Board, part: u64) {
+    ring_of(mut d, j, a, ya, b, yb, air, true, false, st, part)
+}
+
+/// The same without the bottom, for what stands on the floor.
+priv fn arch(mut d: Draft, j: Jig, a: Flat, ya: f64, b: Flat, yb: f64, air: f64, st: Board, part: u64) {
+    ring_of(mut d, j, a, ya, b, yb, air, false, false, st, part)
+}
+
+priv fn front(mut d: Draft, j: Jig, f: Flat, y: f64, air: f64, grain: V3, st: Board, part: u64) {
+    if f.x1 - f.x0 < 0.0001 || f.z1 - f.z0 < 0.0001 { return }
+    jquad(mut d, j, [v3(f.x0, y, f.z0), v3(f.x1, y, f.z0), v3(f.x1, y, f.z1), v3(f.x0, y, f.z1)], v3(0.0, air, 0.0), grain, st, part)
+}
+
+/// What a cutaway shows of an upright piece: its section at the height of the cut.
+priv fn cut_cap(mut d: Draft, j: Jig, x0: f64, x1: f64, y0: f64, y1: f64, z1: f64, st: Board) {
+    let z = d.cut - j.o.z
+    if z <= 0.0 || z >= z1 { return }
+    jquad(mut d, j, [v3(x0, y0, z), v3(x1, y0, z), v3(x1, y1, z), v3(x0, y1, z)], UP, ACROSS, st, 0)
+}
+
+/// A plate fixed to a face at depth `y`, with eased edges.
+priv fn plate(mut d: Draft, j: Jig, f: Flat, y: f64, air: f64, thick: f64, ease: f64, st: Board, part: u64) {
+    bevel(mut d, j, f, y, f, y + air * (thick - ease), air, st, part)
+    bevel(mut d, j, f, y + air * (thick - ease), f.inset(ease), y + air * thick, air, st, part)
+    front(mut d, j, f.inset(ease), y + air * thick, air, UP, st, part)
+}
+
+/// A round bar that starts at `c` and runs along `axis`.
+priv fn rod(mut d: Draft, j: Jig, c: V3, axis: V3, r: f64, sides: u64, start: bool, end: bool, st: Board, part: u64) {
+    let length = axis.dot(axis).sqrt()
+    let w = axis.times(1.0 / length)
+    let u = if w.z.abs() > 0.5 { ACROSS } else { UP }
+    let v = w.cross(u)
+    let round: Vec<V3> = []
+    for i in 0..=sides {
+        let a = (i.to_f64() + 0.5) / sides.to_f64() * 2.0 * std.f64.PI
+        round.push(u.times(a.cos() * r).plus(v.times(a.sin() * r)))
+    }
+    for i in 0..sides {
+        let a = round[i]
+        let b = round[i + 1]
+        jquad(mut d, j, [c.plus(a), c.plus(b), c.plus(b).plus(axis), c.plus(a).plus(axis)], a.plus(b), w, st, part)
+    }
+    for k in 0..(sides / 2 - 1) {
+        let q: [V3; 4] = [c.plus(round[0]), c.plus(round[2 * k + 1]), c.plus(round[2 * k + 2]), c.plus(round[2 * k + 3])]
+        if start { jquad(mut d, j, q, w.times(-1.0), u, st, part) }
+        if end { jquad(mut d, j, [q[0].plus(axis), q[1].plus(axis), q[2].plus(axis), q[3].plus(axis)], w, u, st, part) }
+    }
+}
+
+/// Lever handle with a round rose. `dir` is the way the lever points along x.
+priv fn lever_handle(mut d: Draft, j: Jig, x: f64, z: f64, y: f64, air: f64, dir: f64, steel: Board) {
+    rod(mut d, j, v3(x, y, z), v3(0.0, air * 0.008, 0.0), 0.026, 16, false, true, steel, 1)
+    rod(mut d, j, v3(x, y, z), v3(0.0, air * 0.052, 0.0), 0.0095, 8, false, true, steel, 2)
+    rod(mut d, j, v3(x - dir * 0.0095, y + air * 0.046, z), v3(dir * 0.128, 0.0, 0.0), 0.0095, 10, true, true, steel, 3)
+}
+
+/// A long bar on two posts, to pull an entrance door.
+priv fn pull_bar(mut d: Draft, j: Jig, x: f64, z0: f64, z1: f64, y: f64, air: f64, steel: Board) {
+    rod(mut d, j, v3(x, y + air * 0.06, z0), v3(0.0, 0.0, z1 - z0), 0.015, 12, true, true, steel, 1)
+    rod(mut d, j, v3(x, y, z0 + 0.12), v3(0.0, air * 0.05, 0.0), 0.009, 8, false, false, steel, 2)
+    rod(mut d, j, v3(x, y, z1 - 0.12), v3(0.0, air * 0.05, 0.0), 0.009, 8, false, false, steel, 2)
+}
+
+priv fn steel_of(mut d: Draft, seed: f64) -> Board {
+    Board { m: .Black, mat: d.palette.add_color("joinery steel", v3(186.0, 184.0, 180.0), 0.28, "steel_brushed"), seed }
+}
+
+priv fn rubber_of(mut d: Draft) -> Board { Board { m: .Black, mat: d.palette.add_color("joinery gasket", v3(28.0, 29.0, 31.0), 0.8, ""), seed: 0.0 } }
+
+/// The stone of a sill and of the step under an exterior door.
+priv fn sill_of(mut d: Draft, seed: f64) -> Board {
+    Board { m: .Stone, mat: d.palette.add_color("joinery sill", v3(198.0, 192.0, 181.0), 0.7, "concrete"), seed }
+}
+
+/// A point of a face: `across` the boards, `along` them and at depth `y`.
+priv fn face_at(upright: bool, across: f64, along: f64, y: f64) -> V3 { if upright { v3(across, y, along) } else { v3(along, y, across) } }
+
+/// Parallel boards with V joints between them: upright ones, or sections one on top of another.
+priv fn boards(mut d: Draft, j: Jig, f: Flat, y: f64, air: f64, count: u64, upright: bool, one_board: bool, wide: f64, deep: f64, st: Board, part: u64) {
+    let (a0, a1) = if upright { (f.x0, f.x1) } else { (f.z0, f.z1) }
+    let (b0, b1) = if upright { (f.z0, f.z1) } else { (f.x0, f.x1) }
+    let along = if upright || one_board { UP } else { ACROSS }
+    let cross_dir = if upright { ACROSS } else { UP }
+    let run_dir = if upright { UP } else { ACROSS }
+    let step = (a1 - a0) / count.to_f64()
+    for i in 0..count {
+        let lo = a0 + step * i.to_f64() + (if i > 0 { wide / 2.0 } else { 0.0 })
+        let hi = a0 + step * (i + 1).to_f64() - (if i + 1 < count { wide / 2.0 } else { 0.0 })
+        let p = if one_board { part } else { part + i }
+        jquad(mut d, j, [face_at(upright, lo, b0, y), face_at(upright, hi, b0, y), face_at(upright, hi, b1, y), face_at(upright, lo, b1, y)], v3(0.0, air, 0.0), along, st, p)
+        if i + 1 == count { continue }
+        let mid = hi + wide / 2.0
+        let end = hi + wide
+        let low = y - air * deep
+        jquad(mut d, j, [face_at(upright, hi, b0, y), face_at(upright, mid, b0, low), face_at(upright, mid, b1, low), face_at(upright, hi, b1, y)], v3(0.0, air, 0.0).plus(cross_dir), along, st, p)
+        jquad(mut d, j, [face_at(upright, end, b0, y), face_at(upright, mid, b0, low), face_at(upright, mid, b1, low), face_at(upright, end, b1, y)], v3(0.0, air, 0.0).minus(cross_dir), along, st, p)
+        // The ends of the joint, so that the leaf has no holes at its edge.
+        jquad(mut d, j, [face_at(upright, hi, b0, y), face_at(upright, mid, b0, low), face_at(upright, end, b0, y), face_at(upright, end, b0, y)], run_dir, along, st, p)
+        jquad(mut d, j, [face_at(upright, hi, b1, y), face_at(upright, mid, b1, low), face_at(upright, end, b1, y), face_at(upright, end, b1, y)], run_dir.times(-1.0), along, st, p)
+    }
+}
+
+/// Stiles, rails and raised panels.
+priv fn panelled(mut d: Draft, j: Jig, f: Flat, y: f64, air: f64, st: Board, part: u64) {
+    let s = (f.wide() * 0.15).clamp(0.05, 0.115)
+    let low = (f.tall() * 0.11).min(0.21)
+    front(mut d, j, flat(f.x0, f.z0, f.x0 + s, f.z1), y, air, UP, st, part)
+    front(mut d, j, flat(f.x1 - s, f.z0, f.x1, f.z1), y, air, UP, st, part + 1)
+    front(mut d, j, flat(f.x0 + s, f.z0, f.x1 - s, f.z0 + low), y, air, ACROSS, st, part + 2)
+    front(mut d, j, flat(f.x0 + s, f.z1 - s, f.x1 - s, f.z1), y, air, ACROSS, st, part + 3)
+    let fields: Vec<Flat> = []
+    if f.tall() > 1.5 {
+        let m = f.z0 + 0.93
+        front(mut d, j, flat(f.x0 + s, m - 0.07, f.x1 - s, m + 0.07), y, air, ACROSS, st, part + 4)
+        fields.push(flat(f.x0 + s, f.z0 + low, f.x1 - s, m - 0.07))
+        fields.push(flat(f.x0 + s, m + 0.07, f.x1 - s, f.z1 - s))
+    } else {
+        fields.push(flat(f.x0 + s, f.z0 + low, f.x1 - s, f.z1 - s))
+    }
+    for i in 0..fields.len() {
+        let q = fields[i]
+        let p = part + 5 + i
+        let a = q.inset(0.012)
+        let b = q.inset(0.016)
+        let e = q.inset(0.05)
+        bevel(mut d, j, q, y, a, y - air * 0.009, air, st, part + 8 + 4 * i)
+        // The field is one board: its bevels keep its grain.
+        ring_of(mut d, j, a, y - air * 0.009, b, y - air * 0.009, air, true, true, st, p)
+        ring_of(mut d, j, b, y - air * 0.009, e, y - air * 0.003, air, true, true, st, p)
+        front(mut d, j, e, y - air * 0.003, air, UP, st, p)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LeafLook { Panels, Lacquer, Boards, Sections }
+
+/// A door leaf between depths `yb` and `yf`, with eased edges, and the same design on both faces.
+priv fn leaf_3d(mut d: Draft, j: Jig, f: Flat, yb: f64, yf: f64, look: LeafLook, st: Board) {
+    let ease = 0.002
+    let i = f.inset(ease)
+    bevel(mut d, j, f, yb + ease, f, yf - ease, 1.0, st, 0)
+    bevel(mut d, j, f, yf - ease, i, yf, 1.0, st, 0)
+    bevel(mut d, j, f, yb + ease, i, yb, -1.0, st, 0)
+    for s in 0..2u64 {
+        let air: f64 = if s == 0 { 1.0 } else { -1.0 }
+        let y = if s == 0 { yf } else { yb }
+        let part = 20 + 40 * s
+        match look {
+            .Panels => panelled(mut d, j, i, y, air, st, part),
+            .Lacquer => boards(mut d, j, i, y, air, 5, false, true, 0.01, 0.005, st, part),
+            .Boards => boards(mut d, j, i, y, air, (i.wide() / 0.145).round().clamp(2.0, 12.0).to_u64(), true, false, 0.009, 0.0045, st, part),
+            .Sections => boards(mut d, j, i, y, air, (i.tall() / 0.27).round().clamp(2.0, 16.0).to_u64(), false, false, 0.014, 0.008, st, part),
+        }
+    }
+    cut_cap(mut d, j, f.x0, f.x1, yb, yf, f.z1, st)
+}
+
+/// Free wall at both ends of an opening on one of its sides: where the room of that side starts and ends along the wall.
+priv fn free_wall(n: Level, h: BuiltOpening, positive: bool) -> (f64, f64) {
+    let id = if positive { h.side1 } else { h.side0 }
+    let lo = UNBOUNDED
+    let hi = -UNBOUNDED
+    for e in n.rooms {
+        if e.id != id { continue }
+        for r in e.r.rs {
+            let touches = if h.horizontal { r.x0 < h.ex && r.x1 > h.ex && (if positive { (r.y0 - h.r.y1).abs() } else { (r.y1 - h.r.y0).abs() }) < 0.02 }
+                else { r.y0 < h.ey && r.y1 > h.ey && (if positive { (r.x0 - h.r.x1).abs() } else { (r.x1 - h.r.x0).abs() }) < 0.02 }
+            if !touches { continue }
+            lo = lo.min(if h.horizontal { r.x0 } else { r.y0 })
+            hi = hi.max(if h.horizontal { r.x1 } else { r.y1 })
+        }
+    }
+    if lo > hi { (-UNBOUNDED, UNBOUNDED) } else { (lo, hi) }
+}
+
+/// Lining through the wall, its stop if the leaf has one, and a casing on the faces that look at a room.
+/// The opening goes from `-deep` to 0 in depth.
+priv struct Lining { o: Flat, thick: f64, deep: f64, stop: Option<f64>, casing_front: bool, casing_back: bool, room_front: (f64, f64), room_back: (f64, f64) }
+
+priv fn lining_3d(mut d: Draft, j: Jig, q: Lining, st: Board) {
+    let o = q.o
+    let i = o.inset_up(q.thick)
+    let (inner, outer) = (i.inset_up(-CASING_BACK), i.inset_up(-CASING_BACK - CASING_W))
+    if q.stop is .Some(y) {
+        let e = (y - 0.04).max(-q.deep)
+        let s = i.inset_up(0.012)
+        arch(mut d, j, i, 0.0, i, y, 1.0, st, 100)
+        arch(mut d, j, i, y, s, y, 1.0, st, 100)
+        arch(mut d, j, s, y, s, e, 1.0, st, 100)
+        arch(mut d, j, s, e, i, e, 1.0, st, 100)
+        arch(mut d, j, i, e, i, -q.deep, 1.0, st, 100)
+    } else {
+        arch(mut d, j, i, 0.0, i, -q.deep, 1.0, st, 100)
+    }
+    for k in 0..2u64 {
+        let air: f64 = if k == 0 { 1.0 } else { -1.0 }
+        let y = if k == 0 { 0.0 } else { -q.deep }
+        let (cased, room) = if k == 0 { (q.casing_front, q.room_front) } else { (q.casing_back, q.room_back) }
+        arch(mut d, j, if cased { inner } else { o }, y, i, y, air, st, 104)
+        if !cased { continue }
+        let a = flat(outer.x0.max(room.0), outer.z0, outer.x1.min(room.1), outer.z1)
+        let t = y + air * CASING_T
+        let b = y + air * (CASING_T - 0.003)
+        arch(mut d, j, a, y, a, b, air, st, 108 + 4 * k)
+        arch(mut d, j, a, b, a.inset_up(0.003), t, air, st, 108 + 4 * k)
+        arch(mut d, j, a.inset_up(0.003), t, inner.inset_up(-0.006), t, air, st, 108 + 4 * k)
+        arch(mut d, j, inner.inset_up(-0.006), t, inner, y + air * 0.007, air, st, 108 + 4 * k)
+        arch(mut d, j, inner, y + air * 0.007, inner, y, air, st, 108 + 4 * k)
+        if d.cut < UNBOUNDED {
+            cut_cap(mut d, j, a.x0, inner.x0, y.min(t), y.max(t), a.z1, st)
+            cut_cap(mut d, j, inner.x1, a.x1, y.min(t), y.max(t), a.z1, st)
+        }
+    }
+    if d.cut < UNBOUNDED {
+        cut_cap(mut d, j, o.x0, i.x0, -q.deep, 0.0, o.z1, st)
+        cut_cap(mut d, j, i.x1, o.x1, -q.deep, 0.0, o.z1, st)
+    }
+}
+
+priv struct DoorBoards { leaf: Board, frame: Board, steel: Board, textured: bool }
+
+priv fn seed_of(h: BuiltOpening) -> f64 { h.ex * 3.137 + h.ey * 7.719 }
+
+priv fn door_boards(mut d: Draft, c: Compiled, level: Level, h: BuiltOpening) -> DoorBoards {
+    let seed = seed_of(h)
+    let mat = Material.Door.index()
+    let frame = mat
+    if opening_model(level, h.id) is .Some(o) {
+        mat = palette_mat(mut d, c.house, resolve_opening_material(c.house, level, o), .Door)
+        frame = mat
+        if !o.frame.is_empty() {
+            let f = d.palette.add_frame(c.house, o.frame)
+            if f != 0 { frame = f }
+        }
+    }
+    let textured = !d.palette.shades[mat.to_u64()].texture.is_empty()
+    DoorBoards { leaf: Board { m: .Door, mat, seed }, frame: Board { m: .Door, mat: frame, seed: seed + 0.37 }, steel: steel_of(mut d, seed), textured }
+}
+
+priv fn door_tag(mut d: Draft, level: Level, h: BuiltOpening) {
+    let room = opening_room(level, h)
+    d.tag = make_tag(mut d, .Door, level.id.clone(), h.id.clone(), room, "", "door ${h.id}")
+}
+
+priv fn deep_of(h: BuiltOpening) -> f64 { (if h.horizontal { h.r.depth() } else { h.r.width() }).max(0.06) }
+
+/// A casing cannot go through the ceiling: the height it has above the bottom of the opening.
+priv fn casing_top(n: Level, h: BuiltOpening) -> f64 {
+    ceiling(n, h.r.x0, h.r.y0, h.ex, h.ey).min(ceiling(n, h.r.x1, h.r.y1, h.ex, h.ey)) - h.z0
+}
+
+/// Free wall on one side of a hinged door, measured from the hinge.
+priv fn wall_from_hinge(n: Level, h: BuiltOpening, g: Swing, positive: bool) -> (f64, f64) {
+    let (lo, hi) = free_wall(n, h, positive)
+    let at = if h.horizontal { g.cx } else { g.cy }
+    if h.hinge > 0.0 { (lo - at, hi - at) } else { (at - hi, at - lo) }
+}
+
+/// A hinged door, interior or entrance, `open` from 0 to 1: lining or frame, casings, leaf, hinges and handles.
+/// The house draws it still and Walk draws it moving.
+priv fn hinged_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening, open: f64) {
+    let .Some(g) = swing(h) else { return }
+    let level = c.levels[k].n
+    door_tag(mut d, level, h)
+    let w = door_boards(mut d, c, level, h)
+    let outside = opens_outside(level, h)
+    let heavy = h.type == "entrance"
+    let deep = deep_of(h)
+    let j = Jig { o: v3(g.cx, g.cy, h.z0), x: v3(g.hx, g.hy, 0.0), y: v3(g.ax, g.ay, 0.0) }
+    let positive = h.opens > 0.0
+    let front_open = open_air(level, if positive { h.side1 } else { h.side0 })
+    let t = if heavy { ENTRANCE_T } else { LEAF_T }
+    let thick = if outside { DOOR_FRAME_T } else { LINING_T }
+    let o = flat(0.0, 0.0, h.width, h.z1 - h.z0)
+    let room_over = casing_top(level, h) > o.z1 + CASING_OVER
+    lining_3d(mut d, j, Lining {
+        o, thick, deep: if outside { deep.min(DOOR_FRAME_D) } else { deep }, stop: .Some(-0.004 - t),
+        casing_front: !front_open && room_over, casing_back: !outside && room_over,
+        room_front: wall_from_hinge(level, h, g, positive), room_back: wall_from_hinge(level, h, g, !positive),
+    }, w.frame)
+
+    // The leaf turns around its hinges, at the face of the wall: close to its edge, so that hardly any crack opens beside it.
+    let pivot = v3(thick + LEAF_GAP, 0.002, 0.0)
+    let ang = open.clamp(0.0, 1.0) * std.f64.PI / 2.0
+    let (cs, sn) = (ang.cos(), ang.sin())
+    let lj = Jig { o: j.at(pivot), x: j.x.times(cs).plus(j.y.times(sn)), y: j.y.times(cs).minus(j.x.times(sn)) }
+    let f = flat(0.0, if outside { 0.02 } else { 0.007 }, h.width - 2.0 * (thick + LEAF_GAP), o.z1 - thick - LEAF_GAP)
+    let yf = -0.004
+    let yb = yf - t
+    leaf_3d(mut d, lj, f, yb, yf, if !w.textured { LeafLook.Lacquer } else if heavy { LeafLook.Boards } else { LeafLook.Panels }, w.leaf)
+    let knuckles: [f64; 3] = [0.2, o.z1 * 0.5, o.z1 - 0.32]
+    for z in knuckles { rod(mut d, j, v3(pivot.x, pivot.y, z), v3(0.0, 0.0, 0.1), 0.0075, 8, true, true, w.steel, 5) }
+    let x = f.x1 - 0.062
+    for s in 0..2u64 {
+        let air: f64 = if s == 0 { 1.0 } else { -1.0 }
+        let y = if s == 0 { yf } else { yb }
+        let street = outside && front_open == (s == 0)
+        if heavy && street {
+            pull_bar(mut d, lj, x - 0.02, 0.55, (o.z1 - 0.35).min(1.75), y, air, w.steel)
+            rod(mut d, lj, v3(x + 0.03, y, 1.02), v3(0.0, air * 0.006, 0.0), 0.022, 12, false, true, w.steel, 4)
+        } else {
+            lever_handle(mut d, lj, x, 1.0, y, air, -1.0, w.steel)
+        }
+    }
+    if outside {
+        // A metal threshold under the leaf, sloping to both sides.
+        let e = -deep.min(DOOR_FRAME_D)
+        ramp(mut d, j, thick, h.width - thick, e, 0.0, 0.016, 0.02, w.steel)
+    }
+}
+
+/// A low strip across an opening, from depth `y0` to `y1`, with both long edges sloping.
+priv fn ramp(mut d: Draft, j: Jig, x0: f64, x1: f64, y0: f64, y1: f64, high: f64, slope: f64, st: Board) {
+    jquad(mut d, j, [v3(x0, y0, 0.0), v3(x1, y0, 0.0), v3(x1, y0 + slope, high), v3(x0, y0 + slope, high)], v3(0.0, -1.0, 1.0), ACROSS, st, 6)
+    jquad(mut d, j, [v3(x0, y0 + slope, high), v3(x1, y0 + slope, high), v3(x1, y1 - slope, high), v3(x0, y1 - slope, high)], UP, ACROSS, st, 6)
+    jquad(mut d, j, [v3(x0, y1, 0.0), v3(x1, y1, 0.0), v3(x1, y1 - slope, high), v3(x0, y1 - slope, high)], v3(0.0, 1.0, 1.0), ACROSS, st, 6)
+}
+
+/// The axes of an opening that does not turn: x along the wall and y from its first side to the second, with the second face at 0.
+priv fn still_jig(h: BuiltOpening) -> Jig {
+    if h.horizontal { Jig { o: v3(h.r.x0, h.r.y1, h.z0), x: ACROSS, y: THROUGH } } else { Jig { o: v3(h.r.x1, h.r.y0, h.z0), x: THROUGH, y: ACROSS } }
+}
+
+/// An interior sliding door, closed: one leaf or two on a top track, with flush pulls.
+priv fn sliding_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening) {
+    let level = c.levels[k].n
+    door_tag(mut d, level, h)
+    let w = door_boards(mut d, c, level, h)
+    let deep = deep_of(h)
+    let j = still_jig(h)
+    let start = if h.horizontal { h.r.x0 } else { h.r.y0 }
+    let (a0, a1) = free_wall(level, h, true)
+    let (b0, b1) = free_wall(level, h, false)
+    let o = flat(0.0, 0.0, h.width, h.z1 - h.z0)
+    let room_over = casing_top(level, h) > o.z1 + CASING_OVER
+    lining_3d(mut d, j, Lining {
+        o, thick: LINING_T, deep, stop: .None, casing_front: room_over, casing_back: room_over,
+        room_front: (a0 - start, a1 - start), room_back: (b0 - start, b1 - start),
+    }, w.frame)
+    let mid = -deep / 2.0
+    let i = o.inset_up(LINING_T)
+    let two = h.width > 1.3
+    let t = if two { 0.03 } else { LEAF_T }
+    let rail = flat(i.x0, i.z1 - 0.028, i.x1, i.z1)
+    let half = if two { 0.038 } else { 0.028 }
+    front(mut d, j, rail, mid + half, 1.0, ACROSS, w.steel, 7)
+    front(mut d, j, rail, mid - half, -1.0, ACROSS, w.steel, 7)
+    jquad(mut d, j, [v3(i.x0, mid - half, rail.z0), v3(i.x1, mid - half, rail.z0), v3(i.x1, mid + half, rail.z0), v3(i.x0, mid + half, rail.z0)], UP.times(-1.0), ACROSS, w.steel, 7)
+    let look = if w.textured { LeafLook.Panels } else { LeafLook.Lacquer }
+    let centre = (i.x0 + i.x1) / 2.0
+    for s in 0..(if two { 2u64 } else { 1u64 }) {
+        let f = if !two { flat(i.x0 - 0.004, 0.008, i.x1 + 0.004, rail.z0 + 0.01) } else if s == 0 { flat(i.x0 - 0.004, 0.008, centre + 0.02, rail.z0 + 0.01) } else { flat(centre - 0.02, 0.008, i.x1 + 0.004, rail.z0 + 0.01) }
+        let y = if !two { mid } else if s == 0 { mid - 0.0165 } else { mid + 0.0165 }
+        let st = Board { m: w.leaf.m, mat: w.leaf.mat, seed: w.leaf.seed + 0.21 * s.to_f64() }
+        leaf_3d(mut d, j, f, y - t / 2.0, y + t / 2.0, look, st)
+        let x = if s == 0 && two { f.x0 + 0.05 } else { f.x1 - 0.05 }
+        for a in 0..2u64 {
+            let air = if a == 0 { 1.0 } else { -1.0 }
+            let p = flat(x - 0.014, 0.94, x + 0.014, 1.1)
+            let face_y = y + air * t / 2.0
+            // A thin rim around a dished plate.
+            bevel(mut d, j, p, face_y, p, face_y + air * 0.0025, air, w.steel, 8)
+            bevel(mut d, j, p, face_y + air * 0.0025, p.inset(0.003), face_y + air * 0.0025, air, w.steel, 8)
+            bevel(mut d, j, p.inset(0.003), face_y + air * 0.0025, p.inset(0.006), face_y + air * 0.0006, air, w.steel, 8)
+            front(mut d, j, p.inset(0.006), face_y + air * 0.0006, air, UP, w.steel, 8)
+        }
+    }
+}
+
+/// A garage door of horizontal sections, closed.
+priv fn garage_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening) {
+    let level = c.levels[k].n
+    door_tag(mut d, level, h)
+    let w = door_boards(mut d, c, level, h)
+    let j = still_jig(h)
+    let deep = deep_of(h)
+    let mid = -deep / 2.0
+    let o = flat(0.0, 0.0, h.width, h.z1 - h.z0)
+    let i = o.inset_up(0.05)
+    let half = 0.045f64.min(deep / 2.0)
+    arch(mut d, j, o, mid + half, i, mid + half, 1.0, w.frame, 100)
+    arch(mut d, j, o, mid - half, i, mid - half, -1.0, w.frame, 100)
+    arch(mut d, j, i, mid + half, i, mid - half, 1.0, w.frame, 100)
+    if d.cut < UNBOUNDED {
+        cut_cap(mut d, j, o.x0, i.x0, mid - half, mid + half, o.z1, w.frame)
+        cut_cap(mut d, j, i.x1, o.x1, mid - half, mid + half, o.z1, w.frame)
+    }
+    let f = flat(i.x0 - 0.01, 0.02, i.x1 + 0.01, i.z1 + 0.01)
+    leaf_3d(mut d, j, f, mid - LEAF_T / 2.0, mid + LEAF_T / 2.0, .Sections, w.leaf)
+    let rubber = rubber_of(mut d)
+    let foot = flat(i.x0, 0.0, i.x1, 0.022)
+    front(mut d, j, foot, mid + 0.014, 1.0, ACROSS, rubber, 0)
+    front(mut d, j, foot, mid - 0.014, -1.0, ACROSS, rubber, 0)
+    for s in 0..2u64 {
+        let air = if s == 0 { 1.0 } else { -1.0 }
+        let y = mid + air * LEAF_T / 2.0
+        let x = h.width / 2.0
+        rod(mut d, j, v3(x - 0.09, y + air * 0.035, 0.42), v3(0.18, 0.0, 0.0), 0.008, 8, true, true, w.steel, 1)
+        rod(mut d, j, v3(x - 0.07, y, 0.42), v3(0.0, air * 0.03, 0.0), 0.006, 6, false, false, w.steel, 2)
+        rod(mut d, j, v3(x + 0.07, y, 0.42), v3(0.0, air * 0.03, 0.0), 0.006, 6, false, false, w.steel, 2)
+    }
+}
+
+/// One glazed sash between depths `y0`, towards the street, and `y1`: eased edges, glazing beads, gaskets and one thin pane.
+priv fn sash_3d(mut d: Draft, j: Jig, s: Flat, g: Flat, y0: f64, y1: f64, frame: Board, rubber: Board, glass: Board, part: u64) {
+    let ease = 0.002
+    let mid = (y0 + y1) / 2.0
+    let bead = g.inset(-0.009)
+    bevel(mut d, j, s, y0, s, y1 - ease, 1.0, frame, part)
+    bevel(mut d, j, s, y1 - ease, s.inset(ease), y1, 1.0, frame, part)
+    bevel(mut d, j, s.inset(ease), y1, bead, y1, 1.0, frame, part)
+    bevel(mut d, j, bead, y1, g, y1 - 0.007, 1.0, frame, part)
+    bevel(mut d, j, g, y1 - 0.007, g, mid + 0.005, 1.0, frame, part)
+    bevel(mut d, j, g, mid + 0.005, g.inset(0.004), mid, 1.0, rubber, 0)
+    bevel(mut d, j, s, y0, bead, y0, -1.0, frame, part)
+    bevel(mut d, j, bead, y0, g, y0 + 0.007, -1.0, frame, part)
+    bevel(mut d, j, g, y0 + 0.007, g, mid - 0.005, -1.0, frame, part)
+    bevel(mut d, j, g, mid - 0.005, g.inset(0.004), mid, -1.0, rubber, 0)
+    // One pane, turned to +x or +y: what is see-through is drawn on both sides, and the photo counts the daylight on that one.
+    let out = if j.y.x + j.y.y > 0.0 { 1.0 } else { -1.0 }
+    front(mut d, j, g, mid, out, UP, glass, 0)
+    if d.cut < UNBOUNDED {
+        cut_cap(mut d, j, s.x0, g.x0, y0, y1, s.z1, frame)
+        cut_cap(mut d, j, g.x1, s.x1, y0, y1, s.z1, frame)
+    }
+}
+
+/// A shelf that starts at the wall at depth `y0` and sticks out to `y1`: its top goes from `z0` to `z1`.
+priv fn ledge(mut d: Draft, j: Jig, x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64, thick: f64, st: Board) {
+    let air = if y1 > y0 { 1.0 } else { -1.0 }
+    let e = 0.004
+    let low = z1 - thick
+    let ye = y1 - air * e
+    jquad(mut d, j, [v3(x0, y0, z0), v3(x1, y0, z0), v3(x1, ye, z1), v3(x0, ye, z1)], UP, ACROSS, st, 1)
+    jquad(mut d, j, [v3(x0, ye, z1), v3(x1, ye, z1), v3(x1, y1, z1 - e), v3(x0, y1, z1 - e)], v3(0.0, air, 1.0), ACROSS, st, 1)
+    jquad(mut d, j, [v3(x0, y1, z1 - e), v3(x1, y1, z1 - e), v3(x1, y1, low), v3(x0, y1, low)], v3(0.0, air, 0.0), ACROSS, st, 1)
+    jquad(mut d, j, [v3(x0, y0, low), v3(x1, y0, low), v3(x1, y1, low), v3(x0, y1, low)], UP.times(-1.0), ACROSS, st, 1)
+    let ends: [(f64, f64); 2] = [(x0, -1.0), (x1, 1.0)]
+    for q in ends {
+        jquad(mut d, j, [v3(q.0, y0, low), v3(q.0, y1, low), v3(q.0, y1, z1 - e), v3(q.0, y0, z0)], v3(q.1, 0.0, 0.0), THROUGH, st, 1)
+        jquad(mut d, j, [v3(q.0, y0, z0), v3(q.0, y1, z1 - e), v3(q.0, ye, z1), v3(q.0, ye, z1)], v3(q.1, 0.0, 0.0), THROUGH, st, 1)
+    }
+}
+
+/// A window, or a glazed sliding door that stands on the floor: fixed frame, sashes, handle and sills.
+priv fn window_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening) {
+    let level = c.levels[k].n
+    let seed = seed_of(h)
+    d.tag = make_tag(mut d, .Opening, level.id.clone(), h.id.clone(), opening_room(level, h), "", "${h.type} ${h.id}")
+    let frame = Board { m: .Black, mat: d.palette.add_color("joinery frame", v3(58.0, 60.0, 64.0), 0.42, ""), seed }
+    let glass = Board { m: .Glass, mat: Material.Glass.index(), seed }
+    if opening_model(level, h.id) is .Some(o) {
+        let split = !o.frame.is_empty() || !o.glass.is_empty()
+        glass.mat = palette_mat(mut d, c.house, if split { resolve_opening_glass_material(c.house, level, o) } else { resolve_opening_material(c.house, level, o) }, .Glass)
+        if split {
+            let id = resolve_opening_frame_material(c.house, level, o)
+            let f = if id.is_empty() { 0u16 } else { d.palette.add_frame(c.house, id) }
+            if f != 0 { frame.mat = f }
+        }
+    }
+    let rubber = rubber_of(mut d)
+    // y goes from the street, or the first side, to the room.
+    let to_second = !(open_air(level, h.side1) && !open_air(level, h.side0))
+    let (mx, my) = (h.r.cx(), h.r.cy())
+    let sign = if to_second { 1.0 } else { -1.0 }
+    let j = if h.horizontal { Jig { o: v3(h.r.x0, my, h.z0), x: ACROSS, y: THROUGH.times(sign) } } else { Jig { o: v3(mx, h.r.y0, h.z0), x: THROUGH, y: ACROSS.times(sign) } }
+    let wall = deep_of(h) / 2.0
+    let low = h.z0 - level.z < 0.1
+    let o = flat(0.0, 0.0, h.width, h.z1 - h.z0)
+    let ease = 0.002
+    // Depth towards the street and the room, and what shows from the front at the sides and at the bottom.
+    let sizes: [f64; 4] = if low { [0.05, 0.05, 0.035, 0.022] } else { [0.036, 0.03, 0.03, 0.03] }
+    let (fe, fi, edge, foot) = (sizes[0], sizes[1], sizes[2], sizes[3])
+    let i = flat(edge, foot, h.width - edge, o.z1 - edge)
+    // Fixed frame.
+    bevel(mut d, j, o, -fe, i.inset(-ease), -fe, -1.0, frame, 40)
+    bevel(mut d, j, i.inset(-ease), -fe, i, -fe + ease, -1.0, frame, 40)
+    bevel(mut d, j, i, -fe + ease, i, 0.0, -1.0, frame, 40)
+    bevel(mut d, j, o, fi, i, fi, 1.0, frame, 40)
+    if low { bevel(mut d, j, i, fi, i, 0.0, 1.0, frame, 40) }
+    // What shows of the frame around its sides where the wall is thinner than it.
+    if wall < fe + 0.001 { bevel(mut d, j, o, -fe, o, fi, 1.0, frame, 40) }
+    if d.cut < UNBOUNDED {
+        cut_cap(mut d, j, o.x0, i.x0, -fe, fi, o.z1, frame)
+        cut_cap(mut d, j, i.x1, o.x1, -fe, fi, o.z1, frame)
+    }
+    let steel = steel_of(mut d, seed)
+    if low {
+        // Panels that slide past each other on two rails.
+        let lap = 0.05
+        let inner = flat(i.x0 - 0.008, i.z0 - 0.006, i.x1 + 0.008, i.z1 + 0.008)
+        let n = (h.width / 1.35).ceil().max(if h.width > 1.0 { 2.0 } else { 1.0 }).to_u64()
+        let w = (inner.wide() + lap * (n - 1).to_f64()) / n.to_f64()
+        for q in 0..n {
+            let x0 = inner.x0 + (w - lap) * q.to_f64()
+            let s = flat(x0, inner.z0, x0 + w, inner.z1)
+            let g = flat(s.x0 + 0.05, s.z0 + 0.075, s.x1 - 0.05, s.z1 - 0.055)
+            let y0: f64 = if q % 2 == 0 { -0.041 } else { 0.003 }
+            let y1 = y0 + 0.038
+            sash_3d(mut d, j, s, g, y0, y1, frame, rubber, glass, 50 + 4 * q)
+            if q > 0 {
+                // The brush between two panels.
+                jquad(mut d, j, [v3(x0 + 0.02, -0.003, s.z0), v3(x0 + 0.02, 0.003, s.z0), v3(x0 + 0.02, 0.003, s.z1), v3(x0 + 0.02, -0.003, s.z1)], v3(-1.0, 0.0, 0.0), UP, rubber, 0)
+                jquad(mut d, j, [v3(x0 + 0.03, -0.003, s.z0), v3(x0 + 0.03, 0.003, s.z0), v3(x0 + 0.03, 0.003, s.z1), v3(x0 + 0.03, -0.003, s.z1)], v3(1.0, 0.0, 0.0), UP, rubber, 0)
+            }
+            if n > 1 && q != 0 && q + 1 != n { continue }
+            // Slim upright grip on the stile that closes against the frame.
+            let x = if q == 0 { s.x0 + 0.03 } else { s.x1 - 0.03 }
+            let z = (s.z1 * 0.5).min(1.02)
+            plate(mut d, j, flat(x - 0.01, z - 0.11, x + 0.01, z + 0.11), y1, 1.0, 0.016, 0.004, steel, 1)
+        }
+        return
+    }
+    let inner = i.inset(-0.005)
+    let n = if h.width <= 0.85 { 1u64 } else { (h.width / 0.95).ceil().max(2.0).to_u64() }
+    let gap = 0.003
+    let w = (inner.wide() - gap * (n - 1).to_f64()) / n.to_f64()
+    let (y0, y1) = (-0.025f64, 0.041f64)
+    let low_lip = -0.0305
+    // Gasket between the frame and the sashes.
+    bevel(mut d, j, i, low_lip, i.inset(0.004), y0, -1.0, rubber, 0)
+    for q in 0..n {
+        let x0 = inner.x0 + (w + gap) * q.to_f64()
+        let s = flat(x0, inner.z0, x0 + w, inner.z1)
+        sash_3d(mut d, j, s, s.inset(0.046), y0, y1, frame, rubber, glass, 50 + 4 * q)
+        if q + 1 < n {
+            let strip = flat(s.x1 - 0.004, s.z0, s.x1 + gap + 0.004, s.z1)
+            front(mut d, j, strip, y0 + 0.008, -1.0, UP, rubber, 0)
+            front(mut d, j, strip, y1 - 0.008, 1.0, UP, rubber, 0)
+        }
+        if q % 2 == 0 {
+            let x = if n == 1 || q + 1 < n { s.x1 - 0.022 } else { s.x0 + 0.022 }
+            let z = (o.z1 * 0.45).min(1.1)
+            plate(mut d, j, flat(x - 0.013, z - 0.033, x + 0.013, z + 0.033), y1, 1.0, 0.009, 0.003, steel, 1)
+            rod(mut d, j, v3(x, y1 + 0.009, z), v3(0.0, 0.03, 0.0), 0.007, 8, false, false, steel, 2)
+            plate(mut d, j, flat(x - 0.009, z - 0.115, x + 0.009, z + 0.012), y1 + 0.03, 1.0, 0.013, 0.004, steel, 3)
+            // The back of the lever, seen from the side and through the glass.
+            front(mut d, j, flat(x - 0.009, z - 0.115, x + 0.009, z + 0.012), y1 + 0.03, -1.0, UP, steel, 3)
+        }
+    }
+    // Sills: a board on the side of a room, and sloping stone with a drip on the side of the street.
+    let start = if h.horizontal { h.r.x0 } else { h.r.y0 }
+    for a in 0..2u64 {
+        let air = if a == 0 { 1.0 } else { -1.0 }
+        let second = to_second == (a == 0)
+        let face_y = air * wall
+        let from = if a == 0 { fi } else { -fe }
+        if wall - from.abs() < 0.01 { continue }
+        if a == 1 && open_air(level, h.side0) || a == 1 && open_air(level, h.side1) {
+            let stone = sill_of(mut d, seed)
+            jquad(mut d, j, [v3(0.0, from, 0.024), v3(h.width, from, 0.024), v3(h.width, face_y, 0.012), v3(0.0, face_y, 0.012)], UP, ACROSS, stone, 1)
+            ledge(mut d, j, -0.02, h.width + 0.02, face_y, face_y - 0.035, 0.012, 0.009, 0.032, stone)
+            continue
+        }
+        let board = Board { m: .White, mat: d.palette.add_color("joinery board", v3(244.0, 243.0, 239.0), 0.4, ""), seed }
+        let (lo, hi) = free_wall(level, h, second)
+        jquad(mut d, j, [v3(0.0, from, 0.018), v3(h.width, from, 0.018), v3(h.width, face_y, 0.018), v3(0.0, face_y, 0.018)], UP, ACROSS, board, 1)
+        ledge(mut d, j, (lo - start).max(-0.03), (hi - start).min(h.width + 0.03), face_y, face_y + air * 0.028, 0.018, 0.018, 0.03, board)
+    }
+}
+
+/// An opening with all its joinery. A passage has none.
+priv fn joinery_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening, outside: bool) {
+    if h.type == "door" || h.type == "entrance" {
+        // Inside the house the doors stand open, as on the plan.
+        hinged_3d(mut d, c, k, h, if outside || h.type == "entrance" { 0.0 } else { 1.0 })
+    } else if h.type == "garage" {
+        garage_3d(mut d, c, k, h)
+    } else if h.type == "sliding" && !outside {
+        sliding_3d(mut d, c, k, h)
+    } else {
+        window_3d(mut d, c, k, h)
+    }
+}
+
+/// Where the finishes of both sides of an opening meet, across the wall: behind its frame or its leaf.
+priv fn finish_line(n: Level, h: BuiltOpening) -> f64 {
+    let (a, b) = if h.horizontal { (h.r.y0, h.r.y1) } else { (h.r.x0, h.r.x1) }
+    if h.type != "door" && h.type != "entrance" { return (a + b) / 2.0 }
+    let back = if opens_outside(n, h) { deep_of(h).min(DOOR_FRAME_D) / 2.0 } else { 0.002 + LEAF_T / 2.0 }
+    if h.opens > 0.0 { (b - back).max(a) } else { (a + back).min(b) }
+}
+
+/// The opening that leaves a hole in the wall at a point, from `z0` up.
+priv fn hole_at(n: BuiltLevel, x: f64, y: f64) -> Option<u64> {
+    for i in 0..n.openings.len() { if n.openings[i].r.inside(x, y, 0.0) { return .Some(i) } }
+    .None
+}
+
+/// Finish of the reveal of an opening on one of its sides: that of the wall it goes round.
+priv fn reveal_mat(mut d: Draft, c: Compiled, n: BuiltLevel, h: BuiltOpening, positive: bool) -> u16 {
+    let id = if positive { h.side1 } else { h.side0 }
+    if open_air(n.n, id) { return palette_mat(mut d, c.house, resolve_facade(c, n.n), .Facade) }
+    let side = if h.horizontal { if positive { "S" } else { "N" } } else if positive { "W" } else { "E" }
+    for e in n.n.rooms { if e.id == id { return palette_mat(mut d, c.house, face_finish(c.house, n.n, e, side, h.z0, h.z1, h.r), .Partition) } }
+    Material.Partition.index()
+}
+
+/// A face that crosses the wall at an opening, with the finish of each side on its half. The corners go round the face.
+priv fn reveal_face(mut d: Draft, c: Compiled, n: BuiltLevel, h: BuiltOpening, p: [V3; 4]) {
+    let line = finish_line(n.n, h)
+    for s in 0..2u64 {
+        let positive = s == 1
+        let kept: Vec<V3> = []
+        for i in 0..4 {
+            let a = p[i]
+            let b = p[(i + 1) % 4]
+            let (qa, qb) = if h.horizontal { (a.y - line, b.y - line) } else { (a.x - line, b.x - line) }
+            let (da, db) = if positive { (qa, qb) } else { (-qa, -qb) }
+            if da >= 0.0 { kept.push(a) }
+            if da > 0.000001 && db < -0.000001 || da < -0.000001 && db > 0.000001 { kept.push(a.plus(b.minus(a).times(da / (da - db)))) }
+        }
+        if kept.len() < 3 { continue }
+        let mat = reveal_mat(mut d, c, n, h, positive)
+        for i in 2..kept.len() {
+            let v = kept[i - 1].minus(kept[0]).cross(kept[i].minus(kept[0]))
+            if v.dot(v) < 0.000000000001 { continue }
+            d.t.push(raw_tri_grain(kept[0], kept[i - 1], kept[i], .Partition, mat, d.tag, d.uv_z, d.grain))
+        }
+    }
+}
+
+priv fn opening_floor(mut d: Draft, c: Compiled, n: Level, id: str) -> u16 {
+    for e in n.rooms { if e.id == id && e.use != "porch" { return palette_mat(mut d, c.house, resolve_floor_material(c.house, n, e), floor_material(e.use)) } }
+    sill_of(mut d, 0.0).mat
+}
+
+/// The floor under a door or a passage: that of each room up to where they meet.
+priv fn opening_floor_3d(mut d: Draft, c: Compiled, n: Level, h: BuiltOpening, r: Rect, z: f64) {
+    let line = finish_line(n, h)
+    let first = opening_floor(mut d, c, n, h.side0)
+    let second = opening_floor(mut d, c, n, h.side1)
+    let a = if h.horizontal { rect(r.x0, r.y0, r.x1, r.y1.min(line)) } else { rect(r.x0, r.y0, r.x1.min(line), r.y1) }
+    let b = if h.horizontal { rect(r.x0, r.y0.max(line), r.x1, r.y1) } else { rect(r.x0.max(line), r.y0, r.x1, r.y1) }
+    let parts: [(Rect, u16, str); 2] = [(a, first, h.side0.clone()), (b, second, h.side1.clone())]
+    for q in parts {
+        if q.0.x1 - q.0.x0 < 0.0001 || q.0.y1 - q.0.y0 < 0.0001 { continue }
+        // Each half belongs to the floor it continues.
+        for e in n.rooms { if e.id == q.2 && e.use != "porch" { d.tag = make_tag(mut d, .Floor, n.id.clone(), e.id.clone(), e.id.clone(), "", "${e.id} floor") } }
+        d.mat_override = .Some(q.1)
+        dface(mut d, v3(q.0.x0, q.0.y0, z), v3(q.0.x1, q.0.y0, z), v3(q.0.x1, q.0.y1, z), v3(q.0.x0, q.0.y1, z), .Wood)
+        d.mat_override = .None
+    }
+}
+
+/// A thin metal strip where two different floors meet in an opening.
+priv fn floor_strip_3d(mut d: Draft, c: Compiled, n: Level, h: BuiltOpening) {
+    if h.z0 > n.z + 0.05 || h.z0 >= d.cut || opens_outside(n, h) || opening_floor(mut d, c, n, h.side0) == opening_floor(mut d, c, n, h.side1) { return }
+    d.tag = make_tag(mut d, .Floor, n.id.clone(), h.side1.clone(), h.side1.clone(), "", "${h.side1} floor")
+    let line = finish_line(n, h)
+    let j = if h.horizontal { Jig { o: v3(h.r.x0, line, n.z), x: ACROSS, y: THROUGH } } else { Jig { o: v3(line, h.r.y0, n.z), x: THROUGH, y: ACROSS } }
+    let edge = if h.type == "passage" { 0.0 } else { LINING_T }
+    ramp(mut d, j, edge, h.width - edge, -0.017, 0.017, 0.004, 0.006, steel_of(mut d, seed_of(h)))
+}
+
+/// A wall finish that goes down to the floor, with no skirting board in front of it. The palette keeps what the catalog is slow to find.
+priv fn washable(mut d: Draft, house: House, id: str) -> bool {
+    if id.is_empty() { return false }
+    let s = d.palette.shades[palette_mat(mut d, house, id, .Partition).to_u64()]
+    s.pattern == "tile" || s.texture == "tile" || s.texture == "marble_carrara"
+}
+
+/// The wall at a cell reaches the floor and is high enough for a skirting board.
+priv fn stands(n: BuiltLevel, i: i64, j: i64) -> bool {
+    if i < 0 || j < 0 || i >= n.nx().to_i64() || j >= n.ny().to_i64() { return false }
+    let q = n.cells[j.to_u64() * n.nx() + i.to_u64()]
+    q.kind is .Wall && q.solids.len() > 0 && q.solids[0].a <= n.n.z + 0.001 && q.solids[0].b > n.n.z + 0.3
+}
+
+@derive(Copy)
+priv struct SkirtRun { room: u64, first: u64, last: u64 }
+
+/// Skirting boards along every side of the rooms: one board for each free stretch of wall.
+priv fn skirting_3d(mut d: Draft, c: Compiled, k: u64) {
+    let n = c.levels[k]
+    if n.n.z + SKIRTING_H >= d.cut { return }
+    for dir in 0..4u8 {
+        // The wall is to the north, south, east and west of the room.
+        let along_x = dir < 2
+        let (rows, cols) = if along_x { (n.ny(), n.nx()) } else { (n.nx(), n.ny()) }
+        for row in 0..rows {
+            let run: Option<SkirtRun> = .None
+            for col in 0..=cols {
+                let here: Option<u64> = .None
+                if col < cols {
+                    let (i, j) = if along_x { (col, row) } else { (row, col) }
+                    if n.cells[j * n.nx() + i].kind is .Inside(ri) {
+                        let (wi, wj) = behind(dir, i.to_i64(), j.to_i64())
+                        if stands(n, wi, wj) && has_skirting(mut d, c.house, n.n, n.n.rooms[ri], dir, n.cells[wj.to_u64() * n.nx() + wi.to_u64()].r) { here = .Some(ri) }
+                    }
+                }
+                if run is .Some(q) {
+                    if here == .Some(q.room) { run = .Some(SkirtRun { room: q.room, first: q.first, last: col }); continue }
+                    skirting_run(mut d, c, n, dir, row, q)
+                }
+                run = match here { .Some(ri) => .Some(SkirtRun { room: ri, first: col, last: col }), .None => .None }
+            }
+        }
+    }
+}
+
+priv fn behind(dir: u8, i: i64, j: i64) -> (i64, i64) {
+    match dir { 0 => (i, j + 1), 1 => (i, j - 1), 2 => (i + 1, j), _ => (i - 1, j) }
+}
+
+priv fn side_name(dir: u8) -> str { match dir { 0 => "N", 1 => "S", 2 => "E", _ => "W" }.clone() }
+
+priv fn has_skirting(mut d: Draft, house: House, n: Level, room: Room, dir: u8, wall: Rect) -> bool {
+    if room.void || room.use == "bathroom" || room.use == "toilet" || room.use == "garage" || room.use == "porch" { return false }
+    !washable(mut d, house, face_finish(house, n, room, side_name(dir), n.z, n.z + SKIRTING_H, wall))
+}
+
+/// How a skirting board ends: how far it moves from the corner at the wall and at its front, and whether its end is seen.
+priv fn skirting_end(n: BuiltLevel, dir: u8, room: u64, i: i64, j: i64) -> (f64, f64, bool) {
+    // `i`, `j` is the cell that follows in the room.
+    let next = mesh_cell_kind(n, i, j)
+    if next is .Wall { return (0.0, -SKIRTING_T, false) }
+    let (wi, wj) = behind(dir, i, j)
+    if mesh_cell_kind(n, wi, wj) is .Wall {
+        let r = n.cells[wj.to_u64() * n.nx() + wi.to_u64()].r
+        if hole_at(n, r.cx(), r.cy()) is .Some(o) {
+            let h = n.openings[o]
+            if h.type == "door" || h.type == "entrance" || h.type == "sliding" && !opens_outside(n.n, h) { return (-CASING_OVER, -CASING_OVER, true) }
+        }
+        return (0.0, 0.0, true)
+    }
+    if mesh_cell_kind(n, wi, wj) == .Inside(room) { return (0.0, SKIRTING_T, false) }
+    (0.0, 0.0, true)
+}
+
+priv fn skirting_run(mut d: Draft, c: Compiled, n: BuiltLevel, dir: u8, row: u64, q: SkirtRun) {
+    let along_x = dir < 2
+    let (ia, ib) = if along_x { (row * n.nx() + q.first, row * n.nx() + q.last) } else { (q.first * n.nx() + row, q.last * n.nx() + row) }
+    let (a, b) = (n.cells[ia].r, n.cells[ib].r)
+    let (lo, hi) = if along_x { (a.x0, b.x1) } else { (a.y0, b.y1) }
+    let r = row.to_i64()
+    let (s, e) = (q.first.to_i64() - 1, q.last.to_i64() + 1)
+    let (s0, s1, s_end) = if along_x { skirting_end(n, dir, q.room, s, r) } else { skirting_end(n, dir, q.room, r, s) }
+    let (e0, e1, e_end) = if along_x { skirting_end(n, dir, q.room, e, r) } else { skirting_end(n, dir, q.room, r, e) }
+    let length = hi - lo
+    if length + s0 + e0 < 0.015 { return }
+    let j = match dir {
+        0 => Jig { o: v3(lo, a.y1, n.n.z), x: ACROSS, y: THROUGH.times(-1.0) },
+        1 => Jig { o: v3(lo, a.y0, n.n.z), x: ACROSS, y: THROUGH },
+        2 => Jig { o: v3(a.x1, lo, n.n.z), x: THROUGH, y: ACROSS.times(-1.0) },
+        _ => Jig { o: v3(a.x0, lo, n.n.z), x: THROUGH, y: ACROSS },
+    }
+    let room = n.n.rooms[q.room]
+    let side = side_name(dir)
+    d.tag = make_tag(mut d, .Wall, n.n.id.clone(), "${room.id}:${side}", room.id.clone(), side.clone(), "${room.id} ${side} wall")
+    let st = Board { m: .White, mat: d.palette.add_color("joinery board", v3(244.0, 243.0, 239.0), 0.4, ""), seed: 0.0 }
+    let t = SKIRTING_T
+    let ease: f64 = 0.004
+    let p: [(f64, f64); 4] = [(t, 0.0), (t, SKIRTING_H - ease), (t - ease, SKIRTING_H), (0.0, SKIRTING_H)]
+    for i in 0..3 {
+        let (u, w) = (p[i], p[i + 1])
+        // Ends at each depth, between those at the wall and at the front.
+        let (ul, ur) = (-s0 - (s1 - s0) * u.0 / t, length + e0 + (e1 - e0) * u.0 / t)
+        let (wl, wr) = (-s0 - (s1 - s0) * w.0 / t, length + e0 + (e1 - e0) * w.0 / t)
+        jquad(mut d, j, [v3(ul, u.0, u.1), v3(ur, u.0, u.1), v3(wr, w.0, w.1), v3(wl, w.0, w.1)], v3(0.0, w.1 - u.1, u.0 - w.0), ACROSS, st, 0)
+    }
+    let ends: [(bool, f64, f64); 2] = [(s_end, -s0, -1.0), (e_end, length + e0, 1.0)]
+    for q2 in ends {
+        if !q2.0 { continue }
+        jquad(mut d, j, [v3(q2.1, 0.0, 0.0), v3(q2.1, t, 0.0), v3(q2.1, t, SKIRTING_H - ease), v3(q2.1, t - ease, SKIRTING_H)], v3(q2.2, 0.0, 0.0), UP, st, 0)
+        jquad(mut d, j, [v3(q2.1, 0.0, 0.0), v3(q2.1, t - ease, SKIRTING_H), v3(q2.1, 0.0, SKIRTING_H), v3(q2.1, 0.0, SKIRTING_H)], v3(q2.2, 0.0, 0.0), UP, st, 0)
+    }
+}

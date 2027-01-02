@@ -1,0 +1,63 @@
+namespace bloodbrick
+
+priv fn bounce_example(hour: f64, lamps: [LiveLight]) -> LightVolume needs { std.tasks.Tasks } fails { std.json.Bad } {
+    let c = compile(std.json.decode<House>(EXAMPLE)?)
+    let sun = sun_position(Location { lat: 40.4, lon: -3.7, elevation_m: 0.0, north_deg: 0.0, tz_offset: 1.0 }, 172u64, hour).dir
+    LightVolume.of_house(c, effective_sun_dir(sun), RenderStyle { sky: .Physical }, lamps)
+}
+
+priv fn bright(v: LightVolume, p: V3) -> f64 { let (m, _, _) = v.read(p); light_of(m) }
+
+test "bounced light: a room is brighter by its window, comes from it, and no room is black" {
+    provide { std.tasks.PoolTasks } {
+        let v = bounce_example(12.0, [])?
+        assert v.present() && v.windows.len() == 6
+        // The living room has its large window to the south.
+        assert bright(v, v3(2.5, 1.0, 1.5)) > 2.0 * bright(v, v3(2.5, 5.0, 1.5))
+        let (_, dir, known) = v.read(v3(2.5, 2.5, 1.5))
+        assert known > 0.9 && dir.y < -0.1
+        // The hallway has no window, and gets what comes through its openings.
+        assert bright(v, v3(7.5, 4.4, 1.5)) > 0.0005
+        // Outside there is nothing to read.
+        let (_, _, out) = v.read(v3(-3.0, -3.0, 1.5))
+        assert out == 0.0
+    }
+}
+
+test "bounced light: a wall does not let light through, and the night is darker than the day" {
+    provide { std.tasks.PoolTasks } {
+        let day = bounce_example(12.0, [])?
+        let night = bounce_example(23.9, [])?
+        // Both sides of the partition between the bright bedroom and the hallway.
+        let bed = light_of(day.on(v3(8.0, 3.8, 1.5), v3(0.0, -1.0, 0.0)))
+        let hall = light_of(day.on(v3(8.0, 3.9, 1.5), v3(0.0, 1.0, 0.0)))
+        assert bed > 1.5 * hall
+        assert bright(night, v3(2.5, 2.5, 1.5)) < 0.3 * bright(day, v3(2.5, 2.5, 1.5))
+    }
+}
+
+test "bounced light: it is read away from the walls of a room, and not from where the room goes on" {
+    let h = std.json.decode<House>(EXAMPLE)?
+    h.levels[0].rooms[0].r = Zone { rs: [rect(0.3, 0.3, 6.0, 4.0), rect(0.3, 4.0, 6.0, 8.2)] }
+    let parts = room_parts(compile(h))
+    let a = parts[0]
+    assert a.room == "living" && a.keep.x0 > a.r.x0 + 0.1 && a.keep.y0 > a.r.y0 + 0.1 && a.keep.x1 < a.r.x1 - 0.1
+    assert a.keep.y1 > a.r.y1 + 100.0
+    assert parts[1].keep.y0 < parts[1].r.y0 - 100.0 && parts[1].keep.y1 < parts[1].r.y1 - 0.1
+}
+
+test "bounced light: a lamp lights its room at night, also where it does not shine" {
+    provide { std.tasks.PoolTasks } {
+        let lamp = LiveLight {
+            pos: v3(3.0, 4.0, 2.4), color: v3(6.0, 5.0, 3.5), cos_half_beam: 0.5, radius: 8.0,
+            box_min: v3(0.1, 0.1, 0.0), box_max: v3(6.1, 8.3, 4.0), bounce: 0.05,
+        }
+        let dark = bounce_example(23.9, [])?
+        let lit = bounce_example(23.9, [lamp])?
+        // The ceiling only gets what the floor sends back.
+        let up = v3(3.0, 5.0, 2.2)
+        assert light_of(lit.on(up, v3(0.0, 0.0, -1.0))) > 5.0 * light_of(dark.on(up, v3(0.0, 0.0, -1.0)))
+        // A bedroom with its door far from the lamp gets little of it.
+        assert bright(lit, v3(10.5, 1.5, 1.5)) < 0.1 * bright(lit, v3(3.0, 3.0, 1.5))
+    }
+}

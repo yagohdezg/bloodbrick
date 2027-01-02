@@ -93,6 +93,9 @@ pub fn main() -> u8 needs { Machine } {
         try { bloodbrick.serve_with_options(o.folder, bloodbrick.today_date(), o.auto_save, o.log_file)? } catch { _ => return 1 }
         return 0
     }
+    if a.len() == 4 && a[0] == "studio" {
+        provide { GpuFfi, Gpu.Live, std.tasks.PoolTasks } { return studio(a[1], a[2], a[3]) }
+    }
     provide { ui.WindowHost, GpuFfi, Gpu.Live, MouseFfi, WinFfi, std.tasks.PoolTasks } { run(options(a)) }
 }
 
@@ -474,6 +477,15 @@ priv fn sim_worker(jobs: std.sync.Channel<SimJob>, results: std.sync.Channel<Sim
     }
 }
 
+/// Works out the light of the rooms, one house and sun at a time, away from the window.
+priv fn light_worker(jobs: std.sync.Channel<LightJob>, results: std.sync.Channel<LightDone>) needs { std.tasks.Tasks } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let done = light_compute(job)
+        let _ = results.send(done)
+    }
+}
+
 /// Passes a pending request to the worker and takes in any finished result.
 priv fn sim_tick(mut s: State, jobs: std.sync.Channel<SimJob>, results: std.sync.Channel<SimDone>) {
     let req = std.mem.replace(mut s.sim_req, .None)
@@ -559,9 +571,12 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     let swatch_seq = 0u64
     let sim_jobs = std.sync.Channel.new<SimJob>(8)
     let sim_results = std.sync.Channel.new<SimDone>(8)
+    let light_jobs = std.sync.Channel.new<LightJob>(2)
+    let light_results = std.sync.Channel.new<LightDone>(2)
     scope {
     let swatch_task = fork { swatch_worker(swatch_jobs, swatch_results) }
     let sim_task = fork { sim_worker(sim_jobs, sim_results) }
+    let light_task = fork { light_worker(light_jobs, light_results) }
     let last_ns = std.perf.now_ns()
     loop {
         let before = (app.s.rev, app.s.note.clone(), app.s.mouse_held, app.s.update_available.is_some(), app.s.updating, app.s.update_dismissed, app.s.claude_connected, app.s.disk_changed, app.s.sim.ver)
@@ -592,6 +607,15 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         if !photo_active { Picture.release_photo(mut p) }
         let gpu_scale = if GpuFfi.offscreen() == 1 { picture_scale(if sh.window_display() is .Some(d) { d.scale.to_f64() } else { 1.0 }, ui_scale, app.s.area.x, app.s.area.y) } else { ui_scale }
         if live { gpu.pace.now = now }
+        loop {
+            match light_results.try_recv() {
+                .Ok(done) => gpu.take_light(move done),
+                .Err(_) => break,
+            }
+        }
+        if live || shot_gpu {
+            if gpu.light_wanted(app.s) is .Some(job) { if light_jobs.try_send(job) is .Err(_) { gpu.light_again() } }
+        }
         let t0 = std.perf.now_ns()
         // On Windows the 3D is a layer of its own that a picture of the window leaves out: the processor draws it for that moment.
         let for_agent = draws_for_picture(live_link.pending is .Some(_) || app.s.notes.copy, GpuFfi.offscreen())
@@ -702,7 +726,10 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         turns += 1
         if !o.shot.is_empty() {
             // For screenshots: no input, and once the work is done the frame goes to a file.
-            if turns < 4 || app.s.sim.running || swatched { continue }
+            if turns < 4 || app.s.sim.running || swatched || gpu.light_waits() {
+                if gpu.light_waits() { std.tasks.sleep(std.time.millis(5)) catch { _ => () } }
+                continue
+            }
             if swatches_pending(app.s) {
                 std.tasks.sleep(std.time.millis(1)) catch { _ => () }
                 continue
@@ -724,6 +751,8 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
         // On Linux the movement of a captured mouse does not wake the window.
         if app.s.mouse_held && drawn != .Shown && wait > 5 { wait = 5 }
         if updater is .Some(_) && wait > 50 { wait = 50 }
+        // The new light is shown as soon as it is ready.
+        if gpu.light_waits() && wait > 30 { wait = 30 }
         if !sh.poll_inputs(wait, mut into, mut w, mut app, text) { break }
         let pending = app.queue.len()
         if app.typed { app.typed = false; w.invalidate() }
@@ -784,12 +813,17 @@ priv fn run(o: Options) -> u8 needs { ui.WindowHost, Machine, GpuFfi, Gpu, Mouse
     std.sync.Channel.close(sim_jobs)
     sim_task.join_ok()
     std.sync.Channel.close(sim_results)
+    std.sync.Channel.close(light_jobs)
+    light_task.join_ok()
+    std.sync.Channel.close(light_results)
     }
     live_stop(move live_link)
     std.sync.Channel.release(move swatch_jobs)
     std.sync.Channel.release(move swatch_results)
     std.sync.Channel.release(move sim_jobs)
     std.sync.Channel.release(move sim_results)
+    std.sync.Channel.release(move light_jobs)
+    std.sync.Channel.release(move light_results)
     let _ = MouseFfi.set_capture(0, 0.0, 0.0)
     GpuFfi.close()
     if live { let _ = rescue(app.s) }
