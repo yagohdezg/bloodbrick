@@ -9,6 +9,8 @@ pub extern service GpuFfi {
     fn frame(@ptr cam: [f32], highlight: u32, look: u32, interior: u32, sky: u32, tone: u32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bb_gpu_frame"
     fn sky(n: u32, @ptr texels: [f32], @ptr env: [f32]) -> i32 = "bb_gpu_sky"
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, @ptr info: [f32], @ptr data: [u8]) -> i32 = "bb_gpu_penumbra"
+    fn light(nx: u32, ny: u32, nz: u32, @ptr info: [f32], windows: u32, @ptr data: [f32]) -> i32 = "bb_gpu_light"
+    fn exposure(k: f32) = "bb_gpu_exposure"
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn hide() = "bb_gpu_hide"
     fn close() = "bb_gpu_close"
@@ -28,6 +30,8 @@ pub service Gpu {
     fn frame(cam: [f32], highlight: u32, look: u32, interior: u32, sky: u32, tone: u32, x: f64, y: f64, w: f64, h: f64) -> i32
     fn sky(n: u32, texels: [f32], env: [f32]) -> i32
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32
+    fn light(nx: u32, ny: u32, nz: u32, info: [f32], windows: u32, data: [f32]) -> i32
+    fn exposure(k: f32)
     fn set_sun(x: f32, y: f32, z: f32)
     fn hide()
     fn close()
@@ -50,6 +54,8 @@ pub layer Gpu.Live: Gpu needs { GpuFfi } {
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32 {
         GpuFfi.penumbra(w, h, count, x0, y0, sx, sy, info, data)
     }
+    fn light(nx: u32, ny: u32, nz: u32, info: [f32], windows: u32, data: [f32]) -> i32 { GpuFfi.light(nx, ny, nz, info, windows, data) }
+    fn exposure(k: f32) { GpuFfi.exposure(k) }
     fn set_sun(x: f32, y: f32, z: f32) { GpuFfi.set_sun(x, y, z) }
     fn hide() { GpuFfi.hide() }
     fn close() { GpuFfi.close() }
@@ -111,6 +117,10 @@ pub struct Gpu3d {
     pen: Option<bloodbrick.PenumbraSet> = .None
     /// What the sky table on the card was made for: the effective sun direction.
     sky_key: Option<SkyKey> = .None
+    /// The bounced light of the rooms: what the one on the card was made for, what has been asked for, and the grid itself.
+    light_key: Option<LightKey> = .None
+    light_asked: Option<LightKey> = .None
+    light: bloodbrick.LightVolume = bloodbrick.LightVolume.empty()
     /// The off-screen picture, reused between frames (Linux).
     pix: Vec<u8> = []
     pub pix_w: u64 = 0u64
@@ -123,6 +133,105 @@ pub struct Gpu3d {
 
 @derive(Copy, Eq)
 priv struct SkyKey { x: i64, y: i64, z: i64 }
+
+/// A house and a sun, for which the light of the rooms is worked out.
+@derive(Copy, Eq)
+pub struct LightKey { rev: u64, x: i64, y: i64, z: i64, sky: bloodbrick.SkyLook }
+
+/// Work for another thread: the light of the rooms of a house.
+pub struct LightJob { pub key: LightKey, pub c: bloodbrick.Compiled, pub sun: bloodbrick.V3, pub sky: bloodbrick.SkyLook }
+pub struct LightDone { pub key: LightKey, pub volume: bloodbrick.LightVolume }
+
+/// How much the bounced light is raised over the outdoors: a photographer also opens the shade of a room, so that what is
+/// outside the window is still seen.
+priv const ROOM_GAIN: f64 = 2.2
+/// How bright a room is made, and the limits of that.
+priv const ROOM_MIDDLE: f64 = 0.52
+priv const EXPOSURE_MOST: f64 = 9.0
+priv const EXPOSURE_LEAST: f64 = 0.8
+
+pub fn light_compute(job: LightJob) -> LightDone needs { std.tasks.Tasks } {
+    LightDone { key: job.key, volume: bloodbrick.LightVolume.of_house(job.c, job.sun, bloodbrick.RenderStyle { sky: job.sky }) }
+}
+
+/// The light that the view needs and nobody has been asked for, if any. Only one is worked out at a time: while the sun moves, the
+/// last one is used.
+pub fn Gpu3d.light_wanted(mut g: Gpu3d, s: State) -> Option<LightJob> {
+    if !g.open || g.light_asked is .Some(_) || (s.mode != .Walk && s.mode != .Exterior) || s.view_look() != .Realistic { return .None }
+    let sun = bloodbrick.effective_sun_dir(s.sun_dir())
+    let key = LightKey { rev: s.rev, x: (sun.x * 200.0).round().to_i64(), y: (sun.y * 200.0).round().to_i64(), z: (sun.z * 200.0).round().to_i64(), sky: s.sky_look }
+    if g.light_key == .Some(key) { return .None }
+    g.light_asked = .Some(key)
+    .Some(LightJob { key, c: s.ws.c.clone(), sun, sky: s.sky_look })
+}
+
+/// The light is being worked out.
+pub fn Gpu3d.light_waits(g: Gpu3d) -> bool { g.light_asked is .Some(_) }
+
+/// Nobody took the work: it has to be asked for again.
+pub fn Gpu3d.light_again(mut g: Gpu3d) { g.light_asked = .None }
+
+/// Eyes, like cameras, take the light of a room for white. Most of the blue of the sky and of the color of its surfaces goes, and some stays.
+priv fn balance(mut v: bloodbrick.LightVolume) {
+    let sum = bloodbrick.v3(0.0, 0.0, 0.0)
+    for i in 0..v.nx * v.ny * v.nz {
+        let b = i * bloodbrick.BOUNCE_FLOATS
+        sum = sum.plus(bloodbrick.v3(v.data[b].to_f64(), v.data[b + 1].to_f64(), v.data[b + 2].to_f64()))
+    }
+    let mean = 0.2126 * sum.x + 0.7152 * sum.y + 0.0722 * sum.z
+    if mean <= 0.0000001 { return }
+    // A warm trace is left, as in the photos of houses.
+    let k: [f64; 3] = [1.02 * std.f64.pow(mean / sum.x.max(0.0000001), 0.8), std.f64.pow(mean / sum.y.max(0.0000001), 0.8), 0.96 * std.f64.pow(mean / sum.z.max(0.0000001), 0.8)]
+    for i in 0..v.nx * v.ny * v.nz {
+        let b = i * bloodbrick.BOUNCE_FLOATS
+        let c: [f64; 3] = [v.data[b].to_f64() * k[0], v.data[b + 1].to_f64() * k[1], v.data[b + 2].to_f64() * k[2]]
+        let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        for j in 0..3u64 { v.data[b + j] = (c[j] + (l - c[j]) * 0.45).to_f32() }
+    }
+}
+
+/// Gives the card the light that has been worked out. The view is drawn again.
+pub fn Gpu3d.take_light(mut g: Gpu3d, move done: LightDone) needs { Gpu } {
+    g.light_asked = .None
+    if !g.open { return }
+    g.light_key = .Some(done.key)
+    let v = done.volume
+    balance(mut v)
+    let dim = bloodbrick.v3(0.0, 0.0, 0.0)
+    let n: f64 = 0.0
+    for i in 0..v.nx * v.ny * v.nz {
+        let b = i * bloodbrick.BOUNCE_FLOATS
+        if v.data[b + 3] < 0.5f32 { continue }
+        dim = dim.plus(bloodbrick.v3(v.data[b].to_f64(), v.data[b + 1].to_f64(), v.data[b + 2].to_f64()))
+        n += 1.0
+    }
+    if n > 0.0 { dim = dim.times(ROOM_GAIN / n) }
+    let info: Vec<f32> = []
+    for q in [v.x0, v.y0, v.z0, v.step, v.step_z, v.bias(), ROOM_GAIN, dim.x, dim.y, dim.z] { info.push(q.to_f32()) }
+    for w in v.windows {
+        for q in [w.center.x, w.center.y, w.center.z, w.z1, w.half_w, w.half_h, if w.along_x { 1.0 } else { 0.0 }, w.z0, w.room.x0, w.room.y0, w.room.x1, w.room.y1] { info.push(q.to_f32()) }
+    }
+    // Without it the card keeps the plain light of before.
+    let _ = Gpu.light(v.nx.to_u32(), v.ny.to_u32(), v.nz.to_u32(), info, v.windows.len().to_u32(), v.data)
+    g.light = v
+    g.last = []
+}
+
+/// How bright the picture is for eyes that are at `eye` looking along `forward`: a dark room is opened up, and outdoors nothing changes.
+priv fn Gpu3d.exposure(g: Gpu3d, eye: bloodbrick.V3, forward: bloodbrick.V3) -> f64 {
+    let sum: f64 = 0.0
+    let known: f64 = 0.0
+    for d in [0.0f64, 1.2, 2.4] {
+        let (mean, _, k) = g.light.read(eye.plus(forward.times(d)))
+        sum += (0.2126 * mean.x + 0.7152 * mean.y + 0.0722 * mean.z) * k
+        known += k
+    }
+    if known < 0.05 { return 0.0 }
+    let room = (ROOM_MIDDLE / (sum / known * ROOM_GAIN).max(0.0001)).clamp(EXPOSURE_LEAST, EXPOSURE_MOST)
+    // Going out through a door, one turns into the other.
+    let inside = (known / 1.2).min(1.0)
+    bloodbrick.LIVE_EXPOSURE_OUT + (room - bloodbrick.LIVE_EXPOSURE_OUT) * inside
+}
 
 priv fn sky_quant(v: f64) -> i64 { (v * 10000.0).round().to_i64() }
 
@@ -248,7 +357,7 @@ priv fn send_textures(mut g: Gpu3d, tris: [bloodbrick.Tri], palette: bloodbrick.
     for i in 1..n {
         if !used[i] || g.tex_loaded[i] { continue }
         let tex = bloodbrick.draw_texture(bloodbrick.TEXTURE_NAMES[i - 1])
-        let ok = Gpu.texture(i.to_i32(), tex.colors, tex.heights, 512u32, (1.0 / tex.size_m).to_f32(), (tex.gain_r * 255.0).to_f32(), (tex.gain_g * 255.0).to_f32(), (tex.gain_b * 255.0).to_f32()) == 1
+        let ok = Gpu.texture(i.to_i32(), tex.colors, tex.heights, bloodbrick.TEX_SIZE.to_u32(), (1.0 / tex.size_m).to_f32(), (tex.gain_r * 255.0).to_f32(), (tex.gain_g * 255.0).to_f32(), (tex.gain_b * 255.0).to_f32()) == 1
         // Windows keeps its flat pattern when a texture fails; on Linux any failure falls back to the processor.
         if !ok && Gpu.offscreen() == 1 { return false }
         g.tex_loaded[i] = true
@@ -291,6 +400,8 @@ priv fn Gpu3d.drop(mut g: Gpu3d) {
     g.pen_rev = .None
     g.pen = .None
     g.sky_key = .None
+    g.light_key = .None
+    g.light = bloodbrick.LightVolume.empty()
 }
 
 /// The most pixels of an off-screen picture, about a 4K screen: beyond it the picture is enlarged a little instead of getting slow.
@@ -410,6 +521,8 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     for q in sun_floats { shot.push(q) }
     if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
     Gpu.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
+    let open_eyes = if s.mode == .Walk { g.exposure(bloodbrick.v3(cam[0].to_f64(), cam[1].to_f64(), cam[2].to_f64()), bloodbrick.v3(cam[9].to_f64(), cam[10].to_f64(), cam[11].to_f64())) } else { 0.0 }
+    Gpu.exposure(open_eyes.to_f32())
     match Gpu.frame(cam, tag, look_code, interior_code, sky_code, tone_code, x * scale, y * scale, w * scale, h * scale) {
         1 => {
             g.last = shot
