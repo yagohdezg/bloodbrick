@@ -655,7 +655,7 @@ _Static_assert(sizeof(Vertex) == 52u, "Vertex must match the input layout");
 // ceiling, texture catalog slot (1..20), relief strength, level slot and signed roughness.
 #define TRI_FLOATS 29u
 #define MAX_TRIS 8000000u
-#define SHADOW_SIZE 2048u
+#define SHADOW_SIZE 4096u
 #define TEX_COUNT 32u // At least the names of src/textures.blood, and the size of tex_info.
 
 typedef struct Mesh {

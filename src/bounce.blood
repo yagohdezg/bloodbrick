@@ -11,8 +11,8 @@ priv const BOUNCE_MAX: f64 = 120_000.0
 /// The most and the fewest rays from each point, how many are followed in all if the limits allow it, and how many times the
 /// light is sent on. A large house takes fewer rays from each point, to be ready as soon as a small one.
 priv const RAYS_MOST: u64 = 128
-priv const RAYS_FEWEST: u64 = 48
-priv const RAYS_IN_ALL: u64 = 1_000_000
+priv const RAYS_FEWEST: u64 = 80
+priv const RAYS_IN_ALL: u64 = 1_600_000
 priv const BOUNCE_TIMES: u64 = 4
 /// Numbers of each point: the mean light from everywhere (r, g, b), 1 if the point is in the air of a room, and the mean
 /// direction of the light by its brightness (x, y, z).
@@ -102,6 +102,30 @@ priv fn lean(dir: V3, n: V3) -> f64 {
     a + (1.0 - a) * (p + 1.0) * std.f64.pow(q, p)
 }
 
+/// How bright each piece of a room is, as the power of two that eyes feel: the average of its whole room between the height of a
+/// table and that of the eyes. In the order of `parts`; rooms without light have the lowest.
+pub fn LightVolume.of_rooms(v: LightVolume, parts: [RoomPart]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for p in parts {
+        let sum: f64 = 0.0
+        let n: f64 = 0.0
+        for q in parts {
+            if q.room != p.room || q.level != p.level { continue }
+            let nx = (q.r.width() / 0.5).ceil().max(1.0).to_u64()
+            let ny = (q.r.depth() / 0.5).ceil().max(1.0).to_u64()
+            for i in 0..nx { for j in 0..ny { for z in [0.9f64, 1.6] {
+                let (mean, _, known) = v.read(v3(q.r.x0 + q.r.width() * (i.to_f64() + 0.5) / nx.to_f64(), q.r.y0 + q.r.depth() * (j.to_f64() + 0.5) / ny.to_f64(), q.z + z))
+                // By the floor that each one stands for: the pieces of a round wall are narrow.
+                let w = known * q.r.width() * q.r.depth() / (nx * ny).to_f64()
+                sum += light_of(mean).max(0.0000001).log2() * w
+                n += w
+            } } }
+        }
+        out.push(if n > 0.0 { sum / n } else { 0.0000001f64.log2() })
+    }
+    out
+}
+
 /// The windows of the house that look outside.
 pub fn window_lights(c: Compiled) -> Vec<WindowLight> {
     let out: Vec<WindowLight> = []
@@ -149,6 +173,8 @@ pub struct RoomPart {
     pub room: str
     pub r: Rect
     pub keep: Rect
+    /// Its floor.
+    pub z: f64
 }
 
 pub fn room_parts(c: Compiled) -> Vec<RoomPart> {
@@ -167,7 +193,7 @@ pub fn room_parts(c: Compiled) -> Vec<RoomPart> {
                 let dx = d.min(r.width() * 0.45)
                 let dy = d.min(r.depth() * 0.45)
                 out.push(RoomPart {
-                    level: k.n.id.clone(), room: q.id.clone(), r,
+                    level: k.n.id.clone(), room: q.id.clone(), r, z: k.n.z,
                     keep: rect(if w { r.x0 - far } else { r.x0 + dx }, if s { r.y0 - far } else { r.y0 + dy }, if e { r.x1 + far } else { r.x1 - dx }, if n { r.y1 + far } else { r.y1 - dy }),
                 })
             }
@@ -479,7 +505,7 @@ pub fn LightVolume.of_house(c: Compiled, sun_dir: V3, style: RenderStyle, lamps:
                 store(mut chunk, k * BOUNCE_FLOATS, sum, true)
             }
         } })
-        v.data = soft(soft(spread_out(next, inside, n), rooms, nx, ny, nz), rooms, nx, ny, nz)
+        v.data = soft(soft(soft(spread_out(next, inside, n), rooms, nx, ny, nz), rooms, nx, ny, nz), rooms, nx, ny, nz)
     }
     let known: Vec<bool> = []
     for q in rooms { known.push(q != 0u32) }

@@ -127,6 +127,9 @@ pub struct Gpu3d {
     light_key: Option<LightKey> = .None
     light_asked: Option<LightKey> = .None
     light: bloodbrick.LightVolume = bloodbrick.LightVolume.empty()
+    /// The rooms and how bright each one is, for the eyes of who walks.
+    parts: Vec<bloodbrick.RoomPart> = []
+    bright: Vec<f64> = []
     /// The live lamps last sent to the card, 16 floats each.
     lights: Vec<f32> = []
     /// The off-screen picture, reused between frames (Linux).
@@ -148,18 +151,22 @@ pub struct LightKey { rev: u64, x: i64, y: i64, z: i64, sky: bloodbrick.SkyLook,
 
 /// Work for another thread: the light of the rooms of a house.
 pub struct LightJob { pub key: LightKey, pub c: bloodbrick.Compiled, pub sun: bloodbrick.V3, pub sky: bloodbrick.SkyLook, pub lamps: Vec<bloodbrick.LiveLight> }
-pub struct LightDone { pub key: LightKey, pub volume: bloodbrick.LightVolume }
+pub struct LightDone { pub key: LightKey, pub volume: bloodbrick.LightVolume, pub parts: Vec<bloodbrick.RoomPart>, pub bright: Vec<f64> }
 
 /// How much the bounced light is raised over the outdoors: a photographer also opens the shade of a room, so that what is
 /// outside the window is still seen.
 priv const ROOM_GAIN: f64 = 2.2
 /// How bright a room is made, and the limits of that.
-priv const ROOM_MIDDLE: f64 = 0.52
-priv const EXPOSURE_MOST: f64 = 16.0
+priv const ROOM_MIDDLE: f64 = 0.74
+priv const EXPOSURE_DAY: f64 = 45.0
+priv const EXPOSURE_NIGHT: f64 = 10.0
 priv const EXPOSURE_LEAST: f64 = 0.8
 
 pub fn light_compute(job: LightJob) -> LightDone needs { std.tasks.Tasks } {
-    LightDone { key: job.key, volume: bloodbrick.LightVolume.of_house(job.c, job.sun, bloodbrick.RenderStyle { sky: job.sky }, job.lamps) }
+    let volume = bloodbrick.LightVolume.of_house(job.c, job.sun, bloodbrick.RenderStyle { sky: job.sky }, job.lamps)
+    let parts = bloodbrick.room_parts(job.c)
+    let bright = volume.of_rooms(parts)
+    LightDone { key: job.key, volume, parts, bright }
 }
 
 /// The light that the view needs and nobody has been asked for, if any. Only one is worked out at a time: while the sun moves, the
@@ -235,11 +242,16 @@ pub fn Gpu3d.take_light(mut g: Gpu3d, move done: LightDone) needs { Gpu } {
     // Without it the card keeps the plain light of before.
     let _ = Gpu.light(v.nx.to_u32(), v.ny.to_u32(), v.nz.to_u32(), info, v.windows.len().to_u32(), v.data)
     g.light = v
+    g.parts = done.parts
+    g.bright = done.bright
     g.last = []
 }
 
-/// How bright the picture is for eyes that are at `eye` looking along `forward`: a dark room is opened up, and outdoors nothing changes.
-priv fn Gpu3d.exposure(g: Gpu3d, eye: bloodbrick.V3, forward: bloodbrick.V3) -> f64 {
+/// How bright the picture is for eyes that are at `eye`: they are used to the room where they are, and in a doorway to a bit of each.
+/// A dark room is opened up, and outdoors nothing changes.
+priv fn Gpu3d.exposure(g: Gpu3d, eye: bloodbrick.V3, sun_z: f64) -> f64 {
+    // A room without light is opened up by day. A night stays a night.
+    let most_open = EXPOSURE_NIGHT + (EXPOSURE_DAY - EXPOSURE_NIGHT) * ((sun_z + 0.05) / 0.15).clamp(0.0, 1.0)
     // What the lamps give a surface near the eye, on average. Sixteen numbers each, as in `live_lights_floats`.
     let lamps: f64 = 0.0
     for i in 0..g.lights.len() / 16u64 {
@@ -254,17 +266,23 @@ priv fn Gpu3d.exposure(g: Gpu3d, eye: bloodbrick.V3, forward: bloodbrick.V3) -> 
         if inside { lamps += 0.5 * (0.2126 * g.lights[q + 4].to_f64() + 0.7152 * g.lights[q + 5].to_f64() + 0.0722 * g.lights[q + 6].to_f64()) / (d2.max(3.0) * std.f64.PI) }
     }
     let sum: f64 = 0.0
-    let known: f64 = 0.0
-    for d in [0.0f64, 1.2, 2.4] {
-        let (mean, _, k) = g.light.read(eye.plus(forward.times(d)))
-        // By stops, as eyes do: a bright window nearby does not darken the rest.
-        sum += (0.2126 * mean.x + 0.7152 * mean.y + 0.0722 * mean.z).max(0.000001).log2() * k
-        known += k
+    let all: f64 = 0.0
+    let most: f64 = 0.0
+    for i in 0..g.parts.len() {
+        let p = g.parts[i]
+        if eye.z < p.z || eye.z > p.z + 4.5 { continue }
+        let dx = eye.x - eye.x.clamp(p.r.x0, p.r.x1)
+        let dy = eye.y - eye.y.clamp(p.r.y0, p.r.y1)
+        let w = (1.0 - (dx * dx + dy * dy).sqrt() / 0.5).max(0.0)
+        sum += g.bright[i] * w * w
+        all += w * w
+        most = most.max(w)
     }
-    if known < 0.05 { return 0.0 }
-    let room = (ROOM_MIDDLE / ((std.f64.pow(2.0, sum / known) * ROOM_GAIN + lamps)).max(0.0001)).clamp(EXPOSURE_LEAST, EXPOSURE_MOST)
+    if most <= 0.0 || !g.light.present() { return 0.0 }
+    let usual = sum / all
+    let room = (ROOM_MIDDLE / ((std.f64.pow(2.0, usual) * ROOM_GAIN + lamps)).max(0.0001)).clamp(EXPOSURE_LEAST, most_open)
     // Going out through a door, one turns into the other.
-    let inside = (known / 1.2).min(1.0)
+    let inside = (most * 1.5).min(1.0)
     bloodbrick.LIVE_EXPOSURE_OUT + (room - bloodbrick.LIVE_EXPOSURE_OUT) * inside
 }
 
@@ -469,6 +487,8 @@ priv fn Gpu3d.drop(mut g: Gpu3d) {
     g.sky_key = .None
     g.light_key = .None
     g.light = bloodbrick.LightVolume.empty()
+    g.parts = []
+    g.bright = []
     g.lights = []
 }
 
@@ -606,7 +626,7 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     for q in sun_floats { shot.push(q) }
     if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
     Gpu.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
-    let open_eyes = if s.mode == .Walk { g.exposure(bloodbrick.v3(cam[0].to_f64(), cam[1].to_f64(), cam[2].to_f64()), bloodbrick.v3(cam[9].to_f64(), cam[10].to_f64(), cam[11].to_f64())) } else { 0.0 }
+    let open_eyes = if s.mode == .Walk { g.exposure(bloodbrick.v3(cam[0].to_f64(), cam[1].to_f64(), cam[2].to_f64()), bloodbrick.effective_sun_dir(sun).z) } else { 0.0 }
     Gpu.exposure(open_eyes.to_f32())
     match Gpu.frame(cam, tag, look_code, interior_code, sky_code, tone_code, x * scale, y * scale, w * scale, h * scale) {
         1 => {
