@@ -389,6 +389,13 @@ static const char SHADERS[] =
     "  if (part == 0u || part > 512u) return p;\n"
     "  float4 r = keep[part - 1u]; return float3(clamp(p.xy, r.xy, r.zw), p.z);\n"
     "}\n"
+    // How much more than the mean a side gets. Twice the cosine, as the plain sum says, would leave without light the wall of a window.
+    "float lean(float3 d, float3 n) {\n"
+    "  float r = min(length(d), 0.95);\n"
+    "  if (r < 0.001) return 1.0;\n"
+    "  float q = saturate(0.5 + 0.5 * dot(n, normalize(d))); float p = 1.0 + 2.0 * r; float a = (1.0 - r) / (1.0 + r);\n"
+    "  return a + (1.0 - a) * (p + 1.0) * pow(max(q, 1e-5), p);\n"
+    "}\n"
     // What a smooth surface mirrors of the room around it, without its windows.
     "float3 room_seen(RoomLight l, float3 r) { return l.mean * clamp(1.0 + 1.5 * dot(l.dir, r), 0.3, 2.0); }\n"
     // How much of a reflected ray ends in a window: sharp on a polished floor and wide on a dull one.
@@ -497,7 +504,7 @@ static const char SHADERS[] =
     "  if (indoor_vol && (room > 0.01 || i.part > 0u)) {\n"
     "    float3 face = normalize(dot(i.n, view) < 0.0 ? -i.n : i.n);\n"
     "    RoomLight here = light_at(kept(i.p + face * vol_org.w, i.part));\n"
-    "    float3 around = here.mean * max(1.0 + 2.0 * dot(here.dir, nf), 0.12);\n"
+    "    float3 around = here.mean * lean(here.dir, nf);\n"
     "    bool metal = (i.k.x & 64u) != 0u;\n"
     "    float3 f0 = metal ? base_lin : float3(0.04, 0.04, 0.04);\n"
     "    float3 share = mirror_share(f0, rough, ndv);\n"

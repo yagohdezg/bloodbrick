@@ -29,6 +29,7 @@ Each change on GitHub builds the app for both systems: Actions, last run of `app
 scripts/linux/run.sh scripts/linux/test.sh       # tests of the engine and the app
 scripts/linux/run.sh scripts/linux/package.sh    # build/bloodbrick-linux.tar.gz
 scripts/linux/run.sh scripts/linux/shot.sh house.json "--show plan=plan"   # screenshot in build/plan.png
+mkdir -p build/studio && scripts/linux/run.sh build/bloodbrick-app studio samples/showcase.json samples/showcase-cameras.txt build/studio   # the 3D from fixed cameras, and the milliseconds of each
 ```
 
 ### NixOS
