@@ -168,7 +168,7 @@ static const char SHADERS[] =
     "  var pat = pattern(i.k & 255u, i.uv);\n"
     "  let du = dpdx(i.uv); let dv = dpdy(i.uv);\n"
     "  let dp = dpdx(i.p); let dq = dpdy(i.p);\n"
-    "  if (texid > 0u && texid <= 20u) {\n"
+    "  if (texid > 0u && texid <= 32u) {\n"
     "    let ti = u.tex_info[texid - 1u];\n"
     "    let uv = i.uv * ti.x;\n"
     "    let gx = du * ti.x; let gy = dv * ti.x;\n"
@@ -417,7 +417,7 @@ static const char SHADERS[] =
     "  var pat = pattern(i.k & 255u, i.uv);\n"
     "  let du = dpdx(i.uv); let dv = dpdy(i.uv); let dp = dpdx(i.p); let dq = dpdy(i.p);\n"
     "  var tex_mul = vec3<f32>(1.0, 1.0, 1.0);\n"
-    "  if (texid > 0u && texid <= 20u) {\n"
+    "  if (texid > 0u && texid <= 32u) {\n"
     "    let ti = u.tex_info[texid - 1u];\n"
     "    let uv = i.uv * ti.x; let gx = du * ti.x; let gy = dv * ti.x;\n"
     "    let slice = i32(texid - 1u);\n"
@@ -535,7 +535,7 @@ _Static_assert(sizeof(Vertex) == 48u, "Vertex must match the input layout");
 #define TRI_FLOATS 28u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
-#define TEX_COUNT 20u
+#define TEX_COUNT 32u // At least the names of src/textures.blood, and the size of tex_info.
 #define TEX_LEVELS 10u
 #define TEX_SIZE 512u
 #define MSAA 4u

@@ -162,7 +162,7 @@ static const char SHADERS[] =
     "  float pat = pattern(i.k.x & 255, i.uv);\n"
     // The size of a pixel on the texture has to be known before any `if`.
     "  float2 du = ddx(i.uv); float2 dv = ddy(i.uv); float3 dp = ddx(i.p); float3 dq = ddy(i.p);\n"
-    "  if (texid > 0 && texid <= 20u) {\n"
+    "  if (texid > 0 && texid <= 32u) {\n"
     "    float4 ti = tex_info[texid - 1u];\n"
     "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
     "    float slice = (float)(texid - 1u);\n"
@@ -363,7 +363,7 @@ static const char SHADERS[] =
     "  float pat = pattern(i.k.x & 255, i.uv);\n"
     "  float2 du = ddx(i.uv); float2 dv = ddy(i.uv); float3 dp = ddx(i.p); float3 dq = ddy(i.p);\n"
     "  float3 tex_mul = float3(1.0, 1.0, 1.0);\n"
-    "  if (texid > 0 && texid <= 20u) {\n"
+    "  if (texid > 0 && texid <= 32u) {\n"
     "    float4 ti = tex_info[texid - 1u];\n"
     "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
     "    float slice = (float)(texid - 1u);\n"
@@ -481,7 +481,7 @@ _Static_assert(sizeof(Vertex) == 48u, "Vertex must match the input layout");
 #define TRI_FLOATS 28u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
-#define TEX_COUNT 20u
+#define TEX_COUNT 32u // At least the names of src/textures.blood, and the size of tex_info.
 #define TEX_LEVELS 10u
 #define TEX_SIZE 512u
 
