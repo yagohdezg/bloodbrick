@@ -16,6 +16,7 @@
 #if defined(__x86_64__)
 #include <smmintrin.h>
 #endif
+#include "room_light.h"
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Shaders. Ported from the HLSL in viewport_win.c. The light, the materials and the background match src/render.blood.
@@ -627,11 +628,6 @@ static const char SHADERS[] =
     "  return vec4<f32>(rad.x, rad.y, rad.z, 1.0);\n"
     "}\n";
 
-#define LIVE_EXPOSURE_OUT 0.92f // As in src/render.blood.
-// The windows that are mirrored in a frame: the nearest ones.
-#define WINDOWS 12u
-#define ALL_WINDOWS 128u
-
 typedef struct FrameData {
     float eye[4], right[4], up[4], fwd[4], sun_u[4], sun_v[4], sun_w[4], sun[4], px[4], tone[4];
     uint32_t pick[4];
@@ -658,14 +654,9 @@ typedef struct Vertex {
 _Static_assert(sizeof(Vertex) == 52u, "Vertex must match the input layout");
 
 #define TRI_FLOATS 29u
-#define ROOM_PARTS 512u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
 #define TEX_COUNT 32u // At least the names of src/textures.blood, and the size of tex_info.
-// Places of some textures in that list, from 1.
-#define LEAVES 20u
-#define BRASS 27u
-#define STEEL 28u
 #define MSAA 4u
 
 typedef struct Mesh {
@@ -720,10 +711,7 @@ typedef struct Gpu {
 
     WGPUTexture vol_light, vol_dir, vol_dummy;
     WGPUTextureView vol_light_view, vol_dir_view, vol_dummy_view;
-    float vol_org[4], vol_inv[4], vol_far[4];
-    float windows[ALL_WINDOWS][12];
-    uint32_t window_count;
-    float exposure;
+    RoomLight light;
     bool tex_ready, tex_failed;
     float tex_info[32][4];
 
@@ -869,8 +857,8 @@ static void drop_light(void) {
     if (g.vol_light) { wgpuTextureRelease(g.vol_light); g.vol_light = NULL; }
     if (g.vol_dir_view) { wgpuTextureViewRelease(g.vol_dir_view); g.vol_dir_view = NULL; }
     if (g.vol_dir) { wgpuTextureRelease(g.vol_dir); g.vol_dir = NULL; }
-    g.vol_inv[3] = 0.0f;
-    g.window_count = 0u;
+    g.light.vol_inv[3] = 0.0f;
+    g.light.window_count = 0u;
 }
 
 static void drop_pen(void) {
@@ -1464,8 +1452,6 @@ static bool is_leaf(const float *t) {
     return t[25] * t[25] + t[26] * t[26] + t[27] * t[27] > 1e-7f;
 }
 
-static uint8_t to_byte(float x) { return (uint8_t)(x <= 0.0f ? 0.0f : (x >= 255.0f ? 255.0f : x + 0.5f)); }
-
 int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint64_t count) {
     if (!g.dev || slot < 0 || slot > 1 || count > MAX_TRIS) return 0;
     Mesh *m = &g.mesh[slot];
@@ -1675,21 +1661,6 @@ static bool grow_textures(uint32_t size) {
     return g.tex_color_view && g.tex_slope_view;
 }
 
-/// The slopes of a height map along u and v, per pixel of its first level, around 128. Reading them costs a quarter of finding
-/// them in the shader.
-static void slopes_of(const uint8_t *h, uint32_t n, uint32_t level, uint8_t *out) {
-    float k = 0.5f / (float)(1u << level);
-    for (uint32_t y = 0u; y < n; y++) {
-        const uint8_t *row = h + (size_t)y * n, *up = h + (size_t)((y + n - 1u) % n) * n, *down = h + (size_t)((y + 1u) % n) * n;
-        for (uint32_t x = 0u; x < n; x++) {
-            uint32_t l = x ? x - 1u : n - 1u, r = x + 1u < n ? x + 1u : 0u;
-            float a = 128.0f + k * (float)((int)row[r] - (int)row[l]), b = 128.0f + k * (float)((int)down[x] - (int)up[x]);
-            out[(y * (size_t)n + x) * 2u] = to_byte(a);
-            out[(y * (size_t)n + x) * 2u + 1u] = to_byte(b);
-        }
-    }
-}
-
 int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
                        float inv_size, float gain_r, float gain_g, float gain_b) {
     if (!g.dev || g.tex_failed || slot < 1 || slot > (int32_t)TEX_COUNT || !color || !height) return 0;
@@ -1739,18 +1710,6 @@ int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height
     return 1;
 }
 
-static uint16_t half_of(float x) {
-    if (!(x == x)) return 0u;
-    uint32_t sign = x < 0.0f ? 0x8000u : 0u;
-    float a = fabsf(x);
-    if (a >= 65504.0f) return (uint16_t)(sign | 0x7bffu);
-    if (a < 6.1035156e-5f) return (uint16_t)(sign | (uint32_t)(a * 16777216.0f + 0.5f));
-    int e;
-    float m = frexpf(a, &e);
-    uint32_t bits = (uint32_t)((m * 2.0f - 1.0f) * 1024.0f + 0.5f) + ((uint32_t)(e + 14) << 10);
-    return (uint16_t)(sign | bits);
-}
-
 /// The bounced light of the rooms, from src/bounce.blood. `info`: corner, step along the floor and up, how far from a surface it is
 /// read, how much it is raised and the light where nothing is known; then twelve numbers for each window. Without points it is taken away.
 int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, uint32_t windows, const float *data) {
@@ -1761,14 +1720,7 @@ int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, u
     size_t row = ((size_t)nx * 8u + 255u) & ~(size_t)255u;
     uint8_t *a = (uint8_t *)calloc(row, (size_t)ny * nz), *b = (uint8_t *)calloc(row, (size_t)ny * nz);
     if (!a || !b) { free(a); free(b); return 0; }
-    for (uint64_t i = 0u; i < n; i++) {
-        size_t at = (size_t)(i / nx) * row + (size_t)(i % nx) * 8u;
-        uint16_t p[4], q[4] = { 0u, 0u, 0u, 0u };
-        for (int k = 0; k < 4; k++) p[k] = half_of(data[i * 8u + k]);
-        for (int k = 0; k < 3; k++) q[k] = half_of(data[i * 8u + 4u + k]);
-        memcpy(a + at, p, sizeof p);
-        memcpy(b + at, q, sizeof q);
-    }
+    light_texels(data, nx, n, row, a, b);
     wgpuDevicePushErrorScope(g.dev, WGPUErrorFilter_Validation);
     drop_light();
     g.vol_light = make_volume(nx, ny, nz);
@@ -1788,18 +1740,7 @@ int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, u
     free(a); free(b);
     if (g.vol_light) g.vol_light_view = wgpuTextureCreateView(g.vol_light, NULL);
     if (g.vol_dir) g.vol_dir_view = wgpuTextureCreateView(g.vol_dir, NULL);
-    for (int k = 0; k < 3; k++) {
-        float step = k == 2 ? info[4] : info[3];
-        float count = (float)(k == 0 ? nx : (k == 1 ? ny : nz));
-        // The first point is in the middle of its texel.
-        g.vol_org[k] = info[k] - step * 0.5f;
-        g.vol_inv[k] = 1.0f / (step * count);
-    }
-    g.vol_org[3] = info[5];
-    g.vol_inv[3] = info[6];
-    memcpy(g.vol_far, info + 7, 3u * sizeof(float));
-    g.window_count = windows > ALL_WINDOWS ? ALL_WINDOWS : windows;
-    memcpy(g.windows, info + 10, (size_t)g.window_count * 12u * sizeof(float));
+    light_info(&g.light, nx, ny, nz, info, windows);
     make_scene_bind();
     WGPUErrorType err = scope_pop();
     if (err != WGPUErrorType_NoError || !g.vol_light_view || !g.vol_dir_view || !g.bg_scene) {
@@ -1819,36 +1760,7 @@ int32_t bb_gpu_rooms(uint32_t count, const float *keep) {
 }
 
 /// How bright the next pictures are, for eyes used to the light where they are. 0: the one of the time of the day.
-void bb_gpu_exposure(float k) { g.exposure = isfinite(k) && k > 0.0f ? k : 0.0f; }
-
-/// The grid and the windows nearest to the eye, for a frame.
-static void light_now(FrameData *f) {
-    memcpy(f->vol_org, g.vol_org, sizeof f->vol_org);
-    memcpy(f->vol_inv, g.vol_inv, sizeof f->vol_inv);
-    memcpy(f->vol_far, g.vol_far, sizeof f->vol_far);
-    bool taken[ALL_WINDOWS] = { false };
-    uint32_t n = 0u;
-    for (; n < WINDOWS && n < g.window_count; n++) {
-        uint32_t best = 0u;
-        float near = 1e30f;
-        for (uint32_t i = 0u; i < g.window_count; i++) {
-            if (taken[i]) continue;
-            float d = 0.0f;
-            for (int k = 0; k < 3; k++) d += (g.windows[i][k] - f->eye[k]) * (g.windows[i][k] - f->eye[k]);
-            if (d < near) { near = d; best = i; }
-        }
-        taken[best] = true;
-        memcpy(f->win_c[n], g.windows[best], 4u * sizeof(float));
-        memcpy(f->win_s[n], g.windows[best] + 4, 4u * sizeof(float));
-        memcpy(f->win_r[n], g.windows[best] + 8, 4u * sizeof(float));
-    }
-    f->vol_far[3] = (float)n;
-    if (g.exposure > 0.0f) {
-        // From a dark room, what is outside is not burnt: it is shown as a photographer does, with two exposures in one.
-        f->look[0] = fminf(1.0f, LIVE_EXPOSURE_OUT * 1.5f / g.exposure);
-        f->look[3] = g.exposure;
-    }
-}
+void bb_gpu_exposure(float k) { g.light.exposure = isfinite(k) && k > 0.0f ? k : 0.0f; }
 
 int32_t bb_gpu_penumbra(uint32_t w, uint32_t h, uint32_t count, float x0, float y0, float sx, float sy,
                         const float *info, const uint8_t *data) {
@@ -2088,7 +2000,7 @@ static bool render(const float *cam, uint32_t highlight, float outline, uint32_t
     bool real = look != 0u && !g.pen_failed;
     if (real) {
         live_env_now(&f, interior != 0u);
-        light_now(&f);
+        light_now(&f, &g.light);
         if (g.env_ready && sky_look != 0u) {
             memcpy(f.sky_top, g.sky_env, 3u * sizeof(float));
             memcpy(f.sky_hor, g.sky_env + 3u, 3u * sizeof(float));
