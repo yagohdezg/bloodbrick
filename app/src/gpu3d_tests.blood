@@ -113,6 +113,7 @@ priv layer Gpu.Missing: Gpu {
     fn rooms(count: u32, keep: [f32]) -> i32 { 1 }
     fn lights(count: u32, data: [f32]) -> i32 { 0 }
     fn set_sun(x: f32, y: f32, z: f32) {}
+    fn pins(list: [f32], count: u64, style: [f32]) -> i32 { 1 }
     fn hide() {}
     fn close() {}
     fn offscreen() -> i32 { 0 }
@@ -133,6 +134,7 @@ priv layer Gpu.Lost: Gpu {
     fn rooms(count: u32, keep: [f32]) -> i32 { 1 }
     fn lights(count: u32, data: [f32]) -> i32 { 1 }
     fn set_sun(x: f32, y: f32, z: f32) {}
+    fn pins(list: [f32], count: u64, style: [f32]) -> i32 { 1 }
     fn hide() {}
     fn close() {}
     fn offscreen() -> i32 { 0 }
@@ -153,6 +155,7 @@ priv layer Gpu.PictureOnly: Gpu {
     fn rooms(count: u32, keep: [f32]) -> i32 { 1 }
     fn lights(count: u32, data: [f32]) -> i32 { 1 }
     fn set_sun(x: f32, y: f32, z: f32) {}
+    fn pins(list: [f32], count: u64, style: [f32]) -> i32 { 1 }
     fn hide() {}
     fn close() {}
     fn offscreen() -> i32 { 1 }
@@ -173,6 +176,7 @@ priv layer Gpu.Layered: Gpu {
     fn rooms(count: u32, keep: [f32]) -> i32 { 1 }
     fn lights(count: u32, data: [f32]) -> i32 { 1 }
     fn set_sun(x: f32, y: f32, z: f32) {}
+    fn pins(list: [f32], count: u64, style: [f32]) -> i32 { 1 }
     fn hide() {}
     fn close() {}
     fn offscreen() -> i32 { 0 }
@@ -414,4 +418,48 @@ test "gpu: the walls, the floor and the ceiling of a room know the room they tak
         if g.kind == .Terrain || g.room == "exterior" { assert part == 0u64 }
     }
     assert walls > 50u64
+}
+
+test "pins: they go to the card with every frame, from its camera" {
+    let s = walking()?
+    let p = Picture {}
+    let g = Gpu3d {}
+    provide { Gpu.Layered, MouseFfi, std.sys.MemFs } {
+        assert g.update(mut s, mut p, 1.0) == .Shown && pin_floats(s).len() == 0
+        send(mut s, .Pin)
+        assert s.notes.list.len() == 1
+        // The view is still, and the new pin has to be seen: under the center dot, where it was put.
+        assert g.update(mut s, mut p, 1.0) == .Shown && g.pins_drawn
+        let first = pin_floats(s)
+        assert first.len() == PIN_FLOATS && (first[0] - 0.5).abs() < 0.001 && (first[1] - 0.5).abs() < 0.001 && first[4] == 1.0
+        assert g.update(mut s, mut p, 1.0) == .Same
+        // Each small turn moves it, in the same frame.
+        let last = first[0]
+        for _ in 0..5 {
+            let .Some(w) = s.walker else { assert false; return }
+            w.yaw += 0.02
+            s.walker = .Some(w)
+            assert g.update(mut s, mut p, 1.0) == .Shown
+            assert same_floats(g.pins, pin_floats(s)) && (g.pins[0] - last).abs() > 0.005
+            last = g.pins[0]
+        }
+        // A pin that is done changes without moving the view.
+        s.notes.list[0].done = true
+        assert g.update(mut s, mut p, 1.0) == .Shown && g.pins[3] < 1.0
+    }
+}
+
+test "pins: if the card cannot draw them the interface follows every frame" {
+    let g = Gpu3d { hud_stale: true, pins: [0.5, 0.5, 20.0, 1.0, 1.0], pins_drawn: false }
+    assert g.hud_due(1_000_000_000)
+    g.hud_stale = true
+    assert g.hud_due(1_001_000_000)
+    // The labels alone wait, as always.
+    g.hud_stale = true
+    g.pins_drawn = true
+    assert !g.hud_due(1_002_000_000)
+}
+
+test "pins: round up to two digits, and longer after" {
+    assert pin_width(1) == pin_width(99) && pin_width(100) > pin_width(99) && pin_width(1000) > pin_width(999)
 }

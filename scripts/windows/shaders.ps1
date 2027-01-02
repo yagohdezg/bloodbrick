@@ -18,7 +18,7 @@ $file = Join-Path $env:RUNNER_TEMP 'viewport.hlsl'
 $fxc = (Get-Command fxc.exe -ErrorAction SilentlyContinue).Source
 if (-not $fxc) { $fxc = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter fxc.exe | Where-Object FullName -Match 'x64' | Select-Object -Last 1).FullName }
 $bad = 0
-foreach ($q in 'scene_vs', 'shadow_vs', 'full_vs', 'scene_ps', 'mask_ps', 'sky_ps', 'edge_ps', 'sky_real_ps', 'tone_ps', 'scene_real_ps') {
+foreach ($q in 'scene_vs', 'shadow_vs', 'full_vs', 'scene_ps', 'mask_ps', 'sky_ps', 'edge_ps', 'sky_real_ps', 'tone_ps', 'scene_real_ps', 'pin_vs', 'pin_ps') {
   $target = if ($q.EndsWith('_vs')) { 'vs_4_0' } else { 'ps_4_0' }
   & $fxc /nologo /O3 /T $target /E $q /Fo "$env:RUNNER_TEMP\$q.cso" $file
   if ($LASTEXITCODE -ne 0) { $bad++; Write-Host "FAILED $q" } else { Write-Host "ok $q" }

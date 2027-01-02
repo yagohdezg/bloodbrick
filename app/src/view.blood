@@ -57,6 +57,8 @@ priv const STRIPE: f32 = 4.0
 priv const METER: f32 = 4.0
 /// A round mark: unsaved changes, or how a piece is doing.
 priv const DOT: f32 = 8.0
+/// A numbered pin over the 3D. Up to two digits it is round.
+priv const PIN: f32 = 20.0
 
 priv const H_CONTROL: f32 = 28.0
 priv const H_CONTROL_SM: f32 = 24.0
@@ -1660,7 +1662,10 @@ priv fn stage(mut v: ui.View<Msg>, s: State, p: ui.ImageId, plan: Option<PlanSho
         if s.mode == .Plan && !s.panel_open { v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, f, mut c) } }
         if s.mode == .Plan && !s.panel_open && s.proposal is .Some(_) { proposal_overlay(mut v, s, k) }
         if s.mode == .Exterior || s.mode == .Cutaway || s.mode == .Walk {
-            if !s.photo.active { v.canvas_static("note_marks", ui.Size { w, h }) { mut c => note_marks(mut c, s, w, h) } }
+            if !s.photo.active {
+                v.canvas_static("note_marks", ui.Size { w, h }) { mut c => note_marks(mut c, s, w, h) }
+                if !s.pins_drawn { note_pins(mut v, s, w, h) }
+            }
         }
         let flat_view = s.active_view()
         if !s.panel_open && s.is_flat_drawing() && (flat_view.zoom > 1.01 || flat_view.pan_x.abs() > 0.001 || flat_view.pan_y.abs() > 0.001) { zoom_pill(mut v, s, k) }
@@ -2182,51 +2187,42 @@ priv fn footer(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
-/// Seven-segment lines for a number inside a pin dot.
-priv fn note_digit(mut q: ui.canvas.Ctx, d: u8, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
-    let masks: [u8; 10] = [0x3Fu8, 0x06u8, 0x5Bu8, 0x4Fu8, 0x66u8, 0x6Du8, 0x7Du8, 0x07u8, 0x7Fu8, 0x6Fu8]
-    if d > 9u8 { return }
-    let mask = masks[d.to_u64()]
-    let hh = h * 0.5
-    if (mask & 0x01u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w, y), st) }
-    if (mask & 0x02u8) != 0u8 { q.line(ui.canvas.Pt.new(x + w, y), ui.canvas.Pt.new(x + w, y + hh), st) }
-    if (mask & 0x04u8) != 0u8 { q.line(ui.canvas.Pt.new(x + w, y + hh), ui.canvas.Pt.new(x + w, y + h), st) }
-    if (mask & 0x08u8) != 0u8 { q.line(ui.canvas.Pt.new(x + w, y + h), ui.canvas.Pt.new(x, y + h), st) }
-    if (mask & 0x10u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y + h), ui.canvas.Pt.new(x, y + hh), st) }
-    if (mask & 0x20u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y + hh), ui.canvas.Pt.new(x, y), st) }
-    if (mask & 0x40u8) != 0u8 { q.line(ui.canvas.Pt.new(x, y + hh), ui.canvas.Pt.new(x + w, y + hh), st) }
+/// How wide a pin is: round up to two digits, and longer for each one more.
+pub fn pin_width(number: u64) -> f32 {
+    let w = PIN
+    let rest = number / 100
+    while rest > 0 { w += SP_8; rest /= 10 }
+    w
 }
 
-/// A numbered dot for a pin note. Done notes are quieter.
-priv fn note_dot(mut q: ui.canvas.Ctx, x: f32, y: f32, num: u64, done: bool) {
-    let alpha: f32 = if done { 0.42 } else { 1.0 }
-    let ink = ui.Color.from_rgb(ACCENT, alpha)
-    let rad: f32 = 9.0
-    let segs: u64 = 12u64
-    let center = ui.canvas.Pt.new(x, y)
-    for i in 0..segs {
-        let a0 = i.to_f32() / segs.to_f32() * 6.2831853
-        let a1 = (i + 1u64).to_f32() / segs.to_f32() * 6.2831853
-        let p0 = ui.canvas.Pt.new(x + rad * a0.cos(), y + rad * a0.sin())
-        let p1 = ui.canvas.Pt.new(x + rad * a1.cos(), y + rad * a1.sin())
-        q.tri_solid(center, p0, p1, ink, 0u32)
-    }
-    let label = "${num}"
-    let b: [u8] = label
-    let n = b.len()
-    let dw: f32 = 4.0
-    let dh: f32 = 7.0
-    let gap: f32 = 1.5
-    // The strokes of a 1 are at the right of its place, so it takes no width.
-    let total = -gap
-    for i in 0..n { total += gap + (if b[i] == '1' { 0.0 } else { dw }) }
-    let x0 = x - total * 0.5
-    let y0 = y - dh * 0.5
-    let st = ui.canvas.StrokeStyle { width: 1.2, ink: ui.Color.from_rgb(BG_RAIL, 1.0), caps: ui.CAP_ROUND }
-    for i in 0..n {
-        let one = b[i] == '1'
-        note_digit(mut q, b[i] - '0', if one { x0 - dw } else { x0 }, y0, dw, dh, st)
-        x0 += gap + (if one { 0.0 } else { dw })
+/// Done pins are quieter.
+pub fn pin_alpha(done: bool) -> f32 { if done { 0.42 } else { 1.0 } }
+
+/// One of red (16), green (8) and blue (0) of a color as it is written. `ui.Color` keeps its light instead.
+priv fn color_part(rgb: u32, by: u32) -> f32 { ((rgb >> by) & 0xff).to_f32() / 255.0 }
+
+/// How the graphics card draws the pins of a view `w` points wide; see `PIN_STYLE` in app/native/pins.h.
+pub fn pin_style(w: f32) -> [f32; 10] {
+    [w, PIN, PT_SMALL, LINE_BOLD, color_part(ACCENT, 16), color_part(ACCENT, 8), color_part(ACCENT, 0), color_part(BG_RAIL, 16), color_part(BG_RAIL, 8), color_part(BG_RAIL, 0)]
+}
+
+/// The pins over a 3D that the graphics card does not draw: the processor's, and pictures for an agent.
+priv fn note_pins(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    for q in pins_in_sight(s, w, h) {
+        let alpha = pin_alpha(q.done)
+        let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ACCENT, alpha)), border_w: LINE_BOLD, border: .Some(ui.Color.from_rgb(BG_RAIL, alpha)), radius: PIN / 2.0 + LINE_BOLD })
+        let ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(BG_RAIL, alpha)), font: ui.Font.sized(PT_SMALL, FACE_TEXT_STRONG) })
+        let (pw, ph) = (pin_width(q.number) + 2.0 * LINE_BOLD, PIN + 2.0 * LINE_BOLD)
+        let (right, bottom) = (q.x + pw / 2.0, q.y + ph / 2.0)
+        if right <= 0.0 || bottom <= 0.0 { continue }
+        // An overflowing row/col with End justification puts it exactly there, even off the top-left.
+        v.row("pin_x_${q.number}", ui.Box { w: .Fixed { pt: right }, h: .Fixed { pt: h }, justify: .End, align: .Start }) { mut v =>
+            v.col("pin_y", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: bottom }, justify: .End }) { mut v =>
+                v.row("pin", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, justify: .Center, align: .Center, style: st }) { mut v =>
+                    v.text("number", "${q.number}", ink)
+                }
+            }
+        }
     }
 }
 
@@ -2249,18 +2245,12 @@ priv fn note_stroke_draw(mut q: ui.canvas.Ctx, st: Stroke, w: f32, h: f32, width
     }
 }
 
-/// Marks on the live 3D view: numbered dots for pins, strokes for drawings.
+/// The drawings over the live 3D view.
 priv fn note_marks(mut c: ui.canvas.Ctx, s: State, w: f32, h: f32) {
     if s.mode != .Exterior && s.mode != .Cutaway && s.mode != .Walk { return }
     let here = note_camera_now(s)
     for note in s.notes.list {
-        if note.kind == .Pin {
-            if note.hit is .Some(hit) && note_shows(s, note, hit) {
-                if note_project(s, hit.point, w, h) is .Some(at) {
-                    note_dot(mut c, at.0, at.1, note.number, note.done)
-                }
-            }
-        } else if note_camera_matches(note.cam, here) {
+        if note.kind != .Pin && note_camera_matches(note.cam, here) {
             let ink = ui.Color.from_rgb(ACCENT, if note.done { 0.42 } else { 1.0 })
             let lw: f32 = if note.done { 1.5 } else { 2.5 }
             for st in note.strokes { note_stroke_draw(mut c, st, w, h, lw, ink) }
