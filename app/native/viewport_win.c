@@ -99,6 +99,11 @@ static const char SHADERS[] =
     "  float4 vol_inv;        // 1 / its size, w: how much it is raised, 0 without a grid\n"
     "  float4 vol_far;        // light where nothing is known, w: windows that follow\n"
     "  float4 win_c[12]; float4 win_s[12]; float4 win_r[12];\n"
+    "  float4 light_meta;     // x: live light count\n"
+    "  float4 light_pos[32];  // xyz: position, w: cosine of half beam\n"
+    "  float4 light_col[32];  // rgb: linear colour times intensity, w: cutoff radius\n"
+    "  float4 light_min[32];  // xyz: room box minimum, w: indirect bounce\n"
+    "  float4 light_max[32];  // xyz: room box maximum\n"
     "};\n"
     "cbuffer Rooms : register(b1) { float4 keep[512]; };\n"
     "Texture3D<float4> vol_light : register(t7);\n"
@@ -429,6 +434,66 @@ static const char SHADERS[] =
     "  float m = 1.0 - saturate(dot(v, h)); float m2 = m * m;\n"
     "  return (f0 + (1.0 - f0) * (m2 * m2 * m)) * min(a2 / (3.14159265 * d * d) * vis * ndl, 24.0);\n"
     "}\n"
+    // The light of the lamps. `fill` is how much of their rough stand-in for bounced light is added: none where the grid already has it.
+    "float3 lamps(float3 p, float3 nf, float3 view, float ndv, float rough, float3 base, float ao, float fill) {\n"
+    "  float3 rad = float3(0, 0, 0);\n"
+    "  int lamp_n = (int)light_meta.x;\n"
+    "  [loop] for (int lamp_i = 0; lamp_i < 32; lamp_i++) {\n"
+    "    if (lamp_i >= lamp_n) break;\n"
+    "    float4 lp = light_pos[lamp_i];\n"
+    "    float4 lcol = light_col[lamp_i];\n"
+    "    float4 lb0 = light_min[lamp_i];\n"
+    "    float4 lb1 = light_max[lamp_i];\n"
+    "    float mx = smoothstep(0.0, 0.12, min(p.x - lb0.x, lb1.x - p.x));\n"
+    "    float my = smoothstep(0.0, 0.12, min(p.y - lb0.y, lb1.y - p.y));\n"
+    "    float mz = smoothstep(0.0, 0.12, min(p.z - lb0.z, lb1.z - p.z));\n"
+    "    float m = mx * my * mz;\n"
+    "    if (m > 0.0001) {\n"
+    "      float3 lv = lp.xyz - p;\n"
+    "      float d2 = dot(lv, lv);\n"
+    "      float dist = max(sqrt(d2), 0.02);\n"
+    "      if (dist < 0.14) {\n"
+    "        float glow = (1.0 - dist / 0.14) * 0.45 * m;\n"
+    "        rad += lcol.rgb * glow;\n"
+    "      }\n"
+    "      float r2 = lcol.w * lcol.w;\n"
+    "      float bw = saturate(1.0 - dist / (lcol.w * 1.25));\n"
+    "      if (d2 <= r2 || bw > 0.0) {\n"
+    "        float invd = 1.0 / dist;\n"
+    "        float3 dl = lv * invd;\n"
+    "        float beam = 0.0;\n"
+    "        float att = 0.0;\n"
+    "        float ndl_l = 0.0;\n"
+    "        if (d2 <= r2) {\n"
+    "          if (lp.w < -1.5) beam = 1.0;\n"
+    "          else {\n"
+    "            float cos_a = dl.z;\n"
+    "            float edge_lo = max(lp.w - 0.18, -0.2);\n"
+    "            float edge_hi = min(lp.w + 0.12, 1.0);\n"
+    "            if (cos_a <= -0.15) beam = 0.0;\n"
+    "            else beam = 0.08 + 0.92 * smoothstep(edge_lo, edge_hi, cos_a);\n"
+    "          }\n"
+    "          float rw = saturate(1.0 - dist / lcol.w);\n"
+    "          att = (rw * rw) / (d2 + 0.25);\n"
+    "          ndl_l = max(dot(nf, dl), 0.0);\n"
+    "        }\n"
+    "        float kdiff = (ndl_l * att * beam + lb0.w * ao * bw * fill) * m / 3.14159265;\n"
+    "        rad += base * lcol.rgb * kdiff;\n"
+    "        if (rough < 0.78 && ndl_l > 0.001 && beam > 0.01) {\n"
+    "          float3 lamp_hv = normalize(dl + view);\n"
+    "          float lamp_ndh = max(dot(nf, lamp_hv), 0.0);\n"
+    "          if (lamp_ndh > 0.0) {\n"
+    "            float lamp_ex = min(4096.0, 2.0 / pow(max(rough, 0.06), 4.0));\n"
+    "            float lamp_f0 = 0.04 + 0.08 * (1.0 - rough);\n"
+    "            float lamp_spec = live_fresnel(ndv, lamp_f0) * pow(lamp_ndh, lamp_ex) * ((lamp_ex + 8.0) / (8.0 * 3.14159265)) * ndl_l * att * beam * m;\n"
+    "            rad += lcol.rgb * lamp_spec;\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  return rad;\n"
+    "}\n"
     "float4 scene_real_ps(VOut i) : SV_Target {\n"
     "  float3 n = normalize(i.n);\n"
     "  uint texid = (i.k.x >> 9) & 127u;\n"
@@ -512,6 +577,7 @@ static const char SHADERS[] =
     "    float soft_ao = lerp(1.0, ao_near, 0.6);\n"
     "    float3 inside = body * (around * soft_ao + sun_real.rgb * (ndl * vis / 3.14159265));\n"
     "    if (ndl > 0.001 && vis > 0.0) inside += sun_real.rgb * sun_glint(nf, view, L, rough, f0) * vis;\n"
+    "    inside += lamps(i.p, nf, view, ndv, rough, body, soft_ao, 0.0);\n"
     "    float3 r = reflect(-view, nf);\n"
     "    float3 mirrored = room_seen(here, r) * soft_ao;\n"
     "    if (rough < 0.75) {\n"
@@ -533,6 +599,7 @@ static const char SHADERS[] =
     "    float spec = live_fresnel(ndv, f0) * pow(ndh, ex) * ((ex + 8.0) / (8.0 * 3.14159265)) * ndl * vis;\n"
     "    rad += sun_real.rgb * spec;\n"
     "  }\n"
+    "  rad += lamps(i.p, nf, view, ndv, rough, base_lin, ao, 1.0);\n"
     "  if (rough < 0.8) {\n"
     "    float3 rd = reflect(-view, nf);\n"
     "    float wb = rough * rough * 0.55;\n"
@@ -554,6 +621,8 @@ static const char SHADERS[] =
     "  return float4(rad, 1.0);\n"
     "}\n";
 
+#define MAX_LIVE_LIGHTS 32u
+
 typedef struct FrameData {
     float eye[4], right[4], up[4], fwd[4], sun_u[4], sun_v[4], sun_w[4], sun[4], px[4], tone[4];
     uint32_t pick[4];
@@ -563,9 +632,14 @@ typedef struct FrameData {
     float grade[4];
     float vol_org[4], vol_inv[4], vol_far[4];
     float win_c[WINDOWS][4], win_s[WINDOWS][4], win_r[WINDOWS][4];
+    float light_meta[4];
+    float light_pos[MAX_LIVE_LIGHTS][4];
+    float light_col[MAX_LIVE_LIGHTS][4];
+    float light_min[MAX_LIVE_LIGHTS][4];
+    float light_max[MAX_LIVE_LIGHTS][4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
-_Static_assert(sizeof(FrameData) == 2016u, "FrameData must match the HLSL constant buffer layout");
+_Static_assert(sizeof(FrameData) == 4080u, "FrameData must match the HLSL constant buffer layout");
 
 typedef struct Vertex {
     float p[3], n[3], uv[2];
@@ -651,6 +725,11 @@ typedef struct Gpu {
     float radius;
     float sun_dir[3]; // From the house to the sun. All zeros: the light of the studio.
     bool shadow_stale;
+    uint32_t light_count;
+    float light_pos[MAX_LIVE_LIGHTS][4];
+    float light_col[MAX_LIVE_LIGHTS][4];
+    float light_min[MAX_LIVE_LIGHTS][4];
+    float light_max[MAX_LIVE_LIGHTS][4];
 } Gpu;
 
 static Gpu g;
@@ -1015,6 +1094,11 @@ static UINT best_samples(void) {
 // 1 if the graphics card is ready to draw, 0 if the app has to draw with the processor.
 int32_t bb_gpu_open(void) {
     if (g.dev) return 1;
+    g.light_count = 0u;
+    memset(g.light_pos, 0, sizeof g.light_pos);
+    memset(g.light_col, 0, sizeof g.light_col);
+    memset(g.light_min, 0, sizeof g.light_min);
+    memset(g.light_max, 0, sizeof g.light_max);
     HWND parent = parent_window();
     if (!parent) return 0;
     // Without DirectComposition the interface is opaque and would not leave the 3D in sight.
@@ -1427,6 +1511,26 @@ static void sun_axis(float out[4], const float axis[3], float k, float offset) {
     out[3] = offset - d * k;
 }
 
+// Live electrical lamps: `count` records of 16 floats each, as packed by `live_lights_floats` in Blood.
+int32_t bb_gpu_lights(uint32_t count, const float *data) {
+    if (count == 0u || data == NULL) {
+        g.light_count = 0u;
+        return 1;
+    }
+    uint32_t n = count < MAX_LIVE_LIGHTS ? count : MAX_LIVE_LIGHTS;
+    for (uint32_t i = 0u; i < n; i++) {
+        const float *p = data + (size_t)i * 16u;
+        for (int k = 0; k < 4; k++) {
+            g.light_pos[i][k] = p[k];
+            g.light_col[i][k] = p[4 + k];
+            g.light_min[i][k] = p[8 + k];
+            g.light_max[i][k] = p[12 + k];
+        }
+    }
+    g.light_count = n;
+    return 1;
+}
+
 // Moves the sun: a direction from the house towards it, of any length, or all zeros for the light of the studio.
 // The shadows are drawn again in the next frame. It may be called at any time, and costs nothing if nothing changes.
 void bb_gpu_set_sun(float dx, float dy, float dz) {
@@ -1619,6 +1723,13 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
     f.grade[1] = sky_look != 0u ? 1.0f : 0.0f;
     f.grade[2] = (sky_look != 0u && g.sky_ready && g.sky_srv) ? 1.0f : 0.0f;
     f.grade[3] = g.sky_n > 0u ? (float)g.sky_n : 32.0f;
+    f.light_meta[0] = (float)g.light_count;
+    for (uint32_t i = 0u; i < g.light_count && i < MAX_LIVE_LIGHTS; i++) {
+        memcpy(f.light_pos[i], g.light_pos[i], sizeof f.light_pos[i]);
+        memcpy(f.light_col[i], g.light_col[i], sizeof f.light_col[i]);
+        memcpy(f.light_min[i], g.light_min[i], sizeof f.light_min[i]);
+        memcpy(f.light_max[i], g.light_max[i], sizeof f.light_max[i]);
+    }
 
     ID3D11DeviceContext *c = g.ctx;
     ID3D11DeviceContext_UpdateSubresource(c, (ID3D11Resource *)g.frame, 0u, NULL, &f, 0u, 0u);
@@ -2281,6 +2392,12 @@ int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, u
 }
 int32_t bb_gpu_rooms(uint32_t count, const float *keep) { (void)count; (void)keep; return 0; }
 void bb_gpu_exposure(float k) { (void)k; }
+int32_t bb_gpu_lights(uint32_t count, const float *data) {
+    (void)count;
+    (void)data;
+    return 0;
+}
+
 void bb_gpu_set_sun(float dx, float dy, float dz) {
     (void)dx;
     (void)dy;

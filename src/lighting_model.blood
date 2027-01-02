@@ -144,3 +144,124 @@ pub fn beam_solid_angle_sr(beam_deg: f64) -> f64 {
     let a = beam_deg.clamp(15.0, 360.0) * std.f64.PI / 360.0
     (2.0 * std.f64.PI * (1.0 - a.cos())).max(0.08)
 }
+
+/// Most electrical lamps that a live 3D view draws at once.
+pub const MAX_LIVE_LIGHTS: u64 = 32u64
+/// Gain from lumens per solid angle to linear live-view light intensity.
+pub const LIVE_LAMP_GAIN: f64 = 0.032
+
+/// A point light of a live 3D view, built from an electrical `light` node.
+@derive(Copy)
+pub struct LiveLight {
+    /// Position just below the ceiling lamp diffuser.
+    pub pos: V3
+    /// Linear RGB colour times intensity.
+    pub color: V3
+    /// Cosine of half the beam angle, or -2 for an isotropic lamp.
+    pub cos_half_beam: f64
+    /// Smooth cutoff distance in metres.
+    pub radius: f64
+    /// Room influence box: light does not cross its walls, floor or ceiling.
+    pub box_min: V3
+    pub box_max: V3
+    /// Subtle enclosed-room indirect fill.
+    pub bounce: f64
+}
+
+priv fn live_room_box(c: Compiled, n: SystemNode, x: f64, y: f64) -> Option<(V3, V3, f64)> {
+    if n.level == "plot" { return .None }
+    for k in c.levels {
+        if k.n.id != n.level { continue }
+        let ri: Option<u64> = .None
+        if !n.room.is_empty() {
+            for q in 0..k.n.rooms.len() {
+                if k.n.rooms[q].id == n.room { ri = .Some(q); break }
+            }
+        }
+        if ri is .None {
+            if room_at(k.n, x, y) is .Some(q) { ri = .Some(q) }
+        }
+        let .Some(i) = ri else { return .None }
+        if i >= k.n.rooms.len() { return .None }
+        let room = k.n.rooms[i]
+        if room.use == "porch" || room.r.rs.len() == 0 { return .None }
+        let x0: f64 = 1.0e30
+        let y0: f64 = 1.0e30
+        let x1: f64 = -1.0e30
+        let y1: f64 = -1.0e30
+        for r in room.r.rs {
+            x0 = x0.min(r.x0)
+            y0 = y0.min(r.y0)
+            x1 = x1.max(r.x1)
+            y1 = y1.max(r.y1)
+        }
+        let lo = v3(x0 - 0.14, y0 - 0.14, k.n.z - 0.12)
+        let hi = v3(x1 + 0.14, y1 + 0.14, k.n.z + k.n.height + 0.14)
+        return .Some((lo, hi, 0.055))
+    }
+    .None
+}
+
+/// The active lamps of a house as live 3D point lights. `active_sun` is false under the studio light of the app.
+pub fn live_lights_for(c: Compiled, sun_dir: V3, lamps: LampMode, active_sun: bool) -> Vec<LiveLight> {
+    let out: Vec<LiveLight> = []
+    let on = match lamps {
+        .Off => false,
+        .On => true,
+        .Auto => active_sun && sun_dir.dot(sun_dir) > 0.000001 && sun_dir.unit().z < 0.0872,
+    }
+    if !on { return out }
+    if c.house.systems is .Some(sys) {
+        for n in sys.nodes {
+            if out.len() >= MAX_LIVE_LIGHTS { break }
+            if n.kind != "light" { continue }
+            let lum = light_effective_lumens(c, n)
+            if lum <= 0.0 { continue }
+            let q = node_pos(c, n)
+            let k = light_kelvin(c, n)
+            let beam = light_beam_deg(n)
+            let color = kelvin_to_linear_rgb(k).times((lum / beam_solid_angle_sr(beam)) * LIVE_LAMP_GAIN)
+            let cos_half = if beam >= 359.0 { -2.0 } else { (beam.clamp(15.0, 359.0) * std.f64.PI / 360.0).cos() }
+            let radius = (6.0 + (lum / 300.0).sqrt() * 2.5).clamp(6.0, 14.0)
+            let box_min = v3(-1.0e6, -1.0e6, -1.0e6)
+            let box_max = v3(1.0e6, 1.0e6, 1.0e6)
+            let bounce: f64 = 0.0
+            if live_room_box(c, n, q[0], q[1]) is .Some((lo, hi, b)) {
+                box_min = lo
+                box_max = hi
+                bounce = b
+            }
+            out.push(LiveLight {
+                pos: v3(q[0], q[1], (q[2] - 0.06).max(0.05)),
+                color, cos_half_beam: cos_half, radius, box_min, box_max, bounce,
+            })
+        }
+    }
+    out
+}
+
+/// Floats for the GPU: 16 per light, up to `MAX_LIVE_LIGHTS`.
+pub fn live_lights_floats(lights: [LiveLight]) -> Vec<f32> {
+    let n = std.num.min(lights.len(), MAX_LIVE_LIGHTS)
+    let out: Vec<f32> = Vec.with_capacity<f32>(n * 16u64)
+    for i in 0..n {
+        let lt = lights[i]
+        out.push(lt.pos.x.to_f32())
+        out.push(lt.pos.y.to_f32())
+        out.push(lt.pos.z.to_f32())
+        out.push(lt.cos_half_beam.to_f32())
+        out.push(lt.color.x.to_f32())
+        out.push(lt.color.y.to_f32())
+        out.push(lt.color.z.to_f32())
+        out.push(lt.radius.to_f32())
+        out.push(lt.box_min.x.to_f32())
+        out.push(lt.box_min.y.to_f32())
+        out.push(lt.box_min.z.to_f32())
+        out.push(lt.bounce.to_f32())
+        out.push(lt.box_max.x.to_f32())
+        out.push(lt.box_max.y.to_f32())
+        out.push(lt.box_max.z.to_f32())
+        out.push(0.0f32)
+    }
+    out
+}

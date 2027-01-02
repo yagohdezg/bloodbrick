@@ -665,6 +665,8 @@ pub struct Stage {
     env_sky: SkyLook,
     env_tone: ToneLook,
     env_cache: LiveEnv,
+    /// Active electrical lamps of the live realistic view.
+    lights: Vec<LiveLight>,
 }
 
 priv fn load_used_textures(used: [bool]) -> TextureSet {
@@ -736,6 +738,7 @@ priv fn stage_new(move ts: Vec<Tri>, textured: bool) -> Stage {
         real_sun: .None, pen: .None, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz, sky_map: SkyMap.empty(),
         sky_ready: false, sky_ok: false, sky_sun: sun_dir, sky_hor: v3(0.0, 0.0, 0.0), sky_top: v3(0.0, 0.0, 0.0), sky_gnd: v3(0.0, 0.0, 0.0),
         env_ready: false, env_sun: sun_dir, env_interior: false, env_sky: .Gradient, env_tone: .Neutral, env_cache: live_env_for(v3(0.0, 0.0, 0.0), false),
+        lights: [],
     }
 }
 
@@ -779,6 +782,7 @@ priv fn stage_from_tagged(m: TaggedMesh, move pen: Option<PenumbraSet>) -> Stage
         real_sun: .None, pen, lut: [], terr_x0: tx0, terr_y0: ty0, terr_x1: tx1, terr_y1: ty1, terr_valid: tv, terr_z: tz, sky_map: SkyMap.empty(),
         sky_ready: false, sky_ok: false, sky_sun: sun_dir, sky_hor: v3(0.0, 0.0, 0.0), sky_top: v3(0.0, 0.0, 0.0), sky_gnd: v3(0.0, 0.0, 0.0),
         env_ready: false, env_sun: sun_dir, env_interior: false, env_sky: .Gradient, env_tone: .Neutral, env_cache: live_env_for(v3(0.0, 0.0, 0.0), false),
+        lights: [],
     }
 }
 
@@ -815,6 +819,17 @@ pub fn Stage.set_sun(mut st: Stage, dir: V3) {
 /// A copy-returning form of `set_sun`.
 pub fn Stage.with_sun(move st: Stage, dir: V3) -> Stage {
     Stage.set_sun(mut st, dir)
+    st
+}
+
+/// Sets the live electrical lamps that the realistic look shades.
+pub fn Stage.set_lights(mut st: Stage, lights: Vec<LiveLight>) {
+    st.lights = lights.clone()
+}
+
+/// A copy-returning form of `set_lights`.
+pub fn Stage.with_lights(move st: Stage, lights: Vec<LiveLight>) -> Stage {
+    Stage.set_lights(mut st, lights.clone())
     st
 }
 
@@ -1455,6 +1470,80 @@ priv fn sky_for_pixel(st: Stage, view: View, env: LiveEnv, i: u64, w: u64) -> V3
     }
 }
 
+/// Adds the light of the electrical lamps of the stage to a shaded point. Shared by both realistic shading paths.
+@inline(always)
+priv fn shade_stage_lights(st: Stage, px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64,
+                           vx: f64, vy: f64, vz: f64, ndv: f64, ar: f64, ag: f64, ab: f64,
+                           ao: f64, rough: f64, spec_on: bool) -> (f64, f64, f64) {
+    let rr: f64 = 0.0
+    let rg: f64 = 0.0
+    let rb: f64 = 0.0
+    let pi = std.f64.PI
+    for lt in st.lights {
+        let mx = smooth01(0.0, 0.12, (px - lt.box_min.x).min(lt.box_max.x - px))
+        let my = smooth01(0.0, 0.12, (py - lt.box_min.y).min(lt.box_max.y - py))
+        let mz = smooth01(0.0, 0.12, (pz - lt.box_min.z).min(lt.box_max.z - pz))
+        let m = mx * my * mz
+        if m <= 0.0001 { continue }
+        let lx = lt.pos.x - px
+        let ly = lt.pos.y - py
+        let lz = lt.pos.z - pz
+        let d2 = lx * lx + ly * ly + lz * lz
+        let dist = d2.sqrt().max(0.02)
+        if dist < 0.14 {
+            let g = (1.0 - dist / 0.14) * 0.45 * m
+            rr += lt.color.x * g
+            rg += lt.color.y * g
+            rb += lt.color.z * g
+        }
+        let r2 = lt.radius * lt.radius
+        let bw = (1.0 - dist / (lt.radius * 1.25)).clamp(0.0, 1.0)
+        if d2 > r2 && bw <= 0.0 { continue }
+        let invd = 1.0 / dist
+        let dlx = lx * invd
+        let dly = ly * invd
+        let dlz = lz * invd
+        let beam: f64 = 0.0
+        let att: f64 = 0.0
+        let ndl_l: f64 = 0.0
+        if d2 <= r2 {
+            if lt.cos_half_beam < -1.5 {
+                beam = 1.0
+            } else {
+                let cos_a = dlz
+                let edge_lo = (lt.cos_half_beam - 0.18).max(-0.2)
+                let edge_hi = (lt.cos_half_beam + 0.12).min(1.0)
+                if cos_a <= -0.15 { beam = 0.0 } else { beam = 0.08 + 0.92 * smooth01(edge_lo, edge_hi, cos_a) }
+            }
+            let rw = (1.0 - dist / lt.radius).clamp(0.0, 1.0)
+            att = (rw * rw) / (d2 + 0.25)
+            ndl_l = (nx * dlx + ny * dly + nz * dlz).max(0.0)
+        }
+        let kdiff = (ndl_l * att * beam + lt.bounce * ao * bw) * m / pi
+        rr += ar * lt.color.x * kdiff
+        rg += ag * lt.color.y * kdiff
+        rb += ab * lt.color.z * kdiff
+        if spec_on && rough < 0.78 && ndl_l > 0.001 && beam > 0.01 {
+            let hx0 = dlx + vx
+            let hy0 = dly + vy
+            let hz0 = dlz + vz
+            let invh = 1.0 / (hx0 * hx0 + hy0 * hy0 + hz0 * hz0).sqrt()
+            let ndh = (nx * hx0 + ny * hy0 + nz * hz0) * invh
+            if ndh > 0.0 {
+                let exp = (2.0 / std.f64.pow(rough.max(0.06), 4.0)).min(4096.0)
+                let f0 = 0.04 + 0.08 * (1.0 - rough)
+                let fr = live_fresnel(ndv, f0)
+                let lobe = std.f64.pow(ndh, exp)
+                let spec = fr * lobe * ((exp + 8.0) / (8.0 * pi)) * ndl_l * att * beam * m
+                rr += lt.color.x * spec
+                rg += lt.color.y * spec
+                rb += lt.color.z * spec
+            }
+        }
+    }
+    (rr, rg, rb)
+}
+
 /// Fast moving frame of the realistic look: all shading in f32, nearest penumbra cell and two shadow taps.
 priv fn shade_band_real_fast(st: Stage, view: View, env: LiveEnv, start_pixel: u64, mut band: [f32]) {
     let w = st.buf.w
@@ -1558,6 +1647,13 @@ priv fn shade_band_real_fast(st: Stage, view: View, env: LiveEnv, start_pixel: u
         let rr = ar * (hx * ka + sunx * kb)
         let rg = ag * (hy * ka + suny * kb)
         let rb = ab * (hz * ka + sunz * kb)
+        if st.lights.len() > 0u64 {
+            let (lr, lg, lb) = shade_stage_lights(st, px.to_f64(), py.to_f64(), pz.to_f64(), nx.to_f64(), ny.to_f64(), nz.to_f64(),
+                0.0, 0.0, 0.0, 0.0, ar.to_f64(), ag.to_f64(), ab.to_f64(), ao.to_f64(), 1.0, false)
+            rr += lr.to_f32()
+            rg += lg.to_f32()
+            rb += lb.to_f32()
+        }
         if t.is_terrain && st.terr_valid {
             let edge = (px - tx0).min(tx1 - px).min(py - ty0).min(ty1 - py)
             let ft = (edge * edge_inv).clamp(0.0f32, 1.0f32)
@@ -1732,6 +1828,12 @@ priv fn shade_band_real(st: Stage, view: View, env: LiveEnv, fast_shadow: bool, 
                 rg += env.sun.y * spec
                 rb += env.sun.z * spec
             }
+        }
+        if st.lights.len() > 0u64 {
+            let (lr, lg, lb) = shade_stage_lights(st, pxf, pyf, pzf, nx, ny, nz, vx, vy, vz, ndv, ar, ag, ab, ao, rough, !fast_shadow)
+            rr += lr
+            rg += lg
+            rb += lb
         }
         if !fast_shadow && rough < 0.8 {
             let wblur = rough * rough * 0.55
