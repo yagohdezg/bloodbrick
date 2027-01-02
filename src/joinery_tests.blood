@@ -1,0 +1,179 @@
+/// Doors, windows and trim: that they close, open, let the daylight in, keep their names and stay light.
+namespace bloodbrick
+
+priv const JT_HOUSE: str = r##"{
+  "name": "joinery",
+  "plot": { "outline": [[-8,-8],[20,-8],[20,18],[-8,18]], "terrain": { "z": 0 } },
+  "start": [1, 1],
+  "levels": [{
+    "id": "g", "z": 0.1, "height": 2.6, "outline": [[0, 0, 12, 9]],
+    "rooms": [
+      { "id": "a", "use": "living", "r": [0.3, 0.3, 5.9, 5], "floor": "floor_oak" },
+      { "id": "b", "use": "double", "r": [6, 0.3, 11.7, 5], "floor": "microcement" },
+      { "id": "gar", "use": "garage", "r": [0.3, 5.1, 5.9, 8.7] },
+      { "id": "bath", "use": "bathroom", "r": [6, 5.1, 11.7, 8.7] }
+    ],
+    "openings": [
+      { "id": "ent", "type": "entrance", "at": [1.2, 0.15], "dir": "x", "width": 0.95 },
+      { "id": "out", "type": "door", "at": [11.85, 7.5], "dir": "y", "width": 0.9, "opens": "+", "material": "white_lacquer" },
+      { "id": "gate", "type": "garage", "at": [0.15, 7], "dir": "y", "width": 2.6 },
+      { "id": "slide", "type": "sliding", "at": [5.95, 3], "dir": "y", "width": 0.9, "material": "walnut_wood" },
+      { "id": "pair", "type": "sliding", "at": [9, 5.05], "dir": "x", "width": 1.6, "material": "white_lacquer" },
+      { "id": "pass", "type": "passage", "at": [5.95, 1.3], "dir": "y", "width": 0.9 },
+      { "id": "door", "type": "door", "at": [2.5, 5.05], "dir": "x", "width": 0.8 },
+      { "id": "small", "type": "window", "at": [0.15, 4], "dir": "y", "width": 0.6, "height": 0.9 },
+      { "id": "wide", "type": "window", "at": [8, 0.15], "dir": "x", "width": 1.6 },
+      { "id": "patio", "type": "patio_door", "at": [11.85, 2.7], "dir": "y", "width": 2.4 }
+    ]
+  }]
+}"##
+
+priv fn jt_mesh() -> (Compiled, TaggedMesh) fails { std.json.Bad } {
+    let c = compile(std.json.decode<House>(JT_HOUSE)?)
+    let m = tagged_mesh(c, Scene { terrain: false })
+    (c, m)
+}
+
+priv fn jt_area(t: Tri) -> f64 {
+    let v = t.b.minus(t.a).cross(t.c.minus(t.a))
+    v.dot(v).sqrt() / 2.0
+}
+
+priv fn jt_doors(c: Compiled, id: str, open: f64) -> Vec<Tri> {
+    let pal = Palette.default()
+    let tags: Vec<SurfaceTag> = [SurfaceTag { kind: .None, level: "", id: "", room: "", side: "", name: "none" }]
+    let out: Vec<Tri> = []
+    for t in door_mesh(c, Scene { terrain: false }, [(id.clone(), open)], mut pal, mut tags) { if tags[t.tag].id == id { out.push(t) } }
+    out
+}
+
+/// How far a door reaches into the room above the wall at y = 5.1.
+priv fn jt_reach(tris: [Tri]) -> f64 {
+    let y: f64 = 0.0
+    for t in tris { y = y.max(t.a.y).max(t.b.y).max(t.c.y) }
+    y - 5.1
+}
+
+test "joinery: a closed leaf stays in its frame and an open one stands out of the wall" {
+    let (c, m) = jt_mesh()?
+    // Closed, only the handle and the casing stick out.
+    assert jt_reach(jt_doors(c, "door", 0.0)) < 0.08
+    let half = jt_reach(jt_doors(c, "door", 0.5))
+    let open = jt_reach(jt_doors(c, "door", 1.0))
+    assert half > 0.4 && open > half && open > 0.7 && open < 0.8
+    // Out of range is the nearest position.
+    assert jt_reach(jt_doors(c, "door", 7.0)) == open
+    // The house draws the same door, open, and Walk changes one for the other.
+    let still: u64 = 0
+    for t in m.tris { if m.tags[t.tag].kind == .Door && m.tags[t.tag].id == "door" { still += 1 } }
+    assert still == jt_doors(c, "door", 1.0).len()
+}
+
+test "joinery: a door shut leaves no light around its leaf" {
+    let (c, _) = jt_mesh()?
+    let tris = jt_doors(c, "door", 0.0)
+    let tags: Vec<SurfaceTag> = []
+    for _ in 0..8 { tags.push(SurfaceTag { kind: .Door, level: "g", id: "door", room: "", side: "", name: "" }) }
+    let idx = PickIndex.new(TaggedMesh { tris, palette: Palette.default(), tags })
+    let x: f64 = 2.1005
+    while x < 2.9 {
+        let z: f64 = 0.112
+        while z < 2.15 {
+            assert idx.raycast(c, v3(x, 4.5, z), v3(0.0, 1.0, 0.0), 1.2) is .Some(_)
+            z += 0.0213
+        }
+        x += 0.0017
+    }
+}
+
+test "joinery: each sash has one thin pane, and the daylight is that of the opening" {
+    let (c, m) = jt_mesh()?
+    for h in c.levels[0].openings {
+        let sashes: u64 = match h.id { "small" => 1, "wide" | "patio" => 2, _ => 0 }
+        let panes: u64 = 0
+        let area: f64 = 0.0
+        for t in m.tris {
+            if m.tags[t.tag].id != h.id || m.palette.shades[t.mat.to_u64()].opacity >= 1.0 { continue }
+            let v = t.b.minus(t.a).cross(t.c.minus(t.a))
+            // The photo takes the daylight from what looks to +x or +y.
+            assert v.x + v.y > 0.0 && jt_area(t) > 0.05
+            panes += 1
+            area += jt_area(t)
+        }
+        assert panes == 2 * sashes
+        if sashes > 0 { assert area > 0.62 * h.width * h.height && area < h.width * h.height }
+    }
+}
+
+test "joinery: every opening keeps its name, and stays light" {
+    let (c, m) = jt_mesh()?
+    let count: Vec<u64> = Vec.filled(m.tags.len(), 0u64)
+    for t in m.tris { count[t.tag.to_u64()] += 1 }
+    for h in c.levels[0].openings {
+        let n: u64 = 0
+        let names: u64 = 0
+        for i in 1..m.tags.len() {
+            let g = m.tags[i]
+            if g.id != h.id || g.kind != .Door && g.kind != .Opening { continue }
+            n += count[i]
+            names += 1
+            assert g.level == "g" && g.name.ends_with(" ${h.id}")
+        }
+        if h.type == "passage" { assert n == 0; continue }
+        assert names == 1
+        let glazed = h.type == "window" || h.type == "patio_door"
+        assert n > 100 && n <= (if glazed { 420u64 } else { 640u64 })
+    }
+}
+
+test "joinery: skirting boards follow the walls and stop at doors, passages, low glazing and bathrooms" {
+    let (c, m) = jt_mesh()?
+    let z = c.levels[0].n.z
+    let n: u64 = 0
+    for t in m.tris {
+        let g = m.tags[t.tag]
+        if g.kind != .Wall || t.mat < 22 || m.palette.ids[t.mat.to_u64() - 22] != "joinery board" { continue }
+        n += 1
+        assert g.room == "a" || g.room == "b"
+        for p in [t.a, t.b, t.c] { assert p.z >= z - 0.0001 && p.z <= z + 0.0801 }
+        let lo = v3(t.a.x.min(t.b.x).min(t.c.x), t.a.y.min(t.b.y).min(t.c.y), 0.0)
+        let hi = v3(t.a.x.max(t.b.x).max(t.c.x), t.a.y.max(t.b.y).max(t.c.y), 0.0)
+        for h in c.levels[0].openings {
+            if h.z0 > z + 0.3 { continue }
+            // On the wall of the opening, and across it.
+            let (near, from, to) = if h.horizontal { (hi.y > h.r.y0 - 0.02 && lo.y < h.r.y1 + 0.02, lo.x, hi.x) } else { (hi.x > h.r.x0 - 0.02 && lo.x < h.r.x1 + 0.02, lo.y, hi.y) }
+            let at = if h.horizontal { h.ex } else { h.ey }
+            assert !near || to <= at - h.width / 2.0 + 0.0001 || from >= at + h.width / 2.0 - 0.0001
+        }
+    }
+    assert n > 60 && n < 160
+}
+
+test "joinery: floors run under the doors and the lintels have the finish of their room" {
+    let (c, m) = jt_mesh()?
+    let idx = PickIndex.new(m)
+    let spots: [(f64, str); 2] = [(5.92, "a"), (5.98, "b")]
+    for q in spots {
+        let .Some(hit) = idx.raycast(c, v3(q.0, 1.3, 1.5), v3(0.0, 0.0, -1.0), 3.0) else { assert false; return }
+        assert hit.tag.kind == .Floor && hit.tag.id == q.1
+    }
+    for t in m.tris {
+        if m.tags[t.tag].name != "wall cap" { continue }
+        let v = t.b.minus(t.a).cross(t.c.minus(t.a))
+        let cent = t.a.plus(t.b).plus(t.c).times(1.0 / 3.0)
+        // The underside of the lintel of the wide window, on the side of the room.
+        if v.z < 0.0 && cent.x > 7.2 && cent.x < 8.8 && cent.y > 0.16 && cent.y < 0.3 { assert t.mat != Material.Facade.index() }
+    }
+}
+
+test "joinery: a cutaway cuts it at its height" {
+    let c = compile(std.json.decode<House>(JT_HOUSE)?)
+    let m = tagged_mesh(c, Scene { level: .Some(0), terrain: false })
+    let top: f64 = 0.0
+    for t in m.tris {
+        let g = m.tags[t.tag]
+        if g.kind != .Door && g.kind != .Opening { continue }
+        top = top.max(t.a.z).max(t.b.z).max(t.c.z)
+    }
+    assert (top - 1.45).abs() < 0.0001
+}

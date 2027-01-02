@@ -337,7 +337,12 @@ priv struct Draft {
     uv_z: f64,
     mat_override: Option<u16>,
     grain: V3,
+    /// Draw the joinery with its real sections. What only needs the shape of the house, such as the sun on it, does with boxes.
+    fine: bool,
 }
+
+/// The ordinary views show real joinery; the installations and the calculations of light do not need it.
+priv fn is_fine(e: Scene) -> bool { e.discipline == .House && e.furniture }
 
 priv fn dmat(d: Draft, m: Material) -> u16 {
     match d.mat_override { .Some(x) => x, .None => m.index() }
@@ -359,13 +364,18 @@ priv fn roof_under(n: Level, x: f64, y: f64) -> f64 {
 }
 
 priv fn dprism(mut d: Draft, r: Rect, below: [f64; 4], above_z: [f64; 4], sides: Material, cover: Material) {
+    dsides(mut d, r, below, above_z, sides)
+    dface(mut d, v3(r.x0, r.y0, above_z[0]), v3(r.x1, r.y0, above_z[1]), v3(r.x1, r.y1, above_z[2]), v3(r.x0, r.y1, above_z[3]), cover)
+}
+
+/// The sides and the underside of a prism, without its top.
+priv fn dsides(mut d: Draft, r: Rect, below: [f64; 4], above_z: [f64; 4], sides: Material) {
     let p: [V3; 4] = [v3(r.x0, r.y0, below[0]), v3(r.x1, r.y0, below[1]), v3(r.x1, r.y1, below[2]), v3(r.x0, r.y1, below[3])]
     let q: [V3; 4] = [v3(r.x0, r.y0, above_z[0]), v3(r.x1, r.y0, above_z[1]), v3(r.x1, r.y1, above_z[2]), v3(r.x0, r.y1, above_z[3])]
     for i in 0..4 {
         let j = (i + 1) % 4
         dface(mut d, p[i], p[j], q[j], q[i], sides)
     }
-    dface(mut d, q[0], q[1], q[2], q[3], cover)
     dface(mut d, p[3], p[2], p[1], p[0], sides)
 }
 
@@ -435,6 +445,7 @@ pub fn tagged_mesh(c: Compiled, e: Scene) -> TaggedMesh {
         uv_z: 0.0,
         mat_override: .None,
         grain: v3(0.0, 1.0, 0.0),
+        fine: is_fine(e),
     }
     for i in 0..c.levels.len() {
         if c.levels[i].n.z > cap { continue }
@@ -682,6 +693,13 @@ priv fn wall_side(mut d: Draft, c: Compiled, k: u64, n: BuiltLevel, r: Rect, s: 
         .Wall => {
             let tid = make_tag(mut d, .Wall, n.n.id.clone(), "${n.n.id}:wall", "", "", "wall")
             d.tag = tid
+            if d.fine {
+                let other = n.cells[nj.to_u64() * n.nx() + ni.to_u64()].r
+                if hole_at(n, other.cx(), other.cy()) is .Some(o) {
+                    reveal_face(mut d, c, n, n.openings[o], [a, b, cc, e])
+                    return
+                }
+            }
             d.mat_override = .Some(Material.Partition.index())
             dface(mut d, a, b, cc, e, .Partition)
             d.mat_override = .None
@@ -721,7 +739,16 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
                         let tid = make_tag(mut d, .Floor, n.n.id.clone(), "${n.n.id}:slab", "", "", "slab")
                         d.tag = tid
                         d.mat_override = .None
-                        dbox(mut d, r, z - SLAB_THICK, z, .Stone)
+                        let under: Option<u64> = .None
+                        if d.fine && q.kind is .Wall {
+                            if hole_at(n, cx, cy) is .Some(o) { if n.openings[o].z0 <= z + 0.05 { under = .Some(o) } }
+                        }
+                        if under is .Some(o) {
+                            dsides(mut d, r, [z - SLAB_THICK; 4], [z; 4], .Stone)
+                            opening_floor_3d(mut d, c, n.n, n.openings[o], r, z)
+                        } else {
+                            dbox(mut d, r, z - SLAB_THICK, z, .Stone)
+                        }
                     }
                 }
                 // Seen from the floor below, the slab is a ceiling.
@@ -781,9 +808,14 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
                     let tid = make_tag(mut d, .Wall, n.n.id.clone(), "${n.n.id}:wall_cap", "", "", "wall cap")
                     d.tag = tid
                     d.mat_override = .None
-                    dface(mut d, v3(r.x0, r.y0, top[0]), v3(r.x1, r.y0, top[1]), v3(r.x1, r.y1, top[2]), v3(r.x0, r.y1, top[3]), capm)
+                    let hole: Option<u64> = .None
+                    if d.fine { hole = hole_at(n, cx, cy) }
+                    let over: [V3; 4] = [v3(r.x0, r.y0, top[0]), v3(r.x1, r.y0, top[1]), v3(r.x1, r.y1, top[2]), v3(r.x0, r.y1, top[3])]
+                    let sill = match hole { .Some(o) => !is_cut && (s.b - n.openings[o].z0).abs() < 0.0001, .None => false }
+                    if sill { if hole is .Some(o) { reveal_face(mut d, c, n, n.openings[o], over) } } else { dface(mut d, over[0], over[1], over[2], over[3], capm) }
                     if s.a > z + 0.0001 {
-                        dface(mut d, v3(r.x0, r.y1, low[3]), v3(r.x1, r.y1, low[2]), v3(r.x1, r.y0, low[1]), v3(r.x0, r.y0, low[0]), capm)
+                        let under: [V3; 4] = [v3(r.x0, r.y1, low[3]), v3(r.x1, r.y1, low[2]), v3(r.x1, r.y0, low[1]), v3(r.x0, r.y0, low[0])]
+                        if hole is .Some(o) { reveal_face(mut d, c, n, n.openings[o], under) } else { dface(mut d, under[0], under[1], under[2], under[3], capm) }
                     }
                 }
             }
@@ -859,7 +891,11 @@ priv fn level_3d(mut d: Draft, c: Compiled, k: u64, e: Scene) {
             }
         }
     }
-    for h in n.openings { opening_3d(mut d, c, k, h, opens_outside(n.n, h)) }
+    for h in n.openings {
+        opening_3d(mut d, c, k, h, opens_outside(n.n, h))
+        if d.fine { floor_strip_3d(mut d, c, n.n, h) }
+    }
+    if d.fine { skirting_3d(mut d, c, k) }
     d.uv_z = z
     for rr in railings(c, k) {
         let tid = make_tag(mut d, .Railing, n.n.id.clone(), "${n.n.id}:railing", "", "", "railing")
@@ -925,6 +961,7 @@ priv fn opening_model(level: Level, id: str) -> Option<Opening> {
 priv fn opening_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening, outside: bool) {
     let z1 = h.z1.min(d.cut)
     if h.z0 >= z1 || h.type == "passage" { return }
+    if d.fine { joinery_3d(mut d, c, k, h, outside); return }
     let level = c.levels[k].n
     let mx = h.r.cx()
     let my = h.r.cy()
@@ -991,7 +1028,7 @@ priv fn opening_3d(mut d: Draft, c: Compiled, k: u64, h: BuiltOpening, outside: 
     d.mat_override = .None
 }
 
-/// Moving doors at arbitrary open ratios 0..1, without rebuilding the house mesh.
+/// Moving doors at arbitrary open ratios 0..1, without rebuilding the house mesh. Their frames and casings come with them: they share the tag.
 pub fn door_mesh(c: Compiled, s: Scene, open_ratios: [(str, f64)], mut palette: Palette, mut tags: Vec<SurfaceTag>) -> Vec<Tri> {
     let cut = UNBOUNDED
     let cap = UNBOUNDED
@@ -999,49 +1036,17 @@ pub fn door_mesh(c: Compiled, s: Scene, open_ratios: [(str, f64)], mut palette: 
         cap = c.levels[i].n.z + 0.01
         cut = c.levels[i].n.z + 1.35
     }
-    let d = Draft { t: [], cut, palette: palette.clone(), tags: tags.clone(), tag: 0, uv_z: 0.0, mat_override: .None, grain: v3(0.0, 1.0, 0.0) }
+    let d = Draft { t: [], cut, palette: palette.clone(), tags: tags.clone(), tag: 0, uv_z: 0.0, mat_override: .None, grain: v3(0.0, 1.0, 0.0), fine: is_fine(s) }
     for k in 0..c.levels.len() {
         let n = c.levels[k]
         if n.n.z > cap { continue }
         d.uv_z = n.n.z
         for h in n.openings {
             if h.type != "door" && h.type != "entrance" { continue }
-            let z1 = h.z1.min(d.cut)
-            if h.z0 >= z1 { continue }
-            let .Some(g) = swing(h) else { continue }
+            if h.z0 >= h.z1.min(d.cut) { continue }
             let ratio: f64 = 0.0
-            for p in open_ratios { if p.0 == h.id { ratio = p.1.max(0.0).min(1.0) } }
-            let ang = ratio * std.f64.PI / 2.0
-            let cs = ang.cos()
-            let sn = ang.sin()
-            let dirx = g.hx * cs + g.ax * sn
-            let diry = g.hy * cs + g.ay * sn
-            let ex = g.cx + dirx * g.radius
-            let ey = g.cy + diry * g.radius
-            let half = 0.02
-            let px = -diry * half
-            let py = dirx * half
-            let p0 = v3(g.cx - px, g.cy - py, h.z0)
-            let p1 = v3(ex - px, ey - py, h.z0)
-            let p2 = v3(ex + px, ey + py, h.z0)
-            let p3 = v3(g.cx + px, g.cy + py, h.z0)
-            let q0 = v3(p0.x, p0.y, z1)
-            let q1 = v3(p1.x, p1.y, z1)
-            let q2 = v3(p2.x, p2.y, z1)
-            let q3 = v3(p3.x, p3.y, z1)
-            let room = opening_room(n.n, h)
-            let mat_id = match opening_model(n.n, h.id) { .Some(o) => resolve_opening_material(c.house, n.n, o), .None => "".clone() }
-            let idx = palette_mat(mut d, c.house, mat_id, .Door)
-            let tid = make_tag(mut d, .Door, n.n.id.clone(), h.id.clone(), room, "", "door ${h.id}")
-            d.tag = tid
-            d.mat_override = .Some(idx)
-            dface(mut d, q0, q1, q2, q3, .Door)
-            dface(mut d, p3, p2, p1, p0, .Door)
-            dface(mut d, p0, p1, q1, q0, .Door)
-            dface(mut d, p1, p2, q2, q1, .Door)
-            dface(mut d, p2, p3, q3, q2, .Door)
-            dface(mut d, p3, p0, q0, q3, .Door)
-            d.mat_override = .None
+            for p in open_ratios { if p.0 == h.id { ratio = p.1 } }
+            hinged_3d(mut d, c, k, h, ratio)
         }
     }
     let out = d.t
