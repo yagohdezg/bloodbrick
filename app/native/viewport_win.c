@@ -510,7 +510,7 @@ static const char SHADERS[] =
     "    Surface q = surface(texid, leaf, relief, n, i.uv, du, dv, dp, dq);\n"
     "    if (q.gone) discard;\n"
     "    n = q.n; tex_mul = q.mul;\n"
-    "    if (!terrain) rough = clamp(rough + (0.62 - q.height) * 0.35 * (1.0 - rough), 0.04, 1.0);\n"
+    "    if (!terrain && vol_inv.w > 0.0) rough = clamp(rough + (0.62 - q.height) * 0.35 * (1.0 - rough), 0.04, 1.0);\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  float3 base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, float3(0.0, 0.0, 0.0)), 2.2) * pat;\n"

@@ -593,7 +593,7 @@ static const char SHADERS[] =
     "    n = q.n;\n"
     "    tex_mul = q.mul;\n"
     "    // Joints and pores are duller than what stands out.\n"
-    "    if (!terrain) { rough = clamp(rough + (0.62 - q.height) * 0.35 * (1.0 - rough), 0.04, 1.0); }\n"
+    "    if (!terrain && u.vol_inv.w > 0.0) { rough = clamp(rough + (0.62 - q.height) * 0.35 * (1.0 - rough), 0.04, 1.0); }\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  let base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, vec3<f32>(0.0)), vec3<f32>(2.2)) * pat;\n"
