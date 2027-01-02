@@ -11,6 +11,7 @@ pub extern service GpuFfi {
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, @ptr info: [f32], @ptr data: [u8]) -> i32 = "bb_gpu_penumbra"
     fn lights(count: u32, @ptr data: [f32]) -> i32 = "bb_gpu_lights"
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
+    fn pins(@ptr list: [f32], count: u64, @ptr style: [f32]) -> i32 = "bb_gpu_pins"
     fn hide() = "bb_gpu_hide"
     fn close() = "bb_gpu_close"
     /// Whether the card draws off screen and the app shows its picture as a `ui` image (Linux).
@@ -31,6 +32,7 @@ pub service Gpu {
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32
     fn lights(count: u32, data: [f32]) -> i32
     fn set_sun(x: f32, y: f32, z: f32)
+    fn pins(list: [f32], count: u64, style: [f32]) -> i32
     fn hide()
     fn close()
     fn offscreen() -> i32
@@ -54,6 +56,7 @@ pub layer Gpu.Live: Gpu needs { GpuFfi } {
     }
     fn lights(count: u32, data: [f32]) -> i32 { GpuFfi.lights(count, data) }
     fn set_sun(x: f32, y: f32, z: f32) { GpuFfi.set_sun(x, y, z) }
+    fn pins(list: [f32], count: u64, style: [f32]) -> i32 { GpuFfi.pins(list, count, style) }
     fn hide() { GpuFfi.hide() }
     fn close() { GpuFfi.close() }
     fn offscreen() -> i32 { GpuFfi.offscreen() }
@@ -109,6 +112,10 @@ pub struct Gpu3d {
     hud_tag: u32 = 0
     hud_ns: u64 = 0
     hud_stale: bool = false
+    /// The pins of the last frame, as `pin_floats` gives them.
+    pins: Vec<f32> = []
+    /// The card draws the pins in the 3D itself. If not, the interface does.
+    pub pins_drawn: bool = false
     tex_loaded: Vec<bool> = []
     pen_rev: Option<u64> = .None
     pen: Option<bloodbrick.PenumbraSet> = .None
@@ -230,6 +237,18 @@ priv fn cam_floats(eye: bloodbrick.V3, forward: bloodbrick.V3, field: f64, near_
 
 pub fn walk_cam_floats(c: bloodbrick.WalkCamera) -> Vec<f32> { cam_floats(c.eye, c.forward(), c.fov_deg, c.near) }
 pub fn orbit_cam_floats(c: bloodbrick.Camera) -> Vec<f32> { cam_floats(c.eye, c.target.minus(c.eye).unit(), c.field, 0.06) }
+
+/// Numbers per pin that the card takes: across and down the view from 0 to 1, width in points, opacity and number.
+pub const PIN_FLOATS: u64 = 5
+
+/// The pins in sight, from the same camera as the frame they are drawn in.
+pub fn pin_floats(s: State) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for q in pins_in_sight(s, 1.0, 1.0) {
+        for v in [q.x, q.y, pin_width(q.number), pin_alpha(q.done), q.number.to_f32()] { out.push(v) }
+    }
+    out
+}
 
 priv fn same_floats(a: [f32], b: [f32]) -> bool {
     if a.len() != b.len() { return false }
@@ -432,7 +451,10 @@ pub fn Gpu3d.update(mut g: Gpu3d, mut s: State, mut p: Picture, scale: f64) -> D
     shot.push(light_count.to_f64().to_f32())
     shot.push(if s.sun_active { 1.0f32 } else { 0.0f32 })
     for q in sun_floats { shot.push(q) }
-    if g.shown && tag == g.tag && same_floats(shot, g.last) { return .Same }
+    let pins = pin_floats(s)
+    if g.shown && tag == g.tag && same_floats(shot, g.last) && same_floats(pins, g.pins) { return .Same }
+    g.pins_drawn = Gpu.pins(pins, pins.len() / PIN_FLOATS, pin_style(s.area.x.to_f32())) == 1
+    g.pins = pins
     Gpu.set_sun(sun.x.to_f32(), sun.y.to_f32(), sun.z.to_f32())
     match Gpu.frame(cam, tag, look_code, interior_code, sky_code, tone_code, x * scale, y * scale, w * scale, h * scale) {
         1 => {
@@ -508,7 +530,9 @@ priv fn Gpu3d.last_sun(g: Gpu3d) -> Vec<f32> {
 /// Whether the labels have to be written again: at once when the target changes, and now and then while the point moves.
 pub fn Gpu3d.hud_due(mut g: Gpu3d, now: u64) -> bool {
     if !g.hud_stale { return false }
-    if g.tag == g.hud_tag && now - g.hud_ns < HUD_NS { return false }
+    // Pins that the card does not draw have to keep up with the house.
+    let follows = !g.pins_drawn && g.pins.len() > 0
+    if !follows && g.tag == g.hud_tag && now - g.hud_ns < HUD_NS { return false }
     g.hud_tag = g.tag
     g.hud_ns = now
     g.hud_stale = false

@@ -112,6 +112,7 @@ The styles of text are already made in `look`: `k.title`, `k.strong`, `k.ink`, `
 | `LINE_BOLD` | 1.5 | Signs, and the box of a check |
 | `H_CONTROL` | 28 | Height of a control |
 | `H_CONTROL_SM` | 24 | The same where several share a row |
+| `PIN` | 20 | A numbered pin over the 3D view |
 | `SIDE` | 320 | Width of the side panel |
 | `TOP` | 48 | Height of the top bar |
 
@@ -157,6 +158,7 @@ A side panel is a column with `PAD_PANEL` around and `SP_8` between its cards. T
 
 - **Realistic** has materials, sun, sky and shadows. **Drawing** has clean lines and flat tones, to read the shape. Both show the same house.
 - What floats over the view is small, near an edge and on dark glass. The center belongs to the house.
+- What marks a point of the house, such as a pin, is drawn by the graphics card in the same frame as the house (`pins_in_sight`). The interface is written again only now and then while the view moves, and would trail behind.
 - While the view moves it may lose sharpness, never smoothness. When it stops, it is drawn in full.
 
 ## Before finishing
