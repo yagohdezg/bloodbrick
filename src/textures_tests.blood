@@ -11,7 +11,7 @@ test "textures: same name draws the same bytes" {
     let a = draw_texture("stone")
     let b = draw_texture("stone")
     assert tx_same_tex(a, b)
-    assert a.colors.len() == 1398100 && a.heights.len() == 349525
+    assert a.colors.len() == TEX_COLOR_BYTES && a.heights.len() == TEX_HEIGHT_BYTES
     let c = draw_texture("brick_sand")
     assert a.colors[100] != c.colors[100] || a.colors[101] != c.colors[101] || a.colors[102] != c.colors[102]
 }
@@ -21,7 +21,7 @@ test "textures: all named finishes exist and keep their average around the mater
         let info = texture_info(name)
         assert info is .Some(i) && i.size_m > 0.0 && i.relief >= 0.0 && i.roughness > 0.0
         let t = draw_texture(name)
-        assert t.present && t.colors.len() == 1398100 && t.heights.len() == 349525
+        assert t.present && t.colors.len() == TEX_COLOR_BYTES && t.heights.len() == TEX_HEIGHT_BYTES
         assert t.gain_r > 0.0 && t.gain_g > 0.0 && t.gain_b > 0.0
         let sr = 0.0
         let sg = 0.0
@@ -47,14 +47,14 @@ test "textures: all named finishes exist and keep their average around the mater
 test "textures: edges repeat without a visible seam" {
     for name in TEXTURE_NAMES {
         let t = draw_texture(name)
-        let n = 512u64
+        let n = TEX_SIZE
         let seam = 0.0
         let inner = 0.0
         for y in 0..n {
             let a = (y * n) * 4
             let b = (y * n + n - 1) * 4
-            let c = (y * n + 255) * 4
-            let d = (y * n + 256) * 4
+            let c = (y * n + n / 2 - 1) * 4
+            let d = (y * n + n / 2) * 4
             seam += (t.colors[a].to_f64() - t.colors[b].to_f64()).abs() + (t.colors[a + 1].to_f64() - t.colors[b + 1].to_f64()).abs() + (t.colors[a + 2].to_f64() - t.colors[b + 2].to_f64()).abs()
             inner += (t.colors[c].to_f64() - t.colors[d].to_f64()).abs() + (t.colors[c + 1].to_f64() - t.colors[d + 1].to_f64()).abs() + (t.colors[c + 2].to_f64() - t.colors[d + 2].to_f64()).abs()
         }
@@ -65,14 +65,39 @@ test "textures: edges repeat without a visible seam" {
 }
 
 test "textures: a 60 cm tile measures 60 cm" {
-    assert texture_size("tile") == 0.6
+    // The texture holds 2 x 2 tiles, each with its own tone, so the joints are what must be 60 cm apart.
+    assert texture_size("tile") == 1.2
     let t = draw_texture("tile")
-    let a = sample(t, 0.12, 0.25, 0.0)
-    let b = sample(t, 0.72, 0.25, 0.0)
-    assert (a.r - b.r).abs() < 0.000001 && (a.g - b.g).abs() < 0.000001 && (a.b - b.b).abs() < 0.000001
-    let joint = sample(t, 0.001, 0.3, 0.0)
-    let inside = sample(t, 0.3, 0.3, 0.0)
-    assert (joint.r - inside.r).abs() > 0.01
+    for along in [0.13f64, 0.31, 0.74, 1.05] {
+        let face = sample_height(t, 0.3, along, 0.0)
+        for k in 0..4u64 {
+            let at = k.to_f64() * 0.6
+            assert sample_height(t, at, along, 0.0) < face - 0.2 && sample_height(t, along, at, 0.0) < face - 0.2
+            assert sample(t, at, along, 0.0).g < sample(t, at + 0.3, along, 0.0).g - 0.05
+            // Nothing else between two joints is as low as a joint.
+            for q in 1..30u64 {
+                let u = at + q.to_f64() * 0.02
+                assert sample_height(t, u, along, 0.0) > face - 0.1 && sample_height(t, along, u, 0.0) > face - 0.1
+            }
+        }
+    }
+}
+
+test "textures: smooth paint shows relief but no dirt" {
+    let t = draw_texture("paint")
+    assert t.relief > 0.0
+    let lo = 255u8
+    let hi = 0u8
+    let hlo = 255u8
+    let hhi = 0u8
+    for i in 0..(TEX_SIZE * TEX_SIZE) {
+        for c in 0..3u64 { lo = std.num.min(lo, t.colors[i * 4 + c]); hi = std.num.max(hi, t.colors[i * 4 + c]) }
+        hlo = std.num.min(hlo, t.heights[i])
+        hhi = std.num.max(hhi, t.heights[i])
+    }
+    // Less than 1 % up or down.
+    assert (hi.to_f64() - lo.to_f64()) * t.gain_g <= 0.02
+    assert hhi.to_f64() - hlo.to_f64() > 60.0
 }
 
 test "textures: mip levels average the detail and fade to one tone" {
@@ -80,12 +105,12 @@ test "textures: mip levels average the detail and fade to one tone" {
     let a = sample(t, 0.1, 0.2, 0.0)
     let b = sample(t, 0.4, 0.7, 0.0)
     assert (a.r - b.r).abs() > 0.01 || (a.g - b.g).abs() > 0.01
-    let c = sample(t, 0.1, 0.2, 9.0)
-    let d = sample(t, 0.4, 0.7, 9.0)
+    let c = sample(t, 0.1, 0.2, 10.0)
+    let d = sample(t, 0.4, 0.7, 10.0)
     assert (c.r - d.r).abs() < 0.000001 && (c.g - d.g).abs() < 0.000001
     assert (c.r - 1.0).abs() < 0.03 && (c.g - 1.0).abs() < 0.03 && (c.b - 1.0).abs() < 0.03
     assert sample_height(t, 0.1, 0.2, 0.0) >= 0.0 && sample_height(t, 0.1, 0.2, 0.0) <= 1.0
-    assert sample_height(t, 0.1, 0.2, 9.0) == sample_height(t, 0.4, 0.7, 9.0)
+    assert sample_height(t, 0.1, 0.2, 10.0) == sample_height(t, 0.4, 0.7, 10.0)
 }
 
 test "textures: leaves carry cut-out alpha" {
@@ -93,7 +118,7 @@ test "textures: leaves carry cut-out alpha" {
     assert t.alpha_cut && t.present
     let clear: u64 = 0
     let solid: u64 = 0
-    for i in 0..(512u64 * 512u64) {
+    for i in 0..(TEX_SIZE * TEX_SIZE) {
         let a = t.colors[i * 4 + 3]
         if a == 0 { clear += 1 } else if a == 255 { solid += 1 }
     }
