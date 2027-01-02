@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "room_light.h"
 #include <wchar.h>
 
 #define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
@@ -94,25 +95,32 @@ static const char SHADERS[] =
     "  float4 terrain_bounds; // x0, y0, x1, y1\n"
     "  float4 land;           // rgb: light from the land around the plot, w: its height\n"
     "  float4 grade;          // x: AgX on, y: physical sky asked, z: map ready, w: map side\n"
+    "  float4 vol_org;        // corner of the grid of light, w: how far from a surface it is read\n"
+    "  float4 vol_inv;        // 1 / its size, w: how much it is raised, 0 without a grid\n"
+    "  float4 vol_far;        // light where nothing is known, w: windows that follow\n"
+    "  float4 win_c[12]; float4 win_s[12]; float4 win_r[12];\n"
     "};\n"
+    "cbuffer Rooms : register(b1) { float4 keep[512]; };\n"
+    "Texture3D<float4> vol_light : register(t7);\n"
+    "Texture3D<float4> vol_dir : register(t8);\n"
     "Texture2D<float> shadow_map : register(t0);\n"
     "Texture2D<float> mask : register(t1);\n"
     "Texture2DArray<float4> tex_color : register(t2);\n"
-    "Texture2DArray<float> tex_height : register(t3);\n"
+    "Texture2DArray<float2> tex_slope : register(t3);\n"
     "Texture2DArray<float4> pen_map : register(t4);\n"
     "Texture2D<float4> hdr : register(t5);\n"
     "Texture2D<float4> sky_tex : register(t6);\n"
     "SamplerComparisonState shadow_cmp : register(s0);\n"
     "SamplerState bilinear : register(s1);\n"
     "SamplerState aniso : register(s2);\n"
-    "struct VIn { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR0; uint2 k : TEXCOORD1; float r : TEXCOORD2; };\n"
+    "struct VIn { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR0; uint2 k : TEXCOORD1; float r : TEXCOORD2; uint part : TEXCOORD3; };\n"
     "struct VOut { float4 pos : SV_Position; float3 p : TEXCOORD0; nointerpolation float3 n : NORMAL; float2 uv : TEXCOORD1;\n"
-    "  nointerpolation float4 c : COLOR0; nointerpolation uint2 k : TEXCOORD2; nointerpolation float r : TEXCOORD3; };\n"
+    "  nointerpolation float4 c : COLOR0; nointerpolation uint2 k : TEXCOORD2; nointerpolation float r : TEXCOORD3; nointerpolation uint part : TEXCOORD4; };\n"
     // Reversed depth without a far plane: 1 at the near plane and 0 at infinity.
     "VOut scene_vs(VIn i) {\n"
     "  VOut o; float3 q = i.p - eye.xyz;\n"
     "  o.pos = float4(dot(q, right.xyz) * right.w, dot(q, up.xyz) * up.w, eye.w, dot(q, fwd.xyz));\n"
-    "  o.p = i.p; o.n = i.n; o.uv = i.uv; o.c = i.c; o.k = i.k; o.r = i.r; return o;\n"
+    "  o.p = i.p; o.n = i.n; o.uv = i.uv; o.c = i.c; o.k = i.k; o.r = i.r; o.part = i.part; return o;\n"
     "}\n"
     "float3 to_sun(float3 p) { return float3(dot(p, sun_u.xyz) + sun_u.w, dot(p, sun_v.xyz) + sun_v.w, dot(p, sun_w.xyz) + sun_w.w); }\n"
     "float4 shadow_vs(float3 p : POSITION) : SV_Position { return float4(to_sun(p), 1); }\n"
@@ -145,40 +153,50 @@ static const char SHADERS[] =
     "  if (k == 1 || k == 2) return 0.995 + (cell(floor(uv * 90)) - 0.5) * 0.03 * saturate(1 - m * 60);\n"
     "  return 1;\n"
     "}\n"
+    // Most points are all in the sun or all in the shade: four corners say so, and only an edge is looked at closely.
+    "float sun_tap(float2 t, float z) { return shadow_map.SampleCmpLevelZero(shadow_cmp, t, z - px.w * 0.5); }\n"
     "float sunlight(float3 p, float3 n, float ndl) {\n"
     "  float slope = 1 - ndl;\n"
     "  float3 q = to_sun(p + n * sun.w * (1.5 + 2.5 * slope));\n"
     "  float2 uv = float2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5); float s = 0;\n"
-    "  [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)\n"
-    "    s += shadow_map.SampleCmpLevelZero(shadow_cmp, uv + float2(x, y) * px.w, q.z - px.w * 0.5);\n"
+    "  [unroll] for (int k = 0; k < 4; k++) s += sun_tap(uv + float2((k & 1) * 2.0 - 1.0, (k >> 1) * 2.0 - 1.0) * px.w, q.z);\n"
+    "  if (s < 0.001 || s > 3.999) return s * 0.25;\n"
+    "  s += sun_tap(uv, q.z);\n"
+    "  [unroll] for (int j = 0; j < 2; j++) { float o = (j * 2.0 - 1.0) * px.w; s += sun_tap(uv + float2(o, 0), q.z) + sun_tap(uv + float2(0, o), q.z); }\n"
     "  return s / 9;\n"
+    "}\n"
+    "struct Surface { float3 n; float3 mul; float height; bool gone; };\n"
+    // The texture of a point: its colour over the mean, its height and the normal of its relief.
+    "Surface surface(uint layer, bool leaf, float relief, float3 n0, float2 tuv, float2 du, float2 dv, float3 dp, float3 dq) {\n"
+    "  float4 ti = tex_info[layer - 1u];\n"
+    "  float3 uv = float3(tuv * ti.x, (float)(layer - 1u)); float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
+    "  float4 s = tex_color.SampleGrad(aniso, uv, gx, gy);\n"
+    "  Surface o; o.n = n0; o.mul = s.rgb * ti.yzw; o.height = leaf ? 0.5 : s.a;\n"
+    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
+    "  o.gone = leaf && s.a < 0.5;\n"
+    "  float det = du.x * dv.y - dv.x * du.y;\n"
+    "  if (relief > 0.0001 && abs(det) > 1e-12) {\n"
+    "    float3 T = normalize((dp * dv.y - dq * du.y) / det); float3 B = normalize((dq * du.x - dp * dv.x) / det);\n"
+    "    float tw, th, tn; tex_slope.GetDimensions(tw, th, tn);\n"
+    "    float2 g = tex_slope.SampleGrad(aniso, uv, gx, gy).xy - 128.0 / 255.0;\n"
+    "    o.n = normalize(n0 - (T * g.x + B * g.y) * (relief * 0.004 * ti.x * tw));\n"
+    "  }\n"
+    "  return o;\n"
     "}\n"
     "float4 scene_ps(VOut i) : SV_Target {\n"
     "  float3 n = normalize(i.n);\n"
     "  uint texid = (i.k.x >> 9) & 127u;\n"
     "  float relief = (float)((i.k.x >> 16) & 255u) / 80.0;\n"
+    "  bool leaf = (i.k.x & 128u) != 0u;\n"
     "  float3 base = i.c.rgb;\n"
     "  float a = i.c.a;\n"
-    "  float pat = pattern(i.k.x & 255, i.uv);\n"
+    "  float pat = pattern(i.k.x & 63, i.uv);\n"
     // The size of a pixel on the texture has to be known before any `if`.
     "  float2 du = ddx(i.uv); float2 dv = ddy(i.uv); float3 dp = ddx(i.p); float3 dq = ddy(i.p);\n"
     "  if (texid > 0 && texid <= 32u) {\n"
-    "    float4 ti = tex_info[texid - 1u];\n"
-    "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
-    "    float slice = (float)(texid - 1u);\n"
-    "    float4 s = tex_color.SampleGrad(aniso, float3(uv, slice), gx, gy);\n"
-    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
-    "    if (s.a < 0.5) discard;\n"
-    "    float det = du.x * dv.y - dv.x * du.y;\n"
-    "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
-    "      float3 T = normalize((dp * dv.y - dq * du.y) / det); float3 B = normalize((dq * du.x - dp * dv.x) / det);\n"
-    // Half a texel, or half a pixel if it is larger, to each side.
-    "      float e = max(1.0 / 512.0, max(length(gx), length(gy))) * 0.5;\n"
-    "      float hu = tex_height.SampleGrad(aniso, float3(uv + float2(e, 0), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(e, 0), slice), gx, gy);\n"
-    "      float hv = tex_height.SampleGrad(aniso, float3(uv + float2(0, e), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(0, e), slice), gx, gy);\n"
-    "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
-    "    }\n"
-    "    base *= s.rgb * float3(ti.y, ti.z, ti.w);\n"
+    "    Surface q = surface(texid, leaf, relief, n, i.uv, du, dv, dp, dq);\n"
+    "    if (q.gone) discard;\n"
+    "    n = q.n; base *= q.mul;\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  float ndl = saturate(dot(n, sun.xyz)) * tone.w;\n"
@@ -330,9 +348,9 @@ static const char SHADERS[] =
     "  float drop = eye.z - land.w;\n"
     "  if (d.z < -1e-6 && drop > 0.0 && terrain_bounds.z > terrain_bounds.x) {\n"
     "    float t = drop / -d.z;\n"
-    "    return float4(land_at(eye.xy + d.xy * t, t), 1.0);\n"
+    "    return float4(land_at(eye.xy + d.xy * t, t) * look.x, 1.0);\n"
     "  }\n"
-    "  return float4(live_sky(d, false), 1.0);\n"
+    "  return float4(live_sky(d, false) * look.x, 1.0);\n"
     "}\n"
     "float4 tone_ps(Full i) : SV_Target {\n"
     "  float3 c = max(hdr.SampleLevel(bilinear, i.uv, 0.0).rgb * look.w, 0.0);\n"
@@ -351,54 +369,98 @@ static const char SHADERS[] =
     // A little noise, less than one step of color, so that smooth walls show no bands.
     "  return float4(saturate(s + (cell(floor(i.pos.xy)) - 0.5) / 255.0), 1.0);\n"
     "}\n"
+    // What is out there in a direction: the sky, and the land under a soft horizon.
+    "float3 outdoors(float3 r) { return lerp(land.rgb, live_sky(float3(r.xy, max(r.z, 0.0)), true), smoothstep(-0.10, 0.05, r.z)); }\n"
+    "struct RoomLight { float3 mean; float3 dir; float known; };\n"
+    // The bounced light of a point in the air of a room, from the grid of src/bounce.blood.
+    "RoomLight light_at(float3 p) {\n"
+    "  float3 q = (p - vol_org.xyz) * vol_inv.xyz;\n"
+    "  RoomLight o; o.mean = vol_far.rgb; o.dir = float3(0, 0, 0); o.known = 0;\n"
+    "  if (any(q < 0.0) || any(q > 1.0)) return o;\n"
+    "  float4 a = vol_light.SampleLevel(bilinear, q, 0);\n"
+    "  if (a.a < 0.004) return o;\n"
+    "  o.mean = a.rgb * (vol_inv.w / a.a); o.dir = vol_dir.SampleLevel(bilinear, q, 0).xyz / a.a; o.known = saturate(a.a * 8.0);\n"
+    "  return o;\n"
+    "}\n"
+    // The same point away from the walls of its room, for the light of the next one not to come through them.
+    "float3 kept(float3 p, uint part) {\n"
+    "  if (part == 0u || part > 512u) return p;\n"
+    "  float4 r = keep[part - 1u]; return float3(clamp(p.xy, r.xy, r.zw), p.z);\n"
+    "}\n"
+    // What a smooth surface mirrors of the room around it, without its windows.
+    "float3 room_seen(RoomLight l, float3 r) { return l.mean * clamp(1.0 + 1.5 * dot(l.dir, r), 0.3, 2.0); }\n"
+    // How much of a reflected ray ends in a window: sharp on a polished floor and wide on a dull one.
+    "float windows_seen(float3 p, float3 r, float rough) {\n"
+    "  float seen = 0; int count = (int)vol_far.w;\n"
+    "  [loop] for (int k = 0; k < count && k < 12; k++) {\n"
+    "    float4 room = win_r[k]; float4 c = win_c[k]; float4 h = win_s[k];\n"
+    "    bool along_x = h.z > 0.5;\n"
+    "    float to = along_x ? c.y - p.y : c.x - p.x; float go = along_x ? r.y : r.x;\n"
+    "    bool here = p.x >= room.x && p.y >= room.y && p.x <= room.z && p.y <= room.w && p.z >= h.w && p.z <= c.w && to * go > 0.0001;\n"
+    "    if (here) {\n"
+    "      float t = to / go; float3 hit = p + r * t;\n"
+    "      float side = abs(along_x ? hit.x - c.x : hit.y - c.y) - h.x;\n"
+    "      float blur = max(0.012, t * rough * rough * 1.1);\n"
+    "      seen += smoothstep(blur, -blur, side) * smoothstep(blur, -blur, abs(hit.z - c.z) - h.y);\n"
+    "    }\n"
+    "  }\n"
+    "  return saturate(seen);\n"
+    "}\n"
+    // Share of the light around that a surface mirrors (the fit of Karis for the GGX lobe).
+    "float3 mirror_share(float3 f0, float rough, float ndv) {\n"
+    "  float4 r = rough * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);\n"
+    "  float k = min(r.x * r.x, exp2(-9.28 * ndv)) * r.x + r.y;\n"
+    "  return f0 * (-1.04 * k + r.z) + (1.04 * k + r.w);\n"
+    "}\n"
+    "float3 sun_glint(float3 n, float3 v, float3 l, float rough, float3 f0) {\n"
+    "  float3 h = normalize(l + v);\n"
+    "  float ndh = saturate(dot(n, h)); float ndl = saturate(dot(n, l)); float ndv = saturate(dot(n, v)) + 1e-4;\n"
+    "  float a = max(rough * rough, 0.003); float a2 = a * a; float d = ndh * ndh * (a2 - 1.0) + 1.0;\n"
+    "  float vis = 0.5 / lerp(2.0 * ndl * ndv, ndl + ndv, a);\n"
+    "  float m = 1.0 - saturate(dot(v, h)); float m2 = m * m;\n"
+    "  return (f0 + (1.0 - f0) * (m2 * m2 * m)) * min(a2 / (3.14159265 * d * d) * vis * ndl, 24.0);\n"
+    "}\n"
     "float4 scene_real_ps(VOut i) : SV_Target {\n"
-
     "  float3 n = normalize(i.n);\n"
     "  uint texid = (i.k.x >> 9) & 127u;\n"
     "  float relief = (float)((i.k.x >> 16) & 255u) / 80.0;\n"
+    "  bool leaf = (i.k.x & 128u) != 0u;\n"
     "  bool terrain = i.r < 0.0;\n"
     "  float rough = saturate(abs(i.r));\n"
     "  float3 base_srgb = i.c.rgb;\n"
     "  float a = i.c.a;\n"
-    "  float pat = pattern(i.k.x & 255, i.uv);\n"
+    "  float pat = pattern(i.k.x & 63, i.uv);\n"
     "  float2 du = ddx(i.uv); float2 dv = ddy(i.uv); float3 dp = ddx(i.p); float3 dq = ddy(i.p);\n"
     "  float3 tex_mul = float3(1.0, 1.0, 1.0);\n"
     "  if (texid > 0 && texid <= 32u) {\n"
-    "    float4 ti = tex_info[texid - 1u];\n"
-    "    float2 uv = i.uv * ti.x; float2 gx = du * ti.x; float2 gy = dv * ti.x;\n"
-    "    float slice = (float)(texid - 1u);\n"
-    "    float4 s = tex_color.SampleGrad(aniso, float3(uv, slice), gx, gy);\n"
-    // What is left of a leaf is opaque: with the alpha of its edge it would be drawn as glass.
-    "    if (s.a < 0.5) discard;\n"
-    "    float det = du.x * dv.y - dv.x * du.y;\n"
-    "    if (relief > 0.0001 && abs(det) > 1e-12) {\n"
-    "      float3 T = normalize((dp * dv.y - dq * du.y) / det); float3 B = normalize((dq * du.x - dp * dv.x) / det);\n"
-    "      float e = max(1.0 / 512.0, max(length(gx), length(gy))) * 0.5;\n"
-    "      float hu = tex_height.SampleGrad(aniso, float3(uv + float2(e, 0), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(e, 0), slice), gx, gy);\n"
-    "      float hv = tex_height.SampleGrad(aniso, float3(uv + float2(0, e), slice), gx, gy) - tex_height.SampleGrad(aniso, float3(uv - float2(0, e), slice), gx, gy);\n"
-    "      n = normalize(n - (T * hu + B * hv) * (relief * 0.004 * ti.x / (2.0 * e)));\n"
-    "    }\n"
-    "    tex_mul = s.rgb * float3(ti.y, ti.z, ti.w);\n"
+    "    Surface q = surface(texid, leaf, relief, n, i.uv, du, dv, dp, dq);\n"
+    "    if (q.gone) discard;\n"
+    "    n = q.n; tex_mul = q.mul;\n"
+    "    if (!terrain) rough = clamp(rough + (0.62 - q.height) * 0.35 * (1.0 - rough), 0.04, 1.0);\n"
     "    pat = 1.0;\n"
     "  }\n"
     "  float3 base_lin = srgb_lin3(base_srgb) * pow(max(tex_mul, float3(0.0, 0.0, 0.0)), 2.2) * pat;\n"
     "  float3 view = normalize(eye.xyz - i.p);\n"
-    "  float3 nf = dot(n, view) < 0.0 && texid != 20u ? -n : n;\n"
+    "  float3 nf = dot(n, view) < 0.0 && !leaf ? -n : n;\n"
     "  float ndv = saturate(dot(nf, view));\n"
+    "  bool indoor_vol = vol_inv.w > 0.0;\n"
     "  if (a < 0.999) {\n"
-    "    float f = live_fresnel(ndv, 0.04);\n"
-    "    float3 rd = reflect(-view, nf);\n"
-    "    float3 rb = normalize(lerp(rd, nf, rough * rough * 0.4));\n"
-    "    float3 refl = live_sky(rb, true) * (f * LIVE_ENV_REFLECT);\n"
+    "    float one = live_fresnel(ndv, 0.04); float f = 2.0 * one / (1.0 + one);\n"
+    "    float3 r = reflect(-view, nf);\n"
+    "    float3 mirrored = live_sky(r, true) * LIVE_ENV_REFLECT;\n"
+    "    if (indoor_vol) {\n"
+    "      RoomLight near_by = light_at(i.p + nf * vol_org.w);\n"
+    "      mirrored = lerp(outdoors(r) * look.x, room_seen(near_by, r), near_by.known);\n"
+    "    }\n"
     "    float lum = dot(base_lin, float3(0.2126, 0.7152, 0.0722));\n"
     "    float tint = 0.98 * (0.95 + 0.05 * lum);\n"
-    "    return float4(refl, saturate(1.0 - (1.0 - f) * tint));\n"
+    "    return float4(mirrored * f, saturate(1.0 - (1.0 - f) * tint));\n"
     "  }\n"
     "  float3 L = normalize(real_sun.xyz);\n"
     "  float ndl = saturate(dot(nf, L));\n"
     "  float vis = 1.0;\n"
     "  if (ndl > 0.001 && (sun_real.r + sun_real.g + sun_real.b) > 0.0) vis = sunlight(i.p, nf, ndl);\n"
-    "  float ao = 1.0;\n"
+    "  float ao = 1.0; float ao_near = 1.0; float in_room = 0.0; float3 indoor_rad = float3(0, 0, 0);\n"
     "  float room = 0.0;\n"
     "  uint lev = (i.k.x >> 24) & 255u;\n"
     "  if (lev > 0u && lev <= (uint)(look.z + 0.5)) {\n"
@@ -419,12 +481,36 @@ static const char SHADERS[] =
     "    ao = lerp(1.0, pa * win, inner);\n"
     "    float floor_k = smoothstep(0.25, 0.0, i.p.z - po.x) * smoothstep(0.6, 0.9, abs(nf.z));\n"
     "    ao *= 1.0 - 0.5 * pm.a * floor_k * inner;\n"
+    "    ao_near = (1.0 - 0.45 * oc) * (1.0 - pared * (0.25 * foot + 0.15 * edge)) * (1.0 - 0.55 * pm.a * floor_k);\n"
     "    if (inner < 0.99) {\n"
     "      float outk = 1.0 - smoothstep(0.0, 0.5, inner);\n"
     "      float foot_o = exp(-max(0.0, i.p.z - po.x) / 0.35);\n"
     "      float eave_o = exp(-max(0.0, po.y - i.p.z) / 0.30);\n"
     "      ao *= 1.0 - outk * pared * (0.28 * foot_o + 0.16 * eave_o);\n"
     "    }\n"
+    "  }\n"
+    // In a room: the light that the grid has for this side, the sun through the windows, and the room and its windows mirrored.
+    "  if (indoor_vol && room > 0.01) {\n"
+    "    float3 face = normalize(dot(i.n, view) < 0.0 ? -i.n : i.n);\n"
+    "    RoomLight here = light_at(kept(i.p + face * vol_org.w, i.part));\n"
+    "    float3 around = here.mean * max(1.0 + 2.0 * dot(here.dir, nf), 0.12);\n"
+    "    bool metal = (i.k.x & 64u) != 0u;\n"
+    "    float3 f0 = metal ? base_lin : float3(0.04, 0.04, 0.04);\n"
+    "    float3 share = mirror_share(f0, rough, ndv);\n"
+    "    float3 body = metal ? float3(0, 0, 0) : base_lin * (1.0 - share);\n"
+    "    float soft_ao = lerp(1.0, ao_near, 0.6);\n"
+    "    float3 inside = body * (around * soft_ao + sun_real.rgb * (ndl * vis / 3.14159265));\n"
+    "    if (ndl > 0.001 && vis > 0.0) inside += sun_real.rgb * sun_glint(nf, view, L, rough, f0) * vis;\n"
+    "    float3 r = reflect(-view, nf);\n"
+    "    float3 mirrored = room_seen(here, r) * soft_ao;\n"
+    "    if (rough < 0.75) {\n"
+    "      float seen = windows_seen(i.p, r, rough);\n"
+    "      if (seen > 0.0) mirrored = lerp(mirrored, outdoors(r), seen * smoothstep(0.35, 0.95, ao_near));\n"
+    "    }\n"
+    "    inside += mirrored * share;\n"
+    "    in_room = here.known * room;\n"
+    "    if (in_room > 0.99) return float4(inside, 1.0);\n"
+    "    indoor_rad = inside;\n"
     "  }\n"
     "  float3 hemi = lerp(hemi_gnd.rgb, hemi_sky.rgb, 0.5 + 0.5 * nf.z);\n"
     "  float3 rad = base_lin * (hemi * ao + sun_real.rgb * (ndl * vis)) / 3.14159265;\n"
@@ -446,13 +532,14 @@ static const char SHADERS[] =
     "    float ek = live_fresnel(ndv, 0.04 + 0.08 * (1.0 - rough)) * LIVE_ENV_REFLECT * (1.0 - 0.45 * rough) * ao;\n"
     "    rad += ec * ek;\n"
     "  }\n"
+    "  rad = lerp(rad * look.x, indoor_rad, in_room);\n"
     "  if (terrain) {\n"
     "    float edge = min(min(i.p.x - terrain_bounds.x, terrain_bounds.z - i.p.x), min(i.p.y - terrain_bounds.y, terrain_bounds.w - i.p.y));\n"
     "    float fade = smoothstep(0.0, 1.5, edge);\n"
-    "    rad = lerp(land_at(i.p.xy, length(i.p - eye.xyz)), rad, fade);\n"
+    "    rad = lerp(land_at(i.p.xy, length(i.p - eye.xyz)) * look.x, rad, fade);\n"
     "  }\n"
     "  float fog = saturate((length(i.p - eye.xyz) - 70.0) / 210.0);\n"
-    "  rad = lerp(rad, sky_hor.rgb, fog);\n"
+    "  rad = lerp(rad, sky_hor.rgb * look.x, fog);\n"
     "  return float4(rad, 1.0);\n"
     "}\n";
 
@@ -463,31 +550,33 @@ typedef struct FrameData {
     float sun_real[4], real_sun[4], sky_top[4], sky_hor[4], sky_gnd[4], hemi_sky[4], hemi_gnd[4], look[4];
     float pen_bounds[4], pen_z[16][4], pen_out[16][4], terrain_bounds[4], land[4];
     float grade[4];
+    float vol_org[4], vol_inv[4], vol_far[4];
+    float win_c[WINDOWS][4], win_s[WINDOWS][4], win_r[WINDOWS][4];
 } FrameData;
 _Static_assert(sizeof(FrameData) % 16u == 0u, "constant buffers come in blocks of 16 bytes");
-_Static_assert(sizeof(FrameData) == 1392u, "FrameData must match the HLSL constant buffer layout");
+_Static_assert(sizeof(FrameData) == 2016u, "FrameData must match the HLSL constant buffer layout");
 
 typedef struct Vertex {
     float p[3], n[3], uv[2];
     uint8_t color[4];
     float rough; // signed: negative marks terrain
-    uint32_t kind; // bits 0..7 pattern, bit 8 ceiling, 9..15 texture, 16..23 relief, 24..31 level
+    uint32_t kind; // bits 0..5 pattern, bit 6 metal, bit 7 leaf, bit 8 ceiling, 9..15 texture, 16..23 relief, 24..31 level
     uint32_t tag;
+    uint32_t part; // the piece of a room it belongs to, from 1, or 0
 } Vertex;
-_Static_assert(sizeof(Vertex) == 48u, "Vertex must match the input layout");
+_Static_assert(sizeof(Vertex) == 52u, "Vertex must match the input layout");
 
 // Numbers per triangle that Blood sends: three corners, three texture coordinates, color, opacity, pattern,
 // ceiling, texture catalog slot (1..20), relief strength, level slot and signed roughness.
-#define TRI_FLOATS 28u
+#define TRI_FLOATS 29u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
 #define TEX_COUNT 32u // At least the names of src/textures.blood, and the size of tex_info.
-#define TEX_LEVELS 10u
-#define TEX_SIZE 512u
 
 typedef struct Mesh {
     ID3D11Buffer *buf;
-    UINT opaque; // vertices, which come first
+    UINT solid;  // vertices without the cards of leaves, which come first
+    UINT opaque; // those and the leaves
     UINT total;
 } Mesh;
 
@@ -524,8 +613,15 @@ typedef struct Gpu {
     ID3D11DepthStencilView *shadow_dsv;
     ID3D11ShaderResourceView *shadow_srv;
 
-    ID3D11Texture2D *tex_color, *tex_height;
-    ID3D11ShaderResourceView *tex_color_srv, *tex_height_srv;
+    ID3D11Texture2D *tex_color, *tex_slope;
+    ID3D11ShaderResourceView *tex_color_srv, *tex_slope_srv;
+    uint32_t tex_size, tex_levels, tex_room, tex_used; // room: layers of the arrays
+    uint8_t tex_layer[TEX_COUNT + 1u]; // layer of each texture from 1, or 0
+
+    ID3D11Texture3D *vol_light, *vol_dir;
+    ID3D11ShaderResourceView *vol_light_srv, *vol_dir_srv;
+    RoomLight light;
+    ID3D11Buffer *keep;
     bool tex_ready, tex_failed;
     float tex_info[32][4];
 
@@ -536,7 +632,7 @@ typedef struct Gpu {
     ID3D11Buffer *frame;
     ID3D11SamplerState *shadow_cmp, *bilinear, *aniso;
     ID3D11RasterizerState *solid, *both_sides;
-    ID3D11DepthStencilState *depth_write, *depth_read, *depth_off, *depth_sun;
+    ID3D11DepthStencilState *depth_write, *depth_read, *depth_off, *depth_sun, *depth_same, *depth_empty;
     ID3D11BlendState *blend, *blend_real;
 
     Mesh mesh[2]; // 0 the house, 1 the doors that move
@@ -604,9 +700,9 @@ void bb_gpu_close(void) {
     RELEASE(g.shadow_dsv);
     RELEASE(g.shadow);
     RELEASE(g.tex_color_srv);
-    RELEASE(g.tex_height_srv);
+    RELEASE(g.tex_slope_srv);
     RELEASE(g.tex_color);
-    RELEASE(g.tex_height);
+    RELEASE(g.tex_slope);
     RELEASE(g.scene_vs);
     RELEASE(g.shadow_vs);
     RELEASE(g.full_vs);
@@ -628,6 +724,13 @@ void bb_gpu_close(void) {
     RELEASE(g.depth_read);
     RELEASE(g.depth_off);
     RELEASE(g.depth_sun);
+    RELEASE(g.depth_same);
+    RELEASE(g.depth_empty);
+    RELEASE(g.vol_light_srv);
+    RELEASE(g.vol_dir_srv);
+    RELEASE(g.vol_light);
+    RELEASE(g.vol_dir);
+    RELEASE(g.keep);
     RELEASE(g.blend);
     RELEASE(g.blend_real);
     RELEASE(g.chain);
@@ -684,6 +787,7 @@ static bool make_shaders(void) {
             { "COLOR", 0u, DXGI_FORMAT_R8G8B8A8_UNORM, 0u, (UINT)offsetof(Vertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0u },
             { "TEXCOORD", 1u, DXGI_FORMAT_R32G32_UINT, 0u, (UINT)offsetof(Vertex, kind), D3D11_INPUT_PER_VERTEX_DATA, 0u },
             { "TEXCOORD", 2u, DXGI_FORMAT_R32_FLOAT, 0u, (UINT)offsetof(Vertex, rough), D3D11_INPUT_PER_VERTEX_DATA, 0u },
+            { "TEXCOORD", 3u, DXGI_FORMAT_R32_UINT, 0u, (UINT)offsetof(Vertex, part), D3D11_INPUT_PER_VERTEX_DATA, 0u },
         };
         ok = SUCCEEDED(ID3D11Device_CreateInputLayout(g.dev, in, (UINT)(sizeof in / sizeof in[0]), ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), &g.layout));
     }
@@ -723,6 +827,8 @@ static bool make_states(void) {
     b.Usage = D3D11_USAGE_DEFAULT;
     b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(ID3D11Device_CreateBuffer(g.dev, &b, NULL, &g.frame))) return false;
+    b.ByteWidth = ROOM_PARTS * 16u;
+    if (FAILED(ID3D11Device_CreateBuffer(g.dev, &b, NULL, &g.keep))) return false;
 
     D3D11_SAMPLER_DESC s;
     memset(&s, 0, sizeof s);
@@ -762,7 +868,12 @@ static bool make_states(void) {
     if (FAILED(ID3D11Device_CreateDepthStencilState(g.dev, &d, &g.depth_sun))) return false;
     d.DepthFunc = D3D11_COMPARISON_GREATER;
     if (FAILED(ID3D11Device_CreateDepthStencilState(g.dev, &d, &g.depth_write))) return false;
+    // After the depths are known, each point is lit once and the sky only where there is nothing.
+    d.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+    if (FAILED(ID3D11Device_CreateDepthStencilState(g.dev, &d, &g.depth_same))) return false;
     d.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    d.DepthFunc = D3D11_COMPARISON_EQUAL;
+    if (FAILED(ID3D11Device_CreateDepthStencilState(g.dev, &d, &g.depth_empty))) return false;
     d.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
     if (FAILED(ID3D11Device_CreateDepthStencilState(g.dev, &d, &g.depth_read))) return false;
 
@@ -920,14 +1031,12 @@ static bool is_leaf(const float *t) {
     return t[25] * t[25] + t[26] * t[26] + t[27] * t[27] > 1e-7f;
 }
 
-static uint8_t to_byte(float x) { return (uint8_t)(x <= 0.0f ? 0.0f : (x >= 255.0f ? 255.0f : x + 0.5f)); }
-
 // Replaces a mesh: `slot` 0 is the house and 1 the doors that move. Triangles are counterclockwise seen from outside.
 int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint64_t count) {
     if (!g.dev || slot < 0 || slot > 1 || count > MAX_TRIS) return 0;
     Mesh *m = &g.mesh[slot];
     RELEASE(m->buf);
-    m->opaque = m->total = 0u;
+    m->solid = m->opaque = m->total = 0u;
     g.shadow_stale = true;
     if (count == 0u) {
         if (slot == 0) { g.terrain[0] = g.terrain[1] = g.terrain[2] = g.terrain[3] = 0.0f; }
@@ -943,10 +1052,11 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
     float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
     float tlo[2] = { 1e30f, 1e30f }, thi[2] = { -1e30f, -1e30f }, tz[2] = { 1e30f, -1e30f };
     bool has_terrain = false;
-    for (int pass = 0; pass < 2; pass++) {
+    // First what is solid, then the cards of leaves, which have holes, and then the glass.
+    for (int pass = 0; pass < 3; pass++) {
         for (uint64_t i = 0; i < count; i++) {
             const float *t = tris + i * TRI_FLOATS;
-            if ((t[18] >= 0.999f) != (pass == 0)) continue;
+            if ((t[18] < 0.999f ? 2 : ((uint32_t)(t[21] + 0.5f) == LEAVES ? 1 : 0)) != pass) continue;
             float a[3], b[3];
             for (int k = 0; k < 3; k++) {
                 a[k] = t[3 + k] - t[k];
@@ -991,17 +1101,21 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 q->color[2] = to_byte(t[17]);
                 q->color[3] = to_byte(t[18] * 255.0f);
                 q->rough = roughness;
-                uint32_t texid = 0u, rel = 0u;
+                uint32_t texid = 0u, rel = 0u, flags = 0u;
                 if (g.tex_ready && t[21] >= 1.0f) {
                     texid = (uint32_t)(t[21] + 0.5f);
                     if (texid > TEX_COUNT) texid = 0u;
+                    if (texid == LEAVES) flags |= 128u;
+                    if (texid == BRASS || texid == STEEL) flags |= 64u;
+                    texid = texid ? g.tex_layer[texid] : 0u;
                     if (texid && t[22] > 0.0f) {
                         float rv = t[22] * 80.0f + 0.5f;
                         rel = rv <= 0.0f ? 0u : (rv >= 255.0f ? 255u : (uint32_t)rv);
                     }
                 }
-                q->kind = ((uint32_t)t[19] & 255u) | (t[20] > 0.5f ? 256u : 0u) | (texid << 9) | (rel << 16) | (level << 24);
+                q->kind = ((uint32_t)t[19] & 63u) | flags | (t[20] > 0.5f ? 256u : 0u) | (texid << 9) | (rel << 16) | (level << 24);
                 q->tag = tags[i];
+                q->part = t[28] > 0.5f && t[28] < (float)ROOM_PARTS ? (uint32_t)(t[28] + 0.5f) : 0u;
             }
             if (leaf) {
                 v[n] = v[n - 3u];
@@ -1010,7 +1124,8 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 n += 3u;
             }
         }
-        if (pass == 0) m->opaque = n;
+        if (pass == 0) m->solid = n;
+        if (pass == 1) m->opaque = n;
     }
     if (slot == 0) {
         if (has_terrain) {
@@ -1032,7 +1147,7 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
         memset(&data, 0, sizeof data);
         data.pSysMem = v;
         ok = SUCCEEDED(ID3D11Device_CreateBuffer(g.dev, &b, &data, &m->buf));
-        if (!ok) m->opaque = m->total = 0u;
+        if (!ok) m->solid = m->opaque = m->total = 0u;
         if (slot == 0) {
             float sum = 0.0f;
             for (int k = 0; k < 3; k++) {
@@ -1109,67 +1224,171 @@ int32_t bb_gpu_penumbra(uint32_t w, uint32_t h, uint32_t count, float x0, float 
     return 1;
 }
 
+static bool array_srv(ID3D11Texture2D *tex, DXGI_FORMAT format, uint32_t layers, ID3D11ShaderResourceView **out) {
+    D3D11_SHADER_RESOURCE_VIEW_DESC s;
+    memset(&s, 0, sizeof s);
+    s.Format = format;
+    s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    s.Texture2DArray.MipLevels = g.tex_levels;
+    s.Texture2DArray.ArraySize = layers;
+    return SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)tex, &s, out));
+}
+
+static void drop_textures(void) {
+    RELEASE(g.tex_color_srv);
+    RELEASE(g.tex_slope_srv);
+    RELEASE(g.tex_color);
+    RELEASE(g.tex_slope);
+    g.tex_ready = false;
+    g.tex_room = g.tex_used = 0u;
+    memset(g.tex_layer, 0, sizeof g.tex_layer);
+}
+
+// Makes room for more textures, and keeps the ones already there. A house uses a few of them, and each takes megabytes.
+static bool grow_textures(uint32_t size) {
+    uint32_t old = g.tex_room, room = old ? old * 2u : 8u;
+    if (room > TEX_COUNT) room = TEX_COUNT;
+    if (!old) {
+        g.tex_size = size;
+        g.tex_levels = 1u;
+        while ((size >> g.tex_levels) > 0u) g.tex_levels++;
+    }
+    D3D11_TEXTURE2D_DESC t;
+    memset(&t, 0, sizeof t);
+    t.Width = t.Height = size;
+    t.MipLevels = g.tex_levels;
+    t.ArraySize = room;
+    t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    t.SampleDesc.Count = 1u;
+    t.Usage = D3D11_USAGE_DEFAULT;
+    t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D *color = NULL, *slope = NULL;
+    ID3D11ShaderResourceView *color_srv = NULL, *slope_srv = NULL;
+    bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &t, NULL, &color));
+    t.Format = DXGI_FORMAT_R8G8_UNORM;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &t, NULL, &slope))
+        && array_srv(color, DXGI_FORMAT_R8G8B8A8_UNORM, room, &color_srv) && array_srv(slope, DXGI_FORMAT_R8G8_UNORM, room, &slope_srv);
+    if (!ok) {
+        RELEASE(color_srv);
+        RELEASE(slope_srv);
+        RELEASE(color);
+        RELEASE(slope);
+        return false;
+    }
+    for (uint32_t i = 0u; i < old * g.tex_levels; i++) {
+        ID3D11DeviceContext_CopySubresourceRegion(g.ctx, (ID3D11Resource *)color, i, 0u, 0u, 0u, (ID3D11Resource *)g.tex_color, i, NULL);
+        ID3D11DeviceContext_CopySubresourceRegion(g.ctx, (ID3D11Resource *)slope, i, 0u, 0u, 0u, (ID3D11Resource *)g.tex_slope, i, NULL);
+    }
+    RELEASE(g.tex_color_srv);
+    RELEASE(g.tex_slope_srv);
+    RELEASE(g.tex_color);
+    RELEASE(g.tex_slope);
+    g.tex_color = color; g.tex_slope = slope;
+    g.tex_color_srv = color_srv; g.tex_slope_srv = slope_srv;
+    g.tex_room = room;
+    return true;
+}
+
+// Uploads one texture and all its mips. Returns 0 if textures are not available; the caller then keeps the flat pattern look.
 int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
                        float inv_size, float gain_r, float gain_g, float gain_b) {
-    if (!g.dev || g.tex_failed || slot < 1 || slot > (int32_t)TEX_COUNT || !color || !height || size != TEX_SIZE) return 0;
-    if (!g.tex_color || !g.tex_height) {
-        D3D11_TEXTURE2D_DESC t;
-        memset(&t, 0, sizeof t);
-        t.Width = size;
-        t.Height = size;
-        t.MipLevels = TEX_LEVELS;
-        t.ArraySize = TEX_COUNT;
-        t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        t.SampleDesc.Count = 1u;
-        t.Usage = D3D11_USAGE_DEFAULT;
-        t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_TEXTURE2D_DESC th = t;
-        th.Format = DXGI_FORMAT_R8_UNORM;
-        bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &t, NULL, &g.tex_color))
-            && SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &th, NULL, &g.tex_height));
-        if (ok) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC s;
-            memset(&s, 0, sizeof s);
-            s.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-            s.Texture2DArray.MostDetailedMip = 0u;
-            s.Texture2DArray.MipLevels = TEX_LEVELS;
-            s.Texture2DArray.FirstArraySlice = 0u;
-            s.Texture2DArray.ArraySize = TEX_COUNT;
-            ok = SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.tex_color, &s, &g.tex_color_srv));
-            if (ok) {
-                s.Format = DXGI_FORMAT_R8_UNORM;
-                ok = SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.tex_height, &s, &g.tex_height_srv));
-            }
-        }
-        if (!ok) {
+    if (!g.dev || g.tex_failed || slot < 1 || slot > (int32_t)TEX_COUNT || !color || !height) return 0;
+    if (size < 4u || size > 4096u || (size & (size - 1u)) || (g.tex_room && size != g.tex_size)) return 0;
+    uint8_t *tmp = (uint8_t *)malloc((size_t)size * size * 4u);
+    if (!tmp) return 0;
+    uint32_t layer = g.tex_layer[slot];
+    if (!layer) {
+        if (g.tex_used == g.tex_room && !grow_textures(size)) {
+            free(tmp);
+            drop_textures();
             g.tex_failed = true;
-            g.tex_ready = false;
-            RELEASE(g.tex_color_srv);
-            RELEASE(g.tex_height_srv);
-            RELEASE(g.tex_color);
-            RELEASE(g.tex_height);
             return 0;
         }
+        layer = ++g.tex_used;
     }
     uint64_t coff = 0u, hoff = 0u;
     uint32_t w = size;
-    for (uint32_t l = 0u; l < TEX_LEVELS; l++) {
+    for (uint32_t l = 0u; l < g.tex_levels; l++) {
         // The same as D3D11CalcSubresource, which only exists for C++.
-        UINT sub = l + (UINT)(slot - 1) * TEX_LEVELS;
-        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_color, sub, NULL, color + coff, w * 4u, 0u);
-        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_height, sub, NULL, height + hoff, w, 0u);
+        UINT sub = l + (UINT)(layer - 1u) * g.tex_levels;
+        const uint8_t *c = color + coff;
+        if (slot != (int32_t)LEAVES) {
+            // Only leaves have holes: the rest takes its height there.
+            memcpy(tmp, c, (size_t)w * w * 4u);
+            for (size_t i = 0u; i < (size_t)w * w; i++) tmp[i * 4u + 3u] = height[hoff + i];
+            c = tmp;
+        }
+        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_color, sub, NULL, c, w * 4u, 0u);
+        slopes_of(height + hoff, w, l, tmp);
+        ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.tex_slope, sub, NULL, tmp, w * 2u, 0u);
         coff += (uint64_t)w * w * 4u;
         hoff += (uint64_t)w * w;
         w >>= 1u;
     }
-    g.tex_info[slot - 1][0] = inv_size;
-    g.tex_info[slot - 1][1] = gain_r;
-    g.tex_info[slot - 1][2] = gain_g;
-    g.tex_info[slot - 1][3] = gain_b;
+    free(tmp);
+    g.tex_info[layer - 1u][0] = inv_size;
+    g.tex_info[layer - 1u][1] = gain_r;
+    g.tex_info[layer - 1u][2] = gain_g;
+    g.tex_info[layer - 1u][3] = gain_b;
+    g.tex_layer[slot] = (uint8_t)layer;
     g.tex_ready = true;
     return 1;
 }
+
+static void drop_light(void) {
+    RELEASE(g.vol_light_srv);
+    RELEASE(g.vol_dir_srv);
+    RELEASE(g.vol_light);
+    RELEASE(g.vol_dir);
+    g.light.vol_inv[3] = 0.0f;
+    g.light.window_count = 0u;
+}
+
+// The bounced light of the rooms, from src/bounce.blood. `info`: corner, step along the floor and up, how far from a surface it is
+// read, how much it is raised and the light where nothing is known; then twelve numbers for each window. Without points it is taken away.
+int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, uint32_t windows, const float *data) {
+    if (!g.dev) return 0;
+    uint64_t n = (uint64_t)nx * ny * nz;
+    if (n == 0u) { drop_light(); return 1; }
+    if (!info || !data || nx > 2048u || ny > 2048u || nz > 2048u || n > 4000000u) return 0;
+    size_t row = (size_t)nx * 8u;
+    uint8_t *a = (uint8_t *)malloc(row * ny * nz), *b = (uint8_t *)malloc(row * ny * nz);
+    if (!a || !b) { free(a); free(b); return 0; }
+    light_texels(data, nx, n, row, a, b);
+    drop_light();
+    D3D11_TEXTURE3D_DESC t;
+    memset(&t, 0, sizeof t);
+    t.Width = nx; t.Height = ny; t.Depth = nz;
+    t.MipLevels = 1u;
+    t.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    t.Usage = D3D11_USAGE_IMMUTABLE;
+    t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA from = { a, (UINT)row, (UINT)(row * ny) };
+    bool ok = SUCCEEDED(ID3D11Device_CreateTexture3D(g.dev, &t, &from, &g.vol_light));
+    from.pSysMem = b;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateTexture3D(g.dev, &t, &from, &g.vol_dir))
+        && SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.vol_light, NULL, &g.vol_light_srv))
+        && SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.vol_dir, NULL, &g.vol_dir_srv));
+    free(a);
+    free(b);
+    if (!ok) { drop_light(); return 0; }
+    light_info(&g.light, nx, ny, nz, info, windows);
+    return 1;
+}
+
+// Where the grid of light can be read in each piece of a room: x0, y0, x1, y1.
+int32_t bb_gpu_rooms(uint32_t count, const float *keep) {
+    if (!g.dev || !g.keep) return 0;
+    static float all[ROOM_PARTS][4];
+    if (count > ROOM_PARTS) count = ROOM_PARTS;
+    memset(all, 0, sizeof all);
+    if (count && keep) memcpy(all, keep, (size_t)count * 16u);
+    ID3D11DeviceContext_UpdateSubresource(g.ctx, (ID3D11Resource *)g.keep, 0u, NULL, all, 0u, 0u);
+    return 1;
+}
+
+// How bright the next pictures are, for eyes used to the light where they are. 0: the one of the time of the day.
+void bb_gpu_exposure(float k) { g.light.exposure = isfinite(k) && k > 0.0f ? k : 0.0f; }
 
 static void draw(const Mesh *m, UINT first, UINT count) {
     if (!m->buf || count == 0u) return;
@@ -1242,7 +1461,6 @@ static void sunlight_now(float s[3], float tone[4]) {
 #define LIVE_HEMI_OUT 1.35f
 #define LIVE_HEMI_IN 1.95f
 #define LIVE_ENV_REFLECT 0.3f
-#define LIVE_EXPOSURE_OUT 0.92f
 #define LIVE_EXPOSURE_IN 1.0f
 
 static float srgb_lin(float c255) {
@@ -1378,6 +1596,7 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
     bool real = look != 0u && g.real_shaders && g.real_targets && !g.pen_failed;
     if (real) {
         live_env_now(&f, interior != 0u);
+        light_now(&f, &g.light);
         if (g.env_ready && sky_look != 0u) {
             memcpy(f.sky_top, g.sky_env, 3u * sizeof(float));
             memcpy(f.sky_hor, g.sky_env + 3u, 3u * sizeof(float));
@@ -1393,7 +1612,10 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
     ID3D11DeviceContext *c = g.ctx;
     ID3D11DeviceContext_UpdateSubresource(c, (ID3D11Resource *)g.frame, 0u, NULL, &f, 0u, 0u);
     ID3D11DeviceContext_VSSetConstantBuffers(c, 0u, 1u, &g.frame);
-    ID3D11DeviceContext_PSSetConstantBuffers(c, 0u, 1u, &g.frame);
+    ID3D11Buffer *numbers[2] = { g.frame, g.keep };
+    ID3D11DeviceContext_PSSetConstantBuffers(c, 0u, 2u, numbers);
+    ID3D11ShaderResourceView *grid[2] = { g.vol_light_srv, g.vol_dir_srv };
+    ID3D11DeviceContext_PSSetShaderResources(c, 7u, 2u, grid);
     ID3D11DeviceContext_IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetInputLayout(c, g.layout);
     ID3D11ShaderResourceView *none[2] = { NULL, NULL };
@@ -1421,22 +1643,29 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
         ID3D11DeviceContext_OMSetRenderTargets(c, 1u, &g.color_real_rtv, g.depth_dsv);
         ID3D11DeviceContext_ClearDepthStencilView(c, g.depth_dsv, D3D11_CLEAR_DEPTH, 0.0f, 0u);
         viewport(g.w, g.h);
-        ID3D11DeviceContext_RSSetState(c, g.both_sides);
+        ID3D11DeviceContext_RSSetState(c, g.solid);
         ID3D11DeviceContext_OMSetBlendState(c, NULL, NULL, 0xFFFFFFFFu);
-        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_off, 0u);
-        ID3D11DeviceContext_VSSetShader(c, g.full_vs, NULL, 0u);
-        ID3D11DeviceContext_PSSetShader(c, g.sky_real_ps, NULL, 0u);
-        ID3D11DeviceContext_Draw(c, 3u, 0u);
+        // First only how far everything is. With the same vertex shader, or the depths would not match.
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_write, 0u);
+        ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, NULL, NULL, 0u);
+        for (int i = 0; i < 2; i++) draw(&g.mesh[i], 0u, g.mesh[i].solid);
 
         ID3D11SamplerState *samplers[3] = { g.shadow_cmp, g.bilinear, g.aniso };
         ID3D11DeviceContext_PSSetSamplers(c, 0u, 3u, samplers);
-        ID3D11ShaderResourceView *srvs[5] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_height_srv, g.pen_srv };
+        ID3D11ShaderResourceView *srvs[5] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_slope_srv, g.pen_srv };
         ID3D11DeviceContext_PSSetShaderResources(c, 0u, 5u, srvs);
+        ID3D11DeviceContext_PSSetShader(c, g.scene_real_ps, NULL, 0u);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_same, 0u);
+        for (int i = 0; i < 2; i++) draw(&g.mesh[i], 0u, g.mesh[i].opaque);
+
+        ID3D11DeviceContext_RSSetState(c, g.both_sides);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_empty, 0u);
+        ID3D11DeviceContext_VSSetShader(c, g.full_vs, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, g.sky_real_ps, NULL, 0u);
+        ID3D11DeviceContext_Draw(c, 3u, 0u);
         ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
         ID3D11DeviceContext_PSSetShader(c, g.scene_real_ps, NULL, 0u);
-        ID3D11DeviceContext_RSSetState(c, g.solid);
-        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_write, 0u);
-        for (int i = 0; i < 2; i++) draw(&g.mesh[i], 0u, g.mesh[i].opaque);
         ID3D11DeviceContext_RSSetState(c, g.both_sides);
         ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_read, 0u);
         ID3D11DeviceContext_OMSetBlendState(c, g.blend_real, NULL, 0xFFFFFFFFu);
@@ -1456,7 +1685,7 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
 
         ID3D11SamplerState *samplers[3] = { g.shadow_cmp, g.bilinear, g.aniso };
         ID3D11DeviceContext_PSSetSamplers(c, 0u, 3u, samplers);
-        ID3D11ShaderResourceView *srvs[4] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_height_srv };
+        ID3D11ShaderResourceView *srvs[4] = { g.shadow_srv, NULL, g.tex_color_srv, g.tex_slope_srv };
         ID3D11DeviceContext_PSSetShaderResources(c, 0u, 4u, srvs);
         ID3D11DeviceContext_VSSetShader(c, g.scene_vs, NULL, 0u);
         ID3D11DeviceContext_PSSetShader(c, g.scene_ps, NULL, 0u);
@@ -2035,6 +2264,12 @@ int32_t bb_gpu_frame(const float *cam, uint32_t highlight, int32_t look, int32_t
     return 0;
 }
 
+int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, uint32_t windows, const float *data) {
+    (void)nx; (void)ny; (void)nz; (void)info; (void)windows; (void)data;
+    return 0;
+}
+int32_t bb_gpu_rooms(uint32_t count, const float *keep) { (void)count; (void)keep; return 0; }
+void bb_gpu_exposure(float k) { (void)k; }
 void bb_gpu_set_sun(float dx, float dy, float dz) {
     (void)dx;
     (void)dy;

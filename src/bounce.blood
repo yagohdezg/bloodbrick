@@ -1,0 +1,538 @@
+/// The light inside the house: what comes in through the windows and goes from surface to surface. It is worked out once for a
+/// house and a sun, on a grid of points that fills the rooms, and then read twice per pixel: that is what makes it fast.
+namespace bloodbrick
+
+/// Distance between points, in meters, along the floor and upwards. The walls are at least 10 cm thick: with this distance and
+/// `bias`, a wall never takes the light of the room behind it.
+priv const BOUNCE_STEP: f64 = 0.25
+priv const BOUNCE_STEP_Z: f64 = 0.45
+/// The most points, for large houses: beyond it they are farther apart.
+priv const BOUNCE_MAX: f64 = 120_000.0
+/// Rays from each point, and how many times the light is sent on.
+priv const BOUNCE_RAYS: u64 = 128
+priv const BOUNCE_TIMES: u64 = 4
+/// Numbers of each point: the mean light from everywhere (r, g, b), 1 if the point is in the air of a room, and the mean
+/// direction of the light by its brightness (x, y, z).
+pub const BOUNCE_FLOATS: u64 = 8
+
+/// A window as a source of light: a rectangle of glass with the sky behind it.
+@derive(Copy)
+pub struct WindowLight {
+    pub center: V3
+    /// Half its width and half its height.
+    pub half_w: f64
+    pub half_h: f64
+    /// The wall runs along x.
+    pub along_x: bool
+    /// The room that it lights, where its reflection is seen.
+    pub room: Rect
+    pub z0: f64
+    pub z1: f64
+}
+
+pub struct LightVolume {
+    pub x0: f64
+    pub y0: f64
+    pub z0: f64
+    pub step: f64
+    pub step_z: f64
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub data: Vec<f32>
+    pub windows: Vec<WindowLight>
+}
+
+pub fn LightVolume.empty() -> LightVolume {
+    LightVolume { x0: 0.0, y0: 0.0, z0: 0.0, step: 1.0, step_z: 1.0, nx: 0, ny: 0, nz: 0, data: [], windows: [] }
+}
+
+pub fn LightVolume.present(v: LightVolume) -> bool { v.data.len() > 0 }
+
+/// How far from a surface, along its normal, its light is read.
+pub fn LightVolume.bias(v: LightVolume) -> f64 { (v.step - 0.10).max(0.10) }
+
+/// Light of a point in the air: the mean radiance, its mean direction, and how much of it is known (0 outside the rooms).
+pub fn LightVolume.read(v: LightVolume, p: V3) -> (V3, V3, f64) {
+    let none: (V3, V3, f64) = (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), 0.0)
+    if v.data.len() == 0 { return none }
+    let fx = (p.x - v.x0) / v.step
+    let fy = (p.y - v.y0) / v.step
+    let fz = ((p.z - v.z0) / v.step_z).clamp(0.0, (v.nz - 1).to_f64())
+    if fx < 0.0 || fy < 0.0 || fx > (v.nx - 1).to_f64() || fy > (v.ny - 1).to_f64() { return none }
+    let ix = fx.floor().to_u64()
+    let iy = fy.floor().to_u64()
+    let iz = fz.floor().to_u64()
+    let tx = fx - ix.to_f64()
+    let ty = fy - iy.to_f64()
+    let tz = fz - iz.to_f64()
+    let s: [f64; 7] = [0.0; 7]
+    for k in 0..8u64 {
+        let ox = k & 1u64
+        let oy = (k >> 1u64) & 1u64
+        let oz = (k >> 2u64) & 1u64
+        let w = (if ox == 1u64 { tx } else { 1.0 - tx }) * (if oy == 1u64 { ty } else { 1.0 - ty }) * (if oz == 1u64 { tz } else { 1.0 - tz })
+        if w <= 0.0 { continue }
+        let i = ((iz + oz) * v.ny * v.nx + (iy + oy) * v.nx + ix + ox) * BOUNCE_FLOATS
+        for j in 0..7u64 { s[j] += v.data[i + j].to_f64() * w }
+    }
+    if s[3] < 0.001 { return none }
+    let q = 1.0 / s[3]
+    (v3(s[0] * q, s[1] * q, s[2] * q), v3(s[4] * q, s[5] * q, s[6] * q), s[3])
+}
+
+/// Light that a white surface with normal `n` sends back at a point: its irradiance over pi.
+pub fn LightVolume.on(v: LightVolume, p: V3, n: V3) -> V3 {
+    let (mean, dir, known) = v.read(p.plus(n.times(v.bias())))
+    if known <= 0.0 { return mean }
+    mean.times(lean(dir, n))
+}
+
+/// How much more than the mean a side gets, for the mean direction of the light.
+priv fn lean(dir: V3, n: V3) -> f64 { (1.0 + 2.0 * dir.dot(n)).max(0.12) }
+
+/// The windows of the house that look outside.
+pub fn window_lights(c: Compiled) -> Vec<WindowLight> {
+    let out: Vec<WindowLight> = []
+    for k in c.levels {
+        for h in k.openings {
+            let glazed = h.type == "window" || h.type == "patio_door" || h.type == "sliding"
+            if !glazed || !opens_outside(k.n, h) { continue }
+            let room = rect(h.r.x0 - 4.0, h.r.y0 - 4.0, h.r.x1 + 4.0, h.r.y1 + 4.0)
+            for q in k.n.rooms {
+                if q.id != h.side0 && q.id != h.side1 { continue }
+                // Of a room with several parts, the one that has the window.
+                for r in q.r.rs {
+                    let near = rect(r.x0 - 0.6, r.y0 - 0.6, r.x1 + 0.6, r.y1 + 0.6)
+                    if near.inside(h.r.cx(), h.r.cy(), 0.0) { room = rect(r.x0 - 0.45, r.y0 - 0.45, r.x1 + 0.45, r.y1 + 0.45) }
+                }
+            }
+            out.push(WindowLight {
+                center: v3(h.r.cx(), h.r.cy(), (h.z0 + h.z1) / 2.0), half_w: h.width / 2.0, half_h: (h.z1 - h.z0) / 2.0,
+                along_x: h.horizontal, room, z0: k.n.z - 0.1, z1: k.n.z + k.n.height + 3.0,
+            })
+        }
+    }
+    out
+}
+
+/// The house without the leaves of its inner doors: they are seldom shut, and light goes through them.
+priv fn open_mesh(c: Compiled) -> TaggedMesh {
+    let m = tagged_mesh(c, Scene {})
+    let inner: Vec<str> = []
+    for k in c.levels { for h in k.openings { if h.type == "door" && !opens_outside(k.n, h) { inner.push("${k.n.id}/${h.id}") } } }
+    let shut: Vec<bool> = []
+    for t in m.tags {
+        let mine = false
+        if t.kind == .Door { for q in inner { if q == "${t.level}/${t.id}" { mine = true; break } } }
+        shut.push(mine)
+    }
+    let tris: Vec<Tri> = []
+    for t in m.tris { if t.tag.to_u64() >= shut.len() || !shut[t.tag.to_u64()] { tris.push(t) } }
+    TaggedMesh { tris, palette: m.palette, tags: m.tags }
+}
+
+/// A piece of a room, and how far towards its walls the grid of light can be read without taking some from the room behind them.
+pub struct RoomPart {
+    pub level: str
+    pub room: str
+    pub r: Rect
+    pub keep: Rect
+}
+
+pub fn room_parts(c: Compiled) -> Vec<RoomPart> {
+    let out: Vec<RoomPart> = []
+    let d = BOUNCE_STEP - 0.10
+    for k in c.levels {
+        for q in k.n.rooms {
+            if q.use == "porch" { continue }
+            for r in q.r.rs {
+                // Where a room goes on in another piece there is no wall to keep away from.
+                let far = 1000.0
+                let w = in_any(q.r.rs, r.x0 - 0.01, r.cy()) || in_any(q.r.rs, r.x0 - 0.01, r.y0 + 0.05) || in_any(q.r.rs, r.x0 - 0.01, r.y1 - 0.05)
+                let e = in_any(q.r.rs, r.x1 + 0.01, r.cy()) || in_any(q.r.rs, r.x1 + 0.01, r.y0 + 0.05) || in_any(q.r.rs, r.x1 + 0.01, r.y1 - 0.05)
+                let s = in_any(q.r.rs, r.cx(), r.y0 - 0.01) || in_any(q.r.rs, r.x0 + 0.05, r.y0 - 0.01) || in_any(q.r.rs, r.x1 - 0.05, r.y0 - 0.01)
+                let n = in_any(q.r.rs, r.cx(), r.y1 + 0.01) || in_any(q.r.rs, r.x0 + 0.05, r.y1 + 0.01) || in_any(q.r.rs, r.x1 - 0.05, r.y1 + 0.01)
+                let dx = d.min(r.width() * 0.45)
+                let dy = d.min(r.depth() * 0.45)
+                out.push(RoomPart {
+                    level: k.n.id.clone(), room: q.id.clone(), r,
+                    keep: rect(if w { r.x0 - far } else { r.x0 + dx }, if s { r.y0 - far } else { r.y0 + dy }, if e { r.x1 + far } else { r.x1 - dx }, if n { r.y1 + far } else { r.y1 - dy }),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// What is needed to follow the light: the house, the sun and the sky.
+priv struct BounceScene {
+    p: Photo
+    sun_dir: V3
+    sun: V3
+    sky_top: V3
+    sky_hor: V3
+    hemi_sky: V3
+    hemi_gnd: V3
+    land: V3
+    map: SkyMap
+    /// The rooms of each level, to know what is inside.
+    in_rooms: Vec<BounceLevel>
+}
+
+priv struct BounceLevel { z0: f64, z1: f64, footings: Vec<Rect> }
+
+priv fn BounceScene.inside(s: BounceScene, q: V3) -> bool {
+    for l in s.in_rooms { if q.z > l.z0 && q.z < l.z1 && in_any(l.footings, q.x, q.y) { return true } }
+    false
+}
+
+priv fn BounceScene.sky(s: BounceScene, d: V3) -> V3 {
+    if d.z < 0.0 { return s.land }
+    if s.map.n > 0u32 { return sky_at(s.map, d) }
+    v_lerp(s.sky_hor, s.sky_top, d.z.sqrt())
+}
+
+/// The first solid thing that a ray finds, through glass: where, its normal towards the ray, its material, whether it was seen
+/// from behind, and what the glass let through.
+priv struct BounceHit { pos: V3, n: V3, albedo: V3, back: bool, through: f64, t: f64 }
+
+priv struct BounceSeen { hit: Option<BounceHit> = .None, through: f64 = 0.0 }
+
+priv fn BounceScene.cast(s: BounceScene, o: V3, d: V3) -> BounceSeen {
+    let from = o
+    let gone = 0.0
+    let through = 1.0
+    for _ in 0..8u64 {
+        let found: Option<PhotoHit> = s.p.nearest(from, d, 1000.0)
+        let .Some(h) = found else { return BounceSeen { through } }
+        let t = s.p.tris[h.tri.to_u64()]
+        let mat = s.p.mats[t.mat.to_u64()]
+        gone += h.t
+        from = o.plus(d.times(gone + 0.0005))
+        if mat.glass {
+            through *= 0.94
+            continue
+        }
+        let back = t.n.dot(d) > 0.0
+        return BounceSeen { through, hit: .Some(BounceHit { pos: o.plus(d.times(gone)), n: if back { t.n.times(-1.0) } else { t.n }, albedo: mat.albedo, back, through, t: gone }) }
+    }
+    BounceSeen {}
+}
+
+/// Light of the sun on a surface, over pi.
+priv fn BounceScene.sun_on(s: BounceScene, q: V3, n: V3) -> V3 {
+    let ndl = n.dot(s.sun_dir)
+    if ndl <= 0.0 || s.sun.x + s.sun.y + s.sun.z <= 0.0 { return v3(0.0, 0.0, 0.0) }
+    s.sun.times(ndl * shadow_transmit(s.p, q.plus(n.times(0.002)), s.sun_dir, 1000.0) / std.f64.PI)
+}
+
+/// What is seen out of a window along a ray: the sky, or something outside with its light.
+priv fn BounceScene.outside(s: BounceScene, o: V3, d: V3) -> V3 {
+    let seen = s.cast(o, d)
+    let .Some(h) = seen.hit else { return s.sky(d).times(seen.through) }
+    let hemi = v_lerp(s.hemi_gnd, s.hemi_sky, 0.5 + 0.5 * h.n.z).times(1.0 / std.f64.PI)
+    v_mul(h.albedo, hemi.plus(s.sun_on(h.pos, h.n))).times(h.through)
+}
+
+/// A point of the grid after following its rays: what it sees, for sending the light on without following them again.
+@derive(Copy)
+priv struct BounceRay {
+    /// Light that the surface sends by itself: the sun on it.
+    own: V3
+    albedo: V3
+    /// Where its light is read, already away from the surface, and its normal.
+    at: V3
+    n: V3
+    hit: bool
+}
+
+/// Evenly spread directions.
+priv fn bounce_dirs(n: u64) -> Vec<V3> {
+    let v: Vec<V3> = []
+    for i in 0..n {
+        let z = 1.0 - (2.0 * i.to_f64() + 1.0) / n.to_f64()
+        let r = (1.0 - z * z).sqrt()
+        let a = i.to_f64() * 2.399963229728653
+        v.push(v3(r * a.cos(), r * a.sin(), z))
+    }
+    v
+}
+
+/// The point turned around the vertical by its place, so that the rays of neighbors fall between each other.
+priv fn turned(d: V3, a: f64) -> V3 { v3(d.x * a.cos() - d.y * a.sin(), d.x * a.sin() + d.y * a.cos(), d.z) }
+
+/// Light from the windows at a point, by looking at each one: a few rays to all sides would miss them.
+priv fn from_windows(s: BounceScene, windows: [WindowLight], o: V3) -> ([f64; 6]) {
+    let sum: [f64; 6] = [0.0; 6]
+    for w in windows {
+        let v = w.center.minus(o)
+        if v.dot(v) > 400.0 { continue }
+        let nu = (w.half_w / 0.35).ceil().clamp(1.0, 6.0).to_u64()
+        let nv = (w.half_h / 0.35).ceil().clamp(1.0, 5.0).to_u64()
+        let part = 4.0 * w.half_w * w.half_h / (nu * nv).to_f64()
+        for i in 0..nu {
+            for j in 0..nv {
+                let a = ((i.to_f64() + 0.5) / nu.to_f64() * 2.0 - 1.0) * w.half_w
+                let q = v3(w.center.x + if w.along_x { a } else { 0.0 }, w.center.y + if w.along_x { 0.0 } else { a }, w.center.z + ((j.to_f64() + 0.5) / nv.to_f64() * 2.0 - 1.0) * w.half_h)
+                let to = q.minus(o)
+                let d2 = to.dot(to).max(0.02)
+                let dist = d2.sqrt()
+                let d = to.times(1.0 / dist)
+                let facing = if w.along_x { d.y.abs() } else { d.x.abs() }
+                // Share of all that the point sees.
+                let share = (part * facing / (4.0 * std.f64.PI * d2)).min(0.5 / (nu * nv).to_f64())
+                if share < 0.000005 { continue }
+                let clear = shadow_transmit(s.p, o, d, dist - 0.06)
+                if clear <= 0.0 { continue }
+                let c = s.outside(o.plus(d.times(dist - 0.06)), d).times(share * clear)
+                add_light(mut sum, c, d)
+            }
+        }
+    }
+    sum
+}
+
+/// Adds light `c` that comes from `d`.
+@inline(always)
+priv fn add_light(mut sum: [f64; 6], c: V3, d: V3) {
+    let l = light_of(c)
+    sum[0] += c.x
+    sum[1] += c.y
+    sum[2] += c.z
+    sum[3] += l * d.x
+    sum[4] += l * d.y
+    sum[5] += l * d.z
+}
+
+priv fn store(mut out: [f32], i: u64, sum: [f64; 6], known: bool) {
+    let l = light_of(v3(sum[0], sum[1], sum[2]))
+    let k = if l > 0.0000001 { 1.0 / l } else { 0.0 }
+    out[i] = sum[0].to_f32()
+    out[i + 1] = sum[1].to_f32()
+    out[i + 2] = sum[2].to_f32()
+    out[i + 3] = if known { 1.0f32 } else { 0.0f32 }
+    // The direction goes with the light it belongs to, so that mixing two points mixes their light.
+    out[i + 4] = (sum[3] * k).to_f32()
+    out[i + 5] = (sum[4] * k).to_f32()
+    out[i + 6] = (sum[5] * k).to_f32()
+}
+
+/// Works out the light of the rooms with the doors open, for the sun in `sun_dir` (as in `effective_sun_dir`).
+pub fn LightVolume.of_house(c: Compiled, sun_dir: V3, style: RenderStyle) -> LightVolume needs { std.tasks.Tasks } {
+    let windows = window_lights(c)
+    let g = rect(UNBOUNDED, UNBOUNDED, -UNBOUNDED, -UNBOUNDED)
+    let low = UNBOUNDED
+    let high = -UNBOUNDED
+    for k in c.levels {
+        for q in k.n.rooms {
+            if q.use == "porch" { continue }
+            for r in q.r.rs {
+                g = rect(g.x0.min(r.x0), g.y0.min(r.y0), g.x1.max(r.x1), g.y1.max(r.y1))
+                for p in [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)] { high = high.max(ceiling(k.n, p.0, p.1, r.cx(), r.cy())) }
+                low = low.min(k.n.z)
+            }
+        }
+    }
+    if g.x1 <= g.x0 || high <= low { return LightVolume.empty() }
+    let step = BOUNCE_STEP
+    let step_z = BOUNCE_STEP_Z
+    let all = (g.width() / step + 2.0) * (g.depth() / step + 2.0) * ((high - low) / step_z + 1.0)
+    if all > BOUNCE_MAX {
+        let k = (all / BOUNCE_MAX).sqrt()
+        step *= k
+    }
+    let nx = (g.width() / step).ceil().to_u64() + 2u64
+    let ny = (g.depth() / step).ceil().to_u64() + 2u64
+    let nz = ((high - low) / step_z).ceil().to_u64() + 1u64
+    let (env, map) = live_env_with_sky(sun_dir, false, style)
+    // Without hinged doors, and with plain colors: the small drawing of a texture does not change the light of a room.
+    let m = open_mesh(c)
+    for i in 0..m.palette.shades.len() { m.palette.shades[i].texture = ""; m.palette.shades[i].pattern = "solid" }
+    let cam = PhotoCamera { eye: v3(0.0, 0.0, 0.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 0.0, 1.0), forward: v3(0.0, 1.0, 0.0), tan_half_y: 1.0 }
+    let s = BounceScene {
+        p: Photo.new(m, cam, uniform_env(v3(0.0, 0.0, 0.0)), PhotoSettings {}), sun_dir: env.sun_dir, sun: env.sun, sky_top: env.sky_top, sky_hor: env.sky_hor,
+        hemi_sky: env.hemi_sky, hemi_gnd: env.hemi_gnd, land: env.land, map, in_rooms: [],
+    }
+    for k in c.levels { s.in_rooms.push(BounceLevel { z0: k.n.z - 0.35, z1: k.n.z + k.n.height + 3.0, footings: k.footings.clone() }) }
+    let v = LightVolume { x0: g.x0 - step * 0.5, y0: g.y0 - step * 0.5, z0: low + 0.12, step, step_z, nx, ny, nz, data: [], windows: windows.clone() }
+    let n = nx * ny * nz
+    // The room of each point, to keep what is not in the air out of the mix.
+    let rooms: Vec<u32> = Vec.with_capacity<u32>(n)
+    for iz in 0..nz { for iy in 0..ny { for ix in 0..nx {
+        rooms.push(room_of(c, v3(v.x0 + ix.to_f64() * step, v.y0 + iy.to_f64() * step, v.z0 + iz.to_f64() * step_z)))
+    } } }
+    let dirs = bounce_dirs(BOUNCE_RAYS)
+    let rays: Vec<BounceRay> = Vec.filled(n * BOUNCE_RAYS, BounceRay { own: v3(0.0, 0.0, 0.0), albedo: v3(0.0, 0.0, 0.0), at: v3(0.0, 0.0, 0.0), n: v3(0.0, 0.0, 1.0), hit: false })
+    std.tasks.par_for_chunks_mut(mut rays.items.slice_mut(0u64, n * BOUNCE_RAYS), 64u64 * BOUNCE_RAYS, { (ci, mut chunk) -> () => {
+        for k in 0..chunk.len() / BOUNCE_RAYS {
+            let i = ci * 64u64 + k
+            if rooms[i] == 0u32 { continue }
+            follow(s, v, i, dirs, mut chunk, k * BOUNCE_RAYS)
+        }
+    } })
+    let all_rooms = rooms.clone()
+    // A point with many backs around it is inside a piece of furniture or a wall.
+    for i in 0..n {
+        if rooms[i] == 0u32 { continue }
+        let backs = 0u64
+        for k in 0..BOUNCE_RAYS { if rays[i * BOUNCE_RAYS + k].n.dot(rays[i * BOUNCE_RAYS + k].n) < 0.5 { backs += 1u64 } }
+        if backs * 4u64 > BOUNCE_RAYS { rooms[i] = 0u32 }
+    }
+    let direct: Vec<f32> = Vec.filled(n * BOUNCE_FLOATS, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut direct.items.slice_mut(0u64, n * BOUNCE_FLOATS), 64u64 * BOUNCE_FLOATS, { (ci, mut chunk) -> () => {
+        for k in 0..chunk.len() / BOUNCE_FLOATS {
+            let i = ci * 64u64 + k
+            if rooms[i] == 0u32 { continue }
+            store(mut chunk, k * BOUNCE_FLOATS, from_windows(s, windows, place(v, i)), true)
+        }
+    } })
+    v.data = direct.clone()
+    for _ in 0..BOUNCE_TIMES {
+        let next: Vec<f32> = Vec.filled(n * BOUNCE_FLOATS, 0.0f32)
+        std.tasks.par_for_chunks_mut(mut next.items.slice_mut(0u64, n * BOUNCE_FLOATS), 64u64 * BOUNCE_FLOATS, { (ci, mut chunk) -> () => {
+            for k in 0..chunk.len() / BOUNCE_FLOATS {
+                let i = ci * 64u64 + k
+                if rooms[i] == 0u32 { continue }
+                let b = i * BOUNCE_FLOATS
+                let l = light_of(v3(direct[b].to_f64(), direct[b + 1].to_f64(), direct[b + 2].to_f64()))
+                let sum: [f64; 6] = [direct[b].to_f64(), direct[b + 1].to_f64(), direct[b + 2].to_f64(), direct[b + 4].to_f64() * l, direct[b + 5].to_f64() * l, direct[b + 6].to_f64() * l]
+                let turn = turn_of(i)
+                for q in 0..BOUNCE_RAYS {
+                    let r = rays[i * BOUNCE_RAYS + q]
+                    if !r.hit { continue }
+                    let (mean, dir, known) = v.read(r.at)
+                    let light = if known > 0.0 { r.own.plus(mean.times(lean(dir, r.n))) } else { r.own }
+                    add_light(mut sum, v_mul(r.albedo, light).times(1.0 / BOUNCE_RAYS.to_f64()), turned(dirs[q], turn))
+                }
+                store(mut chunk, k * BOUNCE_FLOATS, sum, true)
+            }
+        } })
+        v.data = soft(soft(next, rooms, nx, ny, nz), rooms, nx, ny, nz)
+    }
+    let known: Vec<bool> = []
+    for q in rooms { known.push(q != 0u32) }
+    let data = v.data.clone()
+    light_the_gaps(mut data, known, all_rooms, nx, ny, nz)
+    v.data = data
+    v
+}
+
+priv fn place(v: LightVolume, i: u64) -> V3 {
+    let ix = i % v.nx
+    let iy = (i / v.nx) % v.ny
+    let iz = i / (v.nx * v.ny)
+    v3(v.x0 + ix.to_f64() * v.step, v.y0 + iy.to_f64() * v.step, v.z0 + iz.to_f64() * v.step_z)
+}
+
+priv fn turn_of(i: u64) -> f64 { (i % 7u64).to_f64() * 0.8975979 }
+
+/// The room of a point in the air, from 1, or 0. An opening without a leaf counts as part of a room.
+/// Added to the number of a point that is in an opening and not in a room.
+priv const OPENING_IDS: u32 = 1000000
+
+priv fn room_of(c: Compiled, q: V3) -> u32 {
+    let id = 0u32
+    for k in c.levels {
+        for r in k.n.rooms {
+            id += 1u32
+            if r.use == "porch" || q.z < k.n.z + 0.02 { continue }
+            if in_any(r.r.rs, q.x, q.y) && q.z < ceiling(k.n, q.x, q.y, q.x, q.y) - 0.02 { return id }
+        }
+        for h in k.openings {
+            id += 1u32
+            if h.r.inside(q.x, q.y, 0.0) && q.z > h.z0 + 0.02 && q.z < h.z1 - 0.02 && indoor_side(k.n, h, q) { return id + OPENING_IDS }
+        }
+    }
+    0u32
+}
+
+/// In an opening to the outside, only what is on this side of the glass or of the leaf belongs to the house.
+priv fn indoor_side(n: Level, h: BuiltOpening, q: V3) -> bool {
+    if !opens_outside(n, h) { return true }
+    if h.type != "window" && h.type != "patio_door" && h.type != "sliding" { return false }
+    for r in n.rooms {
+        if (r.id != h.side0 && r.id != h.side1) || r.use == "porch" { continue }
+        for z in r.r.rs {
+            let dx = h.r.cx().clamp(z.x0, z.x1) - h.r.cx()
+            let dy = h.r.cy().clamp(z.y0, z.y1) - h.r.cy()
+            if dx.abs() > 0.6 || dy.abs() > 0.6 { continue }
+            return dx * (q.x - h.r.cx()) + dy * (q.y - h.r.cy()) > 0.0
+        }
+    }
+    false
+}
+
+/// Gives the points inside furniture, and the ones just over a ceiling or under a floor, the light of their neighbors: what is
+/// close to them reads it too.
+priv fn light_the_gaps(mut data: Vec<f32>, known: [bool], room: [u32], nx: u64, ny: u64, nz: u64) {
+    let has: Vec<bool> = known.to_vec()
+    for turn in 0..4u64 {
+        let now = has.clone()
+        for iz in 0..nz { for iy in 0..ny { for ix in 0..nx {
+            let i = (iz * ny + iy) * nx + ix
+            if now[i] { continue }
+            let s: [f64; 7] = [0.0; 7]
+            let n: f64 = 0.0
+            let steps: [(i64, i64, i64); 6] = [(0, 0, -1), (0, 0, 1), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)]
+            for k in 0..6u64 {
+                // Out of a room, only up and down, and only once: never through a wall.
+                if room[i] == 0u32 && (k > 1u64 || turn > 0u64) { break }
+                let x = ix.to_i64() + steps[k].0
+                let y = iy.to_i64() + steps[k].1
+                let z = iz.to_i64() + steps[k].2
+                if x < 0 || y < 0 || z < 0 || x >= nx.to_i64() || y >= ny.to_i64() || z >= nz.to_i64() { continue }
+                let j = ((z.to_u64() * ny + y.to_u64()) * nx + x.to_u64())
+                if !now[j] || (if room[i] == 0u32 { room[j] >= OPENING_IDS } else { room[j] != room[i] }) { continue }
+                n += 1.0
+                for q in 0..7u64 { s[q] += data[j * BOUNCE_FLOATS + q].to_f64() }
+            }
+            if n < 0.5 { continue }
+            for q in 0..7u64 { data[i * BOUNCE_FLOATS + q] = (s[q] / n).to_f32() }
+            has[i] = true
+        } } }
+    }
+}
+
+/// Follows the rays of point `i`.
+priv fn follow(s: BounceScene, v: LightVolume, i: u64, dirs: [V3], mut out: [BounceRay], at: u64) {
+    let o = place(v, i)
+    let turn = turn_of(i)
+    let bias = v.bias()
+    for q in 0..dirs.len() {
+        let .Some(h) = s.cast(o, turned(dirs[q], turn)).hit else { continue }
+        if h.back {
+            // Marked by a normal of zero.
+            out[at + q] = BounceRay { own: v3(0.0, 0.0, 0.0), albedo: v3(0.0, 0.0, 0.0), at: h.pos, n: v3(0.0, 0.0, 0.0), hit: false }
+            continue
+        }
+        // What is outside is already in the light of the windows.
+        if !s.inside(h.pos.plus(h.n.times(0.01))) { continue }
+        out[at + q] = BounceRay { own: s.sun_on(h.pos, h.n), albedo: h.albedo.times(h.through), at: h.pos.plus(h.n.times(bias)), n: h.n, hit: true }
+    }
+}
+
+/// Mixes each point with its neighbors of the same room, against the grain of few rays.
+priv fn soft(data: [f32], rooms: [u32], nx: u64, ny: u64, nz: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+    let steps: [(i64, i64, i64); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+    for iz in 0..nz { for iy in 0..ny { for ix in 0..nx {
+        let i = iz * ny * nx + iy * nx + ix
+        if rooms[i] == 0u32 { continue }
+        let s: [f64; 7] = [0.0; 7]
+        let weight: f64 = 2.0
+        for j in 0..7u64 { s[j] = data[i * BOUNCE_FLOATS + j].to_f64() * 2.0 }
+        for q in steps {
+            let x = ix.to_i64() + q.0
+            let y = iy.to_i64() + q.1
+            let z = iz.to_i64() + q.2
+            if x < 0 || y < 0 || z < 0 || x >= nx.to_i64() || y >= ny.to_i64() || z >= nz.to_i64() { continue }
+            let k = (z.to_u64() * ny + y.to_u64()) * nx + x.to_u64()
+            if rooms[k] != rooms[i] { continue }
+            weight += 1.0
+            for j in 0..7u64 { s[j] += data[k * BOUNCE_FLOATS + j].to_f64() }
+        }
+        for j in 0..7u64 { out[i * BOUNCE_FLOATS + j] = (s[j] / weight).to_f32() }
+    } } }
+    out
+}
