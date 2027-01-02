@@ -68,6 +68,7 @@ static const char SHADERS[] =
     "@group(0) @binding(10) var sky_tex: texture_2d<f32>;\n"
     "@group(0) @binding(11) var vol_light: texture_3d<f32>;\n"
     "@group(0) @binding(12) var vol_dir: texture_3d<f32>;\n"
+    "@group(0) @binding(13) var<storage, read> keep: array<vec4<f32>>;\n"
     "struct VIn {\n"
     "  @location(0) p: vec3<f32>,\n"
     "  @location(1) n: vec3<f32>,\n"
@@ -76,6 +77,7 @@ static const char SHADERS[] =
     "  @location(4) kind: u32,\n"
     "  @location(5) tag: u32,\n"
     "  @location(6) rough: f32,\n"
+    "  @location(7) part: u32,\n"
     "};\n"
     "struct VOut {\n"
     "  @invariant @builtin(position) pos: vec4<f32>,\n"
@@ -86,6 +88,7 @@ static const char SHADERS[] =
     "  @location(4) @interpolate(flat) k: u32,\n"
     "  @location(5) @interpolate(flat) tag: u32,\n"
     "  @location(6) @interpolate(flat) r: f32,\n"
+    "  @location(7) @interpolate(flat) part: u32,\n"
     "};\n"
     "@vertex fn scene_vs(v: VIn) -> VOut {\n"
     "  let q = v.p - u.eye.xyz;\n"
@@ -94,7 +97,7 @@ static const char SHADERS[] =
     "                    dot(q, u.up.xyz) * u.up.w,\n"
     "                    u.eye.w,\n"
     "                    dot(q, u.fwd.xyz));\n"
-    "  o.p = v.p; o.n = v.n; o.uv = v.uv; o.c = v.color; o.k = v.kind; o.tag = v.tag; o.r = v.rough;\n"
+    "  o.p = v.p; o.n = v.n; o.uv = v.uv; o.c = v.color; o.k = v.kind; o.tag = v.tag; o.r = v.rough; o.part = v.part;\n"
     "  return o;\n"
     "}\n"
     "@vertex fn depth_vs(@location(0) p: vec3<f32>) -> @invariant @builtin(position) vec4<f32> {\n"
@@ -451,6 +454,12 @@ static const char SHADERS[] =
     "  o.known = sat(a.a * 8.0);\n"
     "  return o;\n"
     "}\n"
+    "// The same point away from the walls of its room, for the light of the next one not to come through them.\n"
+    "fn kept(p: vec3<f32>, part: u32) -> vec3<f32> {\n"
+    "  if (part == 0u || part > arrayLength(&keep)) { return p; }\n"
+    "  let r = keep[part - 1u];\n"
+    "  return vec3<f32>(clamp(p.xy, r.xy, r.zw), p.z);\n"
+    "}\n"
     "// What a smooth surface mirrors of the room around it, without its windows.\n"
     "fn room_seen(l: RoomLight, r: vec3<f32>) -> vec3<f32> { return l.mean * clamp(1.0 + 1.5 * dot(l.dir, r), 0.3, 2.0); }\n"
     "// How much of a reflected ray ends in a window: sharp on a polished floor and wide on a dull one.\n"
@@ -567,7 +576,7 @@ static const char SHADERS[] =
     "  if (indoor_vol && room > 0.01) {\n"
     "    // In a room: the light that the grid has for this side, the sun through the windows, and the room and its windows mirrored.\n"
     "    let face = normalize(select(i.n, -i.n, dot(i.n, view) < 0.0));\n"
-    "    let here = light_at(i.p + face * u.vol_org.w);\n"
+    "    let here = light_at(kept(i.p + face * u.vol_org.w, i.part));\n"
     "    let around = here.mean * max(1.0 + 2.0 * dot(here.dir, nf), 0.12);\n"
     "    let metal = (i.k & 64u) != 0u;\n"
     "    let f0 = select(vec3<f32>(0.04), base_lin, metal);\n"
@@ -644,10 +653,12 @@ typedef struct Vertex {
     float rough; // signed: negative marks terrain
     uint32_t kind; // bits 0..5 pattern, bit 6 metal, bit 7 leaf, bit 8 ceiling, 9..15 layer of its texture, 16..23 relief, 24..31 level
     uint32_t tag;
+    uint32_t part; // the piece of a room it belongs to, from 1, or 0
 } Vertex;
-_Static_assert(sizeof(Vertex) == 48u, "Vertex must match the input layout");
+_Static_assert(sizeof(Vertex) == 52u, "Vertex must match the input layout");
 
-#define TRI_FLOATS 28u
+#define TRI_FLOATS 29u
+#define ROOM_PARTS 512u
 #define MAX_TRIS 8000000u
 #define SHADOW_SIZE 2048u
 #define TEX_COUNT 32u // At least the names of src/textures.blood, and the size of tex_info.
@@ -737,7 +748,7 @@ typedef struct Gpu {
     float terrain[4], terrain_z;
 
     WGPUSampler shadow_cmp, bilinear, aniso;
-    WGPUBuffer frame_buf;
+    WGPUBuffer frame_buf, keep_buf;
 
     WGPUBindGroupLayout lay_uniform, lay_scene, lay_tone, lay_edge;
     WGPUPipelineLayout pl_uniform, pl_scene, pl_tone, pl_edge;
@@ -915,6 +926,7 @@ void bb_gpu_close(void) {
     if (g.shadow_cmp) { wgpuSamplerRelease(g.shadow_cmp); g.shadow_cmp = NULL; }
     if (g.bilinear) { wgpuSamplerRelease(g.bilinear); g.bilinear = NULL; }
     if (g.aniso) { wgpuSamplerRelease(g.aniso); g.aniso = NULL; }
+    if (g.keep_buf) { wgpuBufferRelease(g.keep_buf); g.keep_buf = NULL; }
     if (g.frame_buf) { wgpuBufferRelease(g.frame_buf); g.frame_buf = NULL; }
     if (g.queue) { wgpuQueueRelease(g.queue); g.queue = NULL; }
     if (g.dev) { wgpuDeviceRelease(g.dev); g.dev = NULL; }
@@ -940,7 +952,8 @@ static WGPUBindGroup build_uniform_bg(WGPUTextureView sky) {
 }
 
 static WGPUBindGroup build_scene_bg(WGPUTextureView sky) {
-    WGPUBindGroupEntry e[11] = {
+    WGPUBindGroupEntry e[12] = {
+        WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
@@ -958,7 +971,8 @@ static WGPUBindGroup build_scene_bg(WGPUTextureView sky) {
     e[8].binding = 10u; e[8].textureView = sky ? sky : (g.sky_view ? g.sky_view : g.sky_dummy_view);
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     d.layout = g.lay_scene;
-    d.entryCount = 11u;
+    e[11].binding = 13u; e[11].buffer = g.keep_buf; e[11].size = ROOM_PARTS * 16u;
+    d.entryCount = 12u;
     d.entries = e;
     return wgpuDeviceCreateBindGroup(g.dev, &d);
 }
@@ -1104,7 +1118,8 @@ static bool make_samplers(void) {
 }
 
 static bool make_bind_group_layouts(void) {
-    WGPUBindGroupLayoutEntry e[13] = {
+    WGPUBindGroupLayoutEntry e[14] = {
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
@@ -1141,6 +1156,9 @@ static bool make_bind_group_layouts(void) {
     e[10].binding = 10u; e[10].visibility = WGPUShaderStage_Fragment;
     e[10].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
     e[10].texture.viewDimension = WGPUTextureViewDimension_2D;
+    e[13].binding = 13u; e[13].visibility = WGPUShaderStage_Fragment;
+    e[13].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    e[13].buffer.minBindingSize = 16u;
     for (uint32_t i = 11u; i < 13u; i++) {
         e[i].binding = i; e[i].visibility = WGPUShaderStage_Fragment;
         e[i].texture.sampleType = WGPUTextureSampleType_Float;
@@ -1151,8 +1169,8 @@ static bool make_bind_group_layouts(void) {
     WGPUBindGroupLayoutEntry ue[2] = { e[0], e[10] };
     ld.entryCount = 2u; ld.entries = ue;
     g.lay_uniform = wgpuDeviceCreateBindGroupLayout(g.dev, &ld);
-    WGPUBindGroupLayoutEntry se[11] = { e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[10], e[11], e[12] };
-    ld.entryCount = 11u; ld.entries = se;
+    WGPUBindGroupLayoutEntry se[12] = { e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[10], e[11], e[12], e[13] };
+    ld.entryCount = 12u; ld.entries = se;
     g.lay_scene = wgpuDeviceCreateBindGroupLayout(g.dev, &ld);
     WGPUBindGroupLayoutEntry te[3] = { e[0], e[7], e[8] };
     ld.entryCount = 3u; ld.entries = te;
@@ -1173,7 +1191,7 @@ static bool make_pipeline_layouts(void) {
     return g.pl_uniform && g.pl_scene && g.pl_tone && g.pl_edge;
 }
 
-static WGPUVertexAttribute VERTEX_ATTRS[7];
+static WGPUVertexAttribute VERTEX_ATTRS[8];
 static WGPUVertexBufferLayout VBL_FULL;
 static WGPUVertexBufferLayout VBL_SHADOW;
 
@@ -1185,10 +1203,11 @@ static void make_vertex_layouts(void) {
     VERTEX_ATTRS[4].format = WGPUVertexFormat_Uint32; VERTEX_ATTRS[4].offset = 40u; VERTEX_ATTRS[4].shaderLocation = 4u;
     VERTEX_ATTRS[5].format = WGPUVertexFormat_Uint32; VERTEX_ATTRS[5].offset = 44u; VERTEX_ATTRS[5].shaderLocation = 5u;
     VERTEX_ATTRS[6].format = WGPUVertexFormat_Float32; VERTEX_ATTRS[6].offset = 36u; VERTEX_ATTRS[6].shaderLocation = 6u;
+    VERTEX_ATTRS[7].format = WGPUVertexFormat_Uint32; VERTEX_ATTRS[7].offset = 48u; VERTEX_ATTRS[7].shaderLocation = 7u;
     VBL_FULL = (WGPUVertexBufferLayout)WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     VBL_FULL.stepMode = WGPUVertexStepMode_Vertex;
     VBL_FULL.arrayStride = sizeof(Vertex);
-    VBL_FULL.attributeCount = 7u;
+    VBL_FULL.attributeCount = 8u;
     VBL_FULL.attributes = VERTEX_ATTRS;
     VBL_SHADOW = (WGPUVertexBufferLayout)WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     VBL_SHADOW.stepMode = WGPUVertexStepMode_Vertex;
@@ -1303,6 +1322,10 @@ static bool make_frame_buffer(void) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g.frame_buf = wgpuDeviceCreateBuffer(g.dev, &bd);
     if (!g.frame_buf) return false;
+    bd.size = ROOM_PARTS * 16u;
+    bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    g.keep_buf = wgpuDeviceCreateBuffer(g.dev, &bd);
+    if (!g.keep_buf) return false;
     g.bg_uniform = build_uniform_bg(NULL);
     return g.bg_uniform != NULL;
 }
@@ -1523,6 +1546,7 @@ int32_t bb_gpu_mesh(int32_t slot, const float *tris, const uint32_t *tags, uint6
                 }
                 q->kind = ((uint32_t)t[19] & 63u) | flags | (t[20] > 0.5f ? 256u : 0u) | (layer << 9) | (rel << 16) | (level << 24);
                 q->tag = tags[i];
+                q->part = t[28] > 0.5f && t[28] < (float)ROOM_PARTS ? (uint32_t)(t[28] + 0.5f) : 0u;
             }
             if (leaf) {
                 v[n] = v[n - 3u];
@@ -1783,6 +1807,14 @@ int32_t bb_gpu_light(uint32_t nx, uint32_t ny, uint32_t nz, const float *info, u
         make_scene_bind();
         return 0;
     }
+    return 1;
+}
+
+/// Where the grid of light can be read in each piece of a room: x0, y0, x1, y1.
+int32_t bb_gpu_rooms(uint32_t count, const float *keep) {
+    if (!g.dev || !g.keep_buf) return 0;
+    if (count > ROOM_PARTS) count = ROOM_PARTS;
+    if (count && keep) wgpuQueueWriteBuffer(g.queue, g.keep_buf, 0u, keep, (size_t)count * 16u);
     return 1;
 }
 

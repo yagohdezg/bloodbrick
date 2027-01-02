@@ -132,6 +132,39 @@ priv fn open_mesh(c: Compiled) -> TaggedMesh {
     TaggedMesh { tris, palette: m.palette, tags: m.tags }
 }
 
+/// A piece of a room, and how far towards its walls the grid of light can be read without taking some from the room behind them.
+pub struct RoomPart {
+    pub level: str
+    pub room: str
+    pub r: Rect
+    pub keep: Rect
+}
+
+pub fn room_parts(c: Compiled) -> Vec<RoomPart> {
+    let out: Vec<RoomPart> = []
+    let d = BOUNCE_STEP - 0.10
+    for k in c.levels {
+        for q in k.n.rooms {
+            if q.use == "porch" { continue }
+            for r in q.r.rs {
+                // Where a room goes on in another piece there is no wall to keep away from.
+                let far = 1000.0
+                let w = in_any(q.r.rs, r.x0 - 0.01, r.cy()) || in_any(q.r.rs, r.x0 - 0.01, r.y0 + 0.05) || in_any(q.r.rs, r.x0 - 0.01, r.y1 - 0.05)
+                let e = in_any(q.r.rs, r.x1 + 0.01, r.cy()) || in_any(q.r.rs, r.x1 + 0.01, r.y0 + 0.05) || in_any(q.r.rs, r.x1 + 0.01, r.y1 - 0.05)
+                let s = in_any(q.r.rs, r.cx(), r.y0 - 0.01) || in_any(q.r.rs, r.x0 + 0.05, r.y0 - 0.01) || in_any(q.r.rs, r.x1 - 0.05, r.y0 - 0.01)
+                let n = in_any(q.r.rs, r.cx(), r.y1 + 0.01) || in_any(q.r.rs, r.x0 + 0.05, r.y1 + 0.01) || in_any(q.r.rs, r.x1 - 0.05, r.y1 + 0.01)
+                let dx = d.min(r.width() * 0.45)
+                let dy = d.min(r.depth() * 0.45)
+                out.push(RoomPart {
+                    level: k.n.id.clone(), room: q.id.clone(), r,
+                    keep: rect(if w { r.x0 - far } else { r.x0 + dx }, if s { r.y0 - far } else { r.y0 + dy }, if e { r.x1 + far } else { r.x1 - dx }, if n { r.y1 + far } else { r.y1 - dy }),
+                })
+            }
+        }
+    }
+    out
+}
+
 /// What is needed to follow the light: the house, the sun and the sky.
 priv struct BounceScene {
     p: Photo
@@ -395,6 +428,9 @@ priv fn place(v: LightVolume, i: u64) -> V3 {
 priv fn turn_of(i: u64) -> f64 { (i % 7u64).to_f64() * 0.8975979 }
 
 /// The room of a point in the air, from 1, or 0. An opening without a leaf counts as part of a room.
+/// Added to the number of a point that is in an opening and not in a room.
+priv const OPENING_IDS: u32 = 1000000
+
 priv fn room_of(c: Compiled, q: V3) -> u32 {
     let id = 0u32
     for k in c.levels {
@@ -405,7 +441,7 @@ priv fn room_of(c: Compiled, q: V3) -> u32 {
         }
         for h in k.openings {
             id += 1u32
-            if h.r.inside(q.x, q.y, 0.0) && q.z > h.z0 + 0.02 && q.z < h.z1 - 0.02 && indoor_side(k.n, h, q) { return id }
+            if h.r.inside(q.x, q.y, 0.0) && q.z > h.z0 + 0.02 && q.z < h.z1 - 0.02 && indoor_side(k.n, h, q) { return id + OPENING_IDS }
         }
     }
     0u32
@@ -447,7 +483,7 @@ priv fn light_the_gaps(mut data: Vec<f32>, known: [bool], room: [u32], nx: u64, 
                 let z = iz.to_i64() + steps[k].2
                 if x < 0 || y < 0 || z < 0 || x >= nx.to_i64() || y >= ny.to_i64() || z >= nz.to_i64() { continue }
                 let j = ((z.to_u64() * ny + y.to_u64()) * nx + x.to_u64())
-                if !now[j] || (room[i] != 0u32 && room[j] != room[i]) { continue }
+                if !now[j] || (if room[i] == 0u32 { room[j] >= OPENING_IDS } else { room[j] != room[i] }) { continue }
                 n += 1.0
                 for q in 0..7u64 { s[q] += data[j * BOUNCE_FLOATS + q].to_f64() }
             }

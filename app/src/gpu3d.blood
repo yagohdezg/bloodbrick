@@ -11,6 +11,7 @@ pub extern service GpuFfi {
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, @ptr info: [f32], @ptr data: [u8]) -> i32 = "bb_gpu_penumbra"
     fn light(nx: u32, ny: u32, nz: u32, @ptr info: [f32], windows: u32, @ptr data: [f32]) -> i32 = "bb_gpu_light"
     fn exposure(k: f32) = "bb_gpu_exposure"
+    fn rooms(count: u32, @ptr keep: [f32]) -> i32 = "bb_gpu_rooms"
     fn set_sun(x: f32, y: f32, z: f32) = "bb_gpu_set_sun"
     fn hide() = "bb_gpu_hide"
     fn close() = "bb_gpu_close"
@@ -32,6 +33,7 @@ pub service Gpu {
     fn penumbra(w: u32, h: u32, count: u32, x0: f32, y0: f32, sx: f32, sy: f32, info: [f32], data: [u8]) -> i32
     fn light(nx: u32, ny: u32, nz: u32, info: [f32], windows: u32, data: [f32]) -> i32
     fn exposure(k: f32)
+    fn rooms(count: u32, keep: [f32]) -> i32
     fn set_sun(x: f32, y: f32, z: f32)
     fn hide()
     fn close()
@@ -56,6 +58,7 @@ pub layer Gpu.Live: Gpu needs { GpuFfi } {
     }
     fn light(nx: u32, ny: u32, nz: u32, info: [f32], windows: u32, data: [f32]) -> i32 { GpuFfi.light(nx, ny, nz, info, windows, data) }
     fn exposure(k: f32) { GpuFfi.exposure(k) }
+    fn rooms(count: u32, keep: [f32]) -> i32 { GpuFfi.rooms(count, keep) }
     fn set_sun(x: f32, y: f32, z: f32) { GpuFfi.set_sun(x, y, z) }
     fn hide() { GpuFfi.hide() }
     fn close() { GpuFfi.close() }
@@ -91,8 +94,8 @@ pub fn draws_for_picture(asked: bool, offscreen: i32) -> bool { asked && offscre
 /// Eye, right, up and forward, tangent of half the vertical field of view, and near plane.
 pub const CAM_FLOATS: u64 = 14
 /// Three corners, their texture coordinates, color, opacity, pattern, ceiling, texture id, relief, level slot, roughness and,
-/// for a leaf, the normal of its crown: zero leaves the normal of the triangle.
-pub const TRI_FLOATS: u64 = 28
+/// for a leaf, the normal of its crown: zero leaves the normal of the triangle. Last, the piece of a room it belongs to, from 1, or 0.
+pub const TRI_FLOATS: u64 = 29
 
 /// How often the label under the pointer is written again while walking.
 priv const HUD_NS: u64 = 100_000_000
@@ -262,8 +265,31 @@ fn tag_level_slot(tag: bloodbrick.SurfaceTag, levels: [str]) -> u16 {
     0u16
 }
 
+/// The pieces of the room of each tag: those of walls, floors, ceilings and furniture, which are seen from inside it.
+priv fn parts_of_tags(tags: [bloodbrick.SurfaceTag], parts: [bloodbrick.RoomPart]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for g in tags {
+        let v: Vec<u64> = []
+        if (g.kind == .Wall || g.kind == .Floor || g.kind == .Ceiling || g.kind == .Furniture) && !g.room.is_empty() {
+            for i in 0..parts.len() { if parts[i].room == g.room && parts[i].level == g.level { v.push(i) } }
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn part_of(t: bloodbrick.Tri, of_tag: [Vec<u64>], parts: [bloodbrick.RoomPart]) -> u64 {
+    if t.tag.to_u64() >= of_tag.len() { return 0u64 }
+    let mine = of_tag[t.tag.to_u64()]
+    if mine.len() == 0 { return 0u64 }
+    let x = (t.a.x + t.b.x + t.c.x) / 3.0
+    let y = (t.a.y + t.b.y + t.c.y) / 3.0
+    for i in mine { if parts[i].r.inside(x, y, 0.02) { return i + 1u64 } }
+    0u64
+}
+
 /// Triangles with their level slot taken from the house levels, so Direct3D finds the penumbra map.
-pub fn gpu_tris_levels(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag], levels: [str]) -> (Vec<f32>, Vec<u32>) {
+pub fn gpu_tris_levels(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag], levels: [str], parts: [bloodbrick.RoomPart]) -> (Vec<f32>, Vec<u32>) {
     let out: Vec<f32> = Vec.with_capacity<f32>(tris.len() * TRI_FLOATS)
     let ids: Vec<u32> = Vec.with_capacity<u32>(tris.len())
     let patterns: Vec<f32> = []
@@ -277,6 +303,7 @@ pub fn gpu_tris_levels(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags
         let r = q.roughness.clamp(0.0, 1.0).to_f32()
         roughs.push(if q.is_terrain { -r } else { r })
     }
+    let of_tag = parts_of_tags(tags, parts)
     for t in tris {
         let mi = t.mat.to_u64()
         if mi >= palette.shades.len() { continue }
@@ -307,6 +334,7 @@ pub fn gpu_tris_levels(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags
         out.push(t.n.x.to_f32())
         out.push(t.n.y.to_f32())
         out.push(t.n.z.to_f32())
+        out.push(part_of(t, of_tag, parts).to_f64().to_f32())
         ids.push(t.tag)
     }
     (out, ids)
@@ -315,7 +343,7 @@ pub fn gpu_tris_levels(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags
 /// Triangles as the graphics card takes them: `TRI_FLOATS` numbers and a tag each.
 pub fn gpu_tris(tris: [bloodbrick.Tri], palette: bloodbrick.Palette, tags: [bloodbrick.SurfaceTag]) -> (Vec<f32>, Vec<u32>) {
     let names = level_names(tags)
-    gpu_tris_levels(tris, palette, tags, names)
+    gpu_tris_levels(tris, palette, tags, names, [])
 }
 
 priv fn cam_floats(eye: bloodbrick.V3, forward: bloodbrick.V3, field: f64, near_plane: f64) -> Vec<f32> {
@@ -369,7 +397,11 @@ priv fn Gpu3d.send(mut g: Gpu3d, slot: i32, tris: [bloodbrick.Tri], palette: blo
     if !send_textures(mut g, tris, palette) { return false }
     let names: Vec<str> = []
     for k in c.levels { names.push(k.n.id.clone()) }
-    let (v, ids) = gpu_tris_levels(tris, palette, tags, names)
+    let parts = bloodbrick.room_parts(c)
+    let keep: Vec<f32> = []
+    for q in parts { for x in [q.keep.x0, q.keep.y0, q.keep.x1, q.keep.y1] { keep.push(x.to_f32()) } }
+    let _ = Gpu.rooms(parts.len().to_u32(), keep)
+    let (v, ids) = gpu_tris_levels(tris, palette, tags, names, parts)
     Gpu.mesh(slot, v, ids, ids.len()) == 1
 }
 
