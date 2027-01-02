@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "pins.h"
 
 #define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
@@ -454,6 +455,24 @@ static const char SHADERS[] =
     "  float fog = saturate((length(i.p - eye.xyz) - 70.0) / 210.0);\n"
     "  rad = lerp(rad, sky_hor.rgb, fog);\n"
     "  return float4(rad, 1.0);\n"
+    "}\n"
+    // The pins of the notes, over the finished picture: a box with round ends, and each of its digits.
+    "cbuffer Pins : register(b1) { float4 pin_size; float4 pin_fill; float4 pin_ink; float4 pin_items[1024]; };\n"
+    "Texture2D<float> digits : register(t7);\n"
+    "struct Pin { float4 pos : SV_Position; float2 p : TEXCOORD0; nointerpolation float2 room : TEXCOORD1; nointerpolation float4 what : TEXCOORD2; };\n"
+    "Pin pin_vs(uint id : SV_VertexID, uint n : SV_InstanceID) {\n"
+    "  uint k = id < 3u ? id : (id == 3u ? 2u : (id == 4u ? 1u : 3u));\n"
+    "  float4 at = pin_items[n * 2u];\n"
+    "  Pin o; o.p = (float2(k & 1u, k >> 1u) * 2.0 - 1.0) * at.zw; o.room = at.zw; o.what = pin_items[n * 2u + 1u];\n"
+    "  float2 q = (at.xy + o.p) / pin_size.xy * 2.0 - 1.0; o.pos = float4(q.x, -q.y, 0.0, 1.0); return o;\n"
+    "}\n"
+    "float4 pin_ps(Pin i) : SV_Target {\n"
+    "  float flat_half = i.room.x - i.what.z - 1.0 - i.what.w;\n"
+    "  float d = length(float2(max(abs(i.p.x) - flat_half, 0.0), i.p.y)) - i.what.w;\n"
+    "  float2 uv = i.p / i.room * 0.5 + 0.5;\n"
+    "  float s = digits.SampleLevel(bilinear, float2((max(i.what.x, 0.0) + uv.x) / 10.0, uv.y), 0.0);\n"
+    "  if (i.what.x < 0.0) return float4(lerp(pin_ink.rgb, pin_fill.rgb, saturate(0.5 - d)), saturate(0.5 - d + i.what.z) * i.what.y);\n"
+    "  return float4(pin_ink.rgb, saturate(0.5 + (s - 0.5) * i.what.z) * i.what.y);\n"
     "}\n";
 
 typedef struct FrameData {
@@ -538,6 +557,14 @@ typedef struct Gpu {
     ID3D11RasterizerState *solid, *both_sides;
     ID3D11DepthStencilState *depth_write, *depth_read, *depth_off, *depth_sun;
     ID3D11BlendState *blend, *blend_real;
+
+    ID3D11VertexShader *pin_vs;
+    ID3D11PixelShader *pin_ps;
+    ID3D11Buffer *pin_buf;
+    ID3D11Texture2D *digits;
+    ID3D11ShaderResourceView *digits_srv;
+    bool pins_ready; // Without them the interface draws the pins.
+    Pins pins;
 
     Mesh mesh[2]; // 0 the house, 1 the doors that move
     float center[3];
@@ -630,6 +657,11 @@ void bb_gpu_close(void) {
     RELEASE(g.depth_sun);
     RELEASE(g.blend);
     RELEASE(g.blend_real);
+    RELEASE(g.pin_vs);
+    RELEASE(g.pin_ps);
+    RELEASE(g.pin_buf);
+    RELEASE(g.digits_srv);
+    RELEASE(g.digits);
     RELEASE(g.chain);
     if (g.ctx) ID3D11DeviceContext_Flush(g.ctx);
     RELEASE(g.ctx);
@@ -695,6 +727,7 @@ static bool make_shaders(void) {
         RELEASE(g.sky_real_ps);
         RELEASE(g.tone_ps);
     }
+    g.pins_ready = ok && make_vs(fn, "pin_vs", &g.pin_vs, NULL) && make_ps(fn, "pin_ps", &g.pin_ps);
     (void)FreeLibrary(lib);
     return ok;
 }
@@ -714,6 +747,28 @@ static bool make_sky_dummy(void) {
     s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     s.Texture2D.MipLevels = 1u;
     return SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.sky_dummy, &s, &g.sky_dummy_srv));
+}
+
+static bool make_pins(void) {
+    D3D11_BUFFER_DESC b;
+    memset(&b, 0, sizeof b);
+    b.ByteWidth = (UINT)sizeof(PinData);
+    b.Usage = D3D11_USAGE_DEFAULT;
+    b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_TEXTURE2D_DESC t;
+    memset(&t, 0, sizeof t);
+    t.Width = DIGIT_W * 10u;
+    t.Height = DIGIT_H;
+    t.MipLevels = 1u;
+    t.ArraySize = 1u;
+    t.Format = DXGI_FORMAT_R8_UNORM;
+    t.SampleDesc.Count = 1u;
+    t.Usage = D3D11_USAGE_IMMUTABLE;
+    t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA data = { DIGITS, DIGIT_W * 10u, 0u };
+    return SUCCEEDED(ID3D11Device_CreateBuffer(g.dev, &b, NULL, &g.pin_buf))
+        && SUCCEEDED(ID3D11Device_CreateTexture2D(g.dev, &t, &data, &g.digits))
+        && SUCCEEDED(ID3D11Device_CreateShaderResourceView(g.dev, (ID3D11Resource *)g.digits, NULL, &g.digits_srv));
 }
 
 static bool make_states(void) {
@@ -912,6 +967,7 @@ int32_t bb_gpu_open(void) {
         bb_gpu_close();
         return 0;
     }
+    g.pins_ready = g.pins_ready && make_pins();
     return 1;
 }
 
@@ -1511,6 +1567,29 @@ static void render(const float *cam, uint32_t highlight, float outline, uint32_t
             ID3D11DeviceContext_Draw(c, 3u, 0u);
         }
     }
+
+    static PinData pins; // Too big for the stack of a callback.
+    uint32_t items = g.pins_ready ? pins_place(&g.pins, g.w, g.h, &pins) : 0u;
+    if (items > 0u) {
+        ID3D11DeviceContext_UpdateSubresource(c, (ID3D11Resource *)g.pin_buf, 0u, NULL, &pins, 0u, 0u);
+        ID3D11DeviceContext_OMSetRenderTargets(c, 1u, &g.back, NULL);
+        ID3D11DeviceContext_OMSetDepthStencilState(c, g.depth_off, 0u);
+        ID3D11DeviceContext_OMSetBlendState(c, g.blend, NULL, 0xFFFFFFFFu);
+        ID3D11DeviceContext_RSSetState(c, g.both_sides);
+        ID3D11DeviceContext_VSSetConstantBuffers(c, 1u, 1u, &g.pin_buf);
+        ID3D11DeviceContext_PSSetConstantBuffers(c, 1u, 1u, &g.pin_buf);
+        ID3D11DeviceContext_PSSetShaderResources(c, 7u, 1u, &g.digits_srv);
+        ID3D11DeviceContext_VSSetShader(c, g.pin_vs, NULL, 0u);
+        ID3D11DeviceContext_PSSetShader(c, g.pin_ps, NULL, 0u);
+        ID3D11DeviceContext_DrawInstanced(c, 6u, items, 0u, 0u);
+    }
+}
+
+// The pins of the next frames; see pins.h. Returns 0 if they cannot be drawn here.
+int32_t bb_gpu_pins(const float *list, uint64_t count, const float *style) {
+    if (!g.dev || !g.pins_ready || (!list && count > 0u) || !style) return 0;
+    pins_keep(&g.pins, list, count, style);
+    return 1;
 }
 
 // Uploads the baked physical sky cube map, packed as 6 face columns of n rows (RGBA32F),
@@ -2039,6 +2118,13 @@ void bb_gpu_set_sun(float dx, float dy, float dz) {
     (void)dx;
     (void)dy;
     (void)dz;
+}
+
+int32_t bb_gpu_pins(const float *list, uint64_t count, const float *style) {
+    (void)list;
+    (void)count;
+    (void)style;
+    return 0;
 }
 
 void bb_gpu_hide(void) {}

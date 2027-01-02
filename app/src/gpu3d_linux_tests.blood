@@ -321,3 +321,60 @@ test "gpu linux: a door on its way is drawn as fast as a moving camera, and shar
         assert g.update(mut s, mut p, 1.0) == .Same
     }
 }
+
+@target(os: "linux")
+test "gpu linux: every pin is drawn on its point of the house, also while the view turns" {
+    provide { GpuFfi, Gpu.Live, std.sys.MemFs } {
+        defer Gpu.close()
+        if Gpu.open() != 1 { return }
+        let s = State { ws: parse_house(bloodbrick.EXAMPLE)?, area: Spot { x: 640.0, y: 400.0 } }
+        let _ = on(mut s, .Show(.Walk), ui.Cmds.new<Msg>())
+        // More than the interface could draw in one canvas.
+        let g = Gpu3d {}
+        let p = Picture {}
+        for _ in 0..14 {
+            // What is under the center dot is known once it has been drawn.
+            assert g.update(mut s, mut p, 1.0) == .Picture
+            let _ = on(mut s, .Pin, ui.Cmds.new<Msg>())
+            let .Some(w) = s.walker else { assert false; return }
+            w.yaw += 0.1
+            s.walker = .Some(w)
+        }
+        assert s.notes.list.len() == 14
+        let .Some(w0) = s.walker else { assert false; return }
+        w0.yaw -= 0.7
+        s.walker = .Some(w0)
+        for _ in 0..4 {
+            assert g.update(mut s, mut p, 1.0) == .Picture && g.pins_drawn
+            let packed = Gpu.picture_size()
+            let (pw, ph) = (packed >> 32u64, packed & 0xffffffffu64)
+            let px: Vec<u8> = Vec.filled(pw * ph * 4, 0u8)
+            assert Gpu.copy(mut px) == 1
+            let seen: u64 = 0
+            let list = pins_in_sight(s, pw.to_f32(), ph.to_f32())
+            for i in 0..list.len() {
+                let q = list[i]
+                // Between the digits and the edge, where only the color of the pin can be.
+                let (x, y) = (q.x.to_f64().round(), (q.y.to_f64() - 7.5 * g.part).round())
+                if x < 2.0 || y < 2.0 || x > pw.to_f64() - 3.0 || y > ph.to_f64() - 3.0 { continue }
+                let covered = false
+                for j in i + 1..list.len() { if (list[j].x - q.x).abs() < 24.0 && (list[j].y - q.y).abs() < 24.0 { covered = true } }
+                if covered { continue }
+                let at = (y.to_u64() * pw + x.to_u64()) * 4
+                assert px[at] < 110u8 && px[at + 1] > 140u8 && px[at + 2] > 200u8 && px[at + 3] == 255u8
+                seen += 1
+            }
+            assert seen >= 5
+            let .Some(w) = s.walker else { assert false; return }
+            w.yaw += 0.03
+            s.walker = .Some(w)
+        }
+        // Without notes nothing stays behind.
+        s.notes.list = []
+        assert g.update(mut s, mut p, 1.0) == .Picture
+        let packed = Gpu.picture_size()
+        let bare: Vec<u8> = Vec.filled((packed >> 32u64) * (packed & 0xffffffffu64) * 4, 0u8)
+        assert Gpu.copy(mut bare) == 1
+        for i in 0..bare.len() / 4 { assert !(bare[i * 4] == 0x3au8 && bare[i * 4 + 1] == 0xb8u8 && bare[i * 4 + 2] == 0xffu8) }
+    }
+}

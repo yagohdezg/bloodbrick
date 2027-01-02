@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "pins.h"
 #if defined(__x86_64__)
 #include <smmintrin.h>
 #endif
@@ -510,6 +511,36 @@ static const char SHADERS[] =
     "  let fog = sat((length(i.p - u.eye.xyz) - 70.0) / 210.0);\n"
     "  rad = mix(rad, u.sky_hor.rgb, fog);\n"
     "  return vec4<f32>(rad.x, rad.y, rad.z, 1.0);\n"
+    "}\n"
+    // The pins of the notes, over the finished picture: a box with round ends, and each of its digits.
+    "struct Pins { size: vec4<f32>, fill: vec4<f32>, ink: vec4<f32>, items: array<vec4<f32>, 1024> };\n"
+    "@group(0) @binding(11) var<uniform> pins: Pins;\n"
+    "@group(0) @binding(12) var digits: texture_2d<f32>;\n"
+    "struct Pin {\n"
+    "  @builtin(position) pos: vec4<f32>,\n"
+    "  @location(0) p: vec2<f32>,\n"
+    "  @location(1) @interpolate(flat) room: vec2<f32>,\n"
+    "  @location(2) @interpolate(flat) what: vec4<f32>,\n"
+    "};\n"
+    "@vertex fn pin_vs(@builtin(vertex_index) id: u32, @builtin(instance_index) n: u32) -> Pin {\n"
+    "  var k = id;\n"
+    "  if (id == 3u) { k = 2u; } else if (id == 4u) { k = 1u; } else if (id == 5u) { k = 3u; }\n"
+    "  let at = pins.items[n * 2u];\n"
+    "  var o: Pin;\n"
+    "  o.p = (vec2<f32>(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0) * at.zw;\n"
+    "  o.room = at.zw;\n"
+    "  o.what = pins.items[n * 2u + 1u];\n"
+    "  let q = (at.xy + o.p) / pins.size.xy * 2.0 - 1.0;\n"
+    "  o.pos = vec4<f32>(q.x, -q.y, 0.0, 1.0);\n"
+    "  return o;\n"
+    "}\n"
+    "@fragment fn pin_ps(i: Pin) -> @location(0) vec4<f32> {\n"
+    "  let flat_half = i.room.x - i.what.z - 1.0 - i.what.w;\n"
+    "  let d = length(vec2<f32>(max(abs(i.p.x) - flat_half, 0.0), i.p.y)) - i.what.w;\n"
+    "  let uv = i.p / i.room * 0.5 + 0.5;\n"
+    "  let s = textureSampleLevel(digits, bilinear, vec2<f32>((max(i.what.x, 0.0) + uv.x) / 10.0, uv.y), 0.0).r;\n"
+    "  if (i.what.x < 0.0) { return vec4<f32>(mix(pins.ink.rgb, pins.fill.rgb, sat(0.5 - d)), sat(0.5 - d + i.what.z) * i.what.y); }\n"
+    "  return vec4<f32>(pins.ink.rgb, sat(0.5 + (s - 0.5) * i.what.z) * i.what.y);\n"
     "}\n";
 
 typedef struct FrameData {
@@ -622,6 +653,15 @@ typedef struct Gpu {
     WGPURenderPipeline pipe_draw_opaque, pipe_draw_blend;
     WGPURenderPipeline pipe_real_opaque, pipe_real_blend;
     WGPURenderPipeline pipe_tone, pipe_edge;
+
+    WGPUBindGroupLayout lay_pins;
+    WGPUPipelineLayout pl_pins;
+    WGPUBindGroup bg_pins;
+    WGPURenderPipeline pipe_pins;
+    WGPUBuffer pin_buf;
+    WGPUTexture digits;
+    WGPUTextureView digits_view;
+    Pins pins;
 
     Mesh mesh[2];
     float center[3];
@@ -768,6 +808,13 @@ void bb_gpu_close(void) {
     if (g.lay_scene) { wgpuBindGroupLayoutRelease(g.lay_scene); g.lay_scene = NULL; }
     if (g.lay_tone) { wgpuBindGroupLayoutRelease(g.lay_tone); g.lay_tone = NULL; }
     if (g.lay_edge) { wgpuBindGroupLayoutRelease(g.lay_edge); g.lay_edge = NULL; }
+    if (g.pipe_pins) { wgpuRenderPipelineRelease(g.pipe_pins); g.pipe_pins = NULL; }
+    if (g.bg_pins) { wgpuBindGroupRelease(g.bg_pins); g.bg_pins = NULL; }
+    if (g.pl_pins) { wgpuPipelineLayoutRelease(g.pl_pins); g.pl_pins = NULL; }
+    if (g.lay_pins) { wgpuBindGroupLayoutRelease(g.lay_pins); g.lay_pins = NULL; }
+    if (g.pin_buf) { wgpuBufferRelease(g.pin_buf); g.pin_buf = NULL; }
+    if (g.digits_view) { wgpuTextureViewRelease(g.digits_view); g.digits_view = NULL; }
+    if (g.digits) { wgpuTextureRelease(g.digits); g.digits = NULL; }
     if (g.shader) { wgpuShaderModuleRelease(g.shader); g.shader = NULL; }
     if (g.shadow_cmp) { wgpuSamplerRelease(g.shadow_cmp); g.shadow_cmp = NULL; }
     if (g.bilinear) { wgpuSamplerRelease(g.bilinear); g.bilinear = NULL; }
@@ -1186,6 +1233,8 @@ static bool is_software_adapter(WGPUAdapter a) {
     return soft;
 }
 
+static bool make_pins(void);
+
 int32_t bb_gpu_open(void) {
     if (g.dev) return 1;
     // To try the drawing of the processor on a machine with a card.
@@ -1249,6 +1298,7 @@ int32_t bb_gpu_open(void) {
     ok = ok && make_shadow();
     ok = ok && make_scene_bind();
     ok = ok && make_pipelines();
+    ok = ok && make_pins();
     g.samples = MSAA;
     WGPUErrorType err = scope_pop();
     if (!ok || err != WGPUErrorType_NoError || atomic_load(&g.error) || atomic_load(&g.lost)) {
@@ -1422,6 +1472,55 @@ static void write_image(WGPUTexture tex, uint32_t slice, uint32_t mip, const uin
         wgpuQueueWriteTexture(g.queue, &dst, tmp, (size_t)bpr * h, &layout, &extent);
         free(tmp);
     }
+}
+
+// What the pins of the notes need: their places, the digits and their own pipeline.
+static bool make_pins(void) {
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = sizeof(PinData);
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g.pin_buf = wgpuDeviceCreateBuffer(g.dev, &bd);
+    g.digits = make_texture(DIGIT_W * 10u, DIGIT_H, 1u, 1u, WGPUTextureFormat_R8Unorm, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst, 1u);
+    if (!g.pin_buf || !g.digits) return false;
+    write_image(g.digits, 0u, 0u, DIGITS, DIGIT_W * 10u, DIGIT_H, 1u);
+    g.digits_view = wgpuTextureCreateView(g.digits, NULL);
+    if (!g.digits_view) return false;
+
+    WGPUBindGroupLayoutEntry l[3] = { WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT };
+    l[0].binding = 7u; l[0].visibility = WGPUShaderStage_Fragment;
+    l[0].sampler.type = WGPUSamplerBindingType_Filtering;
+    l[1].binding = 11u; l[1].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    l[1].buffer.type = WGPUBufferBindingType_Uniform;
+    l[1].buffer.minBindingSize = sizeof(PinData);
+    l[2].binding = 12u; l[2].visibility = WGPUShaderStage_Fragment;
+    l[2].texture.sampleType = WGPUTextureSampleType_Float;
+    l[2].texture.viewDimension = WGPUTextureViewDimension_2D;
+    WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    ld.entryCount = 3u; ld.entries = l;
+    g.lay_pins = wgpuDeviceCreateBindGroupLayout(g.dev, &ld);
+    if (!g.lay_pins) return false;
+    WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pd.bindGroupLayoutCount = 1u; pd.bindGroupLayouts = &g.lay_pins;
+    g.pl_pins = wgpuDeviceCreatePipelineLayout(g.dev, &pd);
+
+    WGPUBindGroupEntry e[3] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
+    e[0].binding = 7u; e[0].sampler = g.bilinear;
+    e[1].binding = 11u; e[1].buffer = g.pin_buf; e[1].size = sizeof(PinData);
+    e[2].binding = 12u; e[2].textureView = g.digits_view;
+    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    d.layout = g.lay_pins; d.entryCount = 3u; d.entries = e;
+    g.bg_pins = wgpuDeviceCreateBindGroup(g.dev, &d);
+    WGPUBlendState blend;
+    blend_drawing(&blend);
+    if (g.pl_pins) g.pipe_pins = create_pipe("pin_vs", "pin_ps", g.pl_pins, WGPUTextureFormat_RGBA8Unorm, 1u, true, NULL, WGPUCullMode_None, &blend);
+    return g.bg_pins && g.pipe_pins;
+}
+
+// The pins of the next frames; see pins.h. Returns 0 if they cannot be drawn here.
+int32_t bb_gpu_pins(const float *list, uint64_t count, const float *style) {
+    if (!g.dev || !g.pipe_pins || (!list && count > 0u) || !style) return 0;
+    pins_keep(&g.pins, list, count, style);
+    return 1;
 }
 
 int32_t bb_gpu_texture(int32_t slot, const uint8_t *color, const uint8_t *height, uint32_t size,
@@ -1873,6 +1972,27 @@ static bool render(const float *cam, uint32_t highlight, float outline, uint32_t
             wgpuRenderPassEncoderSetPipeline(pass, g.pipe_edge);
             wgpuRenderPassEncoderSetBindGroup(pass, 0u, g.bg_edge, 0u, NULL);
             wgpuRenderPassEncoderDraw(pass, 3u, 1u, 0u, 0u);
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
+        }
+    }
+
+    static PinData pins; // Too big for the stack.
+    uint32_t items = pins_place(&g.pins, g.w, g.h, &pins);
+    if (items > 0u) {
+        wgpuQueueWriteBuffer(g.queue, g.pin_buf, 0u, &pins, sizeof pins);
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = g.out_view;
+        ca.loadOp = WGPULoadOp_Load;
+        ca.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.colorAttachmentCount = 1u;
+        rp.colorAttachments = &ca;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        if (pass) {
+            wgpuRenderPassEncoderSetPipeline(pass, g.pipe_pins);
+            wgpuRenderPassEncoderSetBindGroup(pass, 0u, g.bg_pins, 0u, NULL);
+            wgpuRenderPassEncoderDraw(pass, 6u, items, 0u, 0u);
             wgpuRenderPassEncoderEnd(pass);
             wgpuRenderPassEncoderRelease(pass);
         }
