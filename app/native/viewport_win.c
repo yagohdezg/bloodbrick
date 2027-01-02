@@ -371,6 +371,8 @@ static const char SHADERS[] =
     "}\n"
     // What is out there in a direction: the sky, and the land under a soft horizon.
     "float3 outdoors(float3 r) { return lerp(land.rgb, live_sky(float3(r.xy, max(r.z, 0.0)), true), smoothstep(-0.10, 0.05, r.z)); }\n"
+    // For eyes used to the light of the room, as the grid already is.
+    "float3 balanced(float3 c) { return lerp(c, dot(c, float3(0.2126, 0.7152, 0.0722)) * float3(1.02, 1.0, 0.97), 0.7); }\n"
     "struct RoomLight { float3 mean; float3 dir; float known; };\n"
     // The bounced light of a point in the air of a room, from the grid of src/bounce.blood.
     "RoomLight light_at(float3 p) {\n"
@@ -460,7 +462,7 @@ static const char SHADERS[] =
     "  float ndl = saturate(dot(nf, L));\n"
     "  float vis = 1.0;\n"
     "  if (ndl > 0.001 && (sun_real.r + sun_real.g + sun_real.b) > 0.0) vis = sunlight(i.p, nf, ndl);\n"
-    "  float ao = 1.0; float ao_near = 1.0; float in_room = 0.0; float3 indoor_rad = float3(0, 0, 0);\n"
+    "  float ao = 1.0; float ao_near = 1.0; float open_floor = 1.0; float in_room = 0.0; float3 indoor_rad = float3(0, 0, 0);\n"
     "  float room = 0.0;\n"
     "  uint lev = (i.k.x >> 24) & 255u;\n"
     "  if (lev > 0u && lev <= (uint)(look.z + 0.5)) {\n"
@@ -481,6 +483,8 @@ static const char SHADERS[] =
     "    ao = lerp(1.0, pa * win, inner);\n"
     "    float floor_k = smoothstep(0.25, 0.0, i.p.z - po.x) * smoothstep(0.6, 0.9, abs(nf.z));\n"
     "    ao *= 1.0 - 0.5 * pm.a * floor_k * inner;\n"
+    // Under a piece of furniture no window is mirrored.
+    "    open_floor = 1.0 - floor_k * smoothstep(0.15, 0.6, pm.a);\n"
     "    ao_near = (1.0 - 0.45 * oc) * (1.0 - pared * (0.25 * foot + 0.15 * edge)) * (1.0 - 0.55 * pm.a * floor_k);\n"
     "    if (inner < 0.99) {\n"
     "      float outk = 1.0 - smoothstep(0.0, 0.5, inner);\n"
@@ -490,7 +494,7 @@ static const char SHADERS[] =
     "    }\n"
     "  }\n"
     // In a room: the light that the grid has for this side, the sun through the windows, and the room and its windows mirrored.
-    "  if (indoor_vol && room > 0.01) {\n"
+    "  if (indoor_vol && (room > 0.01 || i.part > 0u)) {\n"
     "    float3 face = normalize(dot(i.n, view) < 0.0 ? -i.n : i.n);\n"
     "    RoomLight here = light_at(kept(i.p + face * vol_org.w, i.part));\n"
     "    float3 around = here.mean * max(1.0 + 2.0 * dot(here.dir, nf), 0.12);\n"
@@ -505,10 +509,10 @@ static const char SHADERS[] =
     "    float3 mirrored = room_seen(here, r) * soft_ao;\n"
     "    if (rough < 0.75) {\n"
     "      float seen = windows_seen(i.p, r, rough);\n"
-    "      if (seen > 0.0) mirrored = lerp(mirrored, outdoors(r), seen * smoothstep(0.35, 0.95, ao_near));\n"
+    "      if (seen > 0.0) mirrored = lerp(mirrored, balanced(outdoors(r)), seen * open_floor);\n"
     "    }\n"
     "    inside += mirrored * share;\n"
-    "    in_room = here.known * room;\n"
+    "    in_room = here.known * (i.part > 0u ? 1.0 : room);\n"
     "    if (in_room > 0.99) return float4(inside, 1.0);\n"
     "    indoor_rad = inside;\n"
     "  }\n"
