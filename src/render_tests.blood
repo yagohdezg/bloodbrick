@@ -167,3 +167,139 @@ test "a beam under low eaves does not come out through the roof" {
     }
     assert seen > 0
 }
+
+priv fn rt_lamp_house(kelvin: f64, dim_pct: f64) -> Workspace fails { Invalid, std.json.Bad } {
+    let h = std.json.decode<House>(r#"{
+      "name": "lamps",
+      "plot": { "outline": [[-2,-2],[10,-2],[10,6],[-2,6]], "terrain": { "z": 0 } },
+      "start": [1, 1],
+      "levels": [{
+        "id": "r", "z": 0.0, "height": 2.5, "outline": [[0,0,8,4]],
+        "rooms": [
+          { "id": "a", "use": "living", "r": [0.15,0.15,3.85,3.85] },
+          { "id": "b", "use": "living", "r": [4.15,0.15,7.85,3.85] }
+        ],
+        "openings": []
+      }]
+    }"#)?
+    h.systems = .Some(Systems {
+        groups: [SystemGroup { id: "g".clone(), kind: "electricity".clone(), circuit_type: "C1".clone() }],
+        nodes: [SystemNode {
+            id: "l".clone(), system: "g".clone(), kind: "light".clone(), level: "r".clone(), room: "a".clone(),
+            at: [2.0f64, 2.0].to_vec(), lumens: .Some(1200.0), kelvin: .Some(kelvin), beam_deg: .Some(120.0), dim_pct: .Some(dim_pct),
+        }],
+        runs: [],
+    })
+    Workspace.open(h)?
+}
+
+priv fn rt_avg_rgb(i: image.Image) -> (f64, f64, f64) {
+    let r: f64 = 0.0
+    let g: f64 = 0.0
+    let b: f64 = 0.0
+    let n = i.pixels.len() / 4u64
+    for p in 0..n {
+        let q = p * 4u64
+        r += i.pixels[q].to_f64()
+        g += i.pixels[q + 1u64].to_f64()
+        b += i.pixels[q + 2u64].to_f64()
+    }
+    (r / n.to_f64(), g / n.to_f64(), b / n.to_f64())
+}
+
+priv fn rt_avg_lum(i: image.Image) -> f64 {
+    let (r, g, b) = rt_avg_rgb(i)
+    (r + g + b) / 3.0
+}
+
+test "render: live lamps follow mode, dimming, colour, beam and room bounds" {
+    let night = v3(0.0, 0.0, -1.0)
+    let noon = v3(0.0, 0.0, 1.0)
+    let w = rt_lamp_house(2700.0, 100.0)?
+    assert live_lights_for(w.c, night, .Off, true).len() == 0
+    assert live_lights_for(w.c, noon, .On, false).len() == 1
+    assert live_lights_for(w.c, night, .On, false).len() == 1
+    assert live_lights_for(w.c, night, .Auto, true).len() == 1
+    assert live_lights_for(w.c, noon, .Auto, true).len() == 0
+    assert live_lights_for(w.c, night, .Auto, false).len() == 0
+
+    let lt = live_lights_for(w.c, night, .On, true)[0]
+    assert (lt.pos.x - 2.0).abs() < 0.001 && (lt.pos.y - 2.0).abs() < 0.001
+    assert (lt.pos.z - 2.44).abs() < 0.001
+    assert (lt.bounce - 0.055).abs() < 0.0001
+    assert (lt.box_min.x - 0.01).abs() < 0.001
+    assert (lt.box_max.x - 3.99).abs() < 0.001
+    assert (lt.box_min.z + 0.12).abs() < 0.001
+    assert (lt.box_max.z - 2.64).abs() < 0.001
+    assert lt.radius >= 6.0 && lt.radius <= 14.0
+    assert (lt.cos_half_beam - 0.5).abs() < 0.0001
+
+    let dimmed = rt_lamp_house(2700.0, 0.0)?
+    assert live_lights_for(dimmed.c, noon, .On, true).len() == 0
+    let cool_w = rt_lamp_house(6500.0, 100.0)?
+    let cool = live_lights_for(cool_w.c, night, .On, true)[0]
+    assert lt.color.x / lt.color.z > cool.color.x / cool.color.z
+    let floats = live_lights_floats([lt])
+    assert floats.len() == 16u64
+    assert floats[0] == 2.0f32 && floats[7] == lt.radius.to_f32() && floats[15] == 0.0f32
+}
+
+test "render: lamps light interior, walk and cutaway views and stay inside their room" {
+    let w = rt_lamp_house(2700.0, 100.0)?
+    let c = w.c
+    let night = v3(0.0, 0.0, -1.0)
+    let lights = live_lights_for(c, night, .On, true)
+    let none: Vec<LiveLight> = []
+    let stage = Stage.from_tagged_with(tagged_mesh(c, Scene { terrain: false }), c)
+    stage.set_sun(night)
+
+    let cam = Camera { eye: v3(1.2, 2.0, 1.5), target: v3(3.85, 2.0, 1.5), field: 62.0, interior: true }
+    stage.set_lights(none)
+    let off = stage.paint_look(cam, 128, 96, 1, .Realistic)
+    stage.set_lights(lights.clone())
+    let on = stage.paint_look(cam, 128, 96, 1, .Realistic)
+    assert rt_avg_lum(on) > rt_avg_lum(off) * 1.05
+
+    let wc = WalkCamera { eye: v3(1.2, 2.0, 1.5), yaw: 90.0, pitch: 0.0 }
+    stage.set_lights(none)
+    let walk_off = stage.paint_walk_look(wc, 128, 96, 0, .Realistic)
+    stage.set_lights(lights.clone())
+    let walk_on = stage.paint_walk_look(wc, 128, 96, 0, .Realistic)
+    assert rt_avg_lum(walk_on) > rt_avg_lum(walk_off) * 1.05
+
+    let cm = tagged_mesh(c, Scene { level: .Some(0u64), terrain: false })
+    let cstage = Stage.from_tagged_with(cm, c)
+    cstage.set_sun(night)
+    let ccam = orbit_camera(c, .Some(0u64), 20.0, 55.0, 128.0 / 96.0)
+    cstage.set_lights(none)
+    let cut_off = cstage.paint_look(ccam, 128, 96, 1, .Realistic)
+    cstage.set_lights(lights.clone())
+    let cut_on = cstage.paint_look(ccam, 128, 96, 1, .Realistic)
+    assert rt_avg_lum(cut_on) > rt_avg_lum(cut_off) * 1.03
+
+    // Room b has no lamp: the lamp in room a must not cross the partition wall.
+    let cam_b = Camera { eye: v3(6.0, 2.0, 1.5), target: v3(7.85, 2.0, 1.5), field: 62.0, interior: true }
+    stage.set_lights(none)
+    let b_off = stage.paint_look(cam_b, 128, 96, 1, .Realistic)
+    stage.set_lights(lights)
+    let b_on = stage.paint_look(cam_b, 128, 96, 1, .Realistic)
+    assert rt_hash(b_off) == rt_hash(b_on)
+}
+
+test "render: warm lamps render warmer than cool lamps" {
+    let night = v3(0.0, 0.0, -1.0)
+    let cam = Camera { eye: v3(1.2, 2.0, 1.5), target: v3(3.85, 2.0, 1.5), field: 62.0, interior: true }
+    let warm_w = rt_lamp_house(2700.0, 100.0)?
+    let ws = Stage.from_tagged_with(tagged_mesh(warm_w.c, Scene { terrain: false }), warm_w.c)
+    ws.set_sun(night)
+    ws.set_lights(live_lights_for(warm_w.c, night, .On, true))
+    let warm = ws.paint_look(cam, 128, 96, 1, .Realistic)
+    let cool_w = rt_lamp_house(6500.0, 100.0)?
+    let cs = Stage.from_tagged_with(tagged_mesh(cool_w.c, Scene { terrain: false }), cool_w.c)
+    cs.set_sun(night)
+    cs.set_lights(live_lights_for(cool_w.c, night, .On, true))
+    let cool = cs.paint_look(cam, 128, 96, 1, .Realistic)
+    let (wr, _, wb) = rt_avg_rgb(warm)
+    let (cr, _, cb) = rt_avg_rgb(cool)
+    assert wr / wb > cr / cb * 1.1
+}

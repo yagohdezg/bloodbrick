@@ -296,6 +296,89 @@ test "gpu linux: the leaves of a tree have the colour of the processor" {
     }
 }
 
+priv fn gpu_lamp_cutaway() -> State fails { bloodbrick.Invalid, std.json.Bad } {
+    let h = std.json.decode<bloodbrick.House>(r#"{
+      "name": "lamps",
+      "plot": { "outline": [[-2,-2],[10,-2],[10,6],[-2,6]], "terrain": { "z": 0 } },
+      "start": [1, 1],
+      "levels": [{
+        "id": "r", "z": 0.0, "height": 2.5, "outline": [[0,0,8,4]],
+        "rooms": [
+          { "id": "a", "use": "living", "r": [0.15,0.15,3.85,3.85] },
+          { "id": "b", "use": "living", "r": [4.15,0.15,7.85,3.85] }
+        ],
+        "openings": []
+      }]
+    }"#)?
+    h.systems = .Some(bloodbrick.Systems {
+        groups: [bloodbrick.SystemGroup { id: "g".clone(), kind: "electricity".clone(), circuit_type: "C1".clone() }],
+        nodes: [bloodbrick.SystemNode {
+            id: "l".clone(), system: "g".clone(), kind: "light".clone(), level: "r".clone(), room: "a".clone(),
+            at: [2.0f64, 2.0].to_vec(), lumens: .Some(1200.0), kelvin: .Some(2700.0), beam_deg: .Some(120.0), dim_pct: .Some(100.0),
+        }],
+        runs: [],
+    })
+    State { ws: bloodbrick.Workspace.open(h)?, mode: .Cutaway, area: Spot { x: 240.0, y: 200.0 } }
+}
+
+@target(os: "linux")
+test "gpu linux: live lamps light the cutaway and agree with the processor" {
+    let w: u64 = 240u64
+    let h: u64 = 200u64
+    let s = gpu_lamp_cutaway()?
+    let night = bloodbrick.v3(0.0, 0.0, -1.0)
+    provide { GpuFfi, Gpu.Live } {
+        defer Gpu.close()
+        if Gpu.open() == 1 {
+            let cam = scene_camera(s, 240.0 / 200.0)
+            let m = scene_mesh(s)
+            assert gpu_linux_upload(m.clone(), .Realistic, bloodbrick.PenumbraSet.from_compiled(s.ws.c))
+            assert gpu_linux_sky(night, .Physical)
+            Gpu.set_sun(0.0, 0.0, -1.0)
+            let off = match gpu_linux_frame_style(cam, 240.0, 200.0, 1u32, 0u32, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
+            let ll = bloodbrick.live_lights_for(s.ws.c, night, .On, true)
+            let lf = bloodbrick.live_lights_floats(ll)
+            assert ll.len() == 1u64 && Gpu.lights(ll.len().to_u32(), lf) == 1
+            let on = match gpu_linux_frame_style(cam, 240.0, 200.0, 1u32, 0u32, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
+            let lum_on = 0.0
+            let lum_off = 0.0
+            for i in 0..w * h {
+                let q = i * 4u64
+                lum_on += on[q].to_f64() + on[q + 1].to_f64() + on[q + 2].to_f64()
+                lum_off += off[q].to_f64() + off[q + 1].to_f64() + off[q + 2].to_f64()
+            }
+            assert lum_on > lum_off * 1.02
+            // The processor draws the same lamp light at the pixels it changes.
+            let stage = bloodbrick.Stage.from_tagged_with(m, s.ws.c)
+            stage.set_sun(night)
+            let cpu_off = stage.paint_look(cam, w, h, 1u64, .Realistic)
+            stage.set_lights(ll)
+            let cpu_on = stage.paint_look(cam, w, h, 1u64, .Realistic)
+            let g: [f64; 3] = [0.0; 3]
+            let c: [f64; 3] = [0.0; 3]
+            let n: f64 = 0.0
+            for i in 0..w * h {
+                let d: f64 = 0.0
+                for k in 0..3u64 { d += (cpu_on.pixels[i * 4 + k].to_f64() - cpu_off.pixels[i * 4 + k].to_f64()).abs() }
+                if d < 12.0 { continue }
+                n += 1.0
+                for k in 0..3u64 {
+                    g[k] += on[i * 4 + k].to_f64()
+                    c[k] += cpu_on.pixels[i * 4 + k].to_f64()
+                }
+            }
+            assert n > 200.0
+            assert rgb_near((g[0] / n, g[1] / n, g[2] / n), (c[0] / n, c[1] / n, c[2] / n), GPU_COLOR_MARGIN)
+            // Clearing the lamps turns them off again.
+            assert Gpu.lights(0u32, lf) == 1
+            let clear = match gpu_linux_frame_style(cam, 240.0, 200.0, 1u32, 0u32, 1u32, 0u32) { .Some(px) => px, .None => { assert false; return } }
+            for i in 0..off.len() { if clear[i] != off[i] { assert false } }
+        } else {
+            assert Gpu.open() == 0
+        }
+    }
+}
+
 @target(os: "linux")
 test "gpu linux: a door on its way is drawn as fast as a moving camera, and sharp when it stops" {
     provide { GpuFfi, Gpu.Live, std.sys.MemFs } {
