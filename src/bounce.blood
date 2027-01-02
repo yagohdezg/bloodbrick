@@ -243,17 +243,31 @@ priv fn BounceScene.outside(s: BounceScene, o: V3, d: V3) -> V3 {
     v_mul(h.albedo, hemi.plus(s.sun_on(h.pos, h.n))).times(h.through)
 }
 
-/// A point of the grid after following its rays: what it sees, for sending the light on without following them again.
+/// What a ray of a point of the grid sees, for sending the light on without following it again. Small, because there are millions.
 @derive(Copy)
 priv struct BounceRay {
     /// Light that the surface sends by itself: the sun on it.
-    own: V3
-    albedo: V3
-    /// Where its light is read, already away from the surface, and its normal.
-    at: V3
-    n: V3
-    hit: bool
+    r: f32
+    g: f32
+    b: f32
+    /// Where its light is read, already away from the surface.
+    x: f32
+    y: f32
+    z: f32
+    /// Its color and its normal, in parts of 127.
+    ar: i8
+    ag: i8
+    ab: i8
+    nx: i8
+    ny: i8
+    nz: i8
+    /// 0 nothing, 1 a surface, 2 the back of one.
+    kind: u8
 }
+
+priv const NO_RAY: BounceRay = BounceRay { r: 0.0, g: 0.0, b: 0.0, x: 0.0, y: 0.0, z: 0.0, ar: 0, ag: 0, ab: 0, nx: 0, ny: 0, nz: 0, kind: 0 }
+
+priv fn part127(v: f64) -> i8 { (v.clamp(-1.0, 1.0) * 127.0).round().to_i8() }
 
 /// Evenly spread directions.
 priv fn bounce_dirs(n: u64) -> Vec<V3> {
@@ -270,14 +284,29 @@ priv fn bounce_dirs(n: u64) -> Vec<V3> {
 /// The point turned around the vertical by its place, so that the rays of neighbors fall between each other.
 priv fn turned(d: V3, a: f64) -> V3 { v3(d.x * a.cos() - d.y * a.sin(), d.x * a.sin() + d.y * a.cos(), d.z) }
 
+/// Whether any of five places of a window is in sight of a point: most are behind a wall.
+priv fn glimpsed(s: BounceScene, w: WindowLight, o: V3) -> bool {
+    let places: [(f64, f64); 5] = [(0.0, 0.0), (-0.8, -0.8), (0.8, -0.8), (0.8, 0.8), (-0.8, 0.8)]
+    for p in places {
+        let a = p.0 * w.half_w
+        let to = v3(w.center.x + if w.along_x { a } else { 0.0 }, w.center.y + if w.along_x { 0.0 } else { a }, w.center.z + p.1 * w.half_h).minus(o)
+        let dist = to.dot(to).sqrt().max(0.01)
+        if dist < 0.12 || shadow_transmit(s.p, o, to.times(1.0 / dist), dist - 0.06) > 0.0 { return true }
+    }
+    false
+}
+
 /// Light from the windows at a point, by looking at each one: a few rays to all sides would miss them.
 priv fn from_windows(s: BounceScene, windows: [WindowLight], o: V3) -> ([f64; 6]) {
     let sum: [f64; 6] = [0.0; 6]
     for w in windows {
         let v = w.center.minus(o)
-        if v.dot(v) > 400.0 { continue }
-        let nu = (w.half_w / 0.35).ceil().clamp(1.0, 6.0).to_u64()
-        let nv = (w.half_h / 0.35).ceil().clamp(1.0, 5.0).to_u64()
+        let far = v.dot(v).sqrt()
+        if far > 20.0 || !glimpsed(s, w, o) { continue }
+        // Far away a window is almost a point, and a few rays are enough.
+        let piece = (far * 0.16).max(0.3)
+        let nu = (w.half_w / piece).ceil().clamp(1.0, 6.0).to_u64()
+        let nv = (w.half_h / piece).ceil().clamp(1.0, 5.0).to_u64()
         let part = 4.0 * w.half_w * w.half_h / (nu * nv).to_f64()
         for i in 0..nu {
             for j in 0..nv {
@@ -371,52 +400,53 @@ pub fn LightVolume.of_house(c: Compiled, sun_dir: V3, style: RenderStyle) -> Lig
         rooms.push(room_of(c, v3(v.x0 + ix.to_f64() * step, v.y0 + iy.to_f64() * step, v.z0 + iz.to_f64() * step_z)))
     } } }
     let dirs = bounce_dirs(BOUNCE_RAYS)
-    let rays: Vec<BounceRay> = Vec.filled(n * BOUNCE_RAYS, BounceRay { own: v3(0.0, 0.0, 0.0), albedo: v3(0.0, 0.0, 0.0), at: v3(0.0, 0.0, 0.0), n: v3(0.0, 0.0, 1.0), hit: false })
-    std.tasks.par_for_chunks_mut(mut rays.items.slice_mut(0u64, n * BOUNCE_RAYS), 64u64 * BOUNCE_RAYS, { (ci, mut chunk) -> () => {
-        for k in 0..chunk.len() / BOUNCE_RAYS {
-            let i = ci * 64u64 + k
-            if rooms[i] == 0u32 { continue }
-            follow(s, v, i, dirs, mut chunk, k * BOUNCE_RAYS)
-        }
+    // Only the points in the air take rays: `inside` is their place in the grid.
+    let inside: Vec<u64> = []
+    for i in 0..n { if rooms[i] != 0u32 { inside.push(i) } }
+    let rays: Vec<BounceRay> = Vec.filled(inside.len() * BOUNCE_RAYS, NO_RAY)
+    std.tasks.par_for_chunks_mut(mut rays.items.slice_mut(0u64, inside.len() * BOUNCE_RAYS), 32u64 * BOUNCE_RAYS, { (ci, mut chunk) -> () => {
+        for k in 0..chunk.len() / BOUNCE_RAYS { follow(s, v, inside[ci * 32u64 + k], dirs, mut chunk, k * BOUNCE_RAYS) }
     } })
     let all_rooms = rooms.clone()
     // A point with many backs around it is inside a piece of furniture or a wall.
-    for i in 0..n {
-        if rooms[i] == 0u32 { continue }
+    for q in 0..inside.len() {
         let backs = 0u64
-        for k in 0..BOUNCE_RAYS { if rays[i * BOUNCE_RAYS + k].n.dot(rays[i * BOUNCE_RAYS + k].n) < 0.5 { backs += 1u64 } }
-        if backs * 4u64 > BOUNCE_RAYS { rooms[i] = 0u32 }
+        for k in 0..BOUNCE_RAYS { if rays[q * BOUNCE_RAYS + k].kind == 2u8 { backs += 1u64 } }
+        if backs * 4u64 > BOUNCE_RAYS { rooms[inside[q]] = 0u32 }
     }
-    let direct: Vec<f32> = Vec.filled(n * BOUNCE_FLOATS, 0.0f32)
-    std.tasks.par_for_chunks_mut(mut direct.items.slice_mut(0u64, n * BOUNCE_FLOATS), 64u64 * BOUNCE_FLOATS, { (ci, mut chunk) -> () => {
+    let m8 = inside.len() * BOUNCE_FLOATS
+    let direct: Vec<f32> = Vec.filled(m8, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut direct.items.slice_mut(0u64, m8), 32u64 * BOUNCE_FLOATS, { (ci, mut chunk) -> () => {
         for k in 0..chunk.len() / BOUNCE_FLOATS {
-            let i = ci * 64u64 + k
-            if rooms[i] == 0u32 { continue }
-            store(mut chunk, k * BOUNCE_FLOATS, from_windows(s, windows, place(v, i)), true)
+            let i = inside[ci * 32u64 + k]
+            if rooms[i] != 0u32 { store(mut chunk, k * BOUNCE_FLOATS, from_windows(s, windows, place(v, i)), true) }
         }
     } })
-    v.data = direct.clone()
+    v.data = spread_out(direct, inside, n)
     for _ in 0..BOUNCE_TIMES {
-        let next: Vec<f32> = Vec.filled(n * BOUNCE_FLOATS, 0.0f32)
-        std.tasks.par_for_chunks_mut(mut next.items.slice_mut(0u64, n * BOUNCE_FLOATS), 64u64 * BOUNCE_FLOATS, { (ci, mut chunk) -> () => {
+        let next: Vec<f32> = Vec.filled(m8, 0.0f32)
+        std.tasks.par_for_chunks_mut(mut next.items.slice_mut(0u64, m8), 32u64 * BOUNCE_FLOATS, { (ci, mut chunk) -> () => {
             for k in 0..chunk.len() / BOUNCE_FLOATS {
-                let i = ci * 64u64 + k
+                let at = ci * 32u64 + k
+                let i = inside[at]
                 if rooms[i] == 0u32 { continue }
-                let b = i * BOUNCE_FLOATS
+                let b = at * BOUNCE_FLOATS
                 let l = light_of(v3(direct[b].to_f64(), direct[b + 1].to_f64(), direct[b + 2].to_f64()))
                 let sum: [f64; 6] = [direct[b].to_f64(), direct[b + 1].to_f64(), direct[b + 2].to_f64(), direct[b + 4].to_f64() * l, direct[b + 5].to_f64() * l, direct[b + 6].to_f64() * l]
                 let turn = turn_of(i)
                 for q in 0..BOUNCE_RAYS {
-                    let r = rays[i * BOUNCE_RAYS + q]
-                    if !r.hit { continue }
-                    let (mean, dir, known) = v.read(r.at)
-                    let light = if known > 0.0 { r.own.plus(mean.times(lean(dir, r.n))) } else { r.own }
-                    add_light(mut sum, v_mul(r.albedo, light).times(1.0 / BOUNCE_RAYS.to_f64()), turned(dirs[q], turn))
+                    let r = rays[at * BOUNCE_RAYS + q]
+                    if r.kind != 1u8 { continue }
+                    let own = v3(r.r.to_f64(), r.g.to_f64(), r.b.to_f64())
+                    let normal = v3(r.nx.to_f64(), r.ny.to_f64(), r.nz.to_f64()).times(1.0 / 127.0)
+                    let (mean, dir, known) = v.read(v3(r.x.to_f64(), r.y.to_f64(), r.z.to_f64()))
+                    let light = if known > 0.0 { own.plus(mean.times(lean(dir, normal))) } else { own }
+                    add_light(mut sum, v_mul(v3(r.ar.to_f64(), r.ag.to_f64(), r.ab.to_f64()), light).times(1.0 / (127.0 * BOUNCE_RAYS.to_f64())), turned(dirs[q], turn))
                 }
                 store(mut chunk, k * BOUNCE_FLOATS, sum, true)
             }
         } })
-        v.data = soft(soft(next, rooms, nx, ny, nz), rooms, nx, ny, nz)
+        v.data = soft(soft(spread_out(next, inside, n), rooms, nx, ny, nz), rooms, nx, ny, nz)
     }
     let known: Vec<bool> = []
     for q in rooms { known.push(q != 0u32) }
@@ -424,6 +454,13 @@ pub fn LightVolume.of_house(c: Compiled, sun_dir: V3, style: RenderStyle) -> Lig
     light_the_gaps(mut data, known, all_rooms, nx, ny, nz)
     v.data = data
     v
+}
+
+/// The points in the air, back in their places of the whole grid.
+priv fn spread_out(data: [f32], inside: [u64], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n * BOUNCE_FLOATS, 0.0f32)
+    for q in 0..inside.len() { for j in 0..BOUNCE_FLOATS { out[inside[q] * BOUNCE_FLOATS + j] = data[q * BOUNCE_FLOATS + j] } }
+    out
 }
 
 priv fn place(v: LightVolume, i: u64) -> V3 {
@@ -510,13 +547,18 @@ priv fn follow(s: BounceScene, v: LightVolume, i: u64, dirs: [V3], mut out: [Bou
     for q in 0..dirs.len() {
         let .Some(h) = s.cast(o, turned(dirs[q], turn)).hit else { continue }
         if h.back {
-            // Marked by a normal of zero.
-            out[at + q] = BounceRay { own: v3(0.0, 0.0, 0.0), albedo: v3(0.0, 0.0, 0.0), at: h.pos, n: v3(0.0, 0.0, 0.0), hit: false }
+            out[at + q].kind = 2u8
             continue
         }
         // What is outside is already in the light of the windows.
         if !s.inside(h.pos.plus(h.n.times(0.01))) { continue }
-        out[at + q] = BounceRay { own: s.sun_on(h.pos, h.n), albedo: h.albedo.times(h.through), at: h.pos.plus(h.n.times(bias)), n: h.n, hit: true }
+        let own = s.sun_on(h.pos, h.n)
+        let c = h.pos.plus(h.n.times(bias))
+        let k = h.albedo.times(h.through)
+        out[at + q] = BounceRay {
+            r: own.x.to_f32(), g: own.y.to_f32(), b: own.z.to_f32(), x: c.x.to_f32(), y: c.y.to_f32(), z: c.z.to_f32(),
+            ar: part127(k.x), ag: part127(k.y), ab: part127(k.z), nx: part127(h.n.x), ny: part127(h.n.y), nz: part127(h.n.z), kind: 1,
+        }
     }
 }
 
